@@ -1,0 +1,552 @@
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.codec.{Value, VStr, VArr, VObj, array, object, strVal, intVal}
+use std.list.{listRev}
+use std.str.{intToStr, strContains, strStartsWith, strTrim}
+use json_gsa.{parse as jsonParse, stringify as jsonStringify}
+use net_gsa.http.{HttpHeader, HttpResponse, MkHttpResponse, httpRequest, httpsRequest}
+use types.*
+use store.{valStr}
+
+/// Schema description of a tool exposed to an LLM.
+pub data ToolSpec {
+    name: String,
+    description: String,
+    paramsSchema: Value,
+}
+
+/// A parsed tool call returned by an LLM.
+pub data ToolCallReq {
+    id: String,
+    name: String,
+    args: Value,
+}
+
+/// Unified LLM response across OpenAI, Anthropic, and Mock providers.
+pub data LlmReply {
+    text: String,
+    toolCalls: List ToolCallReq,
+}
+
+// ---------------------------------------------------------------------------
+// JSON array / object extraction helpers
+// ---------------------------------------------------------------------------
+
+def objField(v: Value, key: String): Option Value = match v {
+    VObj(fs) -> {
+        let cur = cell fs;
+        let found = cell None;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons((k, val), rest) -> {
+                    if (k == key) {
+                        found <- Some(val);
+                        done <- true
+                    } else {
+                        cur <- rest
+                    }
+                },
+            }
+        };
+        @found
+    },
+    _ -> None,
+}
+
+def firstElem(v: Value): Option Value = match v {
+    VArr(Cons(h, _)) -> Some(h),
+    _ -> None,
+}
+
+def asList(v: Value): List Value = match v {
+    VArr(xs) -> xs,
+    _ -> Nil,
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Chat Completions protocol
+// ---------------------------------------------------------------------------
+
+def encodeOpenAiMessage(e: TranscriptEntry): Value = match e.role {
+    RoleUser -> object([("role", strVal("user")), ("content", strVal(e.content))]),
+    RoleAssistant -> object([("role", strVal("assistant")), ("content", strVal(e.content))]),
+    RoleHandover -> object([("role", strVal("system")), ("content", strVal(e.content))]),
+    RoleSystem -> object([("role", strVal("system")), ("content", strVal(e.content))]),
+    RoleToolCall -> object([
+        ("role", strVal("assistant")),
+        ("content", strVal("")),
+        ("tool_calls", array([
+            object([
+                ("id", strVal(e.toolCallId)),
+                ("type", strVal("function")),
+                ("function", object([
+                    ("name", strVal(e.toolName)),
+                    ("arguments", strVal(e.content)),
+                ])),
+            ])
+        ])),
+    ]),
+    RoleToolResult -> object([
+        ("role", strVal("tool")),
+        ("tool_call_id", strVal(e.toolCallId)),
+        ("content", strVal(e.content)),
+    ]),
+}
+
+def encodeOpenAiTools(tools: List ToolSpec): List Value = {
+    let acc = cell Nil;
+    let cur = cell tools;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(t, rest) -> {
+                let item = object([
+                    ("type", strVal("function")),
+                    ("function", object([
+                        ("name", strVal(t.name)),
+                        ("description", strVal(t.description)),
+                        ("parameters", t.paramsSchema),
+                    ])),
+                ]);
+                acc <- Cons(item, @acc);
+                cur <- rest
+            },
+        }
+    };
+    listRev(@acc)
+}
+
+def parseOpenAiReply(rawBody: String): Result LlmReply String = {
+    let root = jsonParse(rawBody)?;
+    match objField(root, "choices") {
+        None -> Err("openai response missing choices: " + rawBody),
+        Some(choicesVal) -> match firstElem(choicesVal) {
+            None -> Err("openai response had empty choices"),
+            Some(choice0) -> match objField(choice0, "message") {
+                None -> Err("openai choice missing message"),
+                Some(msg) -> {
+                    let text = valStr(msg, "content", "");
+                    let calls = cell Nil;
+                    match objField(msg, "tool_calls") {
+                        Some(tcArr) -> {
+                            let cur = cell asList(tcArr);
+                            let done = cell false;
+                            while (!@done) {
+                                match @cur {
+                                    Nil -> done <- true,
+                                    Cons(tc, rest) -> {
+                                        let id = valStr(tc, "id", "call_0");
+                                        match objField(tc, "function") {
+                                            Some(fnObj) -> {
+                                                let name = valStr(fnObj, "name", "");
+                                                let argsStr = valStr(fnObj, "arguments", "{}");
+                                                let argsVal = match jsonParse(argsStr) {
+                                                    Ok(v) -> v,
+                                                    Err(_) -> object([]),
+                                                };
+                                                calls <- Cons(ToolCallReq { id: id, name: name, args: argsVal }, @calls)
+                                            },
+                                            None -> (),
+                                        };
+                                        cur <- rest
+                                    },
+                                }
+                            }
+                        },
+                        None -> (),
+                    };
+                    Ok(LlmReply { text: text, toolCalls: listRev(@calls) })
+                },
+            },
+        },
+    }
+}
+
+def callOpenAi(
+    cfg: ShioriConfig,
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result LlmReply String = {
+    let msgsAcc = cell Cons(object([("role", strVal("system")), ("content", strVal(systemPrompt))]), Nil);
+    let cur = cell messages;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                msgsAcc <- Cons(encodeOpenAiMessage(e), @msgsAcc);
+                cur <- rest
+            },
+        }
+    };
+    let encodedTools = encodeOpenAiTools(tools);
+    let payloadFields = match encodedTools {
+        Nil -> [
+            ("model", strVal(cfg.model)),
+            ("messages", array(listRev(@msgsAcc))),
+        ],
+        Cons(_, _) -> [
+            ("model", strVal(cfg.model)),
+            ("messages", array(listRev(@msgsAcc))),
+            ("tools", array(encodedTools)),
+        ],
+    };
+    let body = jsonStringify(object(payloadFields));
+    let headers = [
+        HttpHeader("Content-Type", "application/json"),
+        HttpHeader("Authorization", "Bearer " + cfg.apiKey),
+    ];
+    let resp = if (cfg.useTls) {
+        httpsRequest("POST", cfg.host, cfg.port, cfg.path, headers, body, 60000)?
+    } else {
+        httpRequest("POST", cfg.host, cfg.port, cfg.path, headers, body)?
+    };
+    let MkHttpResponse { status, headers: _, body: respBody } = resp;
+    if (status < 200 || status >= 300) {
+        Err("openai HTTP " + intToStr(status) + ": " + respBody)
+    } else {
+        parseOpenAiReply(respBody)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages protocol
+// ---------------------------------------------------------------------------
+
+def encodeAnthropicMessage(e: TranscriptEntry): Value = match e.role {
+    RoleUser -> object([("role", strVal("user")), ("content", strVal(e.content))]),
+    RoleAssistant -> object([("role", strVal("assistant")), ("content", strVal(e.content))]),
+    RoleHandover -> object([("role", strVal("user")), ("content", strVal(e.content))]),
+    RoleSystem -> object([("role", strVal("user")), ("content", strVal(e.content))]),
+    RoleToolCall -> {
+        let inputVal = match jsonParse(e.content) {
+            Ok(v) -> v,
+            Err(_) -> object([]),
+        };
+        object([
+            ("role", strVal("assistant")),
+            ("content", array([
+                object([
+                    ("type", strVal("tool_use")),
+                    ("id", strVal(e.toolCallId)),
+                    ("name", strVal(e.toolName)),
+                    ("input", inputVal),
+                ])
+            ])),
+        ])
+    },
+    RoleToolResult -> object([
+        ("role", strVal("user")),
+        ("content", array([
+            object([
+                ("type", strVal("tool_result")),
+                ("tool_use_id", strVal(e.toolCallId)),
+                ("content", strVal(e.content)),
+            ])
+        ])),
+    ]),
+}
+
+def encodeAnthropicTools(tools: List ToolSpec): List Value = {
+    let acc = cell Nil;
+    let cur = cell tools;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(t, rest) -> {
+                let item = object([
+                    ("name", strVal(t.name)),
+                    ("description", strVal(t.description)),
+                    ("input_schema", t.paramsSchema),
+                ]);
+                acc <- Cons(item, @acc);
+                cur <- rest
+            },
+        }
+    };
+    listRev(@acc)
+}
+
+def parseAnthropicReply(rawBody: String): Result LlmReply String = {
+    let root = jsonParse(rawBody)?;
+    match objField(root, "content") {
+        None -> Err("anthropic response missing content: " + rawBody),
+        Some(contentVal) -> {
+            let textBuf = bufNew();
+            let calls = cell Nil;
+            let cur = cell asList(contentVal);
+            let done = cell false;
+            while (!@done) {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(block, rest) -> {
+                        let bType = valStr(block, "type", "");
+                        if (bType == "text") {
+                            let _ = bufPushStr(textBuf, valStr(block, "text", ""));
+                            ()
+                        } else if (bType == "tool_use") {
+                            let id = valStr(block, "id", "toolu_0");
+                            let name = valStr(block, "name", "");
+                            let inputVal = match objField(block, "input") {
+                                Some(v) -> v,
+                                None -> object([]),
+                            };
+                            calls <- Cons(ToolCallReq { id: id, name: name, args: inputVal }, @calls)
+                        };
+                        cur <- rest
+                    },
+                }
+            };
+            Ok(LlmReply { text: bufToString(textBuf), toolCalls: listRev(@calls) })
+        },
+    }
+}
+
+def callAnthropic(
+    cfg: ShioriConfig,
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result LlmReply String = {
+    let msgsAcc = cell Nil;
+    let cur = cell messages;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                msgsAcc <- Cons(encodeAnthropicMessage(e), @msgsAcc);
+                cur <- rest
+            },
+        }
+    };
+    let encodedTools = encodeAnthropicTools(tools);
+    let payloadFields = match encodedTools {
+        Nil -> [
+            ("model", strVal(cfg.model)),
+            ("max_tokens", intVal(4096)),
+            ("system", strVal(systemPrompt)),
+            ("messages", array(listRev(@msgsAcc))),
+        ],
+        Cons(_, _) -> [
+            ("model", strVal(cfg.model)),
+            ("max_tokens", intVal(4096)),
+            ("system", strVal(systemPrompt)),
+            ("messages", array(listRev(@msgsAcc))),
+            ("tools", array(encodedTools)),
+        ],
+    };
+    let body = jsonStringify(object(payloadFields));
+    let headers = [
+        HttpHeader("Content-Type", "application/json"),
+        HttpHeader("x-api-key", cfg.apiKey),
+        HttpHeader("anthropic-version", "2023-06-01"),
+    ];
+    let resp = if (cfg.useTls) {
+        httpsRequest("POST", cfg.host, cfg.port, cfg.path, headers, body, 60000)?
+    } else {
+        httpRequest("POST", cfg.host, cfg.port, cfg.path, headers, body)?
+    };
+    let MkHttpResponse { status, headers: _, body: respBody } = resp;
+    if (status < 200 || status >= 300) {
+        Err("anthropic HTTP " + intToStr(status) + ": " + respBody)
+    } else {
+        parseAnthropicReply(respBody)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Mock Provider (offline tests + zero-key local demo)
+// ---------------------------------------------------------------------------
+
+def hasTool(tools: List ToolSpec, target: String): Bool = {
+    let cur = cell tools;
+    let found = cell false;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(t, rest) -> {
+                if (t.name == target) {
+                    found <- true;
+                    done <- true
+                } else {
+                    cur <- rest
+                }
+            },
+        }
+    };
+    @found
+}
+
+def lastEntry(messages: List TranscriptEntry): Option TranscriptEntry = {
+    let rev = listRev(messages);
+    match rev {
+        Cons(h, _) -> Some(h),
+        Nil -> None,
+    }
+}
+
+def lastUserContent(messages: List TranscriptEntry): String = {
+    let cur = cell listRev(messages);
+    let found = cell "";
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                if (e.role == RoleUser) {
+                    found <- e.content;
+                    done <- true
+                } else {
+                    cur <- rest
+                }
+            },
+        }
+    };
+    @found
+}
+
+def callMock(
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result LlmReply String = {
+    let _ = systemPrompt;
+    let latest = lastEntry(messages);
+    let userMsg = strTrim(lastUserContent(messages));
+    let isRouter = hasTool(tools, "task_create");
+    let isWorker = hasTool(tools, "ask_human");
+
+    // If the previous message was a ToolResult, synthesize a final answer unless testing repeat-loop.
+    match latest {
+        Some(e) if (e.role == RoleToolResult) -> {
+            if (isWorker && strContains(userMsg, "repeat_loop")) {
+                Ok(LlmReply {
+                    text: "",
+                    toolCalls: [ToolCallReq {
+                        id: "call_repeat",
+                        name: "shell",
+                        args: object([("cmd", strVal("echo constant_output"))]),
+                    }],
+                })
+            } else {
+                Ok(LlmReply {
+                    text: "Done. Observed tool result: " + e.content,
+                    toolCalls: Nil,
+                })
+            }
+        },
+        _ -> {
+            if (isRouter) {
+                if (strStartsWith(userMsg, "task:")) {
+                    let body = strTrim(strSlice(userMsg, 5, strLen(userMsg)));
+                    Ok(LlmReply {
+                        text: "",
+                        toolCalls: [ToolCallReq {
+                            id: "call_task_1",
+                            name: "task_create",
+                            args: object([
+                                ("title", strVal(body)),
+                                ("content", strVal(body)),
+                                ("backend", strVal("builtin")),
+                            ]),
+                        }],
+                    })
+                } else if (strStartsWith(userMsg, "loop:")) {
+                    let body = strTrim(strSlice(userMsg, 5, strLen(userMsg)));
+                    Ok(LlmReply {
+                        text: "",
+                        toolCalls: [ToolCallReq {
+                            id: "call_loop_1",
+                            name: "loop_create",
+                            args: object([
+                                ("title", strVal("Watch: " + body)),
+                                ("content", strVal("Analyze change from: " + body)),
+                                ("check_cmd", strVal(body)),
+                            ]),
+                        }],
+                    })
+                } else if (strStartsWith(userMsg, "remember:")) {
+                    let note = strTrim(strSlice(userMsg, 9, strLen(userMsg)));
+                    Ok(LlmReply {
+                        text: "",
+                        toolCalls: [ToolCallReq {
+                            id: "call_mem_1",
+                            name: "memory_update",
+                            args: object([("content", strVal(note))]),
+                        }],
+                    })
+                } else if (strStartsWith(userMsg, "recall:")) {
+                    let q = strTrim(strSlice(userMsg, 7, strLen(userMsg)));
+                    Ok(LlmReply {
+                        text: "",
+                        toolCalls: [ToolCallReq {
+                            id: "call_hist_1",
+                            name: "history_search",
+                            args: object([("query", strVal(q))]),
+                        }],
+                    })
+                } else {
+                    Ok(LlmReply {
+                        text: "[mock-router] Received: " + userMsg,
+                        toolCalls: Nil,
+                    })
+                }
+            } else if (isWorker) {
+                if (strContains(userMsg, "escalate:")) {
+                    Ok(LlmReply {
+                        text: "",
+                        toolCalls: [ToolCallReq {
+                            id: "call_esc_1",
+                            name: "ask_human",
+                            args: object([("question", strVal("Need your confirmation before proceeding on: " + userMsg))]),
+                        }],
+                    })
+                } else if (strContains(userMsg, "repeat_loop")) {
+                    Ok(LlmReply {
+                        text: "",
+                        toolCalls: [ToolCallReq {
+                            id: "call_repeat",
+                            name: "shell",
+                            args: object([("cmd", strVal("echo constant_output"))]),
+                        }],
+                    })
+                } else if (strContains(userMsg, "shell:")) {
+                    let cmd = strTrim(strSlice(userMsg, 6, strLen(userMsg)));
+                    Ok(LlmReply {
+                        text: "",
+                        toolCalls: [ToolCallReq {
+                            id: "call_sh_1",
+                            name: "shell",
+                            args: object([("cmd", strVal(cmd))]),
+                        }],
+                    })
+                } else {
+                    Ok(LlmReply {
+                        text: "[mock-worker] Completed work for: " + userMsg,
+                        toolCalls: Nil,
+                    })
+                }
+            } else {
+                Ok(LlmReply { text: "[mock] " + userMsg, toolCalls: Nil })
+            }
+        },
+    }
+}
+
+/// Dispatch an LLM turn using the configured provider.
+pub def callModel(
+    cfg: ShioriConfig,
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result LlmReply String = match cfg.providerKind {
+    ProviderOpenAI -> callOpenAi(cfg, systemPrompt, messages, tools),
+    ProviderAnthropic -> callAnthropic(cfg, systemPrompt, messages, tools),
+    ProviderMock -> callMock(systemPrompt, messages, tools),
+}

@@ -1,0 +1,463 @@
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.codec.{object, strVal}
+use std.sha256.{sha256Hex}
+use std.str.{intToStr, strTrim}
+use sys.fs.{readFile, writeFileAtomic}
+use sys.proc.{ExitStatus, Exited, Output, Signaled, cmdOwnGroup, command, runTimeout}
+use json_gsa.{stringify as jsonStringify}
+use types.*
+use handover.{historyRead, historySearch, liveWindow, nextSeq}
+use store.{appendSessionEntry, loadSession, saveTask, valInt, valStr}
+use skills.{renderSkillsPrompt}
+use provider.{LlmReply, ToolCallReq, ToolSpec, callModel}
+
+def workerToolSpecs(): List ToolSpec = [
+    ToolSpec {
+        name: "shell",
+        description: "Run a local shell command with a 30s timeout and return stdout/stderr.",
+        paramsSchema: object([
+            ("type", strVal("object")),
+            ("properties", object([
+                ("cmd", object([("type", strVal("string"))])),
+            ])),
+        ]),
+    },
+    ToolSpec {
+        name: "read_file",
+        description: "Read UTF-8 text from a local file path.",
+        paramsSchema: object([
+            ("type", strVal("object")),
+            ("properties", object([
+                ("path", object([("type", strVal("string"))])),
+            ])),
+        ]),
+    },
+    ToolSpec {
+        name: "write_file",
+        description: "Atomically write UTF-8 text to a local file path.",
+        paramsSchema: object([
+            ("type", strVal("object")),
+            ("properties", object([
+                ("path", object([("type", strVal("string"))])),
+                ("content", object([("type", strVal("string"))])),
+            ])),
+        ]),
+    },
+    ToolSpec {
+        name: "history_search",
+        description: "Search earlier entries of this task transcript.",
+        paramsSchema: object([
+            ("type", strVal("object")),
+            ("properties", object([
+                ("query", object([("type", strVal("string"))])),
+            ])),
+        ]),
+    },
+    ToolSpec {
+        name: "history_read",
+        description: "Read transcript entries starting at seq.",
+        paramsSchema: object([
+            ("type", strVal("object")),
+            ("properties", object([
+                ("from_seq", object([("type", strVal("integer"))])),
+                ("count", object([("type", strVal("integer"))])),
+            ])),
+        ]),
+    },
+    ToolSpec {
+        name: "ask_human",
+        description: "Escalate a blocking question to the human initiator and pause the task.",
+        paramsSchema: object([
+            ("type", strVal("object")),
+            ("properties", object([
+                ("question", object([("type", strVal("string"))])),
+            ])),
+        ]),
+    },
+]
+
+def runShellCmd(cmdStr: String, timeoutMs: Int): Result String String = {
+    let cmd = cmdOwnGroup(command("/bin/sh", ["-c", cmdStr]), true);
+    match runTimeout(cmd, timeoutMs) {
+        Err(e) -> Err("spawn failed: " + e),
+        Ok(None) -> Err("command timed out after " + intToStr(timeoutMs) + "ms"),
+        Ok(Some(out)) -> {
+            let Output { status, stdout, stderr } = out;
+            let code = match status {
+                Exited(c) -> c,
+                Signaled(sig) -> 128 + sig,
+            };
+            let b = bufNew();
+            let _ = bufPushStr(b, "exit=");
+            let _ = bufPushStr(b, intToStr(code));
+            if (strTrim(stdout) != "") {
+                let _ = bufPushStr(b, "\nstdout:\n");
+                let _ = bufPushStr(b, strTrim(stdout));
+                ()
+            };
+            if (strTrim(stderr) != "") {
+                let _ = bufPushStr(b, "\nstderr:\n");
+                let _ = bufPushStr(b, strTrim(stderr));
+                ()
+            };
+            Ok(bufToString(b))
+        },
+    }
+}
+
+def formatEntriesBrief(entries: List TranscriptEntry): String = {
+    let b = bufNew();
+    let cur = cell entries;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                let _ = bufPushStr(b, "#");
+                let _ = bufPushStr(b, intToStr(e.seq));
+                let _ = bufPushStr(b, " [");
+                let _ = bufPushStr(b, entryRoleLabel(e.role));
+                let _ = bufPushStr(b, "] ");
+                let _ = bufPushStr(b, e.content);
+                let _ = bufPushStr(b, "\n");
+                cur <- rest
+            },
+        }
+    };
+    let s = bufToString(b);
+    if (s == "") { "(no matches)" } else { s }
+}
+
+def buildWorkerSystemPrompt(task: TaskRecord, memory: WorkspaceMemory, skills: List Skill): String = {
+    let b = bufNew();
+    let _ = bufPushStr(b, "You are a Shiori Task Worker running in an isolated Task Session.\n");
+    let _ = bufPushStr(b, "Task ID: ");
+    let _ = bufPushStr(b, task.id);
+    let _ = bufPushStr(b, " | Title: ");
+    let _ = bufPushStr(b, task.title);
+    let _ = bufPushStr(b, "\n");
+    let _ = bufPushStr(b, "Rules:\n");
+    let _ = bufPushStr(b, "- Produce a clear, verifiable final result. You do NOT mark the task completed yourself; your result enters ReadyForReview.\n");
+    let _ = bufPushStr(b, "- If a blocking decision requires the human, call `ask_human` with a concise question.\n\n");
+    if (memory.content != "") {
+        let _ = bufPushStr(b, "## Shared Workspace Memory (v");
+        let _ = bufPushStr(b, intToStr(memory.version));
+        let _ = bufPushStr(b, ")\n");
+        let _ = bufPushStr(b, memory.content);
+        let _ = bufPushStr(b, "\n\n");
+        ()
+    };
+    let skText = renderSkillsPrompt(skills, task.content);
+    if (skText != "") {
+        let _ = bufPushStr(b, skText);
+        ()
+    };
+    bufToString(b)
+}
+
+/// Run Shiori's built-in isolated LLM Worker loop for a Task.
+/// Enforces round cap and repeat-result circuit breaker; never self-marks TaskCompleted.
+pub def runBuiltinWorker(
+    cfg: ShioriConfig,
+    task: TaskRecord,
+    inputMessage: String,
+    memory: WorkspaceMemory,
+    skills: List Skill,
+    nowMs: Int64
+): Result TaskRecord String = {
+    let sessId = "task_" + task.id;
+    let sess0 = loadSession(cfg.dataDir, sessId);
+    let userEntry = TranscriptEntry {
+        seq: nextSeq(sess0.entries),
+        tsMs: nowMs,
+        generation: sess0.generation,
+        role: RoleUser,
+        content: inputMessage,
+        toolName: "",
+        toolCallId: "",
+    };
+    let sess = cell appendSessionEntry(cfg.dataDir, sess0, userEntry)?;
+    let sysPrompt = buildWorkerSystemPrompt(task, memory, skills);
+    let tools = workerToolSpecs();
+
+    let round = cell 0;
+    let lastToolHash = cell "";
+    let repeatCount = cell 0;
+    let outcome = cell None;
+
+    while (@round < cfg.maxWorkerRounds) {
+        match @outcome {
+            Some(_) -> break_noop(),
+            None -> {
+                let reply = callModel(cfg, sysPrompt, liveWindow(@sess), tools)?;
+                let LlmReply { text, toolCalls } = reply;
+                match toolCalls {
+                    Nil -> {
+                        let asstEntry = TranscriptEntry {
+                            seq: nextSeq((@sess).entries),
+                            tsMs: nowMs,
+                            generation: (@sess).generation,
+                            role: RoleAssistant,
+                            content: text,
+                            toolName: "",
+                            toolCallId: "",
+                        };
+                        sess <- appendSessionEntry(cfg.dataDir, @sess, asstEntry)?;
+                        let updated = match task.kind {
+                            OneShotTask -> submitWorkerResult(task, text, nowMs)?,
+                            LoopTask { checkCmd, until, maxRuns, runCount, lastDigest } -> {
+                                let nextRuns = runCount + 1;
+                                let nextKind = LoopTask {
+                                    checkCmd: checkCmd,
+                                    until: until,
+                                    maxRuns: maxRuns,
+                                    runCount: nextRuns,
+                                    lastDigest: lastDigest,
+                                };
+                                let nextStatus = if (maxRuns > 0 && nextRuns >= maxRuns) {
+                                    TaskReadyForReview(task.version + 1)
+                                } else {
+                                    TaskActive
+                                };
+                                TaskRecord {
+                                    id: task.id,
+                                    title: task.title,
+                                    content: task.content,
+                                    kind: nextKind,
+                                    status: nextStatus,
+                                    version: task.version + 1,
+                                    backend: task.backend,
+                                    createdAtMs: task.createdAtMs,
+                                    updatedAtMs: nowMs,
+                                    lastResult: text,
+                                }
+                            },
+                        };
+                        let _ = saveTask(cfg.dataDir, updated)?;
+                        outcome <- Some(updated)
+                    },
+                    Cons(tc, _) -> {
+                        let callEntry = TranscriptEntry {
+                            seq: nextSeq((@sess).entries),
+                            tsMs: nowMs,
+                            generation: (@sess).generation,
+                            role: RoleToolCall,
+                            content: jsonStringify(tc.args),
+                            toolName: tc.name,
+                            toolCallId: tc.id,
+                        };
+                        sess <- appendSessionEntry(cfg.dataDir, @sess, callEntry)?;
+
+                        if (tc.name == "ask_human") {
+                            let q = valStr(tc.args, "question", "Need input to continue.");
+                            let esc = escalateTask(task, q, nowMs)?;
+                            let _ = saveTask(cfg.dataDir, esc)?;
+                            outcome <- Some(esc)
+                        } else {
+                            let resText = if (tc.name == "shell") {
+                                let cmdStr = valStr(tc.args, "cmd", "");
+                                match runShellCmd(cmdStr, 30000) {
+                                    Ok(s) -> s,
+                                    Err(e) -> "error: " + e,
+                                }
+                            } else if (tc.name == "read_file") {
+                                let p = valStr(tc.args, "path", "");
+                                match readFile(p) {
+                                    Ok(s) -> s,
+                                    Err(e) -> "error: " + e,
+                                }
+                            } else if (tc.name == "write_file") {
+                                let p = valStr(tc.args, "path", "");
+                                let c = valStr(tc.args, "content", "");
+                                match writeFileAtomic(p, c) {
+                                    Ok(_) -> "ok: wrote " + p,
+                                    Err(e) -> "error: " + e,
+                                }
+                            } else if (tc.name == "history_search") {
+                                let q = valStr(tc.args, "query", "");
+                                formatEntriesBrief(historySearch((@sess).entries, q, 8))
+                            } else if (tc.name == "history_read") {
+                                let fromSeq = valInt(tc.args, "from_seq", 1);
+                                let cnt = valInt(tc.args, "count", 10);
+                                formatEntriesBrief(historyRead((@sess).entries, fromSeq, cnt))
+                            } else {
+                                "error: unknown tool " + tc.name
+                            };
+
+                            let resEntry = TranscriptEntry {
+                                seq: nextSeq((@sess).entries),
+                                tsMs: nowMs,
+                                generation: (@sess).generation,
+                                role: RoleToolResult,
+                                content: resText,
+                                toolName: tc.name,
+                                toolCallId: tc.id,
+                            };
+                            sess <- appendSessionEntry(cfg.dataDir, @sess, resEntry)?;
+
+                            // Repeat-result circuit breaker (Comma guard: stop after N identical tool results).
+                            let h = sha256Hex(tc.name + "|" + resText);
+                            if (h == @lastToolHash) {
+                                repeatCount <- @repeatCount + 1
+                            } else {
+                                lastToolHash <- h;
+                                repeatCount <- 1
+                            };
+                            if (@repeatCount >= cfg.maxRepeatToolResults) {
+                                let failed = failTask(task, "circuit_breaker: repeated identical tool result " + intToStr(@repeatCount) + " times", nowMs);
+                                let _ = saveTask(cfg.dataDir, failed)?;
+                                outcome <- Some(failed)
+                            }
+                        }
+                    },
+                }
+            },
+        };
+        round <- @round + 1
+    };
+
+    match @outcome {
+        Some(t) -> Ok(t),
+        None -> {
+            let failed = failTask(task, "round_cap_exceeded(" + intToStr(cfg.maxWorkerRounds) + ")", nowMs);
+            let _ = saveTask(cfg.dataDir, failed)?;
+            Ok(failed)
+        },
+    }
+}
+
+def break_noop(): Void = ()
+
+/// Run an external CLI agent (`claude`, `codex`, or custom command) as a Task Worker via `sys.proc`.
+pub def runCliWorker(
+    cfg: ShioriConfig,
+    task: TaskRecord,
+    cliName: String,
+    inputMessage: String,
+    nowMs: Int64
+): Result TaskRecord String = {
+    let sessId = "task_" + task.id;
+    let sess0 = loadSession(cfg.dataDir, sessId);
+    let userEntry = TranscriptEntry {
+        seq: nextSeq(sess0.entries),
+        tsMs: nowMs,
+        generation: sess0.generation,
+        role: RoleUser,
+        content: inputMessage,
+        toolName: "",
+        toolCallId: "",
+    };
+    let sess1 = appendSessionEntry(cfg.dataDir, sess0, userEntry)?;
+
+    let cmd = if (cliName == "claude") {
+        cmdOwnGroup(command("claude", ["-p", inputMessage]), true)
+    } else if (cliName == "codex") {
+        cmdOwnGroup(command("codex", ["exec", inputMessage]), true)
+    } else {
+        cmdOwnGroup(command("/bin/sh", ["-c", cliName]), true)
+    };
+
+    let res = match runTimeout(cmd, 120000) {
+        Err(e) -> {
+            let failed = failTask(task, "cli worker launch failed: " + e, nowMs);
+            let _ = saveTask(cfg.dataDir, failed)?;
+            Ok(failed)
+        },
+        Ok(None) -> {
+            let failed = failTask(task, "cli worker timed out", nowMs);
+            let _ = saveTask(cfg.dataDir, failed)?;
+            Ok(failed)
+        },
+        Ok(Some(out)) -> {
+            let Output { status, stdout, stderr } = out;
+            let text = if (strTrim(stdout) != "") { strTrim(stdout) } else { strTrim(stderr) };
+            let asstEntry = TranscriptEntry {
+                seq: nextSeq(sess1.entries),
+                tsMs: nowMs,
+                generation: sess1.generation,
+                role: RoleAssistant,
+                content: text,
+                toolName: "cli:" + cliName,
+                toolCallId: "",
+            };
+            let _ = appendSessionEntry(cfg.dataDir, sess1, asstEntry)?;
+            match status {
+                Exited(0) -> {
+                    let updated = submitWorkerResult(task, text, nowMs)?;
+                    let _ = saveTask(cfg.dataDir, updated)?;
+                    Ok(updated)
+                },
+                Exited(code) -> {
+                    let failed = failTask(task, "cli worker exited with code " + intToStr(code) + ": " + text, nowMs);
+                    let _ = saveTask(cfg.dataDir, failed)?;
+                    Ok(failed)
+                },
+                Signaled(sig) -> {
+                    let failed = failTask(task, "cli worker killed by signal " + intToStr(sig), nowMs);
+                    let _ = saveTask(cfg.dataDir, failed)?;
+                    Ok(failed)
+                },
+            }
+        },
+    };
+    res
+}
+
+/// Dispatch a Task to either its BuiltinWorker or CliWorker backend.
+pub def runTaskWorker(
+    cfg: ShioriConfig,
+    task: TaskRecord,
+    inputMessage: String,
+    memory: WorkspaceMemory,
+    skills: List Skill,
+    nowMs: Int64
+): Result TaskRecord String = match task.backend {
+    BuiltinWorker -> runBuiltinWorker(cfg, task, inputMessage, memory, skills, nowMs),
+    CliWorker(cliName) -> runCliWorker(cfg, task, cliName, inputMessage, nowMs),
+}
+
+/// Execute one zero-token sentinel tick for an active LoopTask.
+/// Returns `(updatedTask, didWakeWorker)`. If the sentinel command output digest did not change,
+/// zero LLM tokens are spent and `didWakeWorker` is `false`.
+pub def runLoopTick(
+    cfg: ShioriConfig,
+    task: TaskRecord,
+    memory: WorkspaceMemory,
+    skills: List Skill,
+    nowMs: Int64
+): Result (TaskRecord, Bool) String = match task.kind {
+    OneShotTask -> Ok((task, false)),
+    LoopTask { checkCmd, until, maxRuns, runCount, lastDigest } -> match task.status {
+        TaskActive -> {
+            let checkOut = runShellCmd(checkCmd, 15000)?;
+            let digest = sha256Hex(checkOut);
+            if (digest == lastDigest) {
+                Ok((task, false))
+            } else {
+                let updatedLoop = TaskRecord {
+                    id: task.id,
+                    title: task.title,
+                    content: task.content,
+                    kind: LoopTask {
+                        checkCmd: checkCmd,
+                        until: until,
+                        maxRuns: maxRuns,
+                        runCount: runCount,
+                        lastDigest: digest,
+                    },
+                    status: task.status,
+                    version: task.version,
+                    backend: task.backend,
+                    createdAtMs: task.createdAtMs,
+                    updatedAtMs: nowMs,
+                    lastResult: task.lastResult,
+                };
+                let _ = saveTask(cfg.dataDir, updatedLoop)?;
+                let wakePrompt = "Loop event triggered (" + task.title + ").\nTask instructions: " + task.content + "\nSentinel output:\n" + checkOut;
+                let afterWorker = runTaskWorker(cfg, updatedLoop, wakePrompt, memory, skills, nowMs)?;
+                Ok((afterWorker, true))
+            }
+        },
+        _ -> Ok((task, false)),
+    },
+}
