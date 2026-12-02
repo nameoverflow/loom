@@ -1,0 +1,178 @@
+use std.list.{listRev}
+use std.str.{intToStr}
+use std.sync.{Chan, chanSend, chanTryRecv}
+use std.task.{Task, spawn}
+use sys.proc.{cmdOwnGroup, command, runTimeout}
+use sys.time.{nowMs, sleepMs}
+use types.*
+use store.{appendNotification, listOpenTasks, loadConfig, loadMemory, loadTask}
+use skills.{loadSkills}
+use worker.{runLoopTick, runTaskById}
+
+/// Format a DaemonEvent into a concise single-line status notice.
+pub def formatDaemonEvent(ev: DaemonEvent): String = match ev {
+    EvtTaskFinished { taskId, statusLabel, summary } ->
+        "[bg] Task " + taskId + " -> " + statusLabel + ": " + summary,
+    EvtTaskFailed { taskId, error } ->
+        "[bg] Task " + taskId + " failed: " + error,
+    EvtLoopWoken { taskId, title, summary } ->
+        "[loop] " + taskId + " (" + title + ") triggered: " + summary,
+    EvtWatchdogNudge { taskId, title } ->
+        "[watchdog] Task " + taskId + " (" + title + ") has been active without updates",
+}
+
+def maybeNotifyMacOs(cfg: LoomConfig, title: String, body: String): Void = {
+    if (cfg.notifyMacOs) {
+        let script = "display notification \"" + body + "\" with title \"" + title + "\"";
+        let cmd = cmdOwnGroup(command("osascript", ["-e", script]), true);
+        let _ = runTimeout(cmd, 3000);
+        ()
+    }
+}
+
+/// Spawn a Task Worker asynchronously on a background thread (`std.task.spawn`).
+/// Loads fresh state from disk inside the worker thread and emits a notice onto `eventCh` when done.
+pub def spawnAsyncWorker(
+    dataDir: String,
+    taskId: String,
+    inputMessage: String,
+    tsMs: Int64,
+    eventCh: Chan String
+): Task Void = spawn(() -> {
+    match runTaskById(dataDir, taskId, inputMessage, tsMs) {
+        Ok(doneTask) -> {
+            let stLabel = taskStatusLabel(doneTask.status);
+            let line = "[bg] Task " + doneTask.id + " -> " + stLabel + ": " + doneTask.lastResult;
+            let _ = appendNotification(dataDir, nowMs(), "task", line);
+            let cfg = loadConfig(dataDir);
+            if (cfg.notifyMacOs) {
+                let script = "display notification \"" + stLabel + "\" with title \"Loom Task " + doneTask.id + "\"";
+                let _ = runTimeout(cmdOwnGroup(command("osascript", ["-e", script]), true), 3000);
+                ()
+            };
+            let _ = chanSend(eventCh, line);
+            ()
+        },
+        Err(err) -> {
+            let line = "[bg] Task " + taskId + " failed: " + err;
+            let _ = appendNotification(dataDir, nowMs(), "error", line);
+            let _ = chanSend(eventCh, line);
+            ()
+        },
+    }
+})
+
+/// Non-blocking drain of all pending notice lines from `eventCh`.
+pub def drainEvents(eventCh: Chan String): List String = {
+    let acc = cell Nil;
+    let done = cell false;
+    while (!@done) {
+        match chanTryRecv(eventCh) {
+            Some(ev) -> acc <- Cons(ev, @acc),
+            None -> done <- true,
+        }
+    };
+    listRev(@acc)
+}
+
+/// Watchdog scan: detect OneShotTasks stuck in `TaskActive` longer than `staleThresholdMs`.
+pub def checkStaleActiveTasks(cfg: LoomConfig, currentMs: Int64, staleThresholdMs: Int64): List DaemonEvent = {
+    let openTasks = listOpenTasks(cfg.dataDir);
+    let acc = cell Nil;
+    let cur = cell openTasks;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(t, rest) -> {
+                match t.kind {
+                    OneShotTask -> match t.status {
+                        TaskActive -> {
+                            if (currentMs - t.updatedAtMs > staleThresholdMs) {
+                                let ev = EvtWatchdogNudge { taskId: t.id, title: t.title };
+                                let _ = appendNotification(cfg.dataDir, currentMs, "watchdog", formatDaemonEvent(ev));
+                                acc <- Cons(ev, @acc)
+                            }
+                        },
+                        _ -> (),
+                    },
+                    _ -> (),
+                };
+                cur <- rest
+            },
+        }
+    };
+    listRev(@acc)
+}
+
+/// Run one background daemon tick: check all zero-token LoopTask sentinels and run watchdog.
+/// Returns the list of events emitted during this tick.
+pub def runDaemonTick(cfg: LoomConfig, currentMs: Int64, staleThresholdMs: Int64): Result (List DaemonEvent) String = {
+    let openTasks = listOpenTasks(cfg.dataDir);
+    let memory = loadMemory(cfg.dataDir);
+    let skills = loadSkills(cfg.dataDir);
+    let events = cell Nil;
+    let cur = cell openTasks;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(t, rest) -> {
+                let (updated, didWake) = runLoopTick(cfg, t, memory, skills, currentMs)?;
+                if (didWake) {
+                    let ev = EvtLoopWoken {
+                        taskId: updated.id,
+                        title: updated.title,
+                        summary: updated.lastResult,
+                    };
+                    let _ = appendNotification(cfg.dataDir, currentMs, "loop", formatDaemonEvent(ev));
+                    maybeNotifyMacOs(cfg, "Loom Loop " + updated.id, updated.title);
+                    events <- Cons(ev, @events)
+                };
+                cur <- rest
+            },
+        }
+    };
+    let nudges = checkStaleActiveTasks(cfg, currentMs, staleThresholdMs);
+    let nc = cell nudges;
+    let ndone = cell false;
+    while (!@ndone) {
+        match @nc {
+            Nil -> ndone <- true,
+            Cons(ev, nr) -> {
+                events <- Cons(ev, @events);
+                nc <- nr
+            },
+        }
+    };
+    Ok(listRev(@events))
+}
+
+/// Always-on background daemon loop (`maxTicks == 0` runs indefinitely; `maxTicks > 0` for bounded runs).
+pub def runDaemonLoop(cfg: LoomConfig, intervalMs: Int, maxTicks: Int): Result Int String = {
+    let ticks = cell 0;
+    let totalEvents = cell 0;
+    let done = cell false;
+    while (!@done) {
+        let evs = runDaemonTick(cfg, nowMs(), 300000i64)?;
+        let cur = cell evs;
+        let edone = cell false;
+        while (!@edone) {
+            match @cur {
+                Nil -> edone <- true,
+                Cons(ev, rest) -> {
+                    printLn(formatDaemonEvent(ev));
+                    totalEvents <- @totalEvents + 1;
+                    cur <- rest
+                },
+            }
+        };
+        ticks <- @ticks + 1;
+        if (maxTicks > 0 && @ticks >= maxTicks) {
+            done <- true
+        } else {
+            sleepMs(intervalMs)
+        }
+    };
+    Ok(@totalEvents)
+}

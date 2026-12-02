@@ -1,20 +1,20 @@
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.codec.{object, strVal}
-use std.sha256.{sha256Hex}
-use std.str.{intToStr, strTrim}
+use std.str.{intToStr, parseInt, strHash, strIndexOfByte, strStartsWith, strTrim}
 use sys.fs.{readFile, writeFileAtomic}
-use sys.proc.{ExitStatus, Exited, Output, Signaled, cmdOwnGroup, command, runTimeout}
+use sys.proc.{ExitStatus, Exited, Output, Signaled, cmdCwd, cmdOwnGroup, command, runTimeout}
 use json_gsa.{stringify as jsonStringify}
+use net_gsa.http.{HttpResponse, MkHttpResponse, httpGet, httpsGet}
 use types.*
 use handover.{historyRead, historySearch, liveWindow, nextSeq}
-use store.{appendSessionEntry, loadSession, saveTask, valInt, valStr}
-use skills.{interceptSkillFileWrite, renderSkillsPrompt}
-use provider.{LlmReply, ToolCallReq, ToolSpec, callModel}
+use store.{appendSessionEntry, loadConfig, loadMemory, loadSession, loadTask, saveTask, truncateOrSpill, valInt, valStr}
+use skills.{interceptSkillFileWrite, loadSkills, renderSkillsPrompt}
+use provider.{LlmReply, ToolCallReq, ToolSpec, UsageInfo, callModel}
 
 def workerToolSpecs(): List ToolSpec = [
     ToolSpec {
         name: "shell",
-        description: "Run a local shell command with a 30s timeout and return stdout/stderr.",
+        description: "Run a local shell command with a 30s timeout and return stdout/stderr (large outputs are spilled to artifacts/).",
         paramsSchema: object([
             ("type", strVal("object")),
             ("properties", object([
@@ -24,7 +24,7 @@ def workerToolSpecs(): List ToolSpec = [
     },
     ToolSpec {
         name: "read_file",
-        description: "Read UTF-8 text from a local file path.",
+        description: "Read UTF-8 text from a local file path (large files are truncated with path reference).",
         paramsSchema: object([
             ("type", strVal("object")),
             ("properties", object([
@@ -34,12 +34,22 @@ def workerToolSpecs(): List ToolSpec = [
     },
     ToolSpec {
         name: "write_file",
-        description: "Atomically write UTF-8 text to a local file path.",
+        description: "Atomically write UTF-8 text to a local file path. Writes under `<dataDir>/skills/` are validated automatically.",
         paramsSchema: object([
             ("type", strVal("object")),
             ("properties", object([
                 ("path", object([("type", strVal("string"))])),
                 ("content", object([("type", strVal("string"))])),
+            ])),
+        ]),
+    },
+    ToolSpec {
+        name: "web_fetch",
+        description: "Fetch an HTTP or HTTPS URL (GET) and return its status and body.",
+        paramsSchema: object([
+            ("type", strVal("object")),
+            ("properties", object([
+                ("url", object([("type", strVal("string"))])),
             ])),
         ]),
     },
@@ -76,8 +86,54 @@ def workerToolSpecs(): List ToolSpec = [
     },
 ]
 
-def runShellCmd(cmdStr: String, timeoutMs: Int): Result String String = {
-    let cmd = cmdOwnGroup(command("/bin/sh", ["-c", cmdStr]), true);
+/// Parse `http(s)://host[:port][/path]` into `(useTls, host, port, path)`.
+pub def parseHttpUrl(url: String): Result (Bool, String, Int, String) String = {
+    let trimmed = strTrim(url);
+    let (useTls, rest) = if (strStartsWith(trimmed, "https://")) {
+        (true, strSlice(trimmed, 8, strLen(trimmed)))
+    } else if (strStartsWith(trimmed, "http://")) {
+        (false, strSlice(trimmed, 7, strLen(trimmed)))
+    } else {
+        return_invalid_url()
+    };
+    if (rest == "") {
+        Err("invalid URL (must start with http:// or https://): " + url)
+    } else {
+        let (hostPort, path) = match strIndexOfByte(rest, 47, 0) {
+            Some(idx) -> (strSlice(rest, 0, idx), strSlice(rest, idx, strLen(rest))),
+            None -> (rest, "/"),
+        };
+        let defaultPort = if (useTls) { 443 } else { 80 };
+        match strIndexOfByte(hostPort, 58, 0) {
+            Some(cIdx) -> {
+                let h = strSlice(hostPort, 0, cIdx);
+                let pStr = strSlice(hostPort, cIdx + 1, strLen(hostPort));
+                match parseInt(pStr) {
+                    Ok(p) -> Ok((useTls, h, p, path)),
+                    Err(_) -> Err("invalid port in URL: " + url),
+                }
+            },
+            None -> Ok((useTls, hostPort, defaultPort, path)),
+        }
+    }
+}
+
+def return_invalid_url(): (Bool, String) = (false, "")
+
+def runWebFetch(url: String): Result String String = {
+    let (useTls, host, port, path) = parseHttpUrl(url)?;
+    let resp = if (useTls) {
+        httpsGet(host, path)?
+    } else {
+        httpGet(host, port, path)?
+    };
+    let MkHttpResponse { status, headers: _, body } = resp;
+    Ok("HTTP " + intToStr(status) + "\n" + body)
+}
+
+def runShellCmd(cmdStr: String, workdir: String, timeoutMs: Int): Result String String = {
+    let base = cmdOwnGroup(command("/bin/sh", ["-c", cmdStr]), true);
+    let cmd = if (workdir != "") { cmdCwd(base, workdir) } else { base };
     match runTimeout(cmd, timeoutMs) {
         Err(e) -> Err("spawn failed: " + e),
         Ok(None) -> Err("command timed out after " + intToStr(timeoutMs) + "ms"),
@@ -135,6 +191,11 @@ def buildWorkerSystemPrompt(task: TaskRecord, memory: WorkspaceMemory, skills: L
     let _ = bufPushStr(b, task.id);
     let _ = bufPushStr(b, " | Title: ");
     let _ = bufPushStr(b, task.title);
+    if (task.workdir != "") {
+        let _ = bufPushStr(b, " | Workdir: ");
+        let _ = bufPushStr(b, task.workdir);
+        ()
+    };
     let _ = bufPushStr(b, "\n");
     let _ = bufPushStr(b, "Rules:\n");
     let _ = bufPushStr(b, "- Produce a clear, verifiable final result. You do NOT mark the task completed yourself; your result enters ReadyForReview.\n");
@@ -155,8 +216,21 @@ def buildWorkerSystemPrompt(task: TaskRecord, memory: WorkspaceMemory, skills: L
     bufToString(b)
 }
 
+def updateUsageOnSession(s: SessionState, usage: UsageInfo, model: String): SessionState = SessionState {
+    sessionId: s.sessionId,
+    generation: s.generation,
+    compactedThrough: s.compactedThrough,
+    lastCallAtMs: s.lastCallAtMs,
+    lastModel: model,
+    lastPromptTokens: if (usage.promptTokens > 0) { usage.promptTokens } else { s.lastPromptTokens },
+    estPromptTokens: s.estPromptTokens,
+    entries: s.entries,
+    lastHandover: s.lastHandover,
+}
+
 /// Run Loom's built-in isolated LLM Worker loop for a Task.
-/// Enforces round cap and repeat-result circuit breaker; never self-marks TaskCompleted.
+/// Executes ALL tool calls returned per turn, spills large outputs to `artifacts/`,
+/// enforces round cap and repeat-result circuit breaker, and never self-marks TaskCompleted.
 pub def runBuiltinWorker(
     cfg: LoomConfig,
     task: TaskRecord,
@@ -187,10 +261,11 @@ pub def runBuiltinWorker(
 
     while (@round < cfg.maxWorkerRounds) {
         match @outcome {
-            Some(_) -> break_noop(),
+            Some(_) -> (),
             None -> {
                 let reply = callModel(cfg, sysPrompt, liveWindow(@sess), tools)?;
-                let LlmReply { text, toolCalls } = reply;
+                let LlmReply { text, toolCalls, usage } = reply;
+                sess <- updateUsageOnSession(@sess, usage, cfg.model);
                 match toolCalls {
                     Nil -> {
                         let asstEntry = TranscriptEntry {
@@ -227,6 +302,8 @@ pub def runBuiltinWorker(
                                     status: nextStatus,
                                     version: task.version + 1,
                                     backend: task.backend,
+                                    workdir: task.workdir,
+                                    cliSessionId: task.cliSessionId,
                                     createdAtMs: task.createdAtMs,
                                     updatedAtMs: nowMs,
                                     lastResult: text,
@@ -236,81 +313,102 @@ pub def runBuiltinWorker(
                         let _ = saveTask(cfg.dataDir, updated)?;
                         outcome <- Some(updated)
                     },
-                    Cons(tc, _) -> {
-                        let callEntry = TranscriptEntry {
-                            seq: nextSeq((@sess).entries),
-                            tsMs: nowMs,
-                            generation: (@sess).generation,
-                            role: RoleToolCall,
-                            content: jsonStringify(tc.args),
-                            toolName: tc.name,
-                            toolCallId: tc.id,
-                        };
-                        sess <- appendSessionEntry(cfg.dataDir, @sess, callEntry)?;
+                    Cons(_, _) -> {
+                        // Execute EVERY tool call in `toolCalls` in order (never drop calls 2..N).
+                        let tcCur = cell toolCalls;
+                        let tcDone = cell false;
+                        while (!@tcDone) {
+                            match @tcCur {
+                                Nil -> tcDone <- true,
+                                Cons(tc, tcRest) -> {
+                                    let callEntry = TranscriptEntry {
+                                        seq: nextSeq((@sess).entries),
+                                        tsMs: nowMs,
+                                        generation: (@sess).generation,
+                                        role: RoleToolCall,
+                                        content: jsonStringify(tc.args),
+                                        toolName: tc.name,
+                                        toolCallId: tc.id,
+                                    };
+                                    sess <- appendSessionEntry(cfg.dataDir, @sess, callEntry)?;
 
-                        if (tc.name == "ask_human") {
-                            let q = valStr(tc.args, "question", "Need input to continue.");
-                            let esc = escalateTask(task, q, nowMs)?;
-                            let _ = saveTask(cfg.dataDir, esc)?;
-                            outcome <- Some(esc)
-                        } else {
-                            let resText = if (tc.name == "shell") {
-                                let cmdStr = valStr(tc.args, "cmd", "");
-                                match runShellCmd(cmdStr, 30000) {
-                                    Ok(s) -> s,
-                                    Err(e) -> "error: " + e,
-                                }
-                            } else if (tc.name == "read_file") {
-                                let p = valStr(tc.args, "path", "");
-                                match readFile(p) {
-                                    Ok(s) -> s,
-                                    Err(e) -> "error: " + e,
-                                }
-                            } else if (tc.name == "write_file") {
-                                let p = valStr(tc.args, "path", "");
-                                let c = valStr(tc.args, "content", "");
-                                match interceptSkillFileWrite(cfg.dataDir, p, c) {
-                                    Some(Ok(msg)) -> msg,
-                                    Some(Err(e)) -> "error: " + e,
-                                    None -> match writeFileAtomic(p, c) {
-                                        Ok(_) -> "ok: wrote " + p,
-                                        Err(e) -> "error: " + e,
-                                    },
-                                }
-                            } else if (tc.name == "history_search") {
-                                let q = valStr(tc.args, "query", "");
-                                formatEntriesBrief(historySearch((@sess).entries, q, 8))
-                            } else if (tc.name == "history_read") {
-                                let fromSeq = valInt(tc.args, "from_seq", 1);
-                                let cnt = valInt(tc.args, "count", 10);
-                                formatEntriesBrief(historyRead((@sess).entries, fromSeq, cnt))
-                            } else {
-                                "error: unknown tool " + tc.name
-                            };
+                                    if (tc.name == "ask_human") {
+                                        let q = valStr(tc.args, "question", "Need input to continue.");
+                                        let esc = escalateTask(task, q, nowMs)?;
+                                        let _ = saveTask(cfg.dataDir, esc)?;
+                                        outcome <- Some(esc);
+                                        tcDone <- true
+                                    } else {
+                                        let rawRes = if (tc.name == "shell") {
+                                            let cmdStr = valStr(tc.args, "cmd", "");
+                                            match runShellCmd(cmdStr, task.workdir, 30000) {
+                                                Ok(s) -> s,
+                                                Err(e) -> "error: " + e,
+                                            }
+                                        } else if (tc.name == "read_file") {
+                                            let p = valStr(tc.args, "path", "");
+                                            match readFile(p) {
+                                                Ok(s) -> s,
+                                                Err(e) -> "error: " + e,
+                                            }
+                                        } else if (tc.name == "write_file") {
+                                            let p = valStr(tc.args, "path", "");
+                                            let c = valStr(tc.args, "content", "");
+                                            match interceptSkillFileWrite(cfg.dataDir, p, c) {
+                                                Some(Ok(msg)) -> msg,
+                                                Some(Err(e)) -> "error: " + e,
+                                                None -> match writeFileAtomic(p, c) {
+                                                    Ok(_) -> "ok: wrote " + p,
+                                                    Err(e) -> "error: " + e,
+                                                },
+                                            }
+                                        } else if (tc.name == "web_fetch") {
+                                            let u = valStr(tc.args, "url", "");
+                                            match runWebFetch(u) {
+                                                Ok(s) -> s,
+                                                Err(e) -> "error: " + e,
+                                            }
+                                        } else if (tc.name == "history_search") {
+                                            let q = valStr(tc.args, "query", "");
+                                            formatEntriesBrief(historySearch((@sess).entries, q, 8))
+                                        } else if (tc.name == "history_read") {
+                                            let fromSeq = valInt(tc.args, "from_seq", 1);
+                                            let cnt = valInt(tc.args, "count", 10);
+                                            formatEntriesBrief(historyRead((@sess).entries, fromSeq, cnt))
+                                        } else {
+                                            "error: unknown tool " + tc.name
+                                        };
 
-                            let resEntry = TranscriptEntry {
-                                seq: nextSeq((@sess).entries),
-                                tsMs: nowMs,
-                                generation: (@sess).generation,
-                                role: RoleToolResult,
-                                content: resText,
-                                toolName: tc.name,
-                                toolCallId: tc.id,
-                            };
-                            sess <- appendSessionEntry(cfg.dataDir, @sess, resEntry)?;
+                                        let resText = truncateOrSpill(cfg.dataDir, task.id, tc.id, rawRes, cfg.maxToolOutputBytes);
+                                        let resEntry = TranscriptEntry {
+                                            seq: nextSeq((@sess).entries),
+                                            tsMs: nowMs,
+                                            generation: (@sess).generation,
+                                            role: RoleToolResult,
+                                            content: resText,
+                                            toolName: tc.name,
+                                            toolCallId: tc.id,
+                                        };
+                                        sess <- appendSessionEntry(cfg.dataDir, @sess, resEntry)?;
 
-                            // Repeat-result circuit breaker (Comma guard: stop after N identical tool results).
-                            let h = sha256Hex(tc.name + "|" + resText);
-                            if (h == @lastToolHash) {
-                                repeatCount <- @repeatCount + 1
-                            } else {
-                                lastToolHash <- h;
-                                repeatCount <- 1
-                            };
-                            if (@repeatCount >= cfg.maxRepeatToolResults) {
-                                let failed = failTask(task, "circuit_breaker: repeated identical tool result " + intToStr(@repeatCount) + " times", nowMs);
-                                let _ = saveTask(cfg.dataDir, failed)?;
-                                outcome <- Some(failed)
+                                        // Repeat-result circuit breaker.
+                                        let h = intToStr(strHash(tc.name + "|" + resText));
+                                        if (h == @lastToolHash) {
+                                            repeatCount <- @repeatCount + 1
+                                        } else {
+                                            lastToolHash <- h;
+                                            repeatCount <- 1
+                                        };
+                                        if (@repeatCount >= cfg.maxRepeatToolResults) {
+                                            let failed = failTask(task, "circuit_breaker: repeated identical tool result " + intToStr(@repeatCount) + " times", nowMs);
+                                            let _ = saveTask(cfg.dataDir, failed)?;
+                                            outcome <- Some(failed);
+                                            tcDone <- true
+                                        } else {
+                                            tcCur <- tcRest
+                                        }
+                                    }
+                                },
                             }
                         }
                     },
@@ -330,9 +428,8 @@ pub def runBuiltinWorker(
     }
 }
 
-def break_noop(): Void = ()
-
 /// Run an external CLI agent (`claude`, `codex`, or custom command) as a Task Worker via `sys.proc`.
+/// Supports `task.workdir` and `claude --resume <cliSessionId>` for multi-turn continuation.
 pub def runCliWorker(
     cfg: LoomConfig,
     task: TaskRecord,
@@ -353,13 +450,18 @@ pub def runCliWorker(
     };
     let sess1 = appendSessionEntry(cfg.dataDir, sess0, userEntry)?;
 
-    let cmd = if (cliName == "claude") {
-        cmdOwnGroup(command("claude", ["-p", inputMessage]), true)
+    let baseCmd = if (cliName == "claude") {
+        if (task.cliSessionId != "") {
+            cmdOwnGroup(command("claude", ["--resume", task.cliSessionId, "-p", inputMessage]), true)
+        } else {
+            cmdOwnGroup(command("claude", ["-p", inputMessage]), true)
+        }
     } else if (cliName == "codex") {
         cmdOwnGroup(command("codex", ["exec", inputMessage]), true)
     } else {
         cmdOwnGroup(command("/bin/sh", ["-c", cliName]), true)
     };
+    let cmd = if (task.workdir != "") { cmdCwd(baseCmd, task.workdir) } else { baseCmd };
 
     let res = match runTimeout(cmd, 120000) {
         Err(e) -> {
@@ -374,7 +476,8 @@ pub def runCliWorker(
         },
         Ok(Some(out)) -> {
             let Output { status, stdout, stderr } = out;
-            let text = if (strTrim(stdout) != "") { strTrim(stdout) } else { strTrim(stderr) };
+            let rawText = if (strTrim(stdout) != "") { strTrim(stdout) } else { strTrim(stderr) };
+            let text = truncateOrSpill(cfg.dataDir, task.id, "cli_" + intToStr(task.version + 1), rawText, cfg.maxToolOutputBytes);
             let asstEntry = TranscriptEntry {
                 seq: nextSeq(sess1.entries),
                 tsMs: nowMs,
@@ -420,6 +523,20 @@ pub def runTaskWorker(
     CliWorker(cliName) -> runCliWorker(cfg, task, cliName, inputMessage, nowMs),
 }
 
+/// Reload config, task, memory, and skills from disk and execute the Task Worker.
+pub def runTaskById(
+    dataDir: String,
+    taskId: String,
+    inputMessage: String,
+    nowMs: Int64
+): Result TaskRecord String = {
+    let cfg = loadConfig(dataDir);
+    let task = loadTask(dataDir, taskId)?;
+    let memory = loadMemory(dataDir);
+    let skills = loadSkills(dataDir);
+    runTaskWorker(cfg, task, inputMessage, memory, skills, nowMs)
+}
+
 /// Execute one zero-token sentinel tick for an active LoopTask.
 /// Returns `(updatedTask, didWakeWorker)`. If the sentinel command output digest did not change,
 /// zero LLM tokens are spent and `didWakeWorker` is `false`.
@@ -433,8 +550,8 @@ pub def runLoopTick(
     OneShotTask -> Ok((task, false)),
     LoopTask { checkCmd, until, maxRuns, runCount, lastDigest } -> match task.status {
         TaskActive -> {
-            let checkOut = runShellCmd(checkCmd, 15000)?;
-            let digest = sha256Hex(checkOut);
+            let checkOut = runShellCmd(checkCmd, task.workdir, 15000)?;
+            let digest = intToStr(strHash(checkOut));
             if (digest == lastDigest) {
                 Ok((task, false))
             } else {
@@ -452,6 +569,8 @@ pub def runLoopTick(
                     status: task.status,
                     version: task.version,
                     backend: task.backend,
+                    workdir: task.workdir,
+                    cliSessionId: task.cliSessionId,
                     createdAtMs: task.createdAtMs,
                     updatedAtMs: nowMs,
                     lastResult: task.lastResult,

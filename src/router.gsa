@@ -1,24 +1,27 @@
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.codec.{object, strVal}
-use std.str.{i64ToStr, intToStr}
+use std.str.{intToStr}
+use std.sync.{Chan}
 use json_gsa.{stringify as jsonStringify}
 use types.*
 use handover.{checkHandoverTrigger, historyRead, historySearch, liveWindow, nextSeq, performHandover}
 use store.{appendSessionEntry, ensureLayout, listOpenTasks, listTasks, loadMemory, loadSession, loadTask, saveMemory, saveTask, valInt, valStr}
 use skills.{copySkill, createUserSkill, deleteUserSkill, loadSkills, renderSkillsPrompt}
-use provider.{LlmReply, ToolCallReq, ToolSpec, callModel}
+use provider.{LlmReply, ToolCallReq, ToolSpec, UsageInfo, callModel}
 use worker.{runLoopTick, runTaskWorker}
+use daemon.{spawnAsyncWorker}
 
 def routerToolSpecs(): List ToolSpec = [
     ToolSpec {
         name: "task_create",
-        description: "Delegate complex work to an isolated Worker Task. Pass a self-contained `content` brief.",
+        description: "Delegate complex work to an isolated Worker Task. Pass a self-contained `content` brief and optional `workdir` / `backend` (`builtin`, `cli:claude`, `cli:codex`).",
         paramsSchema: object([
             ("type", strVal("object")),
             ("properties", object([
                 ("title", object([("type", strVal("string"))])),
                 ("content", object([("type", strVal("string"))])),
                 ("backend", object([("type", strVal("string"))])),
+                ("workdir", object([("type", strVal("string"))])),
             ])),
         ]),
     },
@@ -207,7 +210,7 @@ def buildRouterSystemPrompt(
     bufToString(b)
 }
 
-def nextTaskId(dataDir: String, nowMs: Int64): String = {
+def nextTaskId(dataDir: String): String = {
     let existing = listTasks(dataDir);
     let count = cell 1;
     let cur = cell existing;
@@ -221,12 +224,30 @@ def nextTaskId(dataDir: String, nowMs: Int64): String = {
             },
         }
     };
-    let _ = nowMs;
     "t" + intToStr(@count)
 }
 
+def updateRouterUsage(s: SessionState, usage: UsageInfo, model: String): SessionState = SessionState {
+    sessionId: s.sessionId,
+    generation: s.generation,
+    compactedThrough: s.compactedThrough,
+    lastCallAtMs: s.lastCallAtMs,
+    lastModel: model,
+    lastPromptTokens: if (usage.promptTokens > 0) { usage.promptTokens } else { s.lastPromptTokens },
+    estPromptTokens: s.estPromptTokens,
+    entries: s.entries,
+    lastHandover: s.lastHandover,
+}
+
 /// Send a user message to the continuous sessionless Router.
-pub def routerChatTurn(cfg: LoomConfig, userText: String, nowMs: Int64): Result String String = {
+/// When `asyncCh` is `Some(ch)`, `task_create` spawns Workers asynchronously in the background
+/// so Router replies immediately without blocking.
+pub def routerChatTurnEx(
+    cfg: LoomConfig,
+    userText: String,
+    nowMs: Int64,
+    asyncCh: Option (Chan String)
+): Result String String = {
     let _ = ensureLayout(cfg.dataDir)?;
     let sess0 = loadSession(cfg.dataDir, "router");
     let openTasks = listOpenTasks(cfg.dataDir);
@@ -257,7 +278,7 @@ pub def routerChatTurn(cfg: LoomConfig, userText: String, nowMs: Int64): Result 
     let sysPrompt = buildRouterSystemPrompt(openTasks, memory, skills, userText);
     let tools = routerToolSpecs();
 
-    // 3. Bounded Router turn loop (at most 6 tool steps per user message).
+    // 3. Bounded Router turn loop (executes ALL tool calls returned in each turn).
     let step = cell 0;
     let finalReply = cell None;
     let memCell = cell memory;
@@ -267,7 +288,8 @@ pub def routerChatTurn(cfg: LoomConfig, userText: String, nowMs: Int64): Result 
             Some(_) -> (),
             None -> {
                 let reply = callModel(cfg, sysPrompt, liveWindow(@sess), tools)?;
-                let LlmReply { text, toolCalls } = reply;
+                let LlmReply { text, toolCalls, usage } = reply;
+                sess <- updateRouterUsage(@sess, usage, cfg.model);
                 match toolCalls {
                     Nil -> {
                         let asstEntry = TranscriptEntry {
@@ -282,139 +304,159 @@ pub def routerChatTurn(cfg: LoomConfig, userText: String, nowMs: Int64): Result 
                         sess <- appendSessionEntry(cfg.dataDir, @sess, asstEntry)?;
                         finalReply <- Some(text)
                     },
-                    Cons(tc, _) -> {
-                        let callEntry = TranscriptEntry {
-                            seq: nextSeq((@sess).entries),
-                            tsMs: nowMs,
-                            generation: (@sess).generation,
-                            role: RoleToolCall,
-                            content: jsonStringify(tc.args),
-                            toolName: tc.name,
-                            toolCallId: tc.id,
-                        };
-                        sess <- appendSessionEntry(cfg.dataDir, @sess, callEntry)?;
+                    Cons(_, _) -> {
+                        let tcCur = cell toolCalls;
+                        let tcDone = cell false;
+                        while (!@tcDone) {
+                            match @tcCur {
+                                Nil -> tcDone <- true,
+                                Cons(tc, tcRest) -> {
+                                    let callEntry = TranscriptEntry {
+                                        seq: nextSeq((@sess).entries),
+                                        tsMs: nowMs,
+                                        generation: (@sess).generation,
+                                        role: RoleToolCall,
+                                        content: jsonStringify(tc.args),
+                                        toolName: tc.name,
+                                        toolCallId: tc.id,
+                                    };
+                                    sess <- appendSessionEntry(cfg.dataDir, @sess, callEntry)?;
 
-                        let toolResult = if (tc.name == "task_create") {
-                            let title = valStr(tc.args, "title", "Untitled Task");
-                            let content = valStr(tc.args, "content", title);
-                            let backend = parseBackend(valStr(tc.args, "backend", "builtin"));
-                            let tid = nextTaskId(cfg.dataDir, nowMs);
-                            let newTask = TaskRecord {
-                                id: tid,
-                                title: title,
-                                content: content,
-                                kind: OneShotTask,
-                                status: TaskActive,
-                                version: 0,
-                                backend: backend,
-                                createdAtMs: nowMs,
-                                updatedAtMs: nowMs,
-                                lastResult: "",
-                            };
-                            let _ = saveTask(cfg.dataDir, newTask)?;
-                            // Execute Worker in its own isolated session; only return compact outcome to Router.
-                            match runTaskWorker(cfg, newTask, content, @memCell, skills, nowMs) {
-                                Ok(doneTask) ->
-                                    "Task " + doneTask.id + " [" + taskStatusLabel(doneTask.status) + "]: " + doneTask.lastResult,
-                                Err(e) -> "Task " + tid + " worker error: " + e,
-                            }
-                        } else if (tc.name == "loop_create") {
-                            let title = valStr(tc.args, "title", "Loop Watch");
-                            let content = valStr(tc.args, "content", title);
-                            let checkCmd = valStr(tc.args, "check_cmd", "echo ok");
-                            let untilCond = valStr(tc.args, "until", "");
-                            let maxRuns = valInt(tc.args, "max_runs", 0);
-                            let tid = nextTaskId(cfg.dataDir, nowMs);
-                            let loopTask = TaskRecord {
-                                id: tid,
-                                title: title,
-                                content: content,
-                                kind: LoopTask {
-                                    checkCmd: checkCmd,
-                                    until: untilCond,
-                                    maxRuns: maxRuns,
-                                    runCount: 0,
-                                    lastDigest: "",
-                                },
-                                status: TaskActive,
-                                version: 0,
-                                backend: BuiltinWorker,
-                                createdAtMs: nowMs,
-                                updatedAtMs: nowMs,
-                                lastResult: "",
-                            };
-                            let _ = saveTask(cfg.dataDir, loopTask)?;
-                            "Created LoopTask " + tid + " [active], sentinel: `" + checkCmd + "`"
-                        } else if (tc.name == "task_list") {
-                            formatTaskBoard(listTasks(cfg.dataDir))
-                        } else if (tc.name == "task_complete") {
-                            let tid = valStr(tc.args, "task_id", "");
-                            match loadTask(cfg.dataDir, tid) {
-                                Err(e) -> "error: " + e,
-                                Ok(t) -> match routerCompleteTask(t, nowMs) {
-                                    Err(e) -> "error: " + e,
-                                    Ok(doneT) -> {
-                                        let _ = saveTask(cfg.dataDir, doneT)?;
-                                        "Task " + doneT.id + " marked completed."
-                                    },
-                                },
-                            }
-                        } else if (tc.name == "memory_update") {
-                            let body = valStr(tc.args, "content", "");
-                            let prev = @memCell;
-                            let merged = if (prev.content == "") { body } else { prev.content + "\n- " + body };
-                            match saveMemory(cfg.dataDir, prev.version, merged, nowMs) {
-                                Ok(m) -> {
-                                    memCell <- m;
-                                    "Workspace memory updated to v" + intToStr(m.version)
-                                },
-                                Err(e) -> "error: " + e,
-                            }
-                        } else if (tc.name == "history_search") {
-                            let q = valStr(tc.args, "query", "");
-                            formatEntries(historySearch((@sess).entries, q, 8))
-                        } else if (tc.name == "history_read") {
-                            let fromSeq = valInt(tc.args, "from_seq", 1);
-                            let cnt = valInt(tc.args, "count", 10);
-                            formatEntries(historyRead((@sess).entries, fromSeq, cnt))
-                        } else if (tc.name == "skill_create") {
-                            let sid = valStr(tc.args, "skill_id", "");
-                            let name = valStr(tc.args, "name", sid);
-                            let desc = valStr(tc.args, "description", "");
-                            let act = valStr(tc.args, "activation", "regular");
-                            let body = valStr(tc.args, "body", "");
-                            match createUserSkill(cfg.dataDir, sid, name, desc, act, body) {
-                                Ok(sk) -> "Created editable skill `" + sk.id + "` at " + sk.path,
-                                Err(e) -> "error: " + e,
-                            }
-                        } else if (tc.name == "skill_copy") {
-                            let srcId = valStr(tc.args, "source_skill_id", "");
-                            let newId = valStr(tc.args, "skill_id", "");
-                            let newName = valStr(tc.args, "name", newId);
-                            match copySkill(cfg.dataDir, srcId, newId, newName) {
-                                Ok(sk) -> "Copied `" + srcId + "` -> editable skill `" + sk.id + "` at " + sk.path,
-                                Err(e) -> "error: " + e,
-                            }
-                        } else if (tc.name == "skill_delete") {
-                            let sid = valStr(tc.args, "skill_id", "");
-                            match deleteUserSkill(cfg.dataDir, sid) {
-                                Ok(_) -> "Deleted user skill `" + sid + "`",
-                                Err(e) -> "error: " + e,
-                            }
-                        } else {
-                            "error: unknown router tool " + tc.name
-                        };
+                                    let toolResult = if (tc.name == "task_create") {
+                                        let title = valStr(tc.args, "title", "Untitled Task");
+                                        let content = valStr(tc.args, "content", title);
+                                        let backend = parseBackend(valStr(tc.args, "backend", "builtin"));
+                                        let workdir = valStr(tc.args, "workdir", "");
+                                        let tid = nextTaskId(cfg.dataDir);
+                                        let newTask = TaskRecord {
+                                            id: tid,
+                                            title: title,
+                                            content: content,
+                                            kind: OneShotTask,
+                                            status: TaskActive,
+                                            version: 0,
+                                            backend: backend,
+                                            workdir: workdir,
+                                            cliSessionId: "",
+                                            createdAtMs: nowMs,
+                                            updatedAtMs: nowMs,
+                                            lastResult: "",
+                                        };
+                                        let _ = saveTask(cfg.dataDir, newTask)?;
+                                        match asyncCh {
+                                            Some(ch) -> {
+                                                let _ = spawnAsyncWorker(cfg.dataDir, tid, content, nowMs, ch);
+                                                "Spawned Task " + tid + " [active] in background: " + title
+                                            },
+                                            None -> match runTaskWorker(cfg, newTask, content, @memCell, skills, nowMs) {
+                                                Ok(doneTask) ->
+                                                    "Task " + doneTask.id + " [" + taskStatusLabel(doneTask.status) + "]: " + doneTask.lastResult,
+                                                Err(e) -> "Task " + tid + " worker error: " + e,
+                                            },
+                                        }
+                                    } else if (tc.name == "loop_create") {
+                                        let title = valStr(tc.args, "title", "Loop Watch");
+                                        let content = valStr(tc.args, "content", title);
+                                        let checkCmd = valStr(tc.args, "check_cmd", "echo ok");
+                                        let untilCond = valStr(tc.args, "until", "");
+                                        let maxRuns = valInt(tc.args, "max_runs", 0);
+                                        let tid = nextTaskId(cfg.dataDir);
+                                        let loopTask = TaskRecord {
+                                            id: tid,
+                                            title: title,
+                                            content: content,
+                                            kind: LoopTask {
+                                                checkCmd: checkCmd,
+                                                until: untilCond,
+                                                maxRuns: maxRuns,
+                                                runCount: 0,
+                                                lastDigest: "",
+                                            },
+                                            status: TaskActive,
+                                            version: 0,
+                                            backend: BuiltinWorker,
+                                            workdir: "",
+                                            cliSessionId: "",
+                                            createdAtMs: nowMs,
+                                            updatedAtMs: nowMs,
+                                            lastResult: "",
+                                        };
+                                        let _ = saveTask(cfg.dataDir, loopTask)?;
+                                        "Created LoopTask " + tid + " [active], sentinel: `" + checkCmd + "`"
+                                    } else if (tc.name == "task_list") {
+                                        formatTaskBoard(listTasks(cfg.dataDir))
+                                    } else if (tc.name == "task_complete") {
+                                        let tid = valStr(tc.args, "task_id", "");
+                                        match loadTask(cfg.dataDir, tid) {
+                                            Err(e) -> "error: " + e,
+                                            Ok(t) -> match routerCompleteTask(t, nowMs) {
+                                                Err(e) -> "error: " + e,
+                                                Ok(doneT) -> {
+                                                    let _ = saveTask(cfg.dataDir, doneT)?;
+                                                    "Task " + doneT.id + " marked completed."
+                                                },
+                                            },
+                                        }
+                                    } else if (tc.name == "memory_update") {
+                                        let body = valStr(tc.args, "content", "");
+                                        let prev = @memCell;
+                                        let merged = if (prev.content == "") { body } else { prev.content + "\n- " + body };
+                                        match saveMemory(cfg.dataDir, prev.version, merged, nowMs) {
+                                            Ok(m) -> {
+                                                memCell <- m;
+                                                "Workspace memory updated to v" + intToStr(m.version)
+                                            },
+                                            Err(e) -> "error: " + e,
+                                        }
+                                    } else if (tc.name == "history_search") {
+                                        let q = valStr(tc.args, "query", "");
+                                        formatEntries(historySearch((@sess).entries, q, 8))
+                                    } else if (tc.name == "history_read") {
+                                        let fromSeq = valInt(tc.args, "from_seq", 1);
+                                        let cnt = valInt(tc.args, "count", 10);
+                                        formatEntries(historyRead((@sess).entries, fromSeq, cnt))
+                                    } else if (tc.name == "skill_create") {
+                                        let sid = valStr(tc.args, "skill_id", "");
+                                        let name = valStr(tc.args, "name", sid);
+                                        let desc = valStr(tc.args, "description", "");
+                                        let act = valStr(tc.args, "activation", "regular");
+                                        let body = valStr(tc.args, "body", "");
+                                        match createUserSkill(cfg.dataDir, sid, name, desc, act, body) {
+                                            Ok(sk) -> "Created editable skill `" + sk.id + "` at " + sk.path,
+                                            Err(e) -> "error: " + e,
+                                        }
+                                    } else if (tc.name == "skill_copy") {
+                                        let srcId = valStr(tc.args, "source_skill_id", "");
+                                        let newId = valStr(tc.args, "skill_id", "");
+                                        let newName = valStr(tc.args, "name", newId);
+                                        match copySkill(cfg.dataDir, srcId, newId, newName) {
+                                            Ok(sk) -> "Copied `" + srcId + "` -> editable skill `" + sk.id + "` at " + sk.path,
+                                            Err(e) -> "error: " + e,
+                                        }
+                                    } else if (tc.name == "skill_delete") {
+                                        let sid = valStr(tc.args, "skill_id", "");
+                                        match deleteUserSkill(cfg.dataDir, sid) {
+                                            Ok(_) -> "Deleted user skill `" + sid + "`",
+                                            Err(e) -> "error: " + e,
+                                        }
+                                    } else {
+                                        "error: unknown router tool " + tc.name
+                                    };
 
-                        let resEntry = TranscriptEntry {
-                            seq: nextSeq((@sess).entries),
-                            tsMs: nowMs,
-                            generation: (@sess).generation,
-                            role: RoleToolResult,
-                            content: toolResult,
-                            toolName: tc.name,
-                            toolCallId: tc.id,
-                        };
-                        sess <- appendSessionEntry(cfg.dataDir, @sess, resEntry)?
+                                    let resEntry = TranscriptEntry {
+                                        seq: nextSeq((@sess).entries),
+                                        tsMs: nowMs,
+                                        generation: (@sess).generation,
+                                        role: RoleToolResult,
+                                        content: toolResult,
+                                        toolName: tc.name,
+                                        toolCallId: tc.id,
+                                    };
+                                    sess <- appendSessionEntry(cfg.dataDir, @sess, resEntry)?;
+                                    tcCur <- tcRest
+                                },
+                            }
+                        }
                     },
                 }
             },
@@ -427,6 +469,10 @@ pub def routerChatTurn(cfg: LoomConfig, userText: String, nowMs: Int64): Result 
         None -> Ok("(router reached step limit without final reply)"),
     }
 }
+
+/// Synchronous convenience wrapper for one-shot CLI calls and tests.
+pub def routerChatTurn(cfg: LoomConfig, userText: String, nowMs: Int64): Result String String =
+    routerChatTurnEx(cfg, userText, nowMs, None)
 
 /// Trigger a manual Zero-LLM Context Handover on the Router session.
 pub def manualHandover(cfg: LoomConfig, pendingNote: String, nowMs: Int64): Result HandoverRecord String = {

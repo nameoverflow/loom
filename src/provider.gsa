@@ -2,10 +2,11 @@ use std.buf.{bufNew, bufPushStr, bufToString}
 use std.codec.{Value, VStr, VArr, VObj, array, object, strVal, intVal}
 use std.list.{listRev}
 use std.str.{intToStr, strContains, strStartsWith, strTrim}
+use sys.time.{sleepMs}
 use json_gsa.{parse as jsonParse, stringify as jsonStringify}
 use net_gsa.http.{HttpHeader, HttpResponse, MkHttpResponse, httpRequest, httpsRequest}
 use types.*
-use store.{valStr}
+use store.{valInt, valStr}
 
 /// Schema description of a tool exposed to an LLM.
 pub data ToolSpec {
@@ -21,11 +22,20 @@ pub data ToolCallReq {
     args: Value,
 }
 
+/// Token usage reported by the model provider.
+pub data UsageInfo {
+    promptTokens: Int,
+    completionTokens: Int,
+}
+
 /// Unified LLM response across OpenAI, Anthropic, and Mock providers.
 pub data LlmReply {
     text: String,
     toolCalls: List ToolCallReq,
+    usage: UsageInfo,
 }
+
+pub def emptyUsage(): UsageInfo = UsageInfo { promptTokens: 0, completionTokens: 0 }
 
 // ---------------------------------------------------------------------------
 // JSON array / object extraction helpers
@@ -62,6 +72,52 @@ def firstElem(v: Value): Option Value = match v {
 def asList(v: Value): List Value = match v {
     VArr(xs) -> xs,
     _ -> Nil,
+}
+
+def isRetryableStatus(status: Int): Bool =
+    status == 429 || status == 500 || status == 502 || status == 503 || status == 529
+
+/// Execute an HTTP/HTTPS POST with exponential backoff on 429/5xx transient errors.
+def postWithRetry(
+    cfg: LoomConfig,
+    headers: List HttpHeader,
+    body: String
+): Result HttpResponse String = {
+    let attempt = cell 0;
+    let delayMs = cell 1000;
+    let result = cell Err("request did not run");
+    let done = cell false;
+    while (!@done && @attempt < 4) {
+        let respRes = if (cfg.useTls) {
+            httpsRequest("POST", cfg.host, cfg.port, cfg.path, headers, body, 60000)
+        } else {
+            httpRequest("POST", cfg.host, cfg.port, cfg.path, headers, body)
+        };
+        match respRes {
+            Ok(resp) -> {
+                let MkHttpResponse { status, headers: _, body: _ } = resp;
+                if (isRetryableStatus(status) && @attempt < 3) {
+                    sleepMs(@delayMs);
+                    delayMs <- @delayMs * 2;
+                    attempt <- @attempt + 1
+                } else {
+                    result <- Ok(resp);
+                    done <- true
+                }
+            },
+            Err(e) -> {
+                if (@attempt < 3) {
+                    sleepMs(@delayMs);
+                    delayMs <- @delayMs * 2;
+                    attempt <- @attempt + 1
+                } else {
+                    result <- Err(e);
+                    done <- true
+                }
+            },
+        }
+    };
+    @result
 }
 
 // ---------------------------------------------------------------------------
@@ -120,6 +176,13 @@ def encodeOpenAiTools(tools: List ToolSpec): List Value = {
 
 def parseOpenAiReply(rawBody: String): Result LlmReply String = {
     let root = jsonParse(rawBody)?;
+    let usage = match objField(root, "usage") {
+        Some(u) -> UsageInfo {
+            promptTokens: valInt(u, "prompt_tokens", 0),
+            completionTokens: valInt(u, "completion_tokens", 0),
+        },
+        None -> emptyUsage(),
+    };
     match objField(root, "choices") {
         None -> Err("openai response missing choices: " + rawBody),
         Some(choicesVal) -> match firstElem(choicesVal) {
@@ -157,7 +220,7 @@ def parseOpenAiReply(rawBody: String): Result LlmReply String = {
                         },
                         None -> (),
                     };
-                    Ok(LlmReply { text: text, toolCalls: listRev(@calls) })
+                    Ok(LlmReply { text: text, toolCalls: listRev(@calls), usage: usage })
                 },
             },
         },
@@ -166,10 +229,12 @@ def parseOpenAiReply(rawBody: String): Result LlmReply String = {
 
 def callOpenAi(
     cfg: LoomConfig,
+    modelOverride: String,
     systemPrompt: String,
     messages: List TranscriptEntry,
     tools: List ToolSpec
 ): Result LlmReply String = {
+    let useModel = if (modelOverride != "") { modelOverride } else { cfg.model };
     let msgsAcc = cell Cons(object([("role", strVal("system")), ("content", strVal(systemPrompt))]), Nil);
     let cur = cell messages;
     let done = cell false;
@@ -185,11 +250,11 @@ def callOpenAi(
     let encodedTools = encodeOpenAiTools(tools);
     let payloadFields = match encodedTools {
         Nil -> [
-            ("model", strVal(cfg.model)),
+            ("model", strVal(useModel)),
             ("messages", array(listRev(@msgsAcc))),
         ],
         Cons(_, _) -> [
-            ("model", strVal(cfg.model)),
+            ("model", strVal(useModel)),
             ("messages", array(listRev(@msgsAcc))),
             ("tools", array(encodedTools)),
         ],
@@ -199,11 +264,7 @@ def callOpenAi(
         HttpHeader("Content-Type", "application/json"),
         HttpHeader("Authorization", "Bearer " + cfg.apiKey),
     ];
-    let resp = if (cfg.useTls) {
-        httpsRequest("POST", cfg.host, cfg.port, cfg.path, headers, body, 60000)?
-    } else {
-        httpRequest("POST", cfg.host, cfg.port, cfg.path, headers, body)?
-    };
+    let resp = postWithRetry(cfg, headers, body)?;
     let MkHttpResponse { status, headers: _, body: respBody } = resp;
     if (status < 200 || status >= 300) {
         Err("openai HTTP " + intToStr(status) + ": " + respBody)
@@ -213,7 +274,7 @@ def callOpenAi(
 }
 
 // ---------------------------------------------------------------------------
-// Anthropic Messages protocol
+// Anthropic Messages protocol (with Prompt Caching `cache_control` breakpoint)
 // ---------------------------------------------------------------------------
 
 def encodeAnthropicMessage(e: TranscriptEntry): Value = match e.role {
@@ -273,6 +334,13 @@ def encodeAnthropicTools(tools: List ToolSpec): List Value = {
 
 def parseAnthropicReply(rawBody: String): Result LlmReply String = {
     let root = jsonParse(rawBody)?;
+    let usage = match objField(root, "usage") {
+        Some(u) -> UsageInfo {
+            promptTokens: valInt(u, "input_tokens", 0),
+            completionTokens: valInt(u, "output_tokens", 0),
+        },
+        None -> emptyUsage(),
+    };
     match objField(root, "content") {
         None -> Err("anthropic response missing content: " + rawBody),
         Some(contentVal) -> {
@@ -301,17 +369,19 @@ def parseAnthropicReply(rawBody: String): Result LlmReply String = {
                     },
                 }
             };
-            Ok(LlmReply { text: bufToString(textBuf), toolCalls: listRev(@calls) })
+            Ok(LlmReply { text: bufToString(textBuf), toolCalls: listRev(@calls), usage: usage })
         },
     }
 }
 
 def callAnthropic(
     cfg: LoomConfig,
+    modelOverride: String,
     systemPrompt: String,
     messages: List TranscriptEntry,
     tools: List ToolSpec
 ): Result LlmReply String = {
+    let useModel = if (modelOverride != "") { modelOverride } else { cfg.model };
     let msgsAcc = cell Nil;
     let cur = cell messages;
     let done = cell false;
@@ -324,18 +394,25 @@ def callAnthropic(
             },
         }
     };
+    let cachedSystem = array([
+        object([
+            ("type", strVal("text")),
+            ("text", strVal(systemPrompt)),
+            ("cache_control", object([("type", strVal("ephemeral"))])),
+        ])
+    ]);
     let encodedTools = encodeAnthropicTools(tools);
     let payloadFields = match encodedTools {
         Nil -> [
-            ("model", strVal(cfg.model)),
+            ("model", strVal(useModel)),
             ("max_tokens", intVal(4096)),
-            ("system", strVal(systemPrompt)),
+            ("system", cachedSystem),
             ("messages", array(listRev(@msgsAcc))),
         ],
         Cons(_, _) -> [
-            ("model", strVal(cfg.model)),
+            ("model", strVal(useModel)),
             ("max_tokens", intVal(4096)),
-            ("system", strVal(systemPrompt)),
+            ("system", cachedSystem),
             ("messages", array(listRev(@msgsAcc))),
             ("tools", array(encodedTools)),
         ],
@@ -346,11 +423,7 @@ def callAnthropic(
         HttpHeader("x-api-key", cfg.apiKey),
         HttpHeader("anthropic-version", "2023-06-01"),
     ];
-    let resp = if (cfg.useTls) {
-        httpsRequest("POST", cfg.host, cfg.port, cfg.path, headers, body, 60000)?
-    } else {
-        httpRequest("POST", cfg.host, cfg.port, cfg.path, headers, body)?
-    };
+    let resp = postWithRetry(cfg, headers, body)?;
     let MkHttpResponse { status, headers: _, body: respBody } = resp;
     if (status < 200 || status >= 300) {
         Err("anthropic HTTP " + intToStr(status) + ": " + respBody)
@@ -411,6 +484,29 @@ def lastUserContent(messages: List TranscriptEntry): String = {
     @found
 }
 
+def collectRecentToolResults(messages: List TranscriptEntry): String = {
+    let b = bufNew();
+    let cur = cell listRev(messages);
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                if (e.role == RoleToolResult) {
+                    let _ = bufPushStr(b, e.content);
+                    let _ = bufPushStr(b, " | ");
+                    cur <- rest
+                } else if (e.role == RoleToolCall) {
+                    cur <- rest
+                } else {
+                    done <- true
+                }
+            },
+        }
+    };
+    bufToString(b)
+}
+
 def callMock(
     systemPrompt: String,
     messages: List TranscriptEntry,
@@ -421,8 +517,8 @@ def callMock(
     let userMsg = strTrim(lastUserContent(messages));
     let isRouter = hasTool(tools, "task_create");
     let isWorker = hasTool(tools, "ask_human");
+    let mockUsage = UsageInfo { promptTokens: 128, completionTokens: 32 };
 
-    // If the previous message was a ToolResult, synthesize a final answer unless testing repeat-loop.
     match latest {
         Some(e) if (e.role == RoleToolResult) -> {
             if (isWorker && strContains(userMsg, "repeat_loop")) {
@@ -433,11 +529,13 @@ def callMock(
                         name: "shell",
                         args: object([("cmd", strVal("echo constant_output"))]),
                     }],
+                    usage: mockUsage,
                 })
             } else {
                 Ok(LlmReply {
-                    text: "Done. Observed tool result: " + e.content,
+                    text: "Done. Observed tool result: " + collectRecentToolResults(messages),
                     toolCalls: Nil,
+                    usage: mockUsage,
                 })
             }
         },
@@ -456,6 +554,7 @@ def callMock(
                                 ("backend", strVal("builtin")),
                             ]),
                         }],
+                        usage: mockUsage,
                     })
                 } else if (strStartsWith(userMsg, "loop:")) {
                     let body = strTrim(strSlice(userMsg, 5, strLen(userMsg)));
@@ -470,6 +569,7 @@ def callMock(
                                 ("check_cmd", strVal(body)),
                             ]),
                         }],
+                        usage: mockUsage,
                     })
                 } else if (strStartsWith(userMsg, "remember:")) {
                     let note = strTrim(strSlice(userMsg, 9, strLen(userMsg)));
@@ -480,6 +580,7 @@ def callMock(
                             name: "memory_update",
                             args: object([("content", strVal(note))]),
                         }],
+                        usage: mockUsage,
                     })
                 } else if (strStartsWith(userMsg, "recall:")) {
                     let q = strTrim(strSlice(userMsg, 7, strLen(userMsg)));
@@ -490,6 +591,7 @@ def callMock(
                             name: "history_search",
                             args: object([("query", strVal(q))]),
                         }],
+                        usage: mockUsage,
                     })
                 } else if (strStartsWith(userMsg, "skill-create:")) {
                     let sid = strTrim(strSlice(userMsg, 13, strLen(userMsg)));
@@ -506,6 +608,7 @@ def callMock(
                                 ("body", strVal("Custom instructions for " + sid)),
                             ]),
                         }],
+                        usage: mockUsage,
                     })
                 } else if (strStartsWith(userMsg, "skill-copy:")) {
                     let rest = strTrim(strSlice(userMsg, 11, strLen(userMsg)));
@@ -520,6 +623,7 @@ def callMock(
                                 ("name", strVal(rest)),
                             ]),
                         }],
+                        usage: mockUsage,
                     })
                 } else if (strStartsWith(userMsg, "skill-delete:")) {
                     let sid = strTrim(strSlice(userMsg, 13, strLen(userMsg)));
@@ -530,15 +634,35 @@ def callMock(
                             name: "skill_delete",
                             args: object([("skill_id", strVal(sid))]),
                         }],
+                        usage: mockUsage,
                     })
                 } else {
                     Ok(LlmReply {
                         text: "[mock-router] Received: " + userMsg,
                         toolCalls: Nil,
+                        usage: mockUsage,
                     })
                 }
             } else if (isWorker) {
-                if (strContains(userMsg, "escalate:")) {
+                if (strContains(userMsg, "multi:")) {
+                    // Emit 2 tool calls in a single turn to test multi-tool execution.
+                    Ok(LlmReply {
+                        text: "",
+                        toolCalls: [
+                            ToolCallReq {
+                                id: "call_m1",
+                                name: "shell",
+                                args: object([("cmd", strVal("echo part_alpha"))]),
+                            },
+                            ToolCallReq {
+                                id: "call_m2",
+                                name: "shell",
+                                args: object([("cmd", strVal("echo part_beta"))]),
+                            },
+                        ],
+                        usage: mockUsage,
+                    })
+                } else if (strContains(userMsg, "escalate:")) {
                     Ok(LlmReply {
                         text: "",
                         toolCalls: [ToolCallReq {
@@ -546,6 +670,7 @@ def callMock(
                             name: "ask_human",
                             args: object([("question", strVal("Need your confirmation before proceeding on: " + userMsg))]),
                         }],
+                        usage: mockUsage,
                     })
                 } else if (strContains(userMsg, "repeat_loop")) {
                     Ok(LlmReply {
@@ -555,6 +680,7 @@ def callMock(
                             name: "shell",
                             args: object([("cmd", strVal("echo constant_output"))]),
                         }],
+                        usage: mockUsage,
                     })
                 } else if (strContains(userMsg, "shell:")) {
                     let cmd = strTrim(strSlice(userMsg, 6, strLen(userMsg)));
@@ -565,15 +691,17 @@ def callMock(
                             name: "shell",
                             args: object([("cmd", strVal(cmd))]),
                         }],
+                        usage: mockUsage,
                     })
                 } else {
                     Ok(LlmReply {
                         text: "[mock-worker] Completed work for: " + userMsg,
                         toolCalls: Nil,
+                        usage: mockUsage,
                     })
                 }
             } else {
-                Ok(LlmReply { text: "[mock] " + userMsg, toolCalls: Nil })
+                Ok(LlmReply { text: "[mock] " + userMsg, toolCalls: Nil, usage: mockUsage })
             }
         },
     }
@@ -586,7 +714,75 @@ pub def callModel(
     messages: List TranscriptEntry,
     tools: List ToolSpec
 ): Result LlmReply String = match cfg.providerKind {
-    ProviderOpenAI -> callOpenAi(cfg, systemPrompt, messages, tools),
-    ProviderAnthropic -> callAnthropic(cfg, systemPrompt, messages, tools),
+    ProviderOpenAI -> callOpenAi(cfg, "", systemPrompt, messages, tools),
+    ProviderAnthropic -> callAnthropic(cfg, "", systemPrompt, messages, tools),
     ProviderMock -> callMock(systemPrompt, messages, tools),
+}
+
+/// Stateless lightweight `decide` classifier (no tools, no side effects, explicit `None` allowed).
+/// Used for Miniskill selection and Loop event filtering when a live model is configured.
+pub def decideChoice(
+    cfg: LoomConfig,
+    question: String,
+    candidates: List (String, String)
+): Result (Option String) String = match cfg.providerKind {
+    ProviderMock -> {
+        let cur = cell candidates;
+        let chosen = cell None;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons((cid, desc), rest) -> {
+                    if (strContains(question, cid) || (desc != "" && strContains(question, desc))) {
+                        chosen <- Some(cid);
+                        done <- true
+                    } else {
+                        cur <- rest
+                    }
+                },
+            }
+        };
+        Ok(@chosen)
+    },
+    _ -> {
+        let b = bufNew();
+        let _ = bufPushStr(b, "Choose the single best candidate ID for the request, or reply NONE if none apply.\n");
+        let _ = bufPushStr(b, "Reply with ONLY the candidate ID or NONE.\n\nCandidates:\n");
+        let cur = cell candidates;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons((cid, desc), rest) -> {
+                    let _ = bufPushStr(b, "- ");
+                    let _ = bufPushStr(b, cid);
+                    let _ = bufPushStr(b, ": ");
+                    let _ = bufPushStr(b, desc);
+                    let _ = bufPushStr(b, "\n");
+                    cur <- rest
+                },
+            }
+        };
+        let entry = TranscriptEntry {
+            seq: 1,
+            tsMs: 0i64,
+            generation: 1,
+            role: RoleUser,
+            content: question,
+            toolName: "",
+            toolCallId: "",
+        };
+        let reply = match cfg.providerKind {
+            ProviderOpenAI -> callOpenAi(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
+            ProviderAnthropic -> callAnthropic(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
+            ProviderMock -> LlmReply { text: "NONE", toolCalls: Nil, usage: emptyUsage() },
+        };
+        let ans = strTrim(reply.text);
+        if (ans == "" || ans == "NONE" || ans == "none") {
+            Ok(None)
+        } else {
+            Ok(Some(ans))
+        }
+    },
 }
