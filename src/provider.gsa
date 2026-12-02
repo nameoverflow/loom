@@ -1,12 +1,15 @@
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.codec.{Value, VStr, VArr, VObj, array, object, strVal, intVal}
 use std.list.{listRev}
+use std.path.{pathJoin}
 use std.str.{intToStr, strContains, strStartsWith, strTrim}
+use sys.fs.{fileExists, readFile, removeFile, writeFileAtomic}
+use sys.proc.{ExitStatus, Exited, Output, Signaled, cmdOwnGroup, command, runTimeout}
 use sys.time.{sleepMs}
 use json_gsa.{parse as jsonParse, stringify as jsonStringify}
 use net_gsa.http.{HttpHeader, HttpResponse, MkHttpResponse, httpRequest, httpsRequest}
 use types.*
-use store.{valInt, valStr}
+use store.{ensureLayout, valInt, valStr}
 
 /// Schema description of a tool exposed to an LLM.
 pub data ToolSpec {
@@ -707,6 +710,382 @@ def callMock(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Official CLI Providers (`agy`, `codex`, `claude`) via `sys.proc`
+// ---------------------------------------------------------------------------
+
+/// Strict JSON Schema for CLI provider structured envelope output.
+/// Uses `args_json` (JSON-encoded string) so strict schema validators across
+/// agy / codex / claude all accept arbitrary tool argument objects.
+pub def cliEnvelopeSchema(): String =
+    "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"tool_calls\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"args_json\":{\"type\":\"string\"}},\"required\":[\"id\",\"name\",\"args_json\"],\"additionalProperties\":false}}},\"required\":[\"text\",\"tool_calls\"],\"additionalProperties\":false}"
+
+def formatCliPrompt(systemPrompt: String, messages: List TranscriptEntry, tools: List ToolSpec): String = {
+    let b = bufNew();
+    let _ = bufPushStr(b, "=== SYSTEM INSTRUCTIONS ===\n");
+    let _ = bufPushStr(b, systemPrompt);
+    let _ = bufPushStr(b, "\n\n");
+    match tools {
+        Nil -> (),
+        Cons(_, _) -> {
+            let _ = bufPushStr(b, "=== AVAILABLE LOOM TOOLS ===\n");
+            let _ = bufPushStr(b, "Do NOT run local shell/file tools yourself when answering as Loom Router; instead return tool calls in the JSON envelope `tool_calls` array with `id`, `name`, and `args_json` (a JSON object encoded as a string).\n");
+            let _ = bufPushStr(b, "If no tool call is needed, set `tool_calls` to [] and put your answer in `text`.\n\n");
+            let cur = cell tools;
+            let done = cell false;
+            while (!@done) {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(t, rest) -> {
+                        let _ = bufPushStr(b, "- ");
+                        let _ = bufPushStr(b, t.name);
+                        let _ = bufPushStr(b, ": ");
+                        let _ = bufPushStr(b, t.description);
+                        let _ = bufPushStr(b, " | params: ");
+                        let _ = bufPushStr(b, jsonStringify(t.paramsSchema));
+                        let _ = bufPushStr(b, "\n");
+                        cur <- rest
+                    },
+                }
+            };
+            let _ = bufPushStr(b, "\n");
+            ()
+        },
+    };
+    let _ = bufPushStr(b, "=== CONVERSATION TRANSCRIPT ===\n");
+    let mc = cell messages;
+    let mdone = cell false;
+    while (!@mdone) {
+        match @mc {
+            Nil -> mdone <- true,
+            Cons(e, rest) -> {
+                let _ = bufPushStr(b, "[");
+                let _ = bufPushStr(b, entryRoleLabel(e.role));
+                if (e.toolName != "") {
+                    let _ = bufPushStr(b, ":");
+                    let _ = bufPushStr(b, e.toolName);
+                    ()
+                };
+                let _ = bufPushStr(b, "] ");
+                let _ = bufPushStr(b, e.content);
+                let _ = bufPushStr(b, "\n");
+                mc <- rest
+            },
+        }
+    };
+    let _ = bufPushStr(b, "\nRespond strictly with JSON matching {\"text\": string, \"tool_calls\": [{\"id\": string, \"name\": string, \"args_json\": string}]}.\n");
+    bufToString(b)
+}
+
+def parseToolCallItem(tc: Value, idx: Int): Option ToolCallReq = {
+    let name = valStr(tc, "name", "");
+    if (name == "") {
+        None
+    } else {
+        let id = valStr(tc, "id", "cli_call_" + intToStr(idx));
+        let argsVal = match objField(tc, "args_json") {
+            Some(VStr(s)) -> match jsonParse(s) {
+                Ok(v) -> v,
+                Err(_) -> object([]),
+            },
+            _ -> match objField(tc, "args") {
+                Some(v) -> v,
+                None -> object([]),
+            },
+        };
+        Some(ToolCallReq { id: id, name: name, args: argsVal })
+    }
+}
+
+def parseEnvelopeObject(v: Value, usage: UsageInfo): Option LlmReply = match v {
+    VObj(_) -> {
+        let hasText = match objField(v, "text") { Some(_) -> true, None -> false };
+        let hasCalls = match objField(v, "tool_calls") { Some(_) -> true, None -> false };
+        if (!hasText && !hasCalls) {
+            None
+        } else {
+            let text = valStr(v, "text", "");
+            let calls = cell Nil;
+            let idx = cell 0;
+            match objField(v, "tool_calls") {
+                Some(tcArr) -> {
+                    let cur = cell asList(tcArr);
+                    let done = cell false;
+                    while (!@done) {
+                        match @cur {
+                            Nil -> done <- true,
+                            Cons(item, rest) -> {
+                                match parseToolCallItem(item, @idx) {
+                                    Some(req) -> calls <- Cons(req, @calls),
+                                    None -> (),
+                                };
+                                idx <- @idx + 1;
+                                cur <- rest
+                            },
+                        }
+                    }
+                },
+                None -> (),
+            };
+            Some(LlmReply { text: text, toolCalls: listRev(@calls), usage: usage })
+        }
+    },
+    _ -> None,
+}
+
+/// Strip optional markdown ```json ... ``` fences around a JSON payload.
+def stripCodeFence(raw: String): String = {
+    let s = strTrim(raw);
+    if (strStartsWith(s, "```")) {
+        let n = strLen(s);
+        let nl = cell 3;
+        let foundNl = cell false;
+        while (@nl < n && !@foundNl) {
+            if (strByteAt(s, @nl) == 10) {
+                foundNl <- true
+            } else {
+                nl <- @nl + 1
+            }
+        };
+        let afterOpen = if (@foundNl) { strSlice(s, @nl + 1, n) } else { s };
+        let trimmed = strTrim(afterOpen);
+        let tn = strLen(trimmed);
+        if (tn >= 3 && strSlice(trimmed, tn - 3, tn) == "```") {
+            strTrim(strSlice(trimmed, 0, tn - 3))
+        } else {
+            trimmed
+        }
+    } else {
+        s
+    }
+}
+
+/// Extract the last non-empty line starting with `{` if CLI stdout includes preamble lines.
+def extractJsonPayload(raw: String): String = {
+    let trimmed = stripCodeFence(raw);
+    if (strStartsWith(trimmed, "{")) {
+        trimmed
+    } else {
+        // Scan backwards for a JSON object line (e.g. agy emits auth/info lines before final JSON).
+        let n = strLen(trimmed);
+        let pos = cell (n - 1);
+        let lineEnd = cell n;
+        let found = cell "";
+        while (@pos >= 0 && @found == "") {
+            if (@pos == 0 || strByteAt(trimmed, @pos - 1) == 10) {
+                let candidate = strTrim(strSlice(trimmed, @pos, @lineEnd));
+                if (strStartsWith(candidate, "{")) {
+                    found <- candidate
+                };
+                lineEnd <- @pos - 1
+            };
+            pos <- @pos - 1
+        };
+        if (@found != "") { @found } else { trimmed }
+    }
+}
+
+/// Parse structured or plain output returned by `agy`, `claude`, or `codex` CLI.
+/// Handles direct envelope JSON, `{ "structured_output": ... }`, `{ "result": "..." }`,
+/// `{ "response": "..." }` (agy), fenced JSON, error envelopes (`status: "ERROR"`), and plain-text fallback.
+pub def parseCliEnvelopeResult(raw: String): Result LlmReply String = {
+    let cleaned = extractJsonPayload(raw);
+    match jsonParse(cleaned) {
+        Err(_) -> Ok(LlmReply { text: strTrim(raw), toolCalls: Nil, usage: emptyUsage() }),
+        Ok(root) -> {
+            let statusStr = valStr(root, "status", "");
+            let errStr = valStr(root, "error", "");
+            if (statusStr == "ERROR" || errStr != "") {
+                Err("cli provider error: " + (if (errStr != "") { errStr } else { statusStr }))
+            } else {
+                let usage = match objField(root, "usage") {
+                    Some(u) -> {
+                        let p1 = valInt(u, "input_tokens", 0);
+                        let p2 = if (p1 > 0) { p1 } else { valInt(u, "prompt_tokens", 0) };
+                        let c1 = valInt(u, "output_tokens", 0);
+                        let c2 = if (c1 > 0) { c1 } else { valInt(u, "completion_tokens", 0) };
+                        UsageInfo { promptTokens: p2, completionTokens: c2 }
+                    },
+                    None -> emptyUsage(),
+                };
+                // 1. Direct envelope: {"text": ..., "tool_calls": [...]}
+                match parseEnvelopeObject(root, usage) {
+                    Some(r) -> Ok(r),
+                    None ->
+                        // 2. Wrapper with `structured_output` object (claude / agy)
+                        match objField(root, "structured_output") {
+                            Some(so) -> match parseEnvelopeObject(so, usage) {
+                                Some(r) -> Ok(r),
+                                None -> Ok(LlmReply { text: jsonStringify(so), toolCalls: Nil, usage: usage }),
+                            },
+                            None -> {
+                                // 3. Wrapper with string `result` or `response` field (agy / claude)
+                                let innerStr = match objField(root, "result") {
+                                    Some(VStr(s)) -> s,
+                                    _ -> match objField(root, "response") {
+                                        Some(VStr(s)) -> s,
+                                        _ -> "",
+                                    },
+                                };
+                                if (innerStr != "") {
+                                    let innerClean = stripCodeFence(innerStr);
+                                    match jsonParse(innerClean) {
+                                        Ok(iv) -> match parseEnvelopeObject(iv, usage) {
+                                            Some(r) -> Ok(r),
+                                            None -> Ok(LlmReply { text: innerStr, toolCalls: Nil, usage: usage }),
+                                        },
+                                        Err(_) -> Ok(LlmReply { text: innerStr, toolCalls: Nil, usage: usage }),
+                                    }
+                                } else {
+                                    Ok(LlmReply { text: strTrim(raw), toolCalls: Nil, usage: usage })
+                                }
+                            },
+                        },
+                }
+            }
+        },
+    }
+}
+
+def runCliProcess(program: String, args: List String, timeoutMs: Int): Result String String = {
+    let cmd = cmdOwnGroup(command(program, args), true);
+    match runTimeout(cmd, timeoutMs) {
+        Err(e) -> Err(program + " launch failed: " + e),
+        Ok(None) -> Err(program + " timed out after " + intToStr(timeoutMs) + "ms"),
+        Ok(Some(out)) -> {
+            let Output { status, stdout, stderr } = out;
+            match status {
+                Exited(0) -> Ok(stdout),
+                Exited(code) -> Err(program + " exited with code " + intToStr(code) + ": " + strTrim(stderr) + " " + strTrim(stdout)),
+                Signaled(sig) -> Err(program + " killed by signal " + intToStr(sig)),
+            }
+        },
+    }
+}
+
+/// Official Antigravity CLI (`agy`) provider:
+/// Uses `--output-format json --mode plan --disable-slash-commands --json-schema <schema> -p <prompt>`.
+def callAgyCli(
+    cfg: LoomConfig,
+    modelOverride: String,
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result LlmReply String = {
+    let useModel = if (modelOverride != "") { modelOverride } else { cfg.model };
+    let prompt = formatCliPrompt(systemPrompt, messages, tools);
+    let schema = cliEnvelopeSchema();
+    let args = if (useModel != "" && useModel != "mock-loom-v1") {
+        [
+            "--output-format", "json",
+            "--mode", "plan",
+            "--disable-slash-commands",
+            "--effort", "low",
+            "--model", useModel,
+            "--json-schema", schema,
+            "-p", prompt,
+        ]
+    } else {
+        [
+            "--output-format", "json",
+            "--mode", "plan",
+            "--disable-slash-commands",
+            "--effort", "low",
+            "--json-schema", schema,
+            "-p", prompt,
+        ]
+    };
+    let stdout = runCliProcess("agy", args, 120000)?;
+    parseCliEnvelopeResult(stdout)
+}
+
+/// Official Claude Code CLI (`claude`) provider:
+/// Uses `-p --tools "" --output-format json --no-session-persistence --json-schema <schema>`.
+def callClaudeCli(
+    cfg: LoomConfig,
+    modelOverride: String,
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result LlmReply String = {
+    let useModel = if (modelOverride != "") { modelOverride } else { cfg.model };
+    let prompt = formatCliPrompt(systemPrompt, messages, tools);
+    let schema = cliEnvelopeSchema();
+    let args = if (useModel != "" && useModel != "mock-loom-v1") {
+        [
+            "-p",
+            "--tools", "",
+            "--output-format", "json",
+            "--no-session-persistence",
+            "--model", useModel,
+            "--json-schema", schema,
+            prompt,
+        ]
+    } else {
+        [
+            "-p",
+            "--tools", "",
+            "--output-format", "json",
+            "--no-session-persistence",
+            "--json-schema", schema,
+            prompt,
+        ]
+    };
+    let stdout = runCliProcess("claude", args, 120000)?;
+    parseCliEnvelopeResult(stdout)
+}
+
+/// Official Codex CLI (`codex`) provider:
+/// Uses `codex exec --skip-git-repo-check --sandbox read-only --output-schema <file> -o <outFile>`.
+def callCodexCli(
+    cfg: LoomConfig,
+    modelOverride: String,
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result LlmReply String = {
+    let _ = ensureLayout(cfg.dataDir)?;
+    let useModel = if (modelOverride != "") { modelOverride } else { cfg.model };
+    let prompt = formatCliPrompt(systemPrompt, messages, tools);
+    let schemaPath = pathJoin(cfg.dataDir, "codex_envelope_schema.json");
+    let outPath = pathJoin(cfg.dataDir, "codex_last_message.json");
+    let _ = writeFileAtomic(schemaPath, cliEnvelopeSchema())?;
+    if (fileExists(outPath)) {
+        let _ = removeFile(outPath);
+        ()
+    };
+    let args = if (useModel != "" && useModel != "mock-loom-v1") {
+        [
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox", "read-only",
+            "--model", useModel,
+            "--output-schema", schemaPath,
+            "-o", outPath,
+            prompt,
+        ]
+    } else {
+        [
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox", "read-only",
+            "--output-schema", schemaPath,
+            "-o", outPath,
+            prompt,
+        ]
+    };
+    let stdout = runCliProcess("codex", args, 120000)?;
+    let raw = if (fileExists(outPath)) {
+        match readFile(outPath) {
+            Ok(s) if (strTrim(s) != "") -> s,
+            _ -> stdout,
+        }
+    } else {
+        stdout
+    };
+    parseCliEnvelopeResult(raw)
+}
+
 /// Dispatch an LLM turn using the configured provider.
 pub def callModel(
     cfg: LoomConfig,
@@ -716,6 +1095,9 @@ pub def callModel(
 ): Result LlmReply String = match cfg.providerKind {
     ProviderOpenAI -> callOpenAi(cfg, "", systemPrompt, messages, tools),
     ProviderAnthropic -> callAnthropic(cfg, "", systemPrompt, messages, tools),
+    ProviderAgyCli -> callAgyCli(cfg, "", systemPrompt, messages, tools),
+    ProviderCodexCli -> callCodexCli(cfg, "", systemPrompt, messages, tools),
+    ProviderClaudeCli -> callClaudeCli(cfg, "", systemPrompt, messages, tools),
     ProviderMock -> callMock(systemPrompt, messages, tools),
 }
 
@@ -776,6 +1158,9 @@ pub def decideChoice(
         let reply = match cfg.providerKind {
             ProviderOpenAI -> callOpenAi(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
             ProviderAnthropic -> callAnthropic(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
+            ProviderAgyCli -> callAgyCli(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
+            ProviderCodexCli -> callCodexCli(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
+            ProviderClaudeCli -> callClaudeCli(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
             ProviderMock -> LlmReply { text: "NONE", toolCalls: Nil, usage: emptyUsage() },
         };
         let ans = strTrim(reply.text);

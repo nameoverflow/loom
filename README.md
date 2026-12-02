@@ -32,16 +32,25 @@ MACOSX_DEPLOYMENT_TARGET=14.0 geisha build --release -o build/loom
 ## Configuration (`~/.loom/loom.toml`)
 
 ```toml
-provider = "openai"          # "openai" | "anthropic" | "mock"
-host = "api.openai.com"      # or "127.0.0.1" for local Ollama/MLX
-port = 443
-use_tls = true
-path = "/v1/chat/completions"
-api_key = "sk-..."
-model = "gpt-4o-mini"
+# Official CLI providers (zero extra API key needed, uses your local logged-in CLI):
+provider = "agy"             # "agy" | "codex" | "claude" | "openai" | "anthropic" | "mock"
+model = ""                   # optional model override; empty uses CLI default
+notify_macos = true          # optional macOS desktop notification on background task finish
+
+# Or direct HTTP/HTTPS API:
+# provider = "openai"        # or "anthropic"
+# host = "api.openai.com"    # or "127.0.0.1" for local Ollama/MLX
+# port = 443
+# use_tls = true
+# path = "/v1/chat/completions"
+# api_key = "sk-..."
+# model = "gpt-4o-mini"
+# decide_model = "gpt-4o-mini"
+
 context_soft_cap = 120000
 cache_ttl_ms = 300000
 cold_cache_token_threshold = 50000
 max_worker_rounds = 20
 max_repeat_tool_results = 5
+max_tool_output_bytes = 12288
 ```
