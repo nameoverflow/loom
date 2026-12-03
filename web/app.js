@@ -370,9 +370,12 @@
       if (e.role === "tool_call" || e.role === "tool_result") {
         const group = [];
         while (i < entries.length && (entries[i].role === "tool_call" || entries[i].role === "tool_result")) {
-          group.push(entries[i]);
+          if (entries[i].toolName !== "send_message") {
+            group.push(entries[i]);
+          }
           i++;
         }
+        if (group.length === 0) continue;
 
         const cards = [];
         const fallbackTools = [];
@@ -437,6 +440,14 @@
           <div class="msg-user-wrap">
             <div class="msg-user-bubble">${escHtml(e.content)}</div>
           </div>`);
+      } else if (e.role === "assistant" && e.toolName === "thought") {
+        if (!isRouter && e.content) {
+          blocks.push(`
+            <details class="tool-group">
+              <summary>Internal thought</summary>
+              <div class="tool-group-body"><pre class="tool-entry-pre">${escHtml(e.content)}</pre></div>
+            </details>`);
+        }
       } else {
         const speaker = e.role === "assistant" ? (isRouter ? "Loom" : "Worker") : "System";
         blocks.push(`

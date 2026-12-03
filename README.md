@@ -23,12 +23,17 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Ge
    - **Zero-LLM Context Handover (`afresh`)**, Top-8 bounded open tasks, cross-task `task_search` / read-only `task_ask`, and 4 KB replaceable `WORKSPACE_MEMORY.md`.
    - Two-layer built-in/user hot-reloaded Skills (`regular` + CJK-friendly `per-message` miniskills).
    - Zero-token `LoopTask` sentinels with per-task `interval_ms`, explicit `loop_stop` for `until` completion, 3-failure auto-pause escalation, and optional async `notify_webhook` (Feishu bot & generic JSON).
+7. **Unified Explicit-Egress `send_message` & Multi-Platform IM Gateway (`src/im_send.gsa`, `src/im.gsa`)**:
+   - Both Router and built-in Worker treat plain assistant text as silent internal `thought`; user-visible replies and proactive cross-channel IM deliveries go exclusively through the `send_message` tool (`channel = "current" | "internal" | "<im_channel>"`).
+   - Built-in IM adapters for WeChat Personal iLink Bot (QR scan, zero public IP), Telegram long polling, Slack Socket Mode, WeCom AI Bot WebSocket, Feishu Event Webhook, and generic signed Webhook — with per-channel allowlists and zero-token slash commands (`/status`, `/tasks`, `/approve`, `/cancel`, `/handover`).
 
 ## Module Architecture (`src/`)
 
-- `types.gsa` — Closed domain ADTs (`TaskStatus`, `TaskKind`/`LoopSpec`, `WorkerBackend`, `AttachmentRef`, `McpServerConfig`) and pure state transitions
+- `types.gsa` — Closed domain ADTs (`TaskStatus`, `TaskKind`/`LoopSpec`, `WorkerBackend`, `AttachmentRef`, `McpServerConfig`, `TurnSource`, `ImReplyTarget`) and pure state transitions
 - `media.gsa` — `SafeArtifactName` opaque boundary, binary-safe RFC 4648 Base64 codec (`ImmArray Int`), and `file_ref` attachment I/O
-- `runtime.gsa` — `Send`-safe `RuntimeHub` (per-task `MVar` locks, active `Child` process-group registry, live SSE progress, managed background processes)
+- `runtime.gsa` — `Send`-safe `RuntimeHub` (per-task `MVar` locks, active `Child` process-group registry, live SSE progress, managed background processes, `Chan ImSinkReq` outbound IM sinks)
+- `im_send.gsa` — Pure outbound IM senders (WeChat iLink, Telegram, Slack, WeCom WS sink, Feishu, Webhook) and WeChat credential persistence (zero circular deps with Router/Worker)
+- `im.gsa` — Inbound IM long-polling / WebSocket loops, webhook verification, zero-token slash commands, and async Task notification bridge
 - `cli_worker.gsa` — Streaming external CLI Worker engine (`claude`, `codex`, `agy`) with session resume and MCP passthrough
 - `dev_tools.gsa` — `edit_file`, `grep`, `glob`, and git worktree isolation
 - `mcp.gsa` — Pure Geisha stdio MCP Client (`McpPool`)
@@ -39,7 +44,7 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Ge
 ## Quick Start
 
 ```sh
-# Run the test suite (19 integration tests)
+# Run the test suite (22 integration tests)
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
 
 # Build single native binary
