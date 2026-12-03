@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Generate `src/ui_assets.gsa` by embedding `web/{index.html,app.css,app.js}` into Geisha."""
+"""Generate `src/ui_assets.sdr` by embedding `web/{index.html,app.css,app.js}` into Sidra."""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
-OUT_FILE = ROOT / "src" / "ui_assets.gsa"
+OUT_FILE = ROOT / "src" / "ui_assets.sdr"
 
 
-def escape_geisha_str(s: str) -> str:
+def escape_sidra_str(s: str) -> str:
     out = []
     for ch in s:
         if ch == "\\":
@@ -29,7 +29,7 @@ def emit_fn(name: str, text: str) -> str:
     lines = [f"pub def {name}(): String = {{", "    let b = bufNew();"]
     chunk_size = 512
     for i in range(0, len(text), chunk_size):
-        chunk = escape_geisha_str(text[i : i + chunk_size])
+        chunk = escape_sidra_str(text[i : i + chunk_size])
         lines.append(f'    let _ = bufPushStr(b, "{chunk}");')
     lines.append("    bufToString(b)")
     lines.append("}")

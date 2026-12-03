@@ -1,54 +1,54 @@
 # Loom
 
-A lightweight, **sessionless, task-centric personal agent** written in pure **Geisha (`.gsa`)** — inspired by [AFK-surf/Comma](https://github.com/AFK-surf/Comma)'s trajectory and runtime architecture, distilled into a single zero-Docker native binary with a built-in WebUI powered by [`geisha-lang/web.gsa`](https://github.com/geisha-lang/web.gsa).
+A lightweight, **sessionless, task-centric personal agent** written in pure **Sidra (`.sdr`)** — inspired by [AFK-surf/Comma](https://github.com/AFK-surf/Comma)'s trajectory and runtime architecture, distilled into a single zero-Docker native binary with a built-in WebUI powered by [`sidra-lang/web.sdr`](https://github.com/sidra-lang/web.sdr).
 
 ## Core Design
 
 1. **Sessionless Router + Isolated Tasks**: One continuous `router` conversation handles quick questions directly (including read-only `read_file`, `web_fetch`, `http_request`, and CLI-backed `web_search`) and delegates multi-step coding, shell commands, browser automation, and background loops into isolated `task_<id>` Worker sessions so tool logs never pollute your main chat.
 2. **Strict Ownership, Direct Task Follow-ups & Exact-Version Review**: Workers only submit results (`ReadyForReview(v)`) or escalate blocking questions (`Escalated`); they never mark one-shot tasks `Completed`. Users can send follow-up instructions inside any open Task (`active` / `escalated` / `ready_for_review`), while closed tasks are never reopened by messages. Human approval requires matching the exact review version (`loom approve <id> <ver>`).
-3. **Production-Ready External CLI Workers (`src/cli_worker.gsa`, `src/runtime.gsa`)**:
+3. **Production-Ready External CLI Workers (`src/cli_worker.sdr`, `src/runtime.sdr`)**:
    - Supports `cli:claude`, `cli:codex`, and `cli:agy` via `sys.proc.spawn` piped streaming (no fixed 120s timeout; configurable `cli_worker_timeout_ms`, default 30 minutes).
    - Automatically extracts and persists `cliSessionId` (`session_id` / `thread_id` / `conversation_id`) so follow-up messages truly `--resume` the existing CLI session.
    - Streams live progress to WebUI SSE, serializes concurrent follow-ups via per-task `MVar` locks, and terminates running child process groups (`SigTerm` -> `SigKill`) on `cancel`.
    - Passes configured `[[mcp_servers]]` through to `cli:claude` (`--mcp-config`) and `cli:codex`.
-4. **Built-in Coding Tools, HTTP Client, CLI Web Search & Zero-VM Git Worktree Isolation (`src/dev_tools.gsa`, `src/cli_worker.gsa`)**:
+4. **Built-in Coding Tools, HTTP Client, CLI Web Search & Zero-VM Git Worktree Isolation (`src/dev_tools.sdr`, `src/cli_worker.sdr`)**:
    - Exact unique-match `edit_file`, bounded `grep` / `glob`, configurable-timeout `shell`, thin `http_request` (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD` without shell interpolation), and managed background processes (`proc_start` / `proc_list` / `proc_tail` / `proc_stop`).
    - Zero-key `web_search` tool delegates live web search directly to your existing local CLI (`agy`, `codex --search`, or `claude`).
    - Optional `isolate_branch: true` on `task_create` spins up an isolated `git worktree` under `<dataDir>/worktrees/<tid>` on branch `loom/<tid>`, previewable in WebUI via `GET /api/tasks/:tid/diff`, and cleaned up on approve/cancel.
-5. **Persistent Stdio MCP Client, Browser Automation & Native macOS Computer Use (`src/mcp.gsa`, `src/media.gsa`, `tools/macos-computer-use/`)**:
-   - Pure Geisha stdio JSON-RPC 2.0 MCP Client with lazy-started persistent server processes (so `@playwright/mcp` keeps browsers and tabs alive across turns, with `--user-data-dir` preserving logins) and a WebUI MCP Inspector (`GET /api/mcp`).
+5. **Persistent Stdio MCP Client, Browser Automation & Native macOS Computer Use (`src/mcp.sdr`, `src/media.sdr`, `tools/macos-computer-use/`)**:
+   - Pure Sidra stdio JSON-RPC 2.0 MCP Client with lazy-started persistent server processes (so `@playwright/mcp` keeps browsers and tabs alive across turns, with `--user-data-dir` preserving logins) and a WebUI MCP Inspector (`GET /api/mcp`).
    - Included zero-dependency macOS Computer Use MCP server (`tools/macos-computer-use/main.swift` → `build/loom-macos-computer-use`) exposing `permissions_status`, `list_apps`, `get_app_state` (Accessibility Tree + window PNG screenshot), `click_element`, `click_point`, `type_text`, `press_key`, and `scroll`.
    - Binary-safe Base64 `file_ref` attachment pipeline: MCP screenshots are persisted under `<dataDir>/artifacts/`, referenced cleanly in JSONL without bloating transcripts, loaded on-demand as multimodal image blocks for OpenAI/Anthropic, and served safely via `GET /api/artifacts/:name` for inline WebUI preview.
 6. **Anti-Amnesia, Hot-Reloaded Skills, Loop Daemon & Webhook Notifications**:
    - **Zero-LLM Context Handover (`afresh`)**, Top-8 bounded open tasks, cross-task `task_search` / read-only `task_ask`, and 4 KB replaceable `WORKSPACE_MEMORY.md`.
    - Two-layer built-in/user hot-reloaded Skills (`regular` + CJK-friendly `per-message` miniskills).
    - Zero-token `LoopTask` sentinels with per-task `interval_ms`, explicit `loop_stop` for `until` completion, 3-failure auto-pause escalation, and optional async `notify_webhook` (Feishu bot & generic JSON).
-7. **Unified Explicit-Egress `send_message` & Multi-Platform IM Gateway (`src/im_send.gsa`, `src/im.gsa`)**:
+7. **Unified Explicit-Egress `send_message` & Multi-Platform IM Gateway (`src/im_send.sdr`, `src/im.sdr`)**:
    - Both Router and built-in Worker treat plain assistant text as silent internal `thought`; user-visible replies and proactive cross-channel IM deliveries go exclusively through the `send_message` tool (`channel = "current" | "internal" | "<im_channel>"`).
    - Built-in IM adapters for WeChat Personal iLink Bot (QR scan, zero public IP), Telegram long polling, Slack Socket Mode, WeCom AI Bot WebSocket, Feishu Event Webhook, and generic signed Webhook — with per-channel allowlists and zero-token slash commands (`/status`, `/tasks`, `/approve`, `/cancel`, `/handover`).
 
 ## Module Architecture (`src/`)
 
-- `types.gsa` — Closed domain ADTs (`TaskStatus`, `TaskKind`/`LoopSpec`, `WorkerBackend`, `AttachmentRef`, `McpServerConfig`, `TurnSource`, `ImReplyTarget`) and pure state transitions
-- `media.gsa` — `SafeArtifactName` opaque boundary, binary-safe RFC 4648 Base64 codec (`ImmArray Int`), and `file_ref` attachment I/O
-- `runtime.gsa` — `Send`-safe `RuntimeHub` (per-task `MVar` locks, active `Child` process-group registry, live SSE progress, managed background processes, `Chan ImSinkReq` outbound IM sinks)
-- `im_send.gsa` — Pure outbound IM senders (WeChat iLink, Telegram, Slack, WeCom WS sink, Feishu, Webhook) and WeChat credential persistence (zero circular deps with Router/Worker)
-- `im.gsa` — Inbound IM long-polling / WebSocket loops, webhook verification, zero-token slash commands, and async Task notification bridge
-- `cli_worker.gsa` — Streaming external CLI Worker engine (`claude`, `codex`, `agy`) with session resume and MCP passthrough
-- `dev_tools.gsa` — `edit_file`, `grep`, `glob`, and git worktree isolation
-- `mcp.gsa` — Pure Geisha stdio MCP Client (`McpPool`)
-- `store.gsa` — `loom.toml`, append-only JSONL transcripts, atomic Task JSON, monotonic ID allocation, memory & notifications
-- `provider.gsa` — OpenAI/Anthropic HTTP/HTTPS (with on-demand multimodal image blocks), CLI providers (`agy`/`codex`/`claude`), and `mock`
-- `worker.gsa` / `router.gsa` / `daemon.gsa` / `handover.gsa` / `skills.gsa` / `webui.gsa` / `main.gsa`
+- `types.sdr` — Closed domain ADTs (`TaskStatus`, `TaskKind`/`LoopSpec`, `WorkerBackend`, `AttachmentRef`, `McpServerConfig`, `TurnSource`, `ImReplyTarget`) and pure state transitions
+- `media.sdr` — `SafeArtifactName` opaque boundary, binary-safe RFC 4648 Base64 codec (`ImmArray Int`), and `file_ref` attachment I/O
+- `runtime.sdr` — `Send`-safe `RuntimeHub` (per-task `MVar` locks, active `Child` process-group registry, live SSE progress, managed background processes, `Chan ImSinkReq` outbound IM sinks)
+- `im_send.sdr` — Pure outbound IM senders (WeChat iLink, Telegram, Slack, WeCom WS sink, Feishu, Webhook) and WeChat credential persistence (zero circular deps with Router/Worker)
+- `im.sdr` — Inbound IM long-polling / WebSocket loops, webhook verification, zero-token slash commands, and async Task notification bridge
+- `cli_worker.sdr` — Streaming external CLI Worker engine (`claude`, `codex`, `agy`) with session resume and MCP passthrough
+- `dev_tools.sdr` — `edit_file`, `grep`, `glob`, and git worktree isolation
+- `mcp.sdr` — Pure Sidra stdio MCP Client (`McpPool`)
+- `store.sdr` — `loom.toml`, append-only JSONL transcripts, atomic Task JSON, monotonic ID allocation, memory & notifications
+- `provider.sdr` — OpenAI/Anthropic HTTP/HTTPS (with on-demand multimodal image blocks), CLI providers (`agy`/`codex`/`claude`), and `mock`
+- `worker.sdr` / `router.sdr` / `daemon.sdr` / `handover.sdr` / `skills.sdr` / `webui.sdr` / `main.sdr`
 
 ## Quick Start
 
 ```sh
 # Run the test suite (22 integration tests)
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 
 # Build single native binary
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha build --release -o build/loom
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
 
 # Build optional macOS native Computer Use MCP server
 MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
