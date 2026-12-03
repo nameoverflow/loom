@@ -276,22 +276,13 @@
       const live = tid ? findTaskById(tid) : null;
       if (live) {
         const dotCls = live.kind === "loop" && live.status === "active" ? "dot-loop" : `dot-${live.status}`;
-        const pill = statusHumanBadge(live);
-        const subText = live.status === "escalated" ? live.statusDetail : live.lastResult;
+        const st = inlineTaskState(live);
         return `
-          <button class="action-card" data-open-task="${escHtml(live.id)}" type="button">
-            <div class="action-card-left">
-              <span class="status-dot ${escHtml(dotCls)}"></span>
-              <span class="action-card-id">${escHtml(live.id)}</span>
-              <div class="action-card-main">
-                <span class="action-card-title">${escHtml(live.title)}</span>
-                ${subText ? `<span class="action-card-sub">${escHtml(subText.slice(0, 120))}</span>` : ""}
-              </div>
-            </div>
-            <div class="action-card-right">
-              <span class="status-pill ${pill.cls}">${escHtml(pill.label)}</span>
-              <span class="action-card-arrow">→</span>
-            </div>
+          <button class="event-row" data-open-task="${escHtml(live.id)}" type="button">
+            <span class="status-dot ${escHtml(dotCls)}"></span>
+            <span class="event-id">${escHtml(live.id)}</span>
+            <span class="event-title">${escHtml(live.title)}</span>
+            <span class="event-state ${st.cls}">${escHtml(st.label)} ↗</span>
           </button>`;
       }
     }
@@ -301,14 +292,10 @@
       const src = args.source_skill_id || "";
       const title = name === "skill_copy" && src ? `${src} → ${sid}` : sid || resText;
       return `
-        <button class="action-card" data-open-skill="${escHtml(sid)}" type="button">
-          <div class="action-card-left">
-            <span class="tag tag-skill">SKILL</span>
-            <span class="action-card-title is-mono">${escHtml(title)}</span>
-          </div>
-          <div class="action-card-right">
-            <span class="action-card-arrow">→</span>
-          </div>
+        <button class="event-row" data-open-skill="${escHtml(sid)}" type="button">
+          <span class="event-id">skill</span>
+          <span class="event-title is-mono">${escHtml(title)}</span>
+          <span class="event-state">↗</span>
         </button>`;
     }
 
@@ -316,19 +303,23 @@
       const verMatch = resText.match(/v(\d+)/);
       const ver = verMatch ? `v${verMatch[1]}` : "saved";
       return `
-        <button class="action-card" data-open-view="memory" type="button">
-          <div class="action-card-left">
-            <span class="tag tag-memory">MEMORY</span>
-            <span class="action-card-title">${escHtml(args.content || resText)}</span>
-          </div>
-          <div class="action-card-right">
-            <span class="status-pill">${escHtml(ver)}</span>
-            <span class="action-card-arrow">→</span>
-          </div>
+        <button class="event-row" data-open-view="memory" type="button">
+          <span class="event-id">memory</span>
+          <span class="event-title">${escHtml(args.content || resText)}</span>
+          <span class="event-state">${escHtml(ver)} ↗</span>
         </button>`;
     }
 
     return null;
+  }
+
+  function inlineTaskState(t) {
+    if (t.status === "ready_for_review") return { label: `review v${t.reviewVersion}`, cls: "st-review" };
+    if (t.status === "escalated") return { label: "needs input", cls: "st-escalated" };
+    if (t.kind === "loop" && t.status === "active") return { label: `loop · ${t.runCount}`, cls: "st-loop" };
+    if (t.status === "active") return { label: "active", cls: "" };
+    if (t.status === "failed") return { label: "failed", cls: "st-failed" };
+    return { label: t.status, cls: "" };
   }
 
   // --- Transcript Rendering ---
@@ -431,24 +422,6 @@
     $("#btn-history-mode").classList.toggle("is-on", state.showAllHistory);
     $("#btn-history-mode").textContent = state.showAllHistory ? "Showing all" : "All history";
 
-    const waiting = (d.tasks || []).filter(
-      (t) => t.status === "escalated" || t.status === "ready_for_review"
-    );
-    const bar = $("#attention-bar");
-    if (waiting.length === 0) {
-      bar.classList.add("is-hidden");
-    } else {
-      bar.classList.remove("is-hidden");
-      const links = waiting
-        .map((t) => {
-          const dot = t.status === "escalated" ? "dot-escalated" : "dot-ready_for_review";
-          const label = t.status === "escalated" ? `${t.id} needs input` : `${t.id} review v${t.reviewVersion}`;
-          return `<button class="attention-link" data-open-task="${escHtml(t.id)}" type="button"><span class="status-dot ${dot}"></span>${escHtml(label)}</button>`;
-        })
-        .join("");
-      bar.innerHTML = `<div class="attention-inner"><span>Needs attention:</span>${links}</div>`;
-    }
-
     const scrollEl = $("#chat-scroll");
     const wasAtBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 80;
 
@@ -509,38 +482,50 @@
     const sess = det.session;
 
     const isOpen = t.status === "active" || t.status === "escalated" || t.status === "ready_for_review";
-    const headActions = isOpen
-      ? `<button class="ghost-btn ghost-danger" data-task-action="cancel" data-tid="${escHtml(t.id)}" type="button">Cancel</button>`
-      : "";
+    const dotCls = t.kind === "loop" && t.status === "active" ? "dot-loop" : `dot-${t.status}`;
+    const metaBits = [t.backend, `v${t.version}`];
+    if (t.updatedAtMs) metaBits.push(fmtTime(t.updatedAtMs));
+
+    const headBtns = [];
+    if (t.status === "ready_for_review") {
+      headBtns.push(
+        `<button class="btn btn-approve btn-sm" data-task-action="approve" data-tid="${escHtml(t.id)}" data-ver="${t.reviewVersion}" type="button">Approve v${t.reviewVersion}</button>`
+      );
+    }
+    if (isOpen) {
+      headBtns.push(
+        `<button class="ghost-btn ghost-danger" data-task-action="cancel" data-tid="${escHtml(t.id)}" type="button">Cancel</button>`
+      );
+    }
 
     $("#task-head").innerHTML = `
       <div class="head-left">
-        ${t.kind === "loop" ? `<span class="tag tag-loop">LOOP</span>` : ""}
+        <span class="status-dot ${escHtml(dotCls)}"></span>
         <span class="head-sub">${escHtml(t.id)}</span>
         <h1 class="head-title">${escHtml(t.title)}</h1>
+        <span class="head-sub">${escHtml(metaBits.join(" · "))}</span>
       </div>
-      <div class="head-actions">${headActions}</div>`;
+      <div class="head-actions">${headBtns.join("")}</div>`;
 
-    let actionBanner = "";
+    let callout = "";
     if (t.status === "escalated") {
-      actionBanner = `
-        <div class="action-banner banner-escalated">
-          <div><strong>Worker needs your input:</strong> ${escHtml(t.statusDetail)}</div>
-        </div>`;
-    } else if (t.status === "ready_for_review") {
-      actionBanner = `
-        <div class="action-banner banner-review">
-          <div class="banner-row">
-            <span><strong>Ready for review</strong> — Worker submitted version v${t.reviewVersion}.</span>
-            <button class="btn btn-approve btn-sm" data-task-action="approve" data-tid="${escHtml(t.id)}" data-ver="${t.reviewVersion}" type="button">Approve v${t.reviewVersion}</button>
-          </div>
+      callout = `
+        <div class="task-callout is-escalated">
+          <div class="task-callout-label">Needs input</div>
+          <div>${escHtml(t.statusDetail)}</div>
         </div>`;
     } else if (t.status === "failed") {
-      actionBanner = `
-        <div class="action-banner banner-failed">
-          <div><strong>Task failed:</strong> ${escHtml(t.statusDetail || "Unknown error")}</div>
+      callout = `
+        <div class="task-callout is-failed">
+          <div class="task-callout-label">Failed</div>
+          <div>${escHtml(t.statusDetail || "Unknown error")}</div>
         </div>`;
     }
+
+    const sentinelLine =
+      t.kind === "loop" && t.checkCmd
+        ? `<div class="sentinel-line">sentinel · <code>${escHtml(t.checkCmd)}</code>${t.until ? ` · until ${escHtml(t.until)}` : ""}</div>`
+        : "";
 
     const composerWrap = $("#task-composer-wrap");
     const closedNote = $("#task-closed-note");
@@ -564,57 +549,27 @@
       closedNote.classList.remove("is-hidden");
     }
 
-    const badge = statusHumanBadge(t);
-    const dotCls = t.kind === "loop" && t.status === "active" ? "dot-loop" : `dot-${t.status}`;
-    const metaParts = [t.backend, `v${t.version}`];
-    if (t.workdir) metaParts.push(t.workdir);
-    if (t.updatedAtMs) metaParts.push(fmtTime(t.updatedAtMs));
-
-    const transcriptHtml =
-      (sess.entries || []).length === 0
-        ? `<div class="muted-note">No isolated transcript entries yet.</div>`
-        : `<div class="transcript-stack">${renderTranscriptItems(sess.entries, false)}</div>`;
+    const entries = sess.entries || [];
+    const mainBody =
+      entries.length > 0
+        ? `<div class="transcript-stack">${renderTranscriptItems(entries, false)}</div>`
+        : `<div>
+             <div class="section-label">Brief</div>
+             <div class="prose-block">${renderRichText(t.content)}</div>
+           </div>
+           ${
+             t.lastResult
+               ? `<div>
+                    <div class="section-label">Result</div>
+                    <div class="prose-block">${renderRichText(t.lastResult)}</div>
+                  </div>`
+               : ""
+           }`;
 
     $("#task-body").innerHTML = `
-      <div class="task-meta-strip">
-        <span class="status-pill ${badge.cls}">
-          <span class="status-dot ${escHtml(dotCls)}"></span>
-          ${escHtml(badge.label)}
-        </span>
-        <span>${escHtml(metaParts.join(" · "))}</span>
-      </div>
-
-      ${actionBanner}
-
-      ${
-        t.kind === "loop" && t.checkCmd
-          ? `<div>
-               <div class="section-label">Zero-Token Sentinel</div>
-               <div class="sentinel-cmd-box">${escHtml(t.checkCmd)}</div>
-             </div>`
-          : ""
-      }
-
-      <div>
-        <div class="section-label">Brief</div>
-        <div class="prose-block">${renderRichText(t.content)}</div>
-      </div>
-
-      ${
-        t.lastResult
-          ? `<div>
-               <div class="section-label">Latest Result</div>
-               <div class="prose-block">${renderRichText(t.lastResult)}</div>
-             </div>`
-          : ""
-      }
-
-      <div class="section-divider"></div>
-
-      <div>
-        <div class="section-label">Isolated Worker Transcript · ${escHtml(sess.sessionId)}</div>
-        ${transcriptHtml}
-      </div>`;
+      ${sentinelLine}
+      ${callout}
+      ${mainBody}`;
   }
 
   // --- Skills / Memory / Notices ---
@@ -802,7 +757,6 @@
       if (viewBtn) return setView(viewBtn.dataset.openView);
     };
     $("#sb-tasks").addEventListener("click", onDelegatedNav);
-    $("#attention-bar").addEventListener("click", onDelegatedNav);
     $("#chat-stream").addEventListener("click", onDelegatedNav);
 
     // History scope, search, handover
