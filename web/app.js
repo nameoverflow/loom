@@ -7,7 +7,6 @@
     activeView: "router",
     showAllHistory: false,
     showDoneTasks: true,
-    composerMode: "chat", // "chat" | "task" | "loop" | "memory" | "recall"
     selectedTaskId: null,
     selectedTaskDetail: null,
     selectedSkillId: null,
@@ -17,14 +16,6 @@
     connErr: false,
     toastTimer: null,
     sse: null,
-  };
-
-  const MODE_META = {
-    chat: { label: "", cls: "", prefix: "", placeholder: "Message Router... (type /task, /loop, /remember or pick below)" },
-    task: { label: "TASK", cls: "cmd-task", prefix: "task: ", placeholder: "Describe the task to delegate to an isolated Worker..." },
-    loop: { label: "LOOP", cls: "cmd-loop", prefix: "loop: ", placeholder: "Shell sentinel command to watch (0-token until output changes)..." },
-    memory: { label: "MEMORY", cls: "cmd-memory", prefix: "remember: ", placeholder: "Write a lasting fact or preference to save in Workspace Memory..." },
-    recall: { label: "RECALL", cls: "cmd-recall", prefix: "recall: ", placeholder: "Keyword to recall from archived Router history..." },
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -63,71 +54,6 @@
       }
     }
     return out;
-  }
-
-  // --- Structured Directive / Prefix Stripping & Styling ---
-
-  function parseUserDirective(raw) {
-    let text = String(raw ?? "").trim();
-    const badges = [];
-    let isCode = false;
-
-    const rules = [
-      { re: /^(?:\/task\s+|task:\s*)/i, label: "TASK", cls: "cmd-task" },
-      { re: /^(?:\/escalate\s+|escalate:\s*)/i, label: "ESCALATE", cls: "cmd-escalate" },
-      { re: /^(?:\/loop\s+|loop:\s*)/i, label: "LOOP", cls: "cmd-loop", code: true },
-      { re: /^(?:\/remember\s+|remember:\s*)/i, label: "MEMORY", cls: "cmd-memory" },
-      { re: /^(?:\/recall\s+|recall:\s*)/i, label: "RECALL", cls: "cmd-recall" },
-      { re: /^(?:\/skill-copy\s+|skill-copy:\s*)/i, label: "SKILL · COPY", cls: "cmd-skill", code: true },
-      { re: /^(?:\/skill-create\s+|skill-create:\s*)/i, label: "SKILL · NEW", cls: "cmd-skill" },
-      { re: /^(?:\/skill-delete\s+|skill-delete:\s*)/i, label: "SKILL · DEL", cls: "cmd-skill", code: true },
-    ];
-
-    let matched = true;
-    while (matched) {
-      matched = false;
-      for (const r of rules) {
-        if (r.re.test(text)) {
-          badges.push({ label: r.label, cls: r.cls });
-          text = text.replace(r.re, "").trim();
-          if (r.code) isCode = true;
-          matched = true;
-          break;
-        }
-      }
-    }
-    return { badges, text: text || raw, isCode };
-  }
-
-  function cleanTaskTitle(t) {
-    let s = String(t.title || "").trim();
-    if (t.kind === "loop" && /^watch:\s*/i.test(s)) {
-      return { text: s.replace(/^watch:\s*/i, "").trim(), isMono: true };
-    }
-    s = s.replace(/^(?:task:\s*)?(?:escalate:\s*)?/i, "").trim();
-    return { text: s || t.id, isMono: false };
-  }
-
-  function cleanEscalationQuestion(raw) {
-    return String(raw || "")
-      .replace(/^Need your confirmation before proceeding on:\s*/i, "")
-      .replace(/^(?:task:\s*)?(?:escalate:\s*)?/i, "")
-      .trim();
-  }
-
-  function cleanWorkerOutput(raw) {
-    let s = String(raw || "").trim();
-    let tag = null;
-    if (/^\[mock-worker\]\s*/i.test(s)) {
-      tag = "MOCK WORKER";
-      s = s.replace(/^\[mock-worker\]\s*/i, "");
-    }
-    s = s.replace(/^Completed work for:\s*/i, "");
-    return { tag, text: s };
-  }
-
-  function isSyntheticToolEcho(text) {
-    return /^Done\.\s*Observed tool result:/i.test(String(text || "").trim());
   }
 
   function showToast(msg, isError = false) {
@@ -257,21 +183,6 @@
     renderAll();
   }
 
-  function setComposerMode(mode) {
-    state.composerMode = MODE_META[mode] ? mode : "chat";
-    const meta = MODE_META[state.composerMode];
-    const tag = $("#composer-tag");
-    const label = $("#composer-tag-label");
-    if (state.composerMode === "chat") {
-      tag.classList.add("is-hidden");
-    } else {
-      tag.className = `composer-tag ${meta.cls}`;
-      label.textContent = meta.label;
-    }
-    $("#chat-input").placeholder = meta.placeholder;
-    $$(".mode-pill").forEach((p) => p.classList.toggle("is-active", p.dataset.mode === state.composerMode));
-  }
-
   function renderStatus() {
     const dot = $("#conn-dot");
     dot.className = `status-dot ${state.connErr ? "dot-err" : "dot-ok"}`;
@@ -334,11 +245,10 @@
         const isDone = t.status === "completed" || t.status === "cancelled";
         const tag = shortTaskTag(t);
         const dotCls = t.kind === "loop" && t.status === "active" ? "dot-loop" : `dot-${t.status}`;
-        const cleaned = cleanTaskTitle(t);
         return `
           <button class="sb-task-row ${active ? "is-active" : ""} ${isDone ? "is-done" : ""}" data-open-task="${escHtml(t.id)}" type="button">
             <span class="status-dot ${escHtml(dotCls)}"></span>
-            <span class="sb-task-title ${cleaned.isMono ? "is-mono" : ""}">${escHtml(cleaned.text)}</span>
+            <span class="sb-task-title">${escHtml(t.title)}</span>
             <span class="sb-task-tag ${tag.cls}">${escHtml(tag.text)}</span>
           </button>`;
       })
@@ -365,22 +275,16 @@
       const tid = idMatch ? idMatch[1] : null;
       const live = tid ? findTaskById(tid) : null;
       if (live) {
-        const cleaned = cleanTaskTitle(live);
         const dotCls = live.kind === "loop" && live.status === "active" ? "dot-loop" : `dot-${live.status}`;
         const pill = statusHumanBadge(live);
-        const subText =
-          live.status === "escalated"
-            ? cleanEscalationQuestion(live.statusDetail)
-            : live.lastResult
-            ? cleanWorkerOutput(live.lastResult).text
-            : "";
+        const subText = live.status === "escalated" ? live.statusDetail : live.lastResult;
         return `
           <button class="action-card" data-open-task="${escHtml(live.id)}" type="button">
             <div class="action-card-left">
               <span class="status-dot ${escHtml(dotCls)}"></span>
               <span class="action-card-id">${escHtml(live.id)}</span>
               <div class="action-card-main">
-                <span class="action-card-title ${cleaned.isMono ? "is-mono" : ""}">${escHtml(cleaned.text)}</span>
+                <span class="action-card-title">${escHtml(live.title)}</span>
                 ${subText ? `<span class="action-card-sub">${escHtml(subText.slice(0, 120))}</span>` : ""}
               </div>
             </div>
@@ -395,27 +299,26 @@
     if (name === "skill_copy" || name === "skill_create" || name === "skill_delete") {
       const sid = args.skill_id || "";
       const src = args.source_skill_id || "";
-      const verb = name === "skill_copy" ? "SKILL · COPY" : name === "skill_create" ? "SKILL · NEW" : "SKILL · DEL";
       const title = name === "skill_copy" && src ? `${src} → ${sid}` : sid || resText;
       return `
         <button class="action-card" data-open-skill="${escHtml(sid)}" type="button">
           <div class="action-card-left">
-            <span class="cmd-badge cmd-skill">${verb}</span>
+            <span class="tag tag-skill">SKILL</span>
             <span class="action-card-title is-mono">${escHtml(title)}</span>
           </div>
           <div class="action-card-right">
-            <span class="action-card-arrow">Skills →</span>
+            <span class="action-card-arrow">→</span>
           </div>
         </button>`;
     }
 
     if (name === "memory_update") {
       const verMatch = resText.match(/v(\d+)/);
-      const ver = verMatch ? `v${verMatch[1]}` : "updated";
+      const ver = verMatch ? `v${verMatch[1]}` : "saved";
       return `
         <button class="action-card" data-open-view="memory" type="button">
           <div class="action-card-left">
-            <span class="cmd-badge cmd-memory">MEMORY</span>
+            <span class="tag tag-memory">MEMORY</span>
             <span class="action-card-title">${escHtml(args.content || resText)}</span>
           </div>
           <div class="action-card-right">
@@ -443,7 +346,6 @@
           i++;
         }
 
-        // Pair calls with results to render dedicated structured cards for Router actions
         const cards = [];
         const fallbackTools = [];
         if (isRouter) {
@@ -488,11 +390,6 @@
               <div class="tool-group-body">${inner}</div>
             </details>`);
         }
-
-        // If the immediately following assistant reply is ONLY a synthetic tool echo for cards we just rendered, omit the redundant echo wall.
-        if (isRouter && cards.length > 0 && i < entries.length && entries[i].role === "assistant" && isSyntheticToolEcho(entries[i].content)) {
-          i++;
-        }
         continue;
       }
 
@@ -503,28 +400,19 @@
             <pre>${escHtml(e.content)}</pre>
           </details>`);
       } else if (e.role === "user") {
-        const parsed = parseUserDirective(e.content);
-        const badgesHtml = parsed.badges
-          .map((b) => `<span class="cmd-badge ${b.cls}">${escHtml(b.label)}</span>`)
-          .join("");
-        const bodyHtml = parsed.isCode
-          ? `<span class="msg-user-code">${escHtml(parsed.text)}</span>`
-          : `<span class="msg-user-text">${escHtml(parsed.text)}</span>`;
         blocks.push(`
           <div class="msg-user-wrap">
-            <div class="msg-user-bubble">${badgesHtml}${bodyHtml}</div>
+            <div class="msg-user-bubble">${escHtml(e.content)}</div>
           </div>`);
       } else {
         const speaker = e.role === "assistant" ? (isRouter ? "Loom" : "Worker") : "System";
-        const cleaned = isRouter ? { tag: null, text: e.content } : cleanWorkerOutput(e.content);
         blocks.push(`
           <div class="msg-asst-wrap">
             <div class="msg-asst-head">
               <span class="msg-asst-name">${speaker}</span>
-              ${cleaned.tag ? `<span class="cmd-badge cmd-neutral">${escHtml(cleaned.tag)}</span>` : ""}
               ${e.tsMs ? `<span>${fmtTime(e.tsMs)}</span>` : ""}
             </div>
-            <div class="msg-asst-body">${renderRichText(cleaned.text)}</div>
+            <div class="msg-asst-body">${renderRichText(e.content)}</div>
           </div>`);
       }
       i++;
@@ -620,32 +508,24 @@
     const t = det.task;
     const sess = det.session;
 
-    const cleanedTitle = cleanTaskTitle(t);
     const isOpen = t.status === "active" || t.status === "escalated" || t.status === "ready_for_review";
     const headActions = isOpen
       ? `<button class="ghost-btn ghost-danger" data-task-action="cancel" data-tid="${escHtml(t.id)}" type="button">Cancel</button>`
       : "";
 
-    const kindBadge = t.kind === "loop"
-      ? `<span class="cmd-badge cmd-loop">LOOP</span>`
-      : t.status === "escalated"
-      ? `<span class="cmd-badge cmd-escalate">INPUT</span>`
-      : `<span class="cmd-badge cmd-task">TASK</span>`;
-
     $("#task-head").innerHTML = `
       <div class="head-left">
-        ${kindBadge}
+        ${t.kind === "loop" ? `<span class="tag tag-loop">LOOP</span>` : ""}
         <span class="head-sub">${escHtml(t.id)}</span>
-        <h1 class="head-title ${cleanedTitle.isMono ? "mono" : ""}">${escHtml(cleanedTitle.text)}</h1>
+        <h1 class="head-title">${escHtml(t.title)}</h1>
       </div>
       <div class="head-actions">${headActions}</div>`;
 
     let actionBanner = "";
     if (t.status === "escalated") {
-      const q = cleanEscalationQuestion(t.statusDetail);
       actionBanner = `
         <div class="action-banner banner-escalated">
-          <div><strong>Worker is waiting for your input:</strong> ${escHtml(q)}</div>
+          <div><strong>Worker needs your input:</strong> ${escHtml(t.statusDetail)}</div>
           <div class="banner-row">
             <input id="task-reply-input" type="text" class="input flex-1" placeholder="Write your answer to resume this Worker..." />
             <button class="btn btn-escalate btn-sm" data-task-action="reply" data-tid="${escHtml(t.id)}" type="button">Reply &amp; Resume</button>
@@ -655,7 +535,7 @@
       actionBanner = `
         <div class="action-banner banner-review">
           <div class="banner-row">
-            <span><strong>Ready for human review</strong> — Worker finished version v${t.reviewVersion} and cannot self-complete.</span>
+            <span><strong>Ready for review</strong> — Worker submitted version v${t.reviewVersion}.</span>
             <button class="btn btn-approve btn-sm" data-task-action="approve" data-tid="${escHtml(t.id)}" data-ver="${t.reviewVersion}" type="button">Approve v${t.reviewVersion}</button>
           </div>
         </div>`;
@@ -671,9 +551,6 @@
     const metaParts = [t.backend, `v${t.version}`];
     if (t.workdir) metaParts.push(t.workdir);
     if (t.updatedAtMs) metaParts.push(fmtTime(t.updatedAtMs));
-
-    const briefParsed = parseUserDirective(t.content);
-    const resultCleaned = cleanWorkerOutput(t.lastResult);
 
     const transcriptHtml =
       (sess.entries || []).length === 0
@@ -702,14 +579,14 @@
 
       <div>
         <div class="section-label">Brief</div>
-        <div class="prose-block">${renderRichText(briefParsed.text)}</div>
+        <div class="prose-block">${renderRichText(t.content)}</div>
       </div>
 
       ${
         t.lastResult
           ? `<div>
-               <div class="section-label">Latest Result ${resultCleaned.tag ? `<span class="cmd-badge cmd-neutral">${escHtml(resultCleaned.tag)}</span>` : ""}</div>
-               <div class="prose-block">${renderRichText(resultCleaned.text)}</div>
+               <div class="section-label">Latest Result</div>
+               <div class="prose-block">${renderRichText(t.lastResult)}</div>
              </div>`
           : ""
       }
@@ -848,18 +725,11 @@
       .slice()
       .reverse()
       .map((n) => {
-        const cls =
-          n.kind === "loop"
-            ? "cmd-loop"
-            : n.kind === "watchdog"
-            ? "cmd-escalate"
-            : n.kind === "error"
-            ? "pill-failed"
-            : "cmd-task";
+        const cls = n.kind === "loop" ? "tag-loop" : n.kind === "error" ? "pill-failed" : "tag-neutral";
         return `
           <div class="notice-row">
             <span class="notice-time">${n.tsMs ? fmtTime(n.tsMs) : "--:--"}</span>
-            <span class="cmd-badge ${cls}">${escHtml(n.kind)}</span>
+            <span class="tag ${cls}">${escHtml(n.kind)}</span>
             <span class="notice-msg">${escHtml(n.message)}</span>
           </div>`;
       })
@@ -904,7 +774,6 @@
     $("#btn-new-task").addEventListener("click", () => setView("new-task"));
     $("#btn-new-task-close").addEventListener("click", () => setView("router"));
 
-    // Delegated navigation clicks (tasks / skills / views from sidebar, attention bar, and Router action cards)
     const onDelegatedNav = (e) => {
       const taskBtn = e.target.closest("[data-open-task]");
       if (taskBtn) return loadTaskDetail(taskBtn.dataset.openTask);
@@ -990,57 +859,25 @@
       }
     });
 
-    // Composer mode pills & auto-snapping typed prefixes (`/task `, `task: `, `/loop `, `/remember `, `/recall `) into styled tag!
-    $$(".mode-pill").forEach((p) => {
-      p.addEventListener("click", () => {
-        setComposerMode(p.dataset.mode);
-        $("#chat-input").focus();
-      });
-    });
-    $("#btn-clear-mode").addEventListener("click", () => {
-      setComposerMode("chat");
-      $("#chat-input").focus();
-    });
-
+    // Clean natural-language composer
     const chatInput = $("#chat-input");
     const resizeComposer = () => {
       chatInput.style.height = "auto";
       chatInput.style.height = Math.min(chatInput.scrollHeight, 180) + "px";
     };
-    chatInput.addEventListener("input", () => {
-      const v = chatInput.value;
-      const snapRules = [
-        { re: /^(?:\/task\s+|task:\s*)/i, mode: "task" },
-        { re: /^(?:\/loop\s+|loop:\s*)/i, mode: "loop" },
-        { re: /^(?:\/remember\s+|remember:\s*)/i, mode: "memory" },
-        { re: /^(?:\/recall\s+|recall:\s*)/i, mode: "recall" },
-      ];
-      if (state.composerMode === "chat") {
-        for (const r of snapRules) {
-          if (r.re.test(v)) {
-            chatInput.value = v.replace(r.re, "");
-            setComposerMode(r.mode);
-            break;
-          }
-        }
-      }
-      resizeComposer();
-    });
+    chatInput.addEventListener("input", resizeComposer);
 
     const submitChat = async () => {
       if (state.sendingChat) return;
-      const raw = chatInput.value.trim();
-      if (!raw) return;
-      const meta = MODE_META[state.composerMode] || MODE_META.chat;
-      const payloadMsg = meta.prefix ? `${meta.prefix}${raw}` : raw;
+      const msg = chatInput.value.trim();
+      if (!msg) return;
       state.sendingChat = true;
       const btn = $("#btn-chat-send");
       btn.disabled = true;
       btn.textContent = "...";
       try {
-        await apiFetch("/api/chat", { method: "POST", json: { message: payloadMsg } });
+        await apiFetch("/api/chat", { method: "POST", json: { message: msg } });
         chatInput.value = "";
-        setComposerMode("chat");
         resizeComposer();
         await loadState(true);
       } catch (err) {
@@ -1057,11 +894,6 @@
       submitChat();
     });
     chatInput.addEventListener("keydown", (e) => {
-      if (e.key === "Backspace" && chatInput.value === "" && state.composerMode !== "chat") {
-        e.preventDefault();
-        setComposerMode("chat");
-        return;
-      }
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         submitChat();
@@ -1253,7 +1085,6 @@
   }
 
   bindEvents();
-  setComposerMode("chat");
   loadState(true);
   setupRealtime();
 })();
