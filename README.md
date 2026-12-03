@@ -61,6 +61,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
 ./build/loom show t1
 ./build/loom approve t1 1
 ./build/loom handover "moving to next milestone"
+./build/loom wechat-login
 ./build/loom daemon
 ```
 
@@ -91,6 +92,9 @@ command = "/Users/you/.local/bin/loom-macos-computer-use"
 args = []
 
 # Optional built-in IM channels (`loom serve` runs pull/WS channels automatically):
+# 0. WeChat Personal iLink Bot (zero public IP — QR scan login, auto-loaded from ~/.loom/wechat_*.json):
+#    Run `./build/loom wechat-login` or click "Connect WeChat" in WebUI -> IM tab.
+#
 # 1. Telegram (zero public IP — long polling)
 # [[im_channels]]
 # name = "tg"

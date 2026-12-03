@@ -14,6 +14,8 @@
     mcpServers: null,
     probingMcp: false,
     imChannels: null,
+    wechatLogin: null,
+    wechatPollTimer: null,
     selectedSkillId: null,
     creatingSkill: false,
     sendingChat: false,
@@ -809,6 +811,110 @@
     }
   }
 
+  function stopWeChatPoll() {
+    if (state.wechatPollTimer) {
+      clearInterval(state.wechatPollTimer);
+      state.wechatPollTimer = null;
+    }
+  }
+
+  function renderWeChatQrCard() {
+    const box = $("#im-wechat-qr");
+    if (!box) return;
+    const wl = state.wechatLogin;
+    if (!wl) {
+      box.classList.add("is-hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("is-hidden");
+    const stText =
+      wl.status === "confirmed"
+        ? `Connected (${wl.wechatId || wl.channelName})`
+        : wl.status === "scaned"
+        ? "QR scanned — tap Confirm in WeChat..."
+        : wl.status === "expired"
+        ? "QR expired — click Connect WeChat to retry"
+        : "Waiting for WeChat scan...";
+    const dotCls =
+      wl.status === "confirmed" ? "dot-ok" : wl.status === "expired" ? "dot-failed" : "dot-active";
+    box.innerHTML = `
+      <section class="mcp-card">
+        <div class="mcp-card-head">
+          <div class="head-left">
+            <span class="status-dot ${dotCls}"></span>
+            <strong class="mcp-srv-name">WeChat Personal iLink Login (${escHtml(wl.channelName)})</strong>
+          </div>
+          <button id="btn-wechat-qr-close" class="ghost-btn" type="button">Close</button>
+        </div>
+        <div class="muted-note">${escHtml(stText)}</div>
+        ${
+          wl.status !== "confirmed" && wl.qrcodeUrl
+            ? `<div class="mcp-cmd mono" style="margin-top:8px;">
+                 <a href="${escHtml(wl.qrcodeUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(wl.qrcodeUrl)}</a>
+               </div>`
+            : ""
+        }
+      </section>`;
+  }
+
+  async function startWeChatConnect() {
+    stopWeChatPoll();
+    const btn = $("#btn-wechat-connect");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Starting...";
+    }
+    try {
+      const res = await apiFetch("/api/im/wechat/login/start", { method: "POST", json: { channel_name: "wechat" } });
+      state.wechatLogin = {
+        channelName: res.channelName || "wechat",
+        qrcode: res.qrcode,
+        qrcodeUrl: res.qrcodeUrl,
+        loginBaseUrl: res.loginBaseUrl,
+        status: "wait",
+        wechatId: "",
+      };
+      renderWeChatQrCard();
+      state.wechatPollTimer = setInterval(async () => {
+        const cur = state.wechatLogin;
+        if (!cur) return stopWeChatPoll();
+        try {
+          const p = await apiFetch("/api/im/wechat/login/poll", {
+            method: "POST",
+            json: {
+              channel_name: cur.channelName,
+              qrcode: cur.qrcode,
+              login_base_url: cur.loginBaseUrl,
+            },
+          });
+          cur.status = p.status || "wait";
+          if (p.loginBaseUrl) cur.loginBaseUrl = p.loginBaseUrl;
+          if (p.wechatId) cur.wechatId = p.wechatId;
+          renderWeChatQrCard();
+          if (cur.status === "confirmed") {
+            stopWeChatPoll();
+            showToast("WeChat connected!");
+            await loadState(true);
+            await loadIm();
+          } else if (cur.status === "expired" || cur.status === "verify_code_blocked") {
+            stopWeChatPoll();
+          }
+        } catch (err) {
+          stopWeChatPoll();
+          showToast(`WeChat poll failed: ${err.message}`, true);
+        }
+      }, 2200);
+    } catch (err) {
+      showToast(`WeChat login start failed: ${err.message}`, true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Connect WeChat";
+      }
+    }
+  }
+
   async function loadIm() {
     try {
       const res = await apiFetch("/api/im");
@@ -1390,9 +1496,17 @@
       }
     });
 
-    // MCP Probe & IM Refresh
+    // MCP Probe & IM Refresh / WeChat QR Connect
     $("#btn-mcp-probe").addEventListener("click", () => loadMcp(true));
     $("#btn-im-refresh").addEventListener("click", () => loadIm());
+    $("#btn-wechat-connect").addEventListener("click", () => startWeChatConnect());
+    $("#im-wechat-qr").addEventListener("click", (e) => {
+      if (e.target.id === "btn-wechat-qr-close") {
+        stopWeChatPoll();
+        state.wechatLogin = null;
+        renderWeChatQrCard();
+      }
+    });
 
     // Notices tick
     $("#btn-notices-tick").addEventListener("click", async () => {
