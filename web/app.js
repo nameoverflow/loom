@@ -5,7 +5,7 @@
     data: null,
     version: -1,
     activeView: "router",
-    showAllHistory: false,
+    detailsShowAll: true,
     showDoneTasks: true,
     selectedTaskId: null,
     selectedTaskDetail: null,
@@ -163,17 +163,18 @@
     state.activeView = viewName;
     $("#sidebar").classList.remove("is-open");
 
-    const views = ["router", "task", "skills", "memory", "notices"];
+    const views = ["router", "router-details", "task", "skills", "memory", "notices"];
     views.forEach((v) => {
       const el = $(`#view-${v}`);
       if (el) el.classList.toggle("is-hidden", v !== viewName);
     });
 
-    $("#nav-router").classList.toggle("is-active", viewName === "router");
+    $("#nav-router").classList.toggle("is-active", viewName === "router" || viewName === "router-details");
     $$(".sb-nav").forEach((b) => b.classList.toggle("is-active", b.dataset.view === viewName));
 
     const titles = {
       router: "Router",
+      "router-details": "Router Details",
       task: state.selectedTaskId ? `Task ${state.selectedTaskId}` : "Task",
       skills: "Skills",
       memory: "Memory",
@@ -214,7 +215,6 @@
     const d = state.data;
     if (!d) return;
 
-    $("#sb-gen").textContent = `GEN ${d.router.generation}`;
     $("#sb-skills-cnt").textContent = String(d.skills.length);
     $("#sb-mem-ver").textContent = `v${d.memory.version}`;
     $("#sb-notices-cnt").textContent = String(d.notices.length);
@@ -442,26 +442,18 @@
     const d = state.data;
     if (!d) return;
 
-    const liveTok = d.router.lastPromptTokens > 0 ? d.router.lastPromptTokens : d.router.estPromptTokens;
-    $("#head-gen-info").textContent = `GEN ${d.router.generation} · ${fmtTokens(liveTok)} tok`;
-    $("#btn-history-mode").classList.toggle("is-on", state.showAllHistory);
-    $("#btn-history-mode").textContent = state.showAllHistory ? "Showing all" : "All history";
-
     const scrollEl = $("#chat-scroll");
     const wasAtBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 80;
 
     const entries = d.router.entries || [];
-    const compacted = d.router.compactedThrough || 0;
-    const visible = state.showAllHistory
-      ? entries
-      : entries.filter((e) => e.seq > compacted || e.role === "handover");
+    const visible = entries.filter((e) => e.role !== "handover");
 
     const stream = $("#chat-stream");
     if (visible.length === 0) {
       stream.innerHTML = `
         <div class="empty-quiet">
-          <strong>Sessionless Router · Generation ${d.router.generation}</strong><br />
-          Ask quick questions directly here. Multi-step work delegates to isolated Tasks in the sidebar.
+          <strong>Loom</strong><br />
+          Ask anything directly here. Multi-step work delegates to isolated Tasks.
         </div>`;
     } else {
       stream.innerHTML = renderTranscriptItems(visible, true);
@@ -469,6 +461,105 @@
 
     if (wasAtBottom) {
       scrollEl.scrollTop = scrollEl.scrollHeight;
+    }
+  }
+
+  // --- Router Details View ---
+
+  function renderRouterDetailsView() {
+    const d = state.data;
+    if (!d) return;
+
+    const r = d.router;
+    const cfg = d.config;
+    const entries = r.entries || [];
+    const compacted = r.compactedThrough || 0;
+    const activeCount = entries.filter((e) => e.seq > compacted).length;
+    const handovers = entries.filter((e) => e.role === "handover").slice().reverse();
+
+    const isMeasured = r.lastPromptTokens > 0;
+    const liveTok = isMeasured ? r.lastPromptTokens : r.estPromptTokens;
+    const cap = cfg.contextSoftCap || 0;
+    const pct = cap > 0 ? Math.min(100, Math.round((liveTok / cap) * 100)) : 0;
+    const tokSummary = cap > 0
+      ? `${fmtTokens(liveTok)} / ${fmtTokens(cap)} (${pct}%) · ${isMeasured ? "measured" : "estimated"}`
+      : `${fmtTokens(liveTok)} tok · ${isMeasured ? "measured" : "estimated"}`;
+
+    const modelSummary = [
+      cfg.provider,
+      cfg.model ? cfg.model : null,
+      cfg.decideModel ? `decide: ${cfg.decideModel}` : null,
+    ].filter(Boolean).join(" · ");
+
+    const workerSummary = [
+      cfg.defaultWorkerBackend,
+      cfg.mcpServerCount > 0 ? `${cfg.mcpServerCount} MCP server${cfg.mcpServerCount > 1 ? "s" : ""}` : "no MCP",
+    ].join(" · ");
+
+    const windowSummary = `${activeCount} active · ${r.totalEntries} total${compacted > 0 ? ` · archived ≤ #${compacted}` : ""}`;
+
+    const rows = [
+      ["Generation", `GEN ${r.generation}`],
+      ["Context tokens", tokSummary],
+      ["Transcript window", windowSummary],
+      ["Handovers", String(handovers.length)],
+      ["Provider / Model", modelSummary],
+      ["Default Worker", workerSummary],
+      ["Data directory", cfg.dataDir || "—"],
+    ];
+
+    $("#router-details-kv").innerHTML = rows
+      .map(
+        ([k, v]) => `
+        <div class="kv-row">
+          <dt class="kv-key">${escHtml(k)}</dt>
+          <dd class="kv-val mono">${escHtml(v)}</dd>
+        </div>`
+      )
+      .join("");
+
+    const hoEl = $("#router-details-handovers");
+    if (handovers.length === 0) {
+      hoEl.innerHTML = `<div class="muted-note">No handovers yet — currently in Generation ${r.generation}.</div>`;
+    } else {
+      hoEl.innerHTML = handovers
+        .map(
+          (e) => `
+          <details class="handover-rule">
+            <summary>GEN ${e.generation} · archived ≤ #${escHtml(e.toolCallId)}${e.tsMs ? ` · ${fmtTime(e.tsMs)}` : ""}</summary>
+            <pre>${escHtml(e.content)}</pre>
+          </details>`
+        )
+        .join("");
+    }
+
+    $("#btn-details-scope").textContent = state.detailsShowAll ? "All generations" : "Active window";
+    const logEntries = (state.detailsShowAll ? entries : entries.filter((e) => e.seq > compacted || e.role === "handover"))
+      .slice()
+      .reverse();
+
+    const logEl = $("#router-details-log");
+    if (logEntries.length === 0) {
+      logEl.innerHTML = `<div class="muted-note">No transcript entries yet.</div>`;
+    } else {
+      logEl.innerHTML = logEntries
+        .map((e) => {
+          const archived = compacted > 0 && e.seq <= compacted && e.role !== "handover";
+          const roleTag = e.toolName ? `${e.role}:${e.toolName}` : e.role;
+          const preview = String(e.content || "").replace(/\s+/g, " ").trim();
+          const shortPreview = preview.length > 140 ? preview.slice(0, 140) + "…" : preview;
+          return `
+            <details class="raw-log-row ${archived ? "is-archived" : ""}">
+              <summary>
+                <span class="raw-log-meta">G${e.generation} · #${e.seq}</span>
+                <span class="raw-log-role">${escHtml(roleTag)}</span>
+                <span class="raw-log-preview">${escHtml(shortPreview || "(empty)")}</span>
+                <span class="raw-log-time">${archived ? "archived" : (e.tsMs ? fmtTime(e.tsMs) : "")}</span>
+              </summary>
+              <pre class="raw-log-pre">${escHtml(e.content)}</pre>
+            </details>`;
+        })
+        .join("");
     }
   }
 
@@ -745,6 +836,7 @@
   function renderAll() {
     renderSidebar();
     if (state.activeView === "router") renderRouterView();
+    else if (state.activeView === "router-details") renderRouterDetailsView();
     else if (state.activeView === "task") renderTaskView();
     else if (state.activeView === "skills") renderSkillsView();
     else if (state.activeView === "memory") renderMemoryView();
@@ -792,13 +884,11 @@
     $("#sb-tasks").addEventListener("click", onDelegatedNav);
     $("#chat-stream").addEventListener("click", onDelegatedNav);
 
-    // History scope, search, handover
-    $("#btn-history-mode").addEventListener("click", () => {
-      state.showAllHistory = !state.showAllHistory;
-      renderRouterView();
-    });
+    // Router details & search
+    $("#btn-router-details").addEventListener("click", () => setView("router-details"));
+    $("#btn-router-back").addEventListener("click", () => setView("router"));
+
     $("#btn-search-toggle").addEventListener("click", () => {
-      $("#handover-drawer").classList.add("is-hidden");
       const hidden = $("#search-drawer").classList.toggle("is-hidden");
       if (!hidden) $("#history-search-input").focus();
     });
@@ -816,19 +906,21 @@
       }
       try {
         const res = await apiFetch(`/api/history/search?q=${encodeURIComponent(q)}`);
-        const hits = res.entries || [];
+        const hits = (res.entries || []).filter((h) => h.role !== "handover");
         box.classList.remove("is-hidden");
         box.innerHTML =
           hits.length === 0
             ? `<div class="muted-note">No matches for "${escHtml(q)}".</div>`
             : hits
-                .map(
-                  (h) => `
+                .map((h) => {
+                  const who = h.role === "user" ? "You" : h.role === "assistant" ? "Loom" : h.toolName || h.role;
+                  const meta = [h.tsMs ? fmtTime(h.tsMs) : null, who].filter(Boolean).join(" · ");
+                  return `
                 <div class="search-hit">
-                  <div class="search-hit-meta">GEN ${h.generation} · #${h.seq} · ${escHtml(h.role)}</div>
+                  <div class="search-hit-meta">${escHtml(meta)}</div>
                   <div>${escHtml(h.content.slice(0, 240))}</div>
-                </div>`
-                )
+                </div>`;
+                })
                 .join("");
       } catch (err) {
         showToast(err.message, true);
@@ -842,23 +934,23 @@
       }
     });
 
-    $("#btn-handover-toggle").addEventListener("click", () => {
-      $("#search-drawer").classList.add("is-hidden");
-      const hidden = $("#handover-drawer").classList.toggle("is-hidden");
-      if (!hidden) $("#handover-note").focus();
-    });
-    $("#btn-handover-cancel").addEventListener("click", () => $("#handover-drawer").classList.add("is-hidden"));
-    $("#btn-handover-confirm").addEventListener("click", async () => {
-      const note = $("#handover-note").value.trim();
+    $("#detail-handover-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const inp = $("#detail-handover-note");
+      const note = inp.value.trim();
       try {
         const rec = await apiFetch("/api/handover", { method: "POST", json: { note: note || null } });
-        $("#handover-note").value = "";
-        $("#handover-drawer").classList.add("is-hidden");
-        showToast(`Handover -> Generation ${rec.generation}`);
+        inp.value = "";
+        showToast(`Started Generation ${rec.generation}`);
         await loadState(true);
       } catch (err) {
         showToast(err.message, true);
       }
+    });
+
+    $("#btn-details-scope").addEventListener("click", () => {
+      state.detailsShowAll = !state.detailsShowAll;
+      renderRouterDetailsView();
     });
 
     // Clean natural-language composer
