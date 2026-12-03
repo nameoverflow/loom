@@ -9,6 +9,10 @@
     showDoneTasks: true,
     selectedTaskId: null,
     selectedTaskDetail: null,
+    selectedTaskDiff: null,
+    showTaskDiff: false,
+    mcpServers: null,
+    probingMcp: false,
     selectedSkillId: null,
     creatingSkill: false,
     sendingChat: false,
@@ -163,7 +167,7 @@
     state.activeView = viewName;
     $("#sidebar").classList.remove("is-open");
 
-    const views = ["router", "router-details", "task", "skills", "memory", "notices"];
+    const views = ["router", "router-details", "task", "skills", "mcp", "memory", "notices"];
     views.forEach((v) => {
       const el = $(`#view-${v}`);
       if (el) el.classList.toggle("is-hidden", v !== viewName);
@@ -177,10 +181,14 @@
       "router-details": "Router Details",
       task: state.selectedTaskId ? `Task ${state.selectedTaskId}` : "Task",
       skills: "Skills",
+      mcp: "MCP Servers",
       memory: "Memory",
       notices: "Notices",
     };
     $("#mobile-title").textContent = titles[viewName] || "Loom";
+    if (viewName === "mcp" && state.mcpServers === null) {
+      loadMcp(false);
+    }
     renderAll();
   }
 
@@ -216,6 +224,7 @@
     if (!d) return;
 
     $("#sb-skills-cnt").textContent = String(d.skills.length);
+    $("#sb-mcp-cnt").textContent = String(d.config.mcpServerCount || 0);
     $("#sb-mem-ver").textContent = `v${d.memory.version}`;
     $("#sb-notices-cnt").textContent = String(d.notices.length);
     $("#btn-task-scope").textContent = state.showDoneTasks ? "All" : "Open";
@@ -498,6 +507,11 @@
 
     const windowSummary = `${activeCount} active · ${r.totalEntries} total${compacted > 0 ? ` · archived ≤ #${compacted}` : ""}`;
 
+    const notifySummary = [
+      cfg.notifyMacOs ? "macOS" : null,
+      cfg.notifyWebhookConfigured ? "webhook" : null,
+    ].filter(Boolean).join(" + ") || "off";
+
     const rows = [
       ["Generation", `GEN ${r.generation}`],
       ["Context tokens", tokSummary],
@@ -505,6 +519,8 @@
       ["Handovers", String(handovers.length)],
       ["Provider / Model", modelSummary],
       ["Default Worker", workerSummary],
+      ["Web Search CLI", cfg.searchCli || "auto"],
+      ["Notifications", notifySummary],
       ["Data directory", cfg.dataDir || "—"],
     ];
 
@@ -567,9 +583,14 @@
 
   async function loadTaskDetail(tid, silent = false) {
     try {
+      const switched = state.selectedTaskId !== tid;
       const det = await apiFetch(`/api/tasks/${encodeURIComponent(tid)}`);
       state.selectedTaskId = tid;
       state.selectedTaskDetail = det;
+      if (switched) {
+        state.showTaskDiff = false;
+        state.selectedTaskDiff = null;
+      }
       if (state.activeView !== "task") {
         setView("task");
       } else {
@@ -605,6 +626,11 @@
     if (t.updatedAtMs) metaBits.push(fmtTime(t.updatedAtMs));
 
     const headBtns = [];
+    if (t.workdir || t.worktreeBranch) {
+      headBtns.push(
+        `<button class="ghost-btn ${state.showTaskDiff ? "is-active-btn" : ""}" data-task-action="diff" data-tid="${escHtml(t.id)}" type="button">${state.showTaskDiff ? "Hide Diff" : "Diff"}</button>`
+      );
+    }
     if (t.status === "ready_for_review") {
       headBtns.push(
         `<button class="btn btn-approve btn-sm" data-task-action="approve" data-tid="${escHtml(t.id)}" data-ver="${t.reviewVersion}" type="button">Approve v${t.reviewVersion}</button>`
@@ -690,10 +716,138 @@
                : ""
            }`;
 
+    const diffBlock =
+      state.showTaskDiff && state.selectedTaskDiff && state.selectedTaskDiff.taskId === t.id
+        ? renderTaskDiffPanel(state.selectedTaskDiff)
+        : "";
+
     $("#task-body").innerHTML = `
       ${sentinelLine}
       ${callout}
+      ${diffBlock}
       ${mainBody}`;
+  }
+
+  function renderDiffLines(diffText) {
+    if (!diffText) return `<div class="muted-note">Working tree clean (no diff).</div>`;
+    return `<pre class="diff-pre">${diffText
+      .split("\n")
+      .map((line) => {
+        const cls = line.startsWith("+++") || line.startsWith("---")
+          ? "diff-line-meta"
+          : line.startsWith("+")
+          ? "diff-line-add"
+          : line.startsWith("-")
+          ? "diff-line-del"
+          : line.startsWith("@@")
+          ? "diff-line-hunk"
+          : "";
+        return `<span class="diff-line ${cls}">${escHtml(line)}</span>`;
+      })
+      .join("\n")}</pre>`;
+  }
+
+  function renderTaskDiffPanel(diff) {
+    if (!diff.isGit) {
+      return `
+        <section class="diff-panel">
+          <div class="diff-panel-head">
+            <span class="section-label">Git Diff</span>
+            <span class="head-sub mono">${escHtml(diff.workdir || "(no workdir)")}</span>
+          </div>
+          <div class="muted-note">Not a git repository or workdir not set.</div>
+        </section>`;
+    }
+    return `
+      <section class="diff-panel">
+        <div class="diff-panel-head">
+          <span class="section-label">Git Diff · ${escHtml(diff.branch || "HEAD")}</span>
+          <span class="head-sub mono">${escHtml(diff.workdir)}</span>
+        </div>
+        ${diff.status ? `<pre class="diff-stat-pre">${escHtml(diff.status)}</pre>` : ""}
+        ${diff.stat ? `<pre class="diff-stat-pre">${escHtml(diff.stat)}</pre>` : ""}
+        ${renderDiffLines(diff.diff)}
+      </section>`;
+  }
+
+  async function loadTaskDiff(tid) {
+    try {
+      const diff = await apiFetch(`/api/tasks/${encodeURIComponent(tid)}/diff`);
+      state.selectedTaskDiff = diff;
+      state.showTaskDiff = true;
+      renderTaskView();
+    } catch (err) {
+      showToast(`Diff failed: ${err.message}`, true);
+    }
+  }
+
+  async function loadMcp(probe = false) {
+    state.probingMcp = true;
+    const btn = $("#btn-mcp-probe");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = probe ? "Probing..." : "Loading...";
+    }
+    try {
+      const res = await apiFetch(`/api/mcp?probe=${probe ? "true" : "false"}`);
+      state.mcpServers = res.servers || [];
+      if (state.activeView === "mcp") renderMcpView();
+    } catch (err) {
+      showToast(`MCP load failed: ${err.message}`, true);
+    } finally {
+      state.probingMcp = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Probe Tools";
+      }
+    }
+  }
+
+  function renderMcpView() {
+    const el = $("#mcp-list");
+    if (!el) return;
+    const list = state.mcpServers;
+    if (list === null) {
+      el.innerHTML = `<div class="empty-quiet">Loading MCP server status...</div>`;
+      return;
+    }
+    if (list.length === 0) {
+      el.innerHTML = `<div class="empty-quiet">No <code>[[mcp_servers]]</code> configured in <code>loom.toml</code> yet.</div>`;
+      return;
+    }
+    el.innerHTML = list
+      .map((srv) => {
+        const cmdLine = [srv.command, ...(srv.args || [])].join(" ");
+        const dotCls = srv.running ? "dot-ok" : srv.error ? "dot-failed" : "dot-cancelled";
+        const badge = srv.running ? `running · ${srv.toolCount} tools` : srv.error ? "error" : "idle (click Probe Tools)";
+        const toolsHtml =
+          (srv.tools || []).length > 0
+            ? `<div class="mcp-tool-list">${srv.tools
+                .map(
+                  (t) => `
+                  <div class="mcp-tool-row">
+                    <code class="mcp-tool-name">${escHtml(t.qualifiedName)}</code>
+                    <span class="mcp-tool-desc">${escHtml(t.description)}</span>
+                  </div>`
+                )
+                .join("")}</div>`
+            : "";
+        const errHtml = srv.error ? `<div class="mcp-err">${escHtml(srv.error)}</div>` : "";
+        return `
+          <section class="mcp-card">
+            <div class="mcp-card-head">
+              <div class="head-left">
+                <span class="status-dot ${dotCls}"></span>
+                <strong class="mcp-srv-name">${escHtml(srv.name)}</strong>
+              </div>
+              <span class="sb-meta">${escHtml(badge)}</span>
+            </div>
+            <div class="mcp-cmd mono">${escHtml(cmdLine)}</div>
+            ${errHtml}
+            ${toolsHtml}
+          </section>`;
+      })
+      .join("");
   }
 
   // --- Skills / Memory / Notices ---
@@ -839,6 +993,7 @@
     else if (state.activeView === "router-details") renderRouterDetailsView();
     else if (state.activeView === "task") renderTaskView();
     else if (state.activeView === "skills") renderSkillsView();
+    else if (state.activeView === "mcp") renderMcpView();
     else if (state.activeView === "memory") renderMemoryView();
     else if (state.activeView === "notices") renderNoticesView();
   }
@@ -1047,7 +1202,14 @@
       if (!btn) return;
       const action = btn.dataset.taskAction;
       const tid = btn.dataset.tid;
-      if (action === "approve") {
+      if (action === "diff") {
+        if (state.showTaskDiff && state.selectedTaskDiff && state.selectedTaskDiff.taskId === tid) {
+          state.showTaskDiff = false;
+          renderTaskView();
+        } else {
+          await loadTaskDiff(tid);
+        }
+      } else if (action === "approve") {
         const ver = Number(btn.dataset.ver);
         try {
           await apiFetch(`/api/tasks/${encodeURIComponent(tid)}/approve`, {
@@ -1165,6 +1327,9 @@
         showToast(err.message, true);
       }
     });
+
+    // MCP Probe
+    $("#btn-mcp-probe").addEventListener("click", () => loadMcp(true));
 
     // Notices tick
     $("#btn-notices-tick").addEventListener("click", async () => {

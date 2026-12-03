@@ -4,23 +4,25 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Ge
 
 ## Core Design
 
-1. **Sessionless Router + Isolated Tasks**: One continuous `router` conversation handles quick questions directly (including read-only `read_file` and `web_fetch`) and delegates multi-step coding, shell commands, browser automation, and background loops into isolated `task_<id>` Worker sessions so tool logs never pollute your main chat.
+1. **Sessionless Router + Isolated Tasks**: One continuous `router` conversation handles quick questions directly (including read-only `read_file`, `web_fetch`, `http_request`, and CLI-backed `web_search`) and delegates multi-step coding, shell commands, browser automation, and background loops into isolated `task_<id>` Worker sessions so tool logs never pollute your main chat.
 2. **Strict Ownership, Direct Task Follow-ups & Exact-Version Review**: Workers only submit results (`ReadyForReview(v)`) or escalate blocking questions (`Escalated`); they never mark one-shot tasks `Completed`. Users can send follow-up instructions inside any open Task (`active` / `escalated` / `ready_for_review`), while closed tasks are never reopened by messages. Human approval requires matching the exact review version (`loom approve <id> <ver>`).
 3. **Production-Ready External CLI Workers (`src/cli_worker.gsa`, `src/runtime.gsa`)**:
    - Supports `cli:claude`, `cli:codex`, and `cli:agy` via `sys.proc.spawn` piped streaming (no fixed 120s timeout; configurable `cli_worker_timeout_ms`, default 30 minutes).
    - Automatically extracts and persists `cliSessionId` (`session_id` / `thread_id` / `conversation_id`) so follow-up messages truly `--resume` the existing CLI session.
    - Streams live progress to WebUI SSE, serializes concurrent follow-ups via per-task `MVar` locks, and terminates running child process groups (`SigTerm` -> `SigKill`) on `cancel`.
    - Passes configured `[[mcp_servers]]` through to `cli:claude` (`--mcp-config`) and `cli:codex`.
-4. **Built-in Coding Tools & Zero-VM Git Worktree Isolation (`src/dev_tools.gsa`)**:
-   - Exact unique-match `edit_file`, bounded `grep` / `glob`, configurable-timeout `shell`, and managed background processes (`proc_start` / `proc_list` / `proc_tail` / `proc_stop`).
-   - Optional `isolate_branch: true` on `task_create` spins up an isolated `git worktree` under `<dataDir>/worktrees/<tid>` on branch `loom/<tid>` and cleans up the worktree on approve/cancel.
-5. **Persistent Stdio MCP Client & Browser Automation (`src/mcp.gsa`, `src/media.gsa`)**:
-   - Pure Geisha stdio JSON-RPC 2.0 MCP Client with lazy-started persistent server processes (so `@playwright/mcp` keeps browsers and tabs alive across turns, with `--user-data-dir` preserving logins).
+4. **Built-in Coding Tools, HTTP Client, CLI Web Search & Zero-VM Git Worktree Isolation (`src/dev_tools.gsa`, `src/cli_worker.gsa`)**:
+   - Exact unique-match `edit_file`, bounded `grep` / `glob`, configurable-timeout `shell`, thin `http_request` (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD` without shell interpolation), and managed background processes (`proc_start` / `proc_list` / `proc_tail` / `proc_stop`).
+   - Zero-key `web_search` tool delegates live web search directly to your existing local CLI (`agy`, `codex --search`, or `claude`).
+   - Optional `isolate_branch: true` on `task_create` spins up an isolated `git worktree` under `<dataDir>/worktrees/<tid>` on branch `loom/<tid>`, previewable in WebUI via `GET /api/tasks/:tid/diff`, and cleaned up on approve/cancel.
+5. **Persistent Stdio MCP Client, Browser Automation & Native macOS Computer Use (`src/mcp.gsa`, `src/media.gsa`, `tools/macos-computer-use/`)**:
+   - Pure Geisha stdio JSON-RPC 2.0 MCP Client with lazy-started persistent server processes (so `@playwright/mcp` keeps browsers and tabs alive across turns, with `--user-data-dir` preserving logins) and a WebUI MCP Inspector (`GET /api/mcp`).
+   - Included zero-dependency macOS Computer Use MCP server (`tools/macos-computer-use/main.swift` → `build/loom-macos-computer-use`) exposing `permissions_status`, `list_apps`, `get_app_state` (Accessibility Tree + window PNG screenshot), `click_element`, `click_point`, `type_text`, `press_key`, and `scroll`.
    - Binary-safe Base64 `file_ref` attachment pipeline: MCP screenshots are persisted under `<dataDir>/artifacts/`, referenced cleanly in JSONL without bloating transcripts, loaded on-demand as multimodal image blocks for OpenAI/Anthropic, and served safely via `GET /api/artifacts/:name` for inline WebUI preview.
-6. **Anti-Amnesia, Hot-Reloaded Skills & Zero-Token Loop Daemon**:
+6. **Anti-Amnesia, Hot-Reloaded Skills, Loop Daemon & Webhook Notifications**:
    - **Zero-LLM Context Handover (`afresh`)**, Top-8 bounded open tasks, cross-task `task_search` / read-only `task_ask`, and 4 KB replaceable `WORKSPACE_MEMORY.md`.
    - Two-layer built-in/user hot-reloaded Skills (`regular` + CJK-friendly `per-message` miniskills).
-   - Zero-token `LoopTask` sentinels with per-task `interval_ms`, explicit `loop_stop` for `until` completion, and 3-failure auto-pause escalation.
+   - Zero-token `LoopTask` sentinels with per-task `interval_ms`, explicit `loop_stop` for `until` completion, 3-failure auto-pause escalation, and optional async `notify_webhook` (Feishu bot & generic JSON).
 
 ## Module Architecture (`src/`)
 
@@ -37,11 +39,17 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Ge
 ## Quick Start
 
 ```sh
-# Run the test suite (18 integration tests)
+# Run the test suite (19 integration tests)
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
 
 # Build single native binary
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha build --release -o build/loom
+
+# Build optional macOS native Computer Use MCP server
+MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
+  tools/macos-computer-use/main.swift \
+  -framework AppKit -framework ApplicationServices -framework CoreGraphics \
+  -o build/loom-macos-computer-use
 
 # Start built-in WebUI + background Loop/Watchdog daemon
 ./build/loom serve --host 127.0.0.1 --port 7420
@@ -62,16 +70,25 @@ MACOSX_DEPLOYMENT_TARGET=14.0 geisha build --release -o build/loom
 # Official CLI providers (zero extra API key needed, reuses your local logged-in CLI):
 provider = "agy"                # "agy" | "codex" | "claude" | "openai" | "anthropic" | "mock"
 model = ""                      # optional model override; empty uses CLI default
+search_cli = "auto"             # "auto" | "agy" | "codex" | "claude" (used by `web_search` tool)
 default_worker_backend = "builtin" # "builtin" | "cli:claude" | "cli:codex" | "cli:agy"
 cli_worker_timeout_ms = 1800000 # 30 min timeout for external CLI workers
 shell_timeout_ms = 60000        # 60s default timeout for built-in shell tool
 notify_macos = true
+notify_webhook = ""             # optional Feishu bot or generic JSON webhook URL
 
-# Optional persistent stdio MCP servers (e.g. Playwright browser automation):
-# [[mcp_servers]]
-# name = "browser"
-# command = "npx"
-# args = ["-y", "@playwright/mcp", "--user-data-dir", "/Users/you/.loom/browser-profile"]
+# Persistent stdio MCP servers (Playwright browser + native macOS Computer Use):
+[[mcp_servers]]
+name = "browser"
+command = "npx"
+args = ["-y", "@playwright/mcp@latest", "--headless", "--user-data-dir", "/Users/you/.loom/browser-profile"]
+[mcp_servers.env]
+PLAYWRIGHT_SKIP_BROWSER_GC = "1"
+
+[[mcp_servers]]
+name = "macos"
+command = "/Users/you/.local/bin/loom-macos-computer-use"
+args = []
 
 context_soft_cap = 120000
 cache_ttl_ms = 300000
