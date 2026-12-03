@@ -1,17 +1,20 @@
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.codec.{DecodeErr}
 use std.path.{pathJoin}
-use std.str.{strContains}
+use std.str.{intToStr, strContains}
 use std.sync.{chanRecv, chanUnbounded}
 use sys.fs.{fileExists, mkdirAll, readFile, removeDirAll, writeFileAtomic}
 use types.*
 use handover.{computeToolClosedBoundary, historySearch}
-use store.{ensureLayout, loadConfig, loadMemory, loadSession, loadTask, readRecentNotifications, saveTask, truncateOrSpill, valStr}
+use store.{appendSessionEntry, ensureLayout, loadConfig, loadMemory, loadSession, loadTask, readRecentNotifications, saveTask, truncateOrSpill, valStr}
 use skills.{copySkill, createUserSkill, deleteUserSkill, findSkill, interceptSkillFileWrite, loadSkills, renderSkillsPrompt, selectMiniskills, updateUserSkillFile}
 use provider.{LlmReply, ToolCallReq, UsageInfo, decideChoice, parseCliEnvelopeResult}
-use worker.{parseHttpUrl}
+use worker.{parseHttpUrl, readFileTool, webFetchTool}
 use daemon.{checkStaleActiveTasks}
-use router.{humanApproveTask, humanReplyEscalated, manualHandover, routerChatTurn, routerChatTurnEx, tickAllLoops}
+use router.{
+    applyMemoryUpdate, askTaskWorker, formatBoundedTaskBoard, humanApproveTask, humanReplyEscalated,
+    manualHandover, routerChatTurn, routerChatTurnEx, searchTasks, tickAllLoops,
+}
 use web_gsa.test.{testClient, testDelete, testGet, testPostJson, testPutJson, testRespJson}
 use webui.{
     ChatResp, DeleteResp, HandoverDto, HealthResp, HistorySearchResp, LoopTickResp, MemoryDto,
@@ -721,6 +724,134 @@ def testWebUiRoutesAndApiLifecycle(): Void = {
     printLn("PASS: testWebUiRoutesAndApiLifecycle")
 }
 
+def testRouterReadToolsBoundedBoardSearchAskAndMemory(): Void = {
+    let dir = freshDir("router_five");
+    let cfg = defaultConfig(dir);
+    let _ = ensureLayout(dir);
+
+    // 1. Router read-only `read_file` & `web_fetch` helpers
+    let samplePath = pathJoin(dir, "note.txt");
+    let _ = writeFileAtomic(samplePath, "Loom lightweight read-only check: OK");
+    let rfOut = readFileTool(dir, "router", "r1", samplePath, 1024);
+    assert(strContains(rfOut, "read-only check: OK"));
+    let wfErr = webFetchTool(dir, "router", "r2", "ftp://invalid", 1024);
+    assert(strContains(wfErr, "error:"));
+
+    // 2. Bounded Open Tasks board: priority sort (Escalated -> Review -> Active), cap 8, result truncation
+    let longRes = bufNew();
+    let j = cell 0;
+    while (@j < 40) {
+        let _ = bufPushStr(longRes, "abcdefghij");
+        j <- @j + 1
+    };
+    let longStr = bufToString(longRes);
+    let manyTasks = cell Nil;
+    let i = cell 1;
+    while (@i <= 10) {
+        let tid = "t" + intToStr(@i);
+        let st = if (@i == 9) {
+            TaskEscalated("need decision")
+        } else if (@i == 8) {
+            TaskReadyForReview(1)
+        } else {
+            TaskActive
+        };
+        let t = TaskRecord {
+            id: tid,
+            title: "Task " + tid,
+            content: "Brief " + tid,
+            kind: OneShotTask,
+            status: st,
+            version: 1,
+            backend: BuiltinWorker,
+            workdir: "",
+            cliSessionId: "",
+            createdAtMs: intToI64(@i * 100),
+            updatedAtMs: intToI64(@i * 1000),
+            lastResult: longStr,
+        };
+        let _ = saveTask(dir, t);
+        manyTasks <- Cons(t, @manyTasks);
+        i <- @i + 1
+    };
+    let board = formatBoundedTaskBoard(@manyTasks, 8, 100);
+    assert(strContains(board, "... (+2 more open tasks"));
+    // Escalated t9 must come first, before Review t8 and Active t10
+    assert(strContains(board, "- t9 [escalated"));
+    assert(strContains(board, "..."));
+
+    // 3. Cross-task `task_search` finds completed task + hidden token inside isolated transcript
+    let archived = TaskRecord {
+        id: "t99",
+        title: "Database migration audit",
+        content: "Check schema locks",
+        kind: OneShotTask,
+        status: TaskCompleted,
+        version: 1,
+        backend: BuiltinWorker,
+        workdir: "",
+        cliSessionId: "",
+        createdAtMs: 500i64,
+        updatedAtMs: 500i64,
+        lastResult: "Migration safe with zero downtime.",
+    };
+    let _ = saveTask(dir, archived);
+    let tSess0 = loadSession(dir, "task_t99");
+    let _ = appendSessionEntry(dir, tSess0, TranscriptEntry {
+        seq: 1,
+        tsMs: 501i64,
+        generation: 1,
+        role: RoleToolResult,
+        content: "Observed index_sentinel_omega_77 on users_email_idx",
+        toolName: "shell",
+        toolCallId: "s1",
+    });
+
+    let hits = searchTasks(dir, "index_sentinel_omega_77", 5);
+    assert(strContains(hits, "t99"));
+    assert(strContains(hits, "transcript #1"));
+
+    // 4. Lightweight `task_ask` (`memory.ask_worker`) consults isolated transcript read-only
+    match askTaskWorker(cfg, "t99", "index_sentinel_omega_77") {
+        Err(e) -> panic("askTaskWorker failed: " + e),
+        Ok(ans) -> assert(strContains(ans, "users_email_idx")),
+    };
+    // Consulting t99 must NOT reopen it or touch Router transcript
+    match loadTask(dir, "t99") {
+        Ok(t) -> assert(t.status == TaskCompleted),
+        Err(e) -> panic("loadTask t99 failed: " + e),
+    };
+
+    // 5. Workspace Memory `replace` mode + 4 KB soft-cap warning
+    let bigBuf = bufNew();
+    let k = cell 0;
+    while (@k < 110) {
+        let _ = bufPushStr(bigBuf, "0123456789012345678901234567890123456789\n");
+        k <- @k + 1
+    };
+    let mem0 = loadMemory(dir);
+    let mem1 = match applyMemoryUpdate(dir, mem0, "replace", bufToString(bigBuf), 1000i64) {
+        Err(e) -> panic("memory replace big failed: " + e),
+        Ok((m, msg)) -> {
+            assert(m.version == 1);
+            assert(strContains(msg, "soft cap warning"));
+            m
+        },
+    };
+    match applyMemoryUpdate(dir, mem1, "replace", "- Flat UI only\n- Target macOS 14.0", 2000i64) {
+        Err(e) -> panic("memory consolidate failed: " + e),
+        Ok((m2, msg2)) -> {
+            assert(m2.version == 2);
+            assert(!strContains(msg2, "soft cap warning"));
+            assert(strContains(m2.content, "Flat UI only"));
+            ()
+        },
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterReadToolsBoundedBoardSearchAskAndMemory")
+}
+
 def main(): Void = {
     testTaskDelegationAndExactVersionReview();
     testEscalationAndResume();
@@ -734,5 +865,6 @@ def main(): Void = {
     testAsyncBackgroundWorkerAndWatchdog();
     testCliProviderEnvelopesAndConfig();
     testWebUiRoutesAndApiLifecycle();
+    testRouterReadToolsBoundedBoardSearchAskAndMemory();
     printLn("ALL LOOM TESTS PASSED")
 }
