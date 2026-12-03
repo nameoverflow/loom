@@ -12,6 +12,7 @@
     selectedSkillId: null,
     creatingSkill: false,
     sendingChat: false,
+    sendingTaskMsg: false,
     connMode: "SYNC",
     connErr: false,
     toastTimer: null,
@@ -162,7 +163,7 @@
     state.activeView = viewName;
     $("#sidebar").classList.remove("is-open");
 
-    const views = ["router", "task", "new-task", "skills", "memory", "notices"];
+    const views = ["router", "task", "skills", "memory", "notices"];
     views.forEach((v) => {
       const el = $(`#view-${v}`);
       if (el) el.classList.toggle("is-hidden", v !== viewName);
@@ -174,7 +175,6 @@
     const titles = {
       router: "Router",
       task: state.selectedTaskId ? `Task ${state.selectedTaskId}` : "Task",
-      "new-task": "New Task",
       skills: "Skills",
       memory: "Memory",
       notices: "Notices",
@@ -526,10 +526,6 @@
       actionBanner = `
         <div class="action-banner banner-escalated">
           <div><strong>Worker needs your input:</strong> ${escHtml(t.statusDetail)}</div>
-          <div class="banner-row">
-            <input id="task-reply-input" type="text" class="input flex-1" placeholder="Write your answer to resume this Worker..." />
-            <button class="btn btn-escalate btn-sm" data-task-action="reply" data-tid="${escHtml(t.id)}" type="button">Reply &amp; Resume</button>
-          </div>
         </div>`;
     } else if (t.status === "ready_for_review") {
       actionBanner = `
@@ -544,6 +540,28 @@
         <div class="action-banner banner-failed">
           <div><strong>Task failed:</strong> ${escHtml(t.statusDetail || "Unknown error")}</div>
         </div>`;
+    }
+
+    const composerWrap = $("#task-composer-wrap");
+    const closedNote = $("#task-closed-note");
+    const taskInp = $("#task-chat-input");
+    const taskSendBtn = $("#btn-task-send");
+    if (isOpen) {
+      composerWrap.classList.remove("is-hidden");
+      closedNote.classList.add("is-hidden");
+      if (t.status === "escalated") {
+        taskInp.placeholder = "Reply to this Worker's question to resume...";
+        taskSendBtn.textContent = "Reply";
+      } else if (t.status === "ready_for_review") {
+        taskInp.placeholder = "Ask this Worker to revise, or click Approve above...";
+        taskSendBtn.textContent = "Send";
+      } else {
+        taskInp.placeholder = "Send a follow-up or correction to this Worker...";
+        taskSendBtn.textContent = "Send";
+      }
+    } else {
+      composerWrap.classList.add("is-hidden");
+      closedNote.classList.remove("is-hidden");
     }
 
     const badge = statusHumanBadge(t);
@@ -771,9 +789,6 @@
       renderSidebar();
     });
 
-    $("#btn-new-task").addEventListener("click", () => setView("new-task"));
-    $("#btn-new-task-close").addEventListener("click", () => setView("router"));
-
     const onDelegatedNav = (e) => {
       const taskBtn = e.target.closest("[data-open-task]");
       if (taskBtn) return loadTaskDetail(taskBtn.dataset.openTask);
@@ -900,7 +915,54 @@
       }
     });
 
-    // Task detail actions
+    // Task detail direct follow-up composer (open tasks only)
+    const taskChatInput = $("#task-chat-input");
+    const resizeTaskComposer = () => {
+      taskChatInput.style.height = "auto";
+      taskChatInput.style.height = Math.min(taskChatInput.scrollHeight, 180) + "px";
+    };
+    taskChatInput.addEventListener("input", resizeTaskComposer);
+
+    const submitTaskMessage = async () => {
+      if (state.sendingTaskMsg || !state.selectedTaskId) return;
+      const msg = taskChatInput.value.trim();
+      if (!msg) return;
+      state.sendingTaskMsg = true;
+      const btn = $("#btn-task-send");
+      const prevLabel = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "...";
+      try {
+        await apiFetch(`/api/tasks/${encodeURIComponent(state.selectedTaskId)}/message`, {
+          method: "POST",
+          json: { message: msg },
+        });
+        taskChatInput.value = "";
+        resizeTaskComposer();
+        await loadState(true);
+        const sc = $("#task-scroll");
+        if (sc) sc.scrollTop = sc.scrollHeight;
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        state.sendingTaskMsg = false;
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+        taskChatInput.focus();
+      }
+    };
+    $("#task-chat-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      submitTaskMessage();
+    });
+    taskChatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        submitTaskMessage();
+      }
+    });
+
+    // Task detail actions (approve / cancel)
     const onTaskAction = async (e) => {
       const btn = e.target.closest("[data-task-action]");
       if (!btn) return;
@@ -918,20 +980,6 @@
         } catch (err) {
           showToast(err.message, true);
         }
-      } else if (action === "reply") {
-        const inp = $("#task-reply-input");
-        const answer = inp ? inp.value.trim() : "";
-        if (!answer) return showToast("Please type a reply first.", true);
-        try {
-          await apiFetch(`/api/tasks/${encodeURIComponent(tid)}/reply`, {
-            method: "POST",
-            json: { answer },
-          });
-          showToast(`Resumed ${tid}`);
-          await loadState(true);
-        } catch (err) {
-          showToast(err.message, true);
-        }
       } else if (action === "cancel") {
         try {
           await apiFetch(`/api/tasks/${encodeURIComponent(tid)}/cancel`, { method: "POST", json: {} });
@@ -944,39 +992,6 @@
     };
     $("#task-head").addEventListener("click", onTaskAction);
     $("#task-body").addEventListener("click", onTaskAction);
-
-    // New task form
-    $("#nt-kind").addEventListener("change", (e) => {
-      const isLoop = e.target.value === "loop";
-      $("#nt-loop-fields").classList.toggle("is-hidden", !isLoop);
-      $("#nt-backend-wrap").classList.toggle("is-hidden", isLoop);
-      $("#nt-workdir-wrap").classList.toggle("is-hidden", isLoop);
-    });
-    $("#new-task-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const body = {
-        title: $("#nt-title").value.trim(),
-        content: $("#nt-content").value.trim(),
-        kind: $("#nt-kind").value,
-        backend: $("#nt-backend").value,
-        workdir: $("#nt-workdir").value.trim() || null,
-        check_cmd: $("#nt-check-cmd").value.trim() || null,
-        until: $("#nt-until").value.trim() || null,
-        max_runs: Number($("#nt-max-runs").value || 0),
-      };
-      try {
-        const created = await apiFetch("/api/tasks", { method: "POST", json: body });
-        $("#new-task-form").reset();
-        $("#nt-loop-fields").classList.add("is-hidden");
-        $("#nt-backend-wrap").classList.remove("is-hidden");
-        $("#nt-workdir-wrap").classList.remove("is-hidden");
-        showToast(`Created ${created.id}`);
-        await loadState(true);
-        await loadTaskDetail(created.id);
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
 
     // Skills
     $("#btn-new-skill-open").addEventListener("click", () => {
