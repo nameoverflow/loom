@@ -22,6 +22,9 @@ MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
 # Build native binary
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha build --release -o build/loom
 
+# Start built-in WebUI + background Loop/Watchdog daemon (powered by geisha-lang/web.gsa)
+./build/loom serve --host 127.0.0.1 --port 7420
+
 # Try offline mock mode right away
 ./build/loom --data /tmp/loom-demo chat "task: draft weekly notes"
 ./build/loom --data /tmp/loom-demo tasks
