@@ -90,6 +90,48 @@ name = "macos"
 command = "/Users/you/.local/bin/loom-macos-computer-use"
 args = []
 
+# Optional built-in IM channels (`loom serve` runs pull/WS channels automatically):
+# 1. Telegram (zero public IP — long polling)
+# [[im_channels]]
+# name = "tg"
+# platform = "telegram"
+# bot_token = "123456:ABC-..."
+# allowed_chat_ids = ["your_chat_id"]
+#
+# 2. Slack Socket Mode (zero public IP — outbound wss://)
+# [[im_channels]]
+# name = "slack"
+# platform = "slack"
+# app_token = "xapp-..."
+# bot_token = "xoxb-..."
+# allowed_chat_ids = ["C0123456789"]
+#
+# 3. WeCom AI Bot (zero public IP — outbound wss://openws.work.weixin.qq.com)
+# [[im_channels]]
+# name = "wecom"
+# platform = "wecom"
+# bot_id = "your_bot_id"
+# secret = "your_bot_secret"
+# allowed_chat_ids = ["user:your_userid"]
+#
+# 4. Feishu / Lark webhook (POST /api/im/feishu/feishu)
+# [[im_channels]]
+# name = "feishu"
+# platform = "feishu"
+# app_id = "cli_..."
+# app_secret = "..."
+# verification_token = "..."
+# domain = "open.feishu.cn"
+# allowed_chat_ids = ["oc_..."]
+#
+# 5. Generic Webhook bridge (POST /api/im/webhook/bridge)
+# [[im_channels]]
+# name = "bridge"
+# platform = "webhook"
+# secret = "shared_secret"
+# reply_url = "http://127.0.0.1:9000/reply"
+# allow_all = true
+
 context_soft_cap = 120000
 cache_ttl_ms = 300000
 cold_cache_token_threshold = 50000

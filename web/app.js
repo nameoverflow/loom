@@ -13,6 +13,7 @@
     showTaskDiff: false,
     mcpServers: null,
     probingMcp: false,
+    imChannels: null,
     selectedSkillId: null,
     creatingSkill: false,
     sendingChat: false,
@@ -167,7 +168,7 @@
     state.activeView = viewName;
     $("#sidebar").classList.remove("is-open");
 
-    const views = ["router", "router-details", "task", "skills", "mcp", "memory", "notices"];
+    const views = ["router", "router-details", "task", "skills", "mcp", "im", "memory", "notices"];
     views.forEach((v) => {
       const el = $(`#view-${v}`);
       if (el) el.classList.toggle("is-hidden", v !== viewName);
@@ -182,12 +183,16 @@
       task: state.selectedTaskId ? `Task ${state.selectedTaskId}` : "Task",
       skills: "Skills",
       mcp: "MCP Servers",
+      im: "IM Channels",
       memory: "Memory",
       notices: "Notices",
     };
     $("#mobile-title").textContent = titles[viewName] || "Loom";
     if (viewName === "mcp" && state.mcpServers === null) {
       loadMcp(false);
+    }
+    if (viewName === "im") {
+      loadIm();
     }
     renderAll();
   }
@@ -225,6 +230,7 @@
 
     $("#sb-skills-cnt").textContent = String(d.skills.length);
     $("#sb-mcp-cnt").textContent = String(d.config.mcpServerCount || 0);
+    $("#sb-im-cnt").textContent = String(d.config.imChannelCount || 0);
     $("#sb-mem-ver").textContent = `v${d.memory.version}`;
     $("#sb-notices-cnt").textContent = String(d.notices.length);
     $("#btn-task-scope").textContent = state.showDoneTasks ? "All" : "Open";
@@ -803,6 +809,61 @@
     }
   }
 
+  async function loadIm() {
+    try {
+      const res = await apiFetch("/api/im");
+      state.imChannels = res.channels || [];
+      if (state.activeView === "im") renderImView();
+    } catch (err) {
+      showToast(`IM load failed: ${err.message}`, true);
+    }
+  }
+
+  function renderImView() {
+    const el = $("#im-list");
+    if (!el) return;
+    const list = state.imChannels;
+    if (list === null) {
+      el.innerHTML = `<div class="empty-quiet">Loading IM channels...</div>`;
+      return;
+    }
+    if (list.length === 0) {
+      el.innerHTML = `
+        <div class="empty-quiet">
+          No <code>[[im_channels]]</code> configured in <code>loom.toml</code> yet.<br />
+          Add a Telegram, Slack Socket Mode, WeCom WS, Feishu, or Webhook block to talk to Loom from any IM.
+        </div>`;
+      return;
+    }
+    el.innerHTML = list
+      .map((ch) => {
+        const isLive = ch.status === "polling" || ch.status === "connected" || ch.status === "webhook_ready";
+        const dotCls = !ch.enabled ? "dot-cancelled" : isLive ? "dot-ok" : ch.status === "error" ? "dot-failed" : "dot-active";
+        const accessLabel = ch.allowAll ? "allow_all" : `${ch.allowedCount} allowed chat${ch.allowedCount === 1 ? "" : "s"}`;
+        const meta = `${ch.platform} · ${ch.mode} · ${ch.status} · rx ${ch.rxCount} / tx ${ch.txCount} · ${accessLabel}`;
+        const endpointHint =
+          ch.platform === "feishu"
+            ? `POST /api/im/feishu/${ch.name}`
+            : ch.platform === "webhook"
+            ? `POST /api/im/webhook/${ch.name}`
+            : `outbound (${ch.mode}, zero public IP)`;
+        const errHtml = ch.lastError ? `<div class="mcp-err">${escHtml(ch.lastError)}</div>` : "";
+        return `
+          <section class="mcp-card">
+            <div class="mcp-card-head">
+              <div class="head-left">
+                <span class="status-dot ${dotCls}"></span>
+                <strong class="mcp-srv-name">${escHtml(ch.name)}</strong>
+              </div>
+              <span class="sb-meta">${escHtml(meta)}</span>
+            </div>
+            <div class="mcp-cmd mono">${escHtml(endpointHint)}</div>
+            ${errHtml}
+          </section>`;
+      })
+      .join("");
+  }
+
   function renderMcpView() {
     const el = $("#mcp-list");
     if (!el) return;
@@ -994,6 +1055,7 @@
     else if (state.activeView === "task") renderTaskView();
     else if (state.activeView === "skills") renderSkillsView();
     else if (state.activeView === "mcp") renderMcpView();
+    else if (state.activeView === "im") renderImView();
     else if (state.activeView === "memory") renderMemoryView();
     else if (state.activeView === "notices") renderNoticesView();
   }
@@ -1328,8 +1390,9 @@
       }
     });
 
-    // MCP Probe
+    // MCP Probe & IM Refresh
     $("#btn-mcp-probe").addEventListener("click", () => loadMcp(true));
+    $("#btn-im-refresh").addEventListener("click", () => loadIm());
 
     // Notices tick
     $("#btn-notices-tick").addEventListener("click", async () => {

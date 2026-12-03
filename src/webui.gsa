@@ -3,13 +3,14 @@
 ///   and one `McpPool` (persistent stdio MCP servers such as `@playwright/mcp`)
 /// - Serves binary-safe attachments at `GET /api/artifacts/:name` via `SafeArtifactName`
 
+use std.codec.{Value, boolVal, object, strVal}
 use std.list.{listLen, listMap, listRev}
 use std.str.{intToStr, strTrim}
 use std.sync.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, chanUnbounded, mvarNew, mvarPut, mvarTake}
 use std.task.{spawn}
 use sys.time.{nowMs, sleepMs}
 use web_gsa.core.{
-    ApiError, BadRequest, FromJson, FromQuery, Internal, Json, NotFound, Path, Query, Response, Router, State, ToJson,
+    ApiError, BadRequest, Forbidden, FromJson, FromQuery, Internal, Json, NotFound, Path, Query, Response, Router, State, ToJson,
     buildRouter, delete, get, post, put, responseBytes, responseHtml, responseSetHeader, responseText,
     routerLayer, scope, sseEvent, sseStream,
 }
@@ -23,6 +24,12 @@ use media.{artifactNameStr, loadAttachmentBytes, mimeTypeFromName, parseArtifact
 use runtime.{RuntimeHub, bumpHubVersion, getTaskProgress, hubVersion, newRuntimeHub, shutdownHub}
 use dev_tools.{GitDiffReport, inspectGitDiff}
 use mcp.{McpPool, McpServerStatus, McpToolInfo, inspectMcpServers, newMcpPool, shutdownMcpPool}
+use im.{
+    FeishuChallenge, FeishuIgnore, FeishuMessage, FeishuUnauthorized,
+    ImChannelStatus, ImDeduped, ImDenied, ImDispatched, ImEmpty, ImHub, ImInboundMsg, ImReplyTarget,
+    findImChannel, handleImInbound, inspectImChannels, newImHub, notifyImTaskLine,
+    parseFeishuEvent, sendImReply, shutdownImHub, startImHub,
+}
 use router.{
     humanApproveTask, humanCancelTaskWithHub, humanCreateLoopTaskWithHub, humanCreateTaskWithHub,
     humanMessageTaskWithHub, humanReplyEscalatedWithHub, manualHandover, routerChatTurnWithHub,
@@ -43,19 +50,22 @@ pub data WebState {
     asyncTasks: Bool,
     hub: RuntimeHub,
     mcpPool: McpPool,
+    imHub: ImHub,
 }
 
 pub def newWebState(dataDir: String, asyncTasks: Bool): WebState = {
     let ver = atomicNew(1);
+    let chatLk = mvarNew(());
     WebState {
         dataDir: dataDir,
         eventCh: chanUnbounded(),
-        chatLock: mvarNew(()),
+        chatLock: chatLk,
         stateVersion: ver,
         shutdownFlag: atomicNew(0),
         asyncTasks: asyncTasks,
         hub: newRuntimeHub(ver),
         mcpPool: newMcpPool(),
+        imHub: newImHub(dataDir, chatLk),
     }
 }
 
@@ -87,6 +97,40 @@ pub data ConfigDto : FromJson, ToJson {
     searchCli: String,
     defaultWorkerBackend: String,
     mcpServerCount: Int,
+    imChannelCount: Int,
+}
+
+pub data ImChannelDto : FromJson, ToJson {
+    name: String,
+    platform: String,
+    mode: String,
+    enabled: Bool,
+    status: String,
+    rxCount: Int,
+    txCount: Int,
+    allowedCount: Int,
+    allowAll: Bool,
+    lastError: String,
+    lastEventAtMs: Int,
+}
+
+pub data ImOverviewDto : FromJson, ToJson {
+    channels: List ImChannelDto,
+}
+
+pub data ImWebhookReq : FromJson {
+    chat_id: String,
+    message_id: Option String,
+    sender: Option String,
+    thread_id: Option String,
+    text: String,
+    secret: Option String,
+}
+
+pub data ImWebhookResp : FromJson, ToJson {
+    ok: Bool,
+    status: String,
+    reply: String,
 }
 
 pub data TaskDiffDto : FromJson, ToJson {
@@ -464,6 +508,7 @@ def handleState(State(st): State WebState): Json StateSnapshotDto = {
             searchCli: cfg.searchCli,
             defaultWorkerBackend: backendLabel(cfg.defaultWorkerBackend),
             mcpServerCount: listLen(cfg.mcpServers),
+            imChannelCount: listLen(cfg.imChannels),
         },
         router: sessionToDto(routerSess),
         tasks: listMap(tasks, (t: TaskRecord) -> taskToDto(st.hub, t)),
@@ -698,6 +743,146 @@ def handleGetMcp(State(st): State WebState, Query(q): Query McpQuery): Json McpO
     })
 }
 
+def imStatusToDto(s: ImChannelStatus): ImChannelDto = ImChannelDto {
+    name: s.name,
+    platform: s.platform,
+    mode: s.mode,
+    enabled: s.enabled,
+    status: s.status,
+    rxCount: s.rxCount,
+    txCount: s.txCount,
+    allowedCount: s.allowedCount,
+    allowAll: s.allowAll,
+    lastError: s.lastError,
+    lastEventAtMs: s.lastEventAtMs,
+}
+
+def handleGetIm(State(st): State WebState): Json ImOverviewDto = {
+    let cfg = loadConfig(st.dataDir);
+    let statuses = inspectImChannels(st.imHub, cfg.imChannels);
+    Json(ImOverviewDto {
+        channels: listMap(statuses, imStatusToDto),
+    })
+}
+
+def handleImWebhook(
+    State(st): State WebState,
+    Path(chName): Path String,
+    Json(req): Json ImWebhookReq,
+): Result (Json ImWebhookResp) ApiError = {
+    let cfg = loadConfig(st.dataDir);
+    match findImChannel(cfg.imChannels, chName) {
+        None -> Err(NotFound("unknown IM channel: " + chName)),
+        Some(chCfg) ->
+            if (!chCfg.enabled) {
+                Err(BadRequest("IM channel is disabled: " + chName))
+            } else if (chCfg.platform != ImPlatformWebhook) {
+                Err(BadRequest("IM channel " + chName + " is not a webhook channel"))
+            } else {
+                let providedSecret = match req.secret {
+                    Some(s) -> strTrim(s),
+                    None -> "",
+                };
+                if (chCfg.appSecret != "" && providedSecret != chCfg.appSecret) {
+                    Err(Forbidden("invalid webhook secret"))
+                } else {
+                    let msg = ImInboundMsg {
+                        channelName: chCfg.name,
+                        platform: ImPlatformWebhook,
+                        chatId: strTrim(req.chat_id),
+                        threadId: match req.thread_id { Some(s) -> strTrim(s), None -> "" },
+                        messageId: match req.message_id { Some(s) -> strTrim(s), None -> "" },
+                        sender: match req.sender { Some(s) -> strTrim(s), None -> "user" },
+                        text: req.text,
+                        replyToken: "",
+                    };
+                    let asyncCh = if (st.asyncTasks) Some(st.eventCh) else None;
+                    match handleImInbound(cfg, st.hub, st.mcpPool, st.imHub, chCfg, msg, asyncCh) {
+                        ImDispatched { reply, commandHandled: _ } -> {
+                            let target = ImReplyTarget {
+                                channelName: chCfg.name,
+                                chatId: msg.chatId,
+                                threadId: msg.threadId,
+                                replyToMessageId: msg.messageId,
+                            };
+                            if (strTrim(chCfg.domain) != "") {
+                                let imH = st.imHub;
+                                let _ = spawn(() -> {
+                                    let _ = sendImReply(imH, chCfg, target, reply);
+                                    ()
+                                });
+                                ()
+                            };
+                            Ok(Json(ImWebhookResp { ok: true, status: "dispatched", reply: reply }))
+                        },
+                        ImDeduped -> Ok(Json(ImWebhookResp { ok: true, status: "deduped", reply: "" })),
+                        ImEmpty -> Ok(Json(ImWebhookResp { ok: true, status: "empty", reply: "" })),
+                        ImDenied(reason) -> Err(Forbidden(reason)),
+                    }
+                }
+            },
+    }
+}
+
+def handleImFeishu(
+    State(st): State WebState,
+    Path(chName): Path String,
+    Json(payload): Json Value,
+): Result (Json Value) ApiError = {
+    let cfg = loadConfig(st.dataDir);
+    match findImChannel(cfg.imChannels, chName) {
+        None -> Err(NotFound("unknown IM channel: " + chName)),
+        Some(chCfg) ->
+            if (!chCfg.enabled || chCfg.platform != ImPlatformFeishu) {
+                Err(BadRequest("IM channel " + chName + " is not an enabled feishu channel"))
+            } else {
+                match parseFeishuEvent(chCfg, payload) {
+                    FeishuUnauthorized(e) -> Err(Forbidden(e)),
+                    FeishuChallenge(ch) -> Ok(Json(object([("challenge", strVal(ch))]))),
+                    FeishuIgnore -> Ok(Json(object([("ok", boolVal(true)), ("status", strVal("ignored"))]))),
+                    FeishuMessage(msg) -> {
+                        // Answer Feishu webhook quickly (<3s) and run Router + REST reply asynchronously
+                        // when running in live server mode; execute inline in test mode (`!st.asyncTasks`).
+                        if (st.asyncTasks) {
+                            let hubRef = st.hub;
+                            let mcpRef = st.mcpPool;
+                            let imRef = st.imHub;
+                            let evCh = st.eventCh;
+                            let _ = spawn(() -> {
+                                match handleImInbound(cfg, hubRef, mcpRef, imRef, chCfg, msg, Some(evCh)) {
+                                    ImDispatched { reply, commandHandled: _ } -> {
+                                        let target = ImReplyTarget {
+                                            channelName: chCfg.name,
+                                            chatId: msg.chatId,
+                                            threadId: msg.threadId,
+                                            replyToMessageId: msg.messageId,
+                                        };
+                                        let _ = sendImReply(imRef, chCfg, target, reply);
+                                        ()
+                                    },
+                                    _ -> (),
+                                }
+                            });
+                            Ok(Json(object([("ok", boolVal(true)), ("status", strVal("accepted"))])))
+                        } else {
+                            match handleImInbound(cfg, st.hub, st.mcpPool, st.imHub, chCfg, msg, None) {
+                                ImDispatched { reply, commandHandled: _ } ->
+                                    Ok(Json(object([
+                                        ("ok", boolVal(true)),
+                                        ("status", strVal("dispatched")),
+                                        ("reply", strVal(reply)),
+                                    ]))),
+                                ImDeduped -> Ok(Json(object([("ok", boolVal(true)), ("status", strVal("deduped"))]))),
+                                ImEmpty -> Ok(Json(object([("ok", boolVal(true)), ("status", strVal("empty"))]))),
+                                ImDenied(reason) -> Err(Forbidden(reason)),
+                            }
+                        }
+                    },
+                }
+            },
+    }
+}
+
 def handleHandover(State(st): State WebState, Json(req): Json HandoverReq): Result (Json HandoverDto) ApiError = {
     let cfg = loadConfig(st.dataDir);
     let note = match req.note {
@@ -880,6 +1065,9 @@ pub def buildWebRouter(st: WebState): Result (Router WebState) String = {
             post("/tasks/:tid/message", handleMessageTask),
             post("/tasks/:tid/cancel", handleCancelTask),
             get("/mcp", handleGetMcp),
+            get("/im", handleGetIm),
+            post("/im/webhook/:name", handleImWebhook),
+            post("/im/feishu/:name", handleImFeishu),
             post("/handover", handleHandover),
             get("/history/search", handleHistorySearch),
             put("/memory", handleUpdateMemory),
@@ -901,6 +1089,8 @@ pub def startWebServer(cfg: LoomConfig, host: String, port: Int, daemonIntervalM
     let evCh = st.eventCh;
     let verAtom = st.stateVersion;
     let shutAtom = st.shutdownFlag;
+    let imHubRef = st.imHub;
+    let evDataDir = cfg.dataDir;
     let _ = spawn(() -> {
         let done = cell false;
         while (!@done) {
@@ -908,6 +1098,7 @@ pub def startWebServer(cfg: LoomConfig, host: String, port: Int, daemonIntervalM
                 None -> done <- true,
                 Some(line) -> {
                     printLn(line);
+                    notifyImTaskLine(evDataDir, imHubRef, line);
                     let _ = atomicAdd(verAtom, 1);
                     if (atomicLoad(shutAtom) != 0) {
                         done <- true
@@ -916,6 +1107,8 @@ pub def startWebServer(cfg: LoomConfig, host: String, port: Int, daemonIntervalM
             }
         }
     });
+
+    startImHub(cfg, st.hub, st.mcpPool, st.imHub, st.eventCh);
 
     if (daemonIntervalMs >= 500) {
         let dataDir = cfg.dataDir;
@@ -975,6 +1168,7 @@ pub def startWebServer(cfg: LoomConfig, host: String, port: Int, daemonIntervalM
     printLn("Loom WebUI listening at http://" + host + ":" + intToStr(port) + " (data=" + cfg.dataDir + ", provider=" + providerKindLabel(cfg.providerKind) + ")");
     let res = serve(srvCfg, router);
     atomicStore(st.shutdownFlag, 1);
+    shutdownImHub(st.imHub);
     shutdownHub(st.hub);
     shutdownMcpPool(st.mcpPool);
     res
