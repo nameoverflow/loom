@@ -1,0 +1,678 @@
+/// Pure Geisha stdio MCP Client (`mcp`):
+/// - Lazily spawns configured `[[mcp_servers]]` processes via `sys.proc.spawn`
+/// - Speaks newline-delimited JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`)
+/// - Keeps server processes alive across turns (so Playwright browsers & tabs persist)
+/// - Extracts text and base64 image blocks into `AttachmentRef` via `media.saveBase64Attachment`
+/// - Generates MCP passthrough configs for external `cli:claude` and `cli:codex` workers
+
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.codec.{Value, VArr, VBool, VInt, VObj, VStr, array, intVal, object, strVal}
+use std.list.{listAppend, listFilter, listMap, listRev}
+use std.str.{intToStr, strIndexOfByte, strStartsWith, strTrim}
+use std.sync.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake}
+use std.task.{spawn}
+use sys.proc.{
+    Child, Pipe, Piped, SigKill, SigTerm,
+    childSignal, childStderr, childStdin, childStdout, childTryWait, childWaitTimeout,
+    cmdEnv, cmdOwnGroup, cmdStdio, command, pipeClose, pipeRead, pipeWrite,
+    spawn as procSpawn,
+}
+use sys.time.{monotonicMs, sleepMs}
+use json_gsa.{parse as jsonParse, stringify as jsonStringify}
+use types.{AttachmentRef, McpServerConfig}
+use store.{valField, valInt, valStr}
+use media.{saveBase64Attachment}
+
+/// Discovered tool metadata exposed by an MCP server.
+pub data McpToolInfo {
+    serverName: String,
+    toolName: String,
+    qualifiedName: String,
+    description: String,
+    inputSchema: Value,
+}
+
+/// Structured result of an MCP `tools/call` invocation (text + saved binary attachments).
+pub data McpCallResult {
+    text: String,
+    attachments: List AttachmentRef,
+    isError: Bool,
+}
+
+/// Immutable `Send`-safe connection state for one running stdio MCP server.
+data McpConn {
+    config: McpServerConfig,
+    child: Child,
+    stdin: Pipe,
+    stdout: Pipe,
+    remainder: String,
+    nextRpcId: Int,
+    tools: List McpToolInfo,
+}
+
+/// Per-server synchronized slot inside `McpPool`.
+data McpSlot {
+    config: McpServerConfig,
+    mu: MVar (Option McpConn),
+}
+
+/// `Send`-safe pool of lazy-started, persistent stdio MCP server connections.
+pub opaque data McpPool {
+    slots: MVar(List McpSlot),
+}
+
+/// Create an empty `McpPool` (servers are registered from `LoomConfig.mcpServers` on demand).
+pub def newMcpPool(): McpPool = McpPool {
+    slots: mvarNew(Nil),
+}
+
+/// Build the qualified Loom tool name (`mcp_<server>_<tool>`).
+pub def mcpQualifiedName(serverName: String, toolName: String): String =
+    "mcp_" + serverName + "_" + toolName
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 Framing over `sys.proc.Pipe`
+// ---------------------------------------------------------------------------
+
+def readLineWithTimeout(
+    child: Child,
+    pipe: Pipe,
+    initialRem: String,
+    timeoutMs: Int
+): Result (String, String) String = {
+    let rem = cell initialRem;
+    let foundLine: Cell (Option String) = cell None;
+    let errOpt: Cell (Option String) = cell None;
+    let doneFlag = atomicNew(0);
+    let timedOutFlag = atomicNew(0);
+
+    // Watchdog signals the child if an RPC call hangs past `timeoutMs`.
+    let _ = spawn(() -> {
+        let dl = monotonicMs() + timeoutMs;
+        let waiting = cell true;
+        while (@waiting && atomicLoad(doneFlag) == 0) {
+            if (monotonicMs() >= dl) {
+                atomicStore(timedOutFlag, 1);
+                let _ = childSignal(child, SigTerm);
+                waiting <- false
+            } else {
+                sleepMs(100)
+            }
+        }
+    });
+
+    while (match @foundLine { None -> true, Some(_) -> false } && match @errOpt { None -> true, Some(_) -> false }) {
+        let cur = @rem;
+        match strIndexOfByte(cur, 10, 0) {
+            Some(nlIdx) -> {
+                let line = strTrim(strSlice(cur, 0, nlIdx));
+                rem <- strSlice(cur, nlIdx + 1, strLen(cur));
+                if (line != "") {
+                    foundLine <- Some(line)
+                }
+            },
+            None -> {
+                if (atomicLoad(timedOutFlag) != 0) {
+                    errOpt <- Some("mcp read timed out after " + intToStr(timeoutMs) + "ms")
+                } else {
+                    match pipeRead(pipe, 8192) {
+                        Err(e) -> errOpt <- Some("mcp pipe read error: " + e),
+                        Ok(chunk) ->
+                            if (strLen(chunk) == 0) {
+                                if (atomicLoad(timedOutFlag) != 0) {
+                                    errOpt <- Some("mcp read timed out after " + intToStr(timeoutMs) + "ms")
+                                } else {
+                                    errOpt <- Some("mcp server closed stdout unexpectedly")
+                                }
+                            } else {
+                                rem <- @rem + chunk
+                            },
+                    }
+                }
+            },
+        }
+    };
+
+    atomicStore(doneFlag, 1);
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> match @foundLine {
+            Some(line) -> Ok((line, @rem)),
+            None -> Err("mcp read failed"),
+        },
+    }
+}
+
+def sendRpcRequest(
+    conn: McpConn,
+    method: String,
+    params: Value,
+    timeoutMs: Int
+): Result (Value, McpConn) String = {
+    let reqId = conn.nextRpcId;
+    let reqObj = object([
+        ("jsonrpc", strVal("2.0")),
+        ("id", intVal(reqId)),
+        ("method", strVal(method)),
+        ("params", params),
+    ]);
+    let _ = pipeWrite(conn.stdin, jsonStringify(reqObj) + "\n")?;
+
+    // Skip server notifications / unrelated lines until a response matching `reqId` arrives.
+    let rem = cell conn.remainder;
+    let resultVal: Cell (Option (Result Value String)) = cell None;
+    let tries = cell 0;
+    while (match @resultVal { None -> true, Some(_) -> false } && @tries < 64) {
+        let (line, nextRem) = readLineWithTimeout(conn.child, conn.stdout, @rem, timeoutMs)?;
+        rem <- nextRem;
+        tries <- @tries + 1;
+        if (strStartsWith(line, "{")) {
+            match jsonParse(line) {
+                Ok(v) -> {
+                    let respId = valInt(v, "id", -1);
+                    if (respId == reqId) {
+                        match valField(v, "error") {
+                            Some(errVal) -> {
+                                let msg = valStr(errVal, "message", jsonStringify(errVal));
+                                resultVal <- Some(Err("mcp rpc error (" + method + "): " + msg))
+                            },
+                            None -> match valField(v, "result") {
+                                Some(r) -> resultVal <- Some(Ok(r)),
+                                None -> resultVal <- Some(Ok(object([]))),
+                            },
+                        }
+                    }
+                },
+                Err(_) -> (),
+            }
+        }
+    };
+
+    let nextConn = McpConn {
+        config: conn.config,
+        child: conn.child,
+        stdin: conn.stdin,
+        stdout: conn.stdout,
+        remainder: @rem,
+        nextRpcId: reqId + 1,
+        tools: conn.tools,
+    };
+    match @resultVal {
+        Some(Ok(v)) -> Ok((v, nextConn)),
+        Some(Err(e)) -> Err(e),
+        None -> Err("mcp server did not respond to " + method),
+    }
+}
+
+def sendRpcNotification(conn: McpConn, method: String, params: Value): Result Void String = {
+    let obj = object([
+        ("jsonrpc", strVal("2.0")),
+        ("method", strVal(method)),
+        ("params", params),
+    ]);
+    pipeWrite(conn.stdin, jsonStringify(obj) + "\n")
+}
+
+def parseToolsList(serverName: String, resVal: Value): List McpToolInfo = match valField(resVal, "tools") {
+    Some(VArr(items)) -> {
+        let acc = cell Nil;
+        let cur = cell items;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons(item, rest) -> {
+                    let tName = strTrim(valStr(item, "name", ""));
+                    if (tName != "") {
+                        let desc = valStr(item, "description", "MCP tool " + tName);
+                        let schema = match valField(item, "inputSchema") {
+                            Some(s) -> s,
+                            None -> object([("type", strVal("object")), ("properties", object([]))]),
+                        };
+                        acc <- Cons(McpToolInfo {
+                            serverName: serverName,
+                            toolName: tName,
+                            qualifiedName: mcpQualifiedName(serverName, tName),
+                            description: "[mcp:" + serverName + "] " + desc,
+                            inputSchema: schema,
+                        }, @acc)
+                    };
+                    cur <- rest
+                },
+            }
+        };
+        listRev(@acc)
+    },
+    _ -> Nil,
+}
+
+def closeConn(conn: McpConn): Void = {
+    pipeClose(conn.stdin);
+    pipeClose(conn.stdout);
+    let _ = childSignal(conn.child, SigTerm);
+    match childWaitTimeout(conn.child, 1000) {
+        Ok(Some(_)) -> (),
+        _ -> {
+            let _ = childSignal(conn.child, SigKill);
+            ()
+        },
+    }
+}
+
+def startMcpConn(cfg: McpServerConfig): Result McpConn String = {
+    let base = cmdStdio(cmdOwnGroup(command(cfg.command, cfg.args), true), Piped, Piped, Piped);
+    let spec = match cfg.env {
+        Nil -> base,
+        Cons(_, _) -> cmdEnv(base, cfg.env),
+    };
+    let child = procSpawn(spec)?;
+    // Drain stderr asynchronously so verbose MCP servers never stall on pipe backpressure.
+    match childStderr(child) {
+        Some(errPipe) -> {
+            let _ = spawn(() -> {
+                let reading = cell true;
+                while (@reading) {
+                    match pipeRead(errPipe, 4096) {
+                        Ok(s) if (strLen(s) > 0) -> (),
+                        _ -> reading <- false,
+                    }
+                };
+                pipeClose(errPipe)
+            });
+            ()
+        },
+        None -> (),
+    };
+    let inPipe = match childStdin(child) {
+        Some(p) -> p,
+        None -> {
+            let _ = childSignal(child, SigKill);
+            return_pipe_err()?
+        },
+    };
+    let outPipe = match childStdout(child) {
+        Some(p) -> p,
+        None -> {
+            pipeClose(inPipe);
+            let _ = childSignal(child, SigKill);
+            return_pipe_err()?
+        },
+    };
+
+    let c0 = McpConn {
+        config: cfg,
+        child: child,
+        stdin: inPipe,
+        stdout: outPipe,
+        remainder: "",
+        nextRpcId: 1,
+        tools: Nil,
+    };
+
+    let initParams = object([
+        ("protocolVersion", strVal("2024-11-05")),
+        ("capabilities", object([])),
+        ("clientInfo", object([
+            ("name", strVal("loom")),
+            ("version", strVal("0.2.0")),
+        ])),
+    ]);
+    let (_, c1) = match sendRpcRequest(c0, "initialize", initParams, 20000) {
+        Ok(pair) -> pair,
+        Err(e) -> {
+            closeConn(c0);
+            return_init_err(e)?
+        },
+    };
+    let _ = sendRpcNotification(c1, "notifications/initialized", object([]));
+    let (listVal, c2) = match sendRpcRequest(c1, "tools/list", object([]), 20000) {
+        Ok(pair) -> pair,
+        Err(e) -> {
+            closeConn(c1);
+            return_init_err(e)?
+        },
+    };
+    let tools = parseToolsList(cfg.name, listVal);
+    Ok(McpConn {
+        config: c2.config,
+        child: c2.child,
+        stdin: c2.stdin,
+        stdout: c2.stdout,
+        remainder: c2.remainder,
+        nextRpcId: c2.nextRpcId,
+        tools: tools,
+    })
+}
+
+def return_pipe_err(): Result Pipe String = Err("failed to attach MCP stdio pipes")
+def return_init_err(e: String): Result (Value, McpConn) String = Err(e)
+
+def isConnAlive(conn: McpConn): Bool = match childTryWait(conn.child) {
+    Ok(None) -> true,
+    _ -> false,
+}
+
+// ---------------------------------------------------------------------------
+// Pool Management & Tool Dispatch
+// ---------------------------------------------------------------------------
+
+def getOrCreateSlot(pool: McpPool, cfg: McpServerConfig): McpSlot = {
+    let slots = mvarTake(pool.slots);
+    let found = cell None;
+    let cur = cell slots;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(s, rest) ->
+                if (s.config.name == cfg.name) {
+                    found <- Some(s);
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    match @found {
+        Some(s) -> {
+            mvarPut(pool.slots, slots);
+            s
+        },
+        None -> {
+            let s = McpSlot { config: cfg, mu: mvarNew(None) };
+            mvarPut(pool.slots, Cons(s, slots));
+            s
+        },
+    }
+}
+
+def ensureSlotConn(slot: McpSlot): Result McpConn String = {
+    let optConn = mvarTake(slot.mu);
+    match optConn {
+        Some(c) if (isConnAlive(c)) -> {
+            mvarPut(slot.mu, Some(c));
+            Ok(c)
+        },
+        Some(dead) -> {
+            closeConn(dead);
+            match startMcpConn(slot.config) {
+                Ok(fresh) -> {
+                    mvarPut(slot.mu, Some(fresh));
+                    Ok(fresh)
+                },
+                Err(e) -> {
+                    mvarPut(slot.mu, None);
+                    Err(e)
+                },
+            }
+        },
+        None -> match startMcpConn(slot.config) {
+            Ok(fresh) -> {
+                mvarPut(slot.mu, Some(fresh));
+                Ok(fresh)
+            },
+            Err(e) -> {
+                mvarPut(slot.mu, None);
+                Err(e)
+            },
+        },
+    }
+}
+
+/// Discover all tools across configured `[[mcp_servers]]` (servers that fail to start are skipped cleanly).
+pub def listAllMcpTools(pool: McpPool, servers: List McpServerConfig): List McpToolInfo = {
+    let acc = cell Nil;
+    let cur = cell servers;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(cfg, rest) -> {
+                let slot = getOrCreateSlot(pool, cfg);
+                match ensureSlotConn(slot) {
+                    Ok(conn) -> {
+                        acc <- listAppend(@acc, conn.tools);
+                        ()
+                    },
+                    Err(_) -> (),
+                };
+                cur <- rest
+            },
+        }
+    };
+    @acc
+}
+
+/// Look up an MCP tool by its qualified name (`mcp_<server>_<tool>`).
+pub def findMcpTool(tools: List McpToolInfo, qualifiedName: String): Option McpToolInfo = {
+    let cur = cell tools;
+    let found = cell None;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(t, rest) ->
+                if (t.qualifiedName == qualifiedName) {
+                    found <- Some(t);
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    @found
+}
+
+def extractMcpCallResult(
+    dataDir: String,
+    ownerId: String,
+    callId: String,
+    resVal: Value
+): McpCallResult = {
+    let isErr = match valField(resVal, "isError") {
+        Some(VBool(b)) -> b,
+        _ -> false,
+    };
+    let textBuf = bufNew();
+    let atts = cell Nil;
+    let imgIdx = cell 0;
+    match valField(resVal, "content") {
+        Some(VArr(blocks)) -> {
+            let cur = cell blocks;
+            let done = cell false;
+            while (!@done) {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(blk, rest) -> {
+                        let bType = valStr(blk, "type", "");
+                        if (bType == "text") {
+                            let t = valStr(blk, "text", "");
+                            if (t != "") {
+                                if (strLen(bufToString(textBuf)) > 0) {
+                                    let _ = bufPushStr(textBuf, "\n");
+                                    ()
+                                };
+                                let _ = bufPushStr(textBuf, t);
+                                ()
+                            }
+                        } else if (bType == "image") {
+                            let mime = valStr(blk, "mimeType", "image/png");
+                            let b64 = valStr(blk, "data", "");
+                            if (b64 != "") {
+                                imgIdx <- @imgIdx + 1;
+                                let subId = callId + "_img" + intToStr(@imgIdx);
+                                match saveBase64Attachment(dataDir, ownerId, subId, mime, b64) {
+                                    Ok(att) -> {
+                                        atts <- Cons(att, @atts);
+                                        let _ = bufPushStr(textBuf, "\n[saved image attachment: ");
+                                        let _ = bufPushStr(textBuf, att.name);
+                                        let _ = bufPushStr(textBuf, " (");
+                                        let _ = bufPushStr(textBuf, att.mimeType);
+                                        let _ = bufPushStr(textBuf, ", ");
+                                        let _ = bufPushStr(textBuf, intToStr(att.sizeBytes));
+                                        let _ = bufPushStr(textBuf, " bytes)]");
+                                        ()
+                                    },
+                                    Err(e) -> {
+                                        let _ = bufPushStr(textBuf, "\n[image save failed: ");
+                                        let _ = bufPushStr(textBuf, e);
+                                        let _ = bufPushStr(textBuf, "]");
+                                        ()
+                                    },
+                                }
+                            }
+                        } else {
+                            let _ = bufPushStr(textBuf, "\n");
+                            let _ = bufPushStr(textBuf, jsonStringify(blk));
+                            ()
+                        };
+                        cur <- rest
+                    },
+                }
+            }
+        },
+        _ -> {
+            let _ = bufPushStr(textBuf, jsonStringify(resVal));
+            ()
+        },
+    };
+    McpCallResult {
+        text: strTrim(bufToString(textBuf)),
+        attachments: listRev(@atts),
+        isError: isErr,
+    }
+}
+
+/// Invoke an MCP tool over its persistent stdio connection (auto-restarts once if the process died).
+pub def callMcpTool(
+    pool: McpPool,
+    servers: List McpServerConfig,
+    dataDir: String,
+    ownerId: String,
+    callId: String,
+    serverName: String,
+    toolName: String,
+    args: Value
+): Result McpCallResult String = {
+    let matchedCfg = listFilter(servers, (s: McpServerConfig) -> s.name == serverName);
+    match matchedCfg {
+        Nil -> Err("unknown MCP server: " + serverName),
+        Cons(cfg, _) -> {
+            let slot = getOrCreateSlot(pool, cfg);
+            let optConn = mvarTake(slot.mu);
+            let liveConnRes = match optConn {
+                Some(c) if (isConnAlive(c)) -> Ok(c),
+                Some(dead) -> {
+                    closeConn(dead);
+                    startMcpConn(cfg)
+                },
+                None -> startMcpConn(cfg),
+            };
+            match liveConnRes {
+                Err(e) -> {
+                    mvarPut(slot.mu, None);
+                    Err("mcp server start failed (" + serverName + "): " + e)
+                },
+                Ok(conn) -> {
+                    let params = object([
+                        ("name", strVal(toolName)),
+                        ("arguments", args),
+                    ]);
+                    match sendRpcRequest(conn, "tools/call", params, 120000) {
+                        Ok((resVal, nextConn)) -> {
+                            mvarPut(slot.mu, Some(nextConn));
+                            Ok(extractMcpCallResult(dataDir, ownerId, callId, resVal))
+                        },
+                        Err(firstErr) -> {
+                            // Server may have crashed mid-turn: restart once and retry.
+                            closeConn(conn);
+                            match startMcpConn(cfg) {
+                                Err(_) -> {
+                                    mvarPut(slot.mu, None);
+                                    Err(firstErr)
+                                },
+                                Ok(restarted) -> match sendRpcRequest(restarted, "tools/call", params, 120000) {
+                                    Ok((resVal, nextConn)) -> {
+                                        mvarPut(slot.mu, Some(nextConn));
+                                        Ok(extractMcpCallResult(dataDir, ownerId, callId, resVal))
+                                    },
+                                    Err(e2) -> {
+                                        closeConn(restarted);
+                                        mvarPut(slot.mu, None);
+                                        Err(e2)
+                                    },
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Gracefully shut down all running MCP server processes in `pool`.
+pub def shutdownMcpPool(pool: McpPool): Void = {
+    let slots = mvarTake(pool.slots);
+    mvarPut(pool.slots, Nil);
+    let cur = cell slots;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(slot, rest) -> {
+                match mvarTake(slot.mu) {
+                    Some(conn) -> closeConn(conn),
+                    None -> (),
+                };
+                mvarPut(slot.mu, None);
+                cur <- rest
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP Passthrough Config Builders for External CLI Workers (`claude` / `codex`)
+// ---------------------------------------------------------------------------
+
+/// Build JSON string for `claude --mcp-config <json>` from `LoomConfig.mcpServers`.
+pub def buildClaudeMcpConfigJson(servers: List McpServerConfig): Option String = match servers {
+    Nil -> None,
+    Cons(_, _) -> {
+        let entries = listMap(servers, (s: McpServerConfig) -> {
+            let envObj = object(listMap(s.env, (pair) -> match pair { (k, v) -> (k, strVal(v)) }));
+            let argsArr = array(listMap(s.args, (a) -> strVal(a)));
+            (s.name, object([
+                ("type", strVal("stdio")),
+                ("command", strVal(s.command)),
+                ("args", argsArr),
+                ("env", envObj),
+            ]))
+        });
+        Some(jsonStringify(object([("mcpServers", object(entries))])))
+    },
+}
+
+/// Build `-c mcp_servers.<name>.*` CLI flags for `codex exec` from `LoomConfig.mcpServers`.
+pub def buildCodexMcpFlags(servers: List McpServerConfig): List String = {
+    let acc = cell Nil;
+    let cur = cell servers;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(s, rest) -> {
+                let prefix = "mcp_servers." + s.name;
+                let argsJson = jsonStringify(array(listMap(s.args, (a) -> strVal(a))));
+                acc <- listAppend(@acc, [
+                    "-c", prefix + ".command=" + jsonStringify(strVal(s.command)),
+                    "-c", prefix + ".args=" + argsJson,
+                    "-c", prefix + ".tool_timeout_sec=120",
+                ]);
+                cur <- rest
+            },
+        }
+    };
+    @acc
+}

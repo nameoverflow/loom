@@ -322,6 +322,26 @@
     return { label: t.status, cls: "" };
   }
 
+  function renderAttachments(atts) {
+    if (!Array.isArray(atts) || atts.length === 0) return "";
+    const items = atts
+      .map((a) => {
+        const isImg = typeof a.mimeType === "string" && a.mimeType.startsWith("image/");
+        if (isImg) {
+          return `
+            <figure class="att-figure">
+              <a href="${escHtml(a.url)}" target="_blank" rel="noopener">
+                <img class="att-img" src="${escHtml(a.url)}" alt="${escHtml(a.name)}" loading="lazy" />
+              </a>
+              <figcaption class="att-cap">${escHtml(a.name)} · ${Math.max(1, Math.round((a.sizeBytes || 0) / 1024))} KB</figcaption>
+            </figure>`;
+        }
+        return `<a class="att-link" href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.name)}</a>`;
+      })
+      .join("");
+    return `<div class="att-strip">${items}</div>`;
+  }
+
   // --- Transcript Rendering ---
 
   function renderTranscriptItems(entries, isRouter) {
@@ -366,20 +386,25 @@
           const names = Array.from(new Set(fallbackTools.map((g) => g.toolName).filter(Boolean)));
           const callCount = fallbackTools.filter((g) => g.role === "tool_call").length || fallbackTools.length;
           const summaryLabel = `${callCount} tool${callCount > 1 ? "s" : ""}${names.length ? " · " + names.join(", ") : ""}`;
+          const groupAtts = [];
           const inner = fallbackTools
-            .map(
-              (g) => `
+            .map((g) => {
+              if (Array.isArray(g.attachments) && g.attachments.length > 0) {
+                groupAtts.push(...g.attachments);
+              }
+              return `
               <div>
                 <div class="tool-entry-head">${g.role === "tool_call" ? "call" : "result"} · ${escHtml(g.toolName || "tool")} · #${g.seq}</div>
                 <pre class="tool-entry-pre">${escHtml(g.content)}</pre>
-              </div>`
-            )
+                ${renderAttachments(g.attachments)}
+              </div>`;
+            })
             .join("");
           blocks.push(`
             <details class="tool-group">
               <summary>${escHtml(summaryLabel)}</summary>
               <div class="tool-group-body">${inner}</div>
-            </details>`);
+            </details>${renderAttachments(groupAtts)}`);
         }
         continue;
       }
@@ -484,6 +509,8 @@
     const isOpen = t.status === "active" || t.status === "escalated" || t.status === "ready_for_review";
     const dotCls = t.kind === "loop" && t.status === "active" ? "dot-loop" : `dot-${t.status}`;
     const metaBits = [t.backend, `v${t.version}`];
+    if (t.worktreeBranch) metaBits.push(`branch ${t.worktreeBranch}`);
+    if (t.cliSessionId) metaBits.push(`session ${t.cliSessionId.slice(0, 12)}`);
     if (t.updatedAtMs) metaBits.push(fmtTime(t.updatedAtMs));
 
     const headBtns = [];
@@ -508,7 +535,13 @@
       <div class="head-actions">${headBtns.join("")}</div>`;
 
     let callout = "";
-    if (t.status === "escalated") {
+    if (t.status === "active" && t.liveProgress) {
+      callout = `
+        <div class="task-callout is-live">
+          <div class="task-callout-label">Running</div>
+          <div class="is-mono">${escHtml(t.liveProgress)}</div>
+        </div>`;
+    } else if (t.status === "escalated") {
       callout = `
         <div class="task-callout is-escalated">
           <div class="task-callout-label">Needs input</div>

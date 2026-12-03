@@ -1,0 +1,460 @@
+/// Runtime supervision hub (`runtime`):
+/// - Per-task exclusive `MVar` locks (serializes follow-ups so JSONL/JSON never race)
+/// - Task ID allocation lock
+/// - Active `sys.proc.Child` process-group registry (enables real `cancel` kill)
+/// - Live progress status line per active Task (pushed to WebUI SSE)
+/// - Managed background processes (`proc_start` / `proc_list` / `proc_tail` / `proc_stop`)
+
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.list.{listFilter, listMap, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strJoin, strSplitChar, strTrim}
+use std.sync.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, mvarNew, mvarPut, mvarTake}
+use std.task.{spawn}
+use sys.fs.{fileExists, mkdirAll, readFile, writeFileAtomic}
+use sys.proc.{
+    Child, Piped, Null, SigKill, SigTerm,
+    childPid, childSignal, childStderr, childStdout, childTryWait, childWait, childWaitTimeout,
+    cmdCwd, cmdOwnGroup, cmdStdio, command, pipeClose, pipeRead,
+    spawn as procSpawn,
+}
+
+/// Metadata for a Worker-spawned long-running background process (`proc_start`).
+pub data ManagedProcInfo {
+    id: String,
+    pid: Int,
+    cmd: String,
+    logPath: String,
+    running: Bool,
+}
+
+data ManagedProcEntry {
+    id: String,
+    cmd: String,
+    logPath: String,
+    child: Child,
+    aliveFlag: AtomicInt,
+}
+
+/// `Send`-safe supervision hub shared across WebUI, CLI, Workers, and Daemon.
+pub opaque data RuntimeHub {
+    taskLocks: MVar(List(String, MVar Void)),
+    idLock: MVar Void,
+    activeChildren: MVar(List(String, Child)),
+    progressMap: MVar(List(String, String)),
+    managedProcs: MVar(List ManagedProcEntry),
+    procCounter: AtomicInt,
+    stateVersion: AtomicInt,
+}
+
+/// Create a `RuntimeHub` bound to a shared `stateVersion` atomic (used by WebUI SSE).
+pub def newRuntimeHub(stateVersion: AtomicInt): RuntimeHub = RuntimeHub {
+    taskLocks: mvarNew(Nil),
+    idLock: mvarNew(()),
+    activeChildren: mvarNew(Nil),
+    progressMap: mvarNew(Nil),
+    managedProcs: mvarNew(Nil),
+    procCounter: atomicNew(0),
+    stateVersion: stateVersion,
+}
+
+/// Create a standalone `RuntimeHub` for one-shot CLI commands and unit tests.
+pub def newStandaloneHub(): RuntimeHub = newRuntimeHub(atomicNew(1))
+
+/// Bump the shared state version so SSE subscribers refresh immediately.
+pub def bumpHubVersion(hub: RuntimeHub): Int = {
+    let prev = atomicAdd(hub.stateVersion, 1);
+    prev + 1
+}
+
+/// Read the current state version.
+pub def hubVersion(hub: RuntimeHub): Int = atomicLoad(hub.stateVersion)
+
+// ---------------------------------------------------------------------------
+// Keyed association list helpers (pure, O(N) for small active maps)
+// ---------------------------------------------------------------------------
+
+def assocFind(xs: List (String, a), key: String): Option a = {
+    let cur = cell xs;
+    let found = cell None;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons((k, v), rest) ->
+                if (k == key) {
+                    found <- Some(v);
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    @found
+}
+
+def assocPut(xs: List (String, a), key: String, val: a): List (String, a) =
+    Cons((key, val), listFilter(xs, (pair) -> match pair { (k, _) -> k != key }))
+
+def assocRemove(xs: List (String, a), key: String): List (String, a) =
+    listFilter(xs, (pair) -> match pair { (k, _) -> k != key })
+
+// ---------------------------------------------------------------------------
+// Task ID lock & Per-Task execution mutex
+// ---------------------------------------------------------------------------
+
+/// Serialize task ID allocation to eliminate duplicate IDs under concurrent creation.
+pub def withIdLock(hub: RuntimeHub, f: () -> a): a = {
+    let _ = mvarTake(hub.idLock);
+    let res = f();
+    mvarPut(hub.idLock, ());
+    res
+}
+
+def getOrCreateTaskLock(hub: RuntimeHub, taskId: String): MVar Void = {
+    let locks = mvarTake(hub.taskLocks);
+    match assocFind(locks, taskId) {
+        Some(mu) -> {
+            mvarPut(hub.taskLocks, locks);
+            mu
+        },
+        None -> {
+            let mu = mvarNew(());
+            mvarPut(hub.taskLocks, Cons((taskId, mu), locks));
+            mu
+        },
+    }
+}
+
+/// Execute `f` while holding the exclusive execution lock for `taskId`.
+pub def withTaskLock(hub: RuntimeHub, taskId: String, f: () -> a): a = {
+    let mu = getOrCreateTaskLock(hub, taskId);
+    let _ = mvarTake(mu);
+    let res = f();
+    mvarPut(mu, ());
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Active Child Process Registry (enables real process-group cancellation)
+// ---------------------------------------------------------------------------
+
+/// Register the currently running subprocess for `taskId`.
+pub def registerTaskChild(hub: RuntimeHub, taskId: String, child: Child): Void = {
+    let cur = mvarTake(hub.activeChildren);
+    mvarPut(hub.activeChildren, assocPut(cur, taskId, child))
+}
+
+/// Remove the subprocess entry for `taskId` once it has exited.
+pub def unregisterTaskChild(hub: RuntimeHub, taskId: String): Void = {
+    let cur = mvarTake(hub.activeChildren);
+    mvarPut(hub.activeChildren, assocRemove(cur, taskId))
+}
+
+/// Terminate a running task's process group (`SigTerm`, grace wait, then `SigKill`).
+/// Returns `true` if a live child was signaled.
+pub def cancelTaskChild(hub: RuntimeHub, taskId: String): Bool = {
+    let cur = mvarTake(hub.activeChildren);
+    match assocFind(cur, taskId) {
+        None -> {
+            mvarPut(hub.activeChildren, cur);
+            false
+        },
+        Some(child) -> {
+            mvarPut(hub.activeChildren, assocRemove(cur, taskId));
+            let _ = childSignal(child, SigTerm);
+            match childWaitTimeout(child, 1500) {
+                Ok(Some(_)) -> (),
+                _ -> {
+                    let _ = childSignal(child, SigKill);
+                    ()
+                },
+            };
+            let _ = bumpHubVersion(hub);
+            true
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Progress Status per Task (surfaced via SSE & TaskDto)
+// ---------------------------------------------------------------------------
+
+/// Update the live progress line for `taskId` and notify SSE listeners.
+pub def setTaskProgress(hub: RuntimeHub, taskId: String, line: String): Void = {
+    let cur = mvarTake(hub.progressMap);
+    mvarPut(hub.progressMap, assocPut(cur, taskId, line));
+    let _ = bumpHubVersion(hub);
+    ()
+}
+
+/// Clear the live progress line once `taskId` finishes.
+pub def clearTaskProgress(hub: RuntimeHub, taskId: String): Void = {
+    let cur = mvarTake(hub.progressMap);
+    mvarPut(hub.progressMap, assocRemove(cur, taskId));
+    let _ = bumpHubVersion(hub);
+    ()
+}
+
+/// Read the current live progress line for `taskId` (empty string if idle).
+pub def getTaskProgress(hub: RuntimeHub, taskId: String): String = {
+    let cur = mvarTake(hub.progressMap);
+    let res = match assocFind(cur, taskId) {
+        Some(s) -> s,
+        None -> "",
+    };
+    mvarPut(hub.progressMap, cur);
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Managed Background Processes (`proc_start` / `proc_list` / `proc_tail` / `proc_stop`)
+// ---------------------------------------------------------------------------
+
+def appendLogChunk(logMu: MVar Void, logPath: String, chunk: String): Void = {
+    let _ = mvarTake(logMu);
+    let prev = if (fileExists(logPath)) {
+        match readFile(logPath) {
+            Ok(s) -> s,
+            Err(_) -> "",
+        }
+    } else {
+        ""
+    };
+    let next = prev + chunk;
+    // Keep background process logs bounded to 256 KiB tail so disk never fills up.
+    let bounded = if (strLen(next) > 262144) {
+        strSlice(next, strLen(next) - 262144, strLen(next))
+    } else {
+        next
+    };
+    let _ = writeFileAtomic(logPath, bounded);
+    mvarPut(logMu, ())
+}
+
+/// Start a managed background shell process whose output streams to `<dataDir>/artifacts/proc_<id>.log`.
+pub def startManagedProc(
+    hub: RuntimeHub,
+    dataDir: String,
+    cmdStr: String,
+    workdir: String
+): Result ManagedProcInfo String = {
+    let artDir = pathJoin(dataDir, "artifacts");
+    let _ = mkdirAll(artDir)?;
+    let num = atomicAdd(hub.procCounter, 1) + 1;
+    let pidStr = "p" + intToStr(num);
+    let logPath = pathJoin(artDir, "proc_" + pidStr + ".log");
+    let _ = writeFileAtomic(logPath, "")?;
+
+    let base = cmdStdio(cmdOwnGroup(command("/bin/sh", ["-c", cmdStr]), true), Null, Piped, Piped);
+    let spec = if (workdir != "") cmdCwd(base, workdir) else base;
+    let child = procSpawn(spec)?;
+    let aliveFlag = atomicNew(1);
+    let entry = ManagedProcEntry {
+        id: pidStr,
+        cmd: cmdStr,
+        logPath: logPath,
+        child: child,
+        aliveFlag: aliveFlag,
+    };
+
+    let cur = mvarTake(hub.managedProcs);
+    mvarPut(hub.managedProcs, Cons(entry, cur));
+
+    let logMu = mvarNew(());
+    match childStdout(child) {
+        Some(outPipe) -> {
+            let _ = spawn(() -> {
+                let reading = cell true;
+                while (@reading) {
+                    match pipeRead(outPipe, 4096) {
+                        Ok(chunk) if (strLen(chunk) > 0) -> appendLogChunk(logMu, logPath, chunk),
+                        _ -> reading <- false,
+                    }
+                };
+                pipeClose(outPipe)
+            });
+            ()
+        },
+        None -> (),
+    };
+    match childStderr(child) {
+        Some(errPipe) -> {
+            let _ = spawn(() -> {
+                let reading = cell true;
+                while (@reading) {
+                    match pipeRead(errPipe, 4096) {
+                        Ok(chunk) if (strLen(chunk) > 0) -> appendLogChunk(logMu, logPath, chunk),
+                        _ -> reading <- false,
+                    }
+                };
+                pipeClose(errPipe)
+            });
+            ()
+        },
+        None -> (),
+    };
+    let _ = spawn(() -> {
+        let _ = childWait(child);
+        let _ = atomicAdd(aliveFlag, -1);
+        ()
+    });
+
+    Ok(ManagedProcInfo {
+        id: pidStr,
+        pid: childPid(child),
+        cmd: cmdStr,
+        logPath: logPath,
+        running: true,
+    })
+}
+
+/// List all managed background processes with live running status.
+pub def listManagedProcs(hub: RuntimeHub): List ManagedProcInfo = {
+    let cur = mvarTake(hub.managedProcs);
+    let infos = listMap(cur, (e: ManagedProcEntry) -> {
+        let isAlive = atomicLoad(e.aliveFlag) > 0 && match childTryWait(e.child) {
+            Ok(None) -> true,
+            _ -> false,
+        };
+        ManagedProcInfo {
+            id: e.id,
+            pid: childPid(e.child),
+            cmd: e.cmd,
+            logPath: e.logPath,
+            running: isAlive,
+        }
+    });
+    mvarPut(hub.managedProcs, cur);
+    listRev(infos)
+}
+
+/// Read the last `maxLines` lines from a managed process's log file.
+pub def tailManagedProc(hub: RuntimeHub, procId: String, maxLines: Int): Result String String = {
+    let cur = mvarTake(hub.managedProcs);
+    let found = cell None;
+    let c = cell cur;
+    let done = cell false;
+    while (!@done) {
+        match @c {
+            Nil -> done <- true,
+            Cons(e, rest) ->
+                if (e.id == procId) {
+                    found <- Some(e);
+                    done <- true
+                } else {
+                    c <- rest
+                },
+        }
+    };
+    mvarPut(hub.managedProcs, cur);
+    match @found {
+        None -> Err("process not found: " + procId),
+        Some(e) -> {
+            let statusTag = if (atomicLoad(e.aliveFlag) > 0) "running" else "exited";
+            let raw = match readFile(e.logPath) {
+                Ok(s) -> s,
+                Err(_) -> "",
+            };
+            let lim = if (maxLines > 0 && maxLines <= 500) maxLines else 80;
+            let lines = listRev(strSplitChar(raw, '\n'));
+            let picked = cell Nil;
+            let cnt = cell 0;
+            let lc = cell lines;
+            let ldone = cell false;
+            while (!@ldone && @cnt < lim) {
+                match @lc {
+                    Nil -> ldone <- true,
+                    Cons(line, lr) -> {
+                        picked <- Cons(line, @picked);
+                        cnt <- @cnt + 1;
+                        lc <- lr
+                    },
+                }
+            };
+            let body = strTrim(strJoin(@picked, "\n"));
+            let b = bufNew();
+            let _ = bufPushStr(b, "proc=");
+            let _ = bufPushStr(b, e.id);
+            let _ = bufPushStr(b, " pid=");
+            let _ = bufPushStr(b, intToStr(childPid(e.child)));
+            let _ = bufPushStr(b, " status=");
+            let _ = bufPushStr(b, statusTag);
+            let _ = bufPushStr(b, " log=");
+            let _ = bufPushStr(b, e.logPath);
+            if (body != "") {
+                let _ = bufPushStr(b, "\n");
+                let _ = bufPushStr(b, body);
+                ()
+            };
+            Ok(bufToString(b))
+        },
+    }
+}
+
+/// Stop a managed background process group (`SigTerm` then `SigKill`).
+pub def stopManagedProc(hub: RuntimeHub, procId: String): Result String String = {
+    let cur = mvarTake(hub.managedProcs);
+    let target = cell None;
+    let kept = cell Nil;
+    let c = cell cur;
+    let done = cell false;
+    while (!@done) {
+        match @c {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                if (e.id == procId) {
+                    target <- Some(e)
+                } else {
+                    kept <- Cons(e, @kept)
+                };
+                c <- rest
+            },
+        }
+    };
+    mvarPut(hub.managedProcs, listRev(@kept));
+    match @target {
+        None -> Err("process not found: " + procId),
+        Some(e) -> {
+            let _ = childSignal(e.child, SigTerm);
+            match childWaitTimeout(e.child, 1500) {
+                Ok(Some(_)) -> (),
+                _ -> {
+                    let _ = childSignal(e.child, SigKill);
+                    ()
+                },
+            };
+            Ok("stopped proc " + e.id + " (pid " + intToStr(childPid(e.child)) + ")")
+        },
+    }
+}
+
+/// Kill all active task children and managed background processes cleanly on shutdown.
+pub def shutdownHub(hub: RuntimeHub): Void = {
+    let children = mvarTake(hub.activeChildren);
+    mvarPut(hub.activeChildren, Nil);
+    let c1 = cell children;
+    let d1 = cell false;
+    while (!@d1) {
+        match @c1 {
+            Nil -> d1 <- true,
+            Cons((_, ch), rest) -> {
+                let _ = childSignal(ch, SigTerm);
+                c1 <- rest
+            },
+        }
+    };
+    let procs = mvarTake(hub.managedProcs);
+    mvarPut(hub.managedProcs, Nil);
+    let c2 = cell procs;
+    let d2 = cell false;
+    while (!@d2) {
+        match @c2 {
+            Nil -> d2 <- true,
+            Cons(e, rest) -> {
+                let _ = childSignal(e.child, SigTerm);
+                c2 <- rest
+            },
+        }
+    }
+}

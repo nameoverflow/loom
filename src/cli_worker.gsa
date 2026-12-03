@@ -1,0 +1,449 @@
+/// Streaming external CLI Worker engine (`cli_worker`):
+/// - Supports `cli:claude`, `cli:codex`, `cli:agy`, and custom shell commands
+/// - Uses `sys.proc.spawn` with `cmdOwnGroup(true)` + `Piped` stdout/stderr
+/// - Registers running `Child` in `RuntimeHub` so `cancel` terminates the process group
+/// - Streams live stdout JSON frames into `RuntimeHub` progress + SSE
+/// - Extracts and persists `cliSessionId` across turns so follow-ups truly `--resume`
+/// - Passes configured `[[mcp_servers]]` through to `claude` and `codex`
+
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.codec.{Value, VArr, VBool, VObj, VStr}
+use std.list.{listAppend}
+use std.str.{intToStr, strIndexOfByte, strStartsWith, strTrim}
+use std.sync.{AtomicInt, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake}
+use std.task.{spawn}
+use sys.proc.{
+    Command, ExitStatus, Exited, Null, Piped, SigKill, SigTerm, Signaled,
+    childSignal, childStderr, childStdout, childWait,
+    cmdCwd, cmdOwnGroup, cmdStdio, command, pipeClose, pipeRead,
+    spawn as procSpawn,
+}
+use sys.time.{monotonicMs, sleepMs}
+use json_gsa.{parse as jsonParse}
+use types.*
+use handover.{nextSeq}
+use store.{appendSessionEntry, loadSession, loadTask, saveTask, truncateOrSpill, valField, valStr}
+use runtime.{RuntimeHub, clearTaskProgress, registerTaskChild, setTaskProgress, unregisterTaskChild}
+use mcp.{buildClaudeMcpConfigJson, buildCodexMcpFlags}
+
+/// Closed sum type for supported external CLI coding engines.
+pub data CliEngine : Eq {
+    EngineClaude,
+    EngineCodex,
+    EngineAgy,
+    EngineCustom(String),
+}
+
+pub def parseCliEngine(cliName: String): CliEngine =
+    if (cliName == "claude") EngineClaude
+    else if (cliName == "codex") EngineCodex
+    else if (cliName == "agy") EngineAgy
+    else EngineCustom(cliName)
+
+/// Parsed frame extracted from one stdout line of an external CLI worker.
+pub data CliFrame {
+    FrameSessionId(String),
+    FrameProgress(String),
+    FrameFinal { text: String, isError: Bool, sessionId: String },
+    FramePlain(String),
+    FrameIgnore,
+}
+
+def compactLine(s: String, maxLen: Int): String = {
+    let t = strTrim(s);
+    if (strLen(t) > maxLen) strSlice(t, 0, maxLen) + "..." else t
+}
+
+/// Pure, unit-testable line parser for Claude stream-json, Codex JSONL, and Agy JSON envelopes.
+pub def parseCliStreamLine(engine: CliEngine, rawLine: String): CliFrame = {
+    let line = strTrim(rawLine);
+    if (line == "") {
+        FrameIgnore
+    } else if (!strStartsWith(line, "{")) {
+        FramePlain(line)
+    } else {
+        match jsonParse(line) {
+            Err(_) -> FramePlain(line),
+            Ok(v) -> match engine {
+                EngineClaude -> parseClaudeFrame(v),
+                EngineCodex -> parseCodexFrame(v),
+                EngineAgy -> parseAgyFrame(v),
+                EngineCustom(_) -> FramePlain(line),
+            },
+        }
+    }
+}
+
+def parseClaudeFrame(v: Value): CliFrame = {
+    let kind = valStr(v, "type", "");
+    let sid = valStr(v, "session_id", "");
+    if (kind == "system") {
+        if (sid != "") FrameSessionId(sid)
+        else FrameProgress("claude: " + valStr(v, "subtype", "init"))
+    } else if (kind == "result") {
+        let isErr = match valField(v, "is_error") {
+            Some(VBool(b)) -> b,
+            _ -> false,
+        };
+        let resText = valStr(v, "result", "");
+        FrameFinal { text: resText, isError: isErr, sessionId: sid }
+    } else if (kind == "assistant") {
+        // Inspect content blocks for tool_use or text preview.
+        let preview = match valField(v, "message") {
+            Some(msg) -> match valField(msg, "content") {
+                Some(VArr(Cons(blk, _))) -> {
+                    let bType = valStr(blk, "type", "");
+                    if (bType == "tool_use") "claude: calling " + valStr(blk, "name", "tool")
+                    else if (bType == "text") "claude: " + compactLine(valStr(blk, "text", ""), 96)
+                    else "claude: working..."
+                },
+                _ -> "claude: working...",
+            },
+            None -> "claude: working...",
+        };
+        FrameProgress(preview)
+    } else if (sid != "") {
+        FrameSessionId(sid)
+    } else {
+        FrameIgnore
+    }
+}
+
+def parseCodexFrame(v: Value): CliFrame = {
+    let kind = valStr(v, "type", "");
+    if (kind == "thread.started") {
+        let tid = valStr(v, "thread_id", "");
+        if (tid != "") FrameSessionId(tid) else FrameProgress("codex: thread started")
+    } else if (kind == "item.started" || kind == "item.completed") {
+        match valField(v, "item") {
+            Some(item) -> {
+                let itemType = valStr(item, "type", "");
+                if (itemType == "agent_message") {
+                    let txt = valStr(item, "text", "");
+                    if (kind == "item.completed" && txt != "") {
+                        FrameFinal { text: txt, isError: false, sessionId: "" }
+                    } else if (txt != "") {
+                        FrameProgress("codex: " + compactLine(txt, 96))
+                    } else {
+                        FrameIgnore
+                    }
+                } else if (itemType == "command_execution") {
+                    let cmd = valStr(item, "command", "");
+                    FrameProgress("codex: running " + compactLine(cmd, 80))
+                } else if (itemType == "file_change") {
+                    FrameProgress("codex: editing files")
+                } else if (itemType == "mcp_tool_call") {
+                    FrameProgress("codex: mcp " + valStr(item, "tool", "call"))
+                } else {
+                    FrameProgress("codex: " + itemType)
+                }
+            },
+            None -> FrameIgnore,
+        }
+    } else if (kind == "turn.failed" || kind == "error") {
+        let msg = valStr(v, "message", "");
+        let errTxt = if (msg != "") msg else match valField(v, "error") {
+            Some(eObj) -> valStr(eObj, "message", "codex turn failed"),
+            None -> "codex turn failed",
+        };
+        FrameFinal { text: errTxt, isError: true, sessionId: "" }
+    } else {
+        FrameIgnore
+    }
+}
+
+def parseAgyFrame(v: Value): CliFrame = {
+    let sid = valStr(v, "conversation_id", "");
+    let status = valStr(v, "status", "");
+    let errStr = valStr(v, "error", "");
+    let resp = valStr(v, "response", "");
+    if (status == "ERROR" || errStr != "") {
+        FrameFinal {
+            text: if (errStr != "") errStr else "agy error",
+            isError: true,
+            sessionId: sid,
+        }
+    } else if (resp != "" || sid != "") {
+        FrameFinal { text: resp, isError: false, sessionId: sid }
+    } else {
+        FrameIgnore
+    }
+}
+
+def buildCliCommand(cfg: LoomConfig, task: TaskRecord, engine: CliEngine, inputMessage: String): Command = {
+    let base = match engine {
+        EngineClaude -> {
+            let coreArgs = [
+                "-p",
+                "--output-format", "stream-json",
+                "--verbose",
+                "--dangerously-skip-permissions",
+            ];
+            let withResume = if (task.cliSessionId != "") {
+                listAppend(coreArgs, ["--resume", task.cliSessionId])
+            } else {
+                coreArgs
+            };
+            let withMcp = match buildClaudeMcpConfigJson(cfg.mcpServers) {
+                Some(mcpJson) -> listAppend(withResume, ["--mcp-config", mcpJson]),
+                None -> withResume,
+            };
+            command("claude", listAppend(withMcp, [inputMessage]))
+        },
+        EngineCodex -> {
+            let mcpFlags = buildCodexMcpFlags(cfg.mcpServers);
+            let args = if (task.cliSessionId != "") {
+                listAppend(
+                    ["exec", "resume", task.cliSessionId, "--json", "--full-auto", "--skip-git-repo-check"],
+                    listAppend(mcpFlags, [inputMessage])
+                )
+            } else {
+                listAppend(
+                    ["exec", "--json", "--full-auto", "--skip-git-repo-check"],
+                    listAppend(mcpFlags, [inputMessage])
+                )
+            };
+            command("codex", args)
+        },
+        EngineAgy -> {
+            let envScrub = [
+                "-u", "ANTIGRAVITY_GEMINI_DIR",
+                "-u", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+                "-u", "ANTIGRAVITY_APP_DATA_DIR",
+                "-u", "ANTIGRAVITY_AGENT",
+                "-u", "ANTIGRAVITY_LS_ADDRESS",
+                "-u", "ANTIGRAVITY_CONVERSATION_ID",
+                "-u", "ANTIGRAVITY_TRAJECTORY_ID",
+                "-u", "ANTIGRAVITY_SOURCE_METADATA",
+                "agy",
+                "--output-format", "json",
+                "--dangerously-skip-permissions",
+            ];
+            let args = if (task.cliSessionId != "") {
+                listAppend(envScrub, ["--resume", task.cliSessionId, "-p", inputMessage])
+            } else {
+                listAppend(envScrub, ["-p", inputMessage])
+            };
+            command("/usr/bin/env", args)
+        },
+        EngineCustom(cmdStr) -> command("/bin/sh", ["-c", cmdStr]),
+    };
+    let piped = cmdStdio(cmdOwnGroup(base, true), Null, Piped, Piped);
+    if (task.workdir != "") cmdCwd(piped, task.workdir) else piped
+}
+
+/// Run an external CLI agent (`claude`, `codex`, `agy`, or custom command) with streaming progress,
+/// true process-group cancellation via `RuntimeHub`, configurable timeout, and persistent `cliSessionId`.
+pub def runCliWorkerEx(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    task: TaskRecord,
+    cliName: String,
+    inputMessage: String,
+    nowMs: Int
+): Result TaskRecord String = {
+    let sessId = "task_" + task.id;
+    let sess0 = loadSession(cfg.dataDir, sessId);
+    let userEntry = plainEntry(nextSeq(sess0.entries), nowMs, sess0.generation, RoleUser, inputMessage, "", "");
+    let sess1 = appendSessionEntry(cfg.dataDir, sess0, userEntry)?;
+
+    let engine = parseCliEngine(cliName);
+    let spec = buildCliCommand(cfg, task, engine, inputMessage);
+    setTaskProgress(hub, task.id, "starting cli:" + cliName + "...");
+
+    match procSpawn(spec) {
+        Err(e) -> {
+            clearTaskProgress(hub, task.id);
+            let failed = failTask(task, "cli worker launch failed: " + e, nowMs);
+            let _ = saveTask(cfg.dataDir, failed)?;
+            Ok(failed)
+        },
+        Ok(child) -> {
+            registerTaskChild(hub, task.id, child);
+            let doneFlag = atomicNew(0);
+            let timedOutFlag = atomicNew(0);
+            let timeoutMs = if (cfg.cliWorkerTimeoutMs >= 5000) cfg.cliWorkerTimeoutMs else 1800000;
+
+            // Watchdog thread enforces `cliWorkerTimeoutMs` without blocking streaming stdout.
+            let _ = spawn(() -> {
+                let dl = monotonicMs() + timeoutMs;
+                let waiting = cell true;
+                while (@waiting && atomicLoad(doneFlag) == 0) {
+                    if (monotonicMs() >= dl) {
+                        atomicStore(timedOutFlag, 1);
+                        let _ = childSignal(child, SigTerm);
+                        sleepMs(1000);
+                        if (atomicLoad(doneFlag) == 0) {
+                            let _ = childSignal(child, SigKill);
+                            ()
+                        };
+                        waiting <- false
+                    } else {
+                        sleepMs(250)
+                    }
+                }
+            });
+
+            // Concurrent stderr drainer prevents pipe deadlocks.
+            let stderrBox = mvarNew("");
+            match childStderr(child) {
+                Some(errPipe) -> {
+                    let _ = spawn(() -> {
+                        let eb = bufNew();
+                        let reading = cell true;
+                        while (@reading) {
+                            match pipeRead(errPipe, 4096) {
+                                Ok(chunk) if (strLen(chunk) > 0) -> {
+                                    let _ = bufPushStr(eb, chunk);
+                                    ()
+                                },
+                                _ -> reading <- false,
+                            }
+                        };
+                        pipeClose(errPipe);
+                        let _ = mvarTake(stderrBox);
+                        mvarPut(stderrBox, bufToString(eb))
+                    });
+                    ()
+                },
+                None -> (),
+            };
+
+            let discoveredSid = cell task.cliSessionId;
+            let finalText = cell "";
+            let finalIsErr = cell false;
+            let rawLines = bufNew();
+
+            let handleLine = (rawLine: String) -> {
+                match parseCliStreamLine(engine, rawLine) {
+                    FrameIgnore -> (),
+                    FrameSessionId(sid) -> {
+                        if (sid != "") {
+                            discoveredSid <- sid;
+                            setTaskProgress(hub, task.id, cliName + ": session " + compactLine(sid, 24))
+                        }
+                    },
+                    FrameProgress(msg) -> setTaskProgress(hub, task.id, msg),
+                    FrameFinal { text, isError, sessionId } -> {
+                        if (sessionId != "") { discoveredSid <- sessionId };
+                        if (text != "") { finalText <- text };
+                        if (isError) { finalIsErr <- true };
+                        setTaskProgress(hub, task.id, cliName + ": finalizing...")
+                    },
+                    FramePlain(txt) -> {
+                        let _ = bufPushStr(rawLines, txt);
+                        let _ = bufPushStr(rawLines, "\n");
+                        ()
+                    },
+                }
+            };
+
+            match childStdout(child) {
+                Some(outPipe) -> {
+                    let rem = cell "";
+                    let reading = cell true;
+                    while (@reading) {
+                        match pipeRead(outPipe, 8192) {
+                            Ok(chunk) if (strLen(chunk) > 0) -> {
+                                rem <- @rem + chunk;
+                                let draining = cell true;
+                                while (@draining) {
+                                    let cur = @rem;
+                                    match strIndexOfByte(cur, 10, 0) {
+                                        Some(nlIdx) -> {
+                                            let line = strSlice(cur, 0, nlIdx);
+                                            rem <- strSlice(cur, nlIdx + 1, strLen(cur));
+                                            handleLine(line)
+                                        },
+                                        None -> draining <- false,
+                                    }
+                                }
+                            },
+                            _ -> reading <- false,
+                        }
+                    };
+                    if (strTrim(@rem) != "") {
+                        handleLine(@rem)
+                    };
+                    pipeClose(outPipe)
+                },
+                None -> (),
+            };
+
+            let statusRes = childWait(child);
+            atomicStore(doneFlag, 1);
+            unregisterTaskChild(hub, task.id);
+            clearTaskProgress(hub, task.id);
+
+            // Brief pause so stderr reader finishes flushing before we read `stderrBox`.
+            sleepMs(20);
+            let errOutput = mvarTake(stderrBox);
+            mvarPut(stderrBox, errOutput);
+
+            let taskWithSid = if (@discoveredSid != "" && @discoveredSid != task.cliSessionId) {
+                withTaskCliSession(task, @discoveredSid, nowMs)
+            } else {
+                task
+            };
+
+            if (atomicLoad(timedOutFlag) != 0) {
+                let failed = failTask(taskWithSid, "cli worker timed out after " + intToStr(timeoutMs) + "ms", nowMs);
+                let _ = saveTask(cfg.dataDir, failed)?;
+                Ok(failed)
+            } else {
+                let plainOut = strTrim(bufToString(rawLines));
+                let chosenRaw = if (strTrim(@finalText) != "") strTrim(@finalText)
+                    else if (plainOut != "") plainOut
+                    else strTrim(errOutput);
+                let text = truncateOrSpill(
+                    cfg.dataDir,
+                    taskWithSid.id,
+                    "cli_" + intToStr(taskWithSid.version + 1),
+                    chosenRaw,
+                    cfg.maxToolOutputBytes
+                );
+                let asstEntry = plainEntry(
+                    nextSeq(sess1.entries),
+                    nowMs,
+                    sess1.generation,
+                    RoleAssistant,
+                    text,
+                    "cli:" + cliName,
+                    ""
+                );
+                let _ = appendSessionEntry(cfg.dataDir, sess1, asstEntry)?;
+
+                match statusRes {
+                    Ok(Exited(0)) if (!@finalIsErr) -> {
+                        let updated = submitWorkerResult(taskWithSid, text, nowMs)?;
+                        let _ = saveTask(cfg.dataDir, updated)?;
+                        Ok(updated)
+                    },
+                    Ok(Exited(0)) -> {
+                        let failed = failTask(taskWithSid, "cli worker reported error: " + text, nowMs);
+                        let _ = saveTask(cfg.dataDir, failed)?;
+                        Ok(failed)
+                    },
+                    Ok(Exited(code)) -> {
+                        let failed = failTask(taskWithSid, "cli worker exited with code " + intToStr(code) + ": " + text, nowMs);
+                        let _ = saveTask(cfg.dataDir, failed)?;
+                        Ok(failed)
+                    },
+                    Ok(Signaled(sig)) -> match loadTask(cfg.dataDir, taskWithSid.id) {
+                        Ok(diskTask) if (diskTask.status == TaskCancelled) -> Ok(diskTask),
+                        _ -> {
+                            let failed = failTask(taskWithSid, "cli worker killed by signal " + intToStr(sig), nowMs);
+                            let _ = saveTask(cfg.dataDir, failed)?;
+                            Ok(failed)
+                        },
+                    },
+                    Err(e) -> {
+                        let failed = failTask(taskWithSid, "cli worker wait failed: " + e, nowMs);
+                        let _ = saveTask(cfg.dataDir, failed)?;
+                        Ok(failed)
+                    },
+                }
+            }
+        },
+    }
+}

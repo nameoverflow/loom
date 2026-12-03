@@ -1,3 +1,9 @@
+/// Sessionless Router orchestration (`router`):
+/// - Keeps one lightweight continuous `router` conversation with Top-8 priority task board
+/// - Delegates coding, shell, browser/MCP, and multi-step work to isolated `task_<id>` Workers
+/// - Supports `cli:agy` / `cli:claude` / `cli:codex` / `builtin`, optional `isolate_branch` git worktrees,
+///   per-task `interval_ms` loops, and process-group cancellation via `RuntimeHub`
+
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.codec.{object, strVal}
 use std.list.{listLen, listRev}
@@ -6,16 +12,22 @@ use std.sync.{Chan}
 use json_gsa.{stringify as jsonStringify}
 use types.*
 use handover.{checkHandoverTrigger, historyRead, historySearch, liveWindow, nextSeq, performHandover}
-use store.{appendSessionEntry, ensureLayout, listOpenTasks, listTasks, loadMemory, loadSession, loadTask, saveMemory, saveTask, valInt, valStr}
+use store.{
+    appendSessionEntry, computeNextTaskId, ensureLayout, listOpenTasks, listTasks,
+    loadMemory, loadSession, loadTask, saveMemory, saveTask, valBool, valInt, valStr,
+}
 use skills.{copySkill, createUserSkill, deleteUserSkill, loadSkills, renderSkillsPrompt}
 use provider.{LlmReply, ToolCallReq, ToolSpec, UsageInfo, callModel, consultReadOnly}
-use worker.{readFileTool, runLoopTick, runTaskWorker, webFetchTool}
-use daemon.{spawnAsyncWorker}
+use runtime.{RuntimeHub, cancelTaskChild, newStandaloneHub, withIdLock}
+use dev_tools.{cleanupGitWorktree, createGitWorktree}
+use mcp.{McpPool, newMcpPool}
+use worker.{readFileTool, runLoopTickEx, runTaskWorkerEx, webFetchTool}
+use daemon.{spawnAsyncWorkerEx}
 
 def routerToolSpecs(): List ToolSpec = [
     ToolSpec {
         name: "task_create",
-        description: "Delegate complex work to an isolated Worker Task. Pass a self-contained `content` brief and optional `workdir` / `backend` (`builtin`, `cli:claude`, `cli:codex`).",
+        description: "Delegate complex work to an isolated Worker Task. Pass a self-contained `content` brief, optional `workdir`, optional `backend` (`builtin`, `cli:claude`, `cli:codex`, `cli:agy`; omit for configured default), and optional `isolate_branch` (boolean: create a dedicated git worktree branch).",
         paramsSchema: object([
             ("type", strVal("object")),
             ("properties", object([
@@ -23,12 +35,13 @@ def routerToolSpecs(): List ToolSpec = [
                 ("content", object([("type", strVal("string"))])),
                 ("backend", object([("type", strVal("string"))])),
                 ("workdir", object([("type", strVal("string"))])),
+                ("isolate_branch", object([("type", strVal("boolean"))])),
             ])),
         ]),
     },
     ToolSpec {
         name: "loop_create",
-        description: "Create a persistent zero-token Loop Task with a shell sentinel `check_cmd`.",
+        description: "Create a persistent zero-token Loop Task with a shell sentinel `check_cmd`, optional `until` stop condition, `interval_ms` (default 15000), and `max_runs`.",
         paramsSchema: object([
             ("type", strVal("object")),
             ("properties", object([
@@ -37,6 +50,8 @@ def routerToolSpecs(): List ToolSpec = [
                 ("check_cmd", object([("type", strVal("string"))])),
                 ("until", object([("type", strVal("string"))])),
                 ("max_runs", object([("type", strVal("integer"))])),
+                ("interval_ms", object([("type", strVal("integer"))])),
+                ("workdir", object([("type", strVal("string"))])),
             ])),
         ]),
     },
@@ -176,8 +191,7 @@ def compactPreview(s: String, maxBytes: Int): String = {
     let n = strLen(trimmed);
     let b = bufNew();
     let i = cell 0;
-    let limit = if (n > maxBytes) { maxBytes } else { n };
-    // Step back from UTF-8 continuation bytes (10xxxxxx = 0x80..0xBF) so we never split a multi-byte char.
+    let limit = if (n > maxBytes) maxBytes else n;
     let safeEnd = cell limit;
     if (limit < n) {
         while (@safeEnd > 0 && (strByteAt(trimmed, @safeEnd) >= 128 && strByteAt(trimmed, @safeEnd) < 192)) {
@@ -196,7 +210,7 @@ def compactPreview(s: String, maxBytes: Int): String = {
         i <- @i + 1
     };
     let out = bufToString(b);
-    if (@safeEnd < n) { out + "..." } else { out }
+    if (@safeEnd < n) out + "..." else out
 }
 
 def taskPriorityRank(t: TaskRecord): Int = match t.status {
@@ -211,21 +225,14 @@ def taskPriorityRank(t: TaskRecord): Int = match t.status {
 def taskComesBefore(a: TaskRecord, b: TaskRecord): Bool = {
     let ra = taskPriorityRank(a);
     let rb = taskPriorityRank(b);
-    if (ra != rb) {
-        ra < rb
-    } else {
-        a.updatedAtMs > b.updatedAtMs
-    }
+    if (ra != rb) ra < rb else a.updatedAtMs > b.updatedAtMs
 }
 
 def insertTaskSorted(sorted: List TaskRecord, item: TaskRecord): List TaskRecord = match sorted {
     Nil -> [item],
     Cons(h, t) ->
-        if (taskComesBefore(item, h)) {
-            Cons(item, sorted)
-        } else {
-            Cons(h, insertTaskSorted(t, item))
-        },
+        if (taskComesBefore(item, h)) Cons(item, sorted)
+        else Cons(h, insertTaskSorted(t, item)),
 }
 
 def sortTasksByPriority(tasks: List TaskRecord): List TaskRecord = {
@@ -263,8 +270,7 @@ def toLowerAsciiRouter(s: String): String = {
 }
 
 /// Format a bounded, priority-ordered task board for the Router system prompt.
-/// Prevents attention dilution and prompt-cache bloat when many tasks exist.
-pub def formatBoundedTaskBoard(tasks: List TaskRecord, maxItems: Int, maxResultBytes: Int): String = {
+pub def formatBoundedTaskBoard(tasks: List TaskRecord, maxItems: Int, maxResultBytes: Int): String =
     match tasks {
         Nil -> "(no tasks)",
         Cons(_, _) -> {
@@ -304,7 +310,6 @@ pub def formatBoundedTaskBoard(tasks: List TaskRecord, maxItems: Int, maxResultB
             bufToString(b)
         },
     }
-}
 
 def formatTaskBoard(tasks: List TaskRecord): String =
     formatBoundedTaskBoard(tasks, 100, 240)
@@ -316,7 +321,7 @@ pub def searchTasks(dataDir: String, query: String, limit: Int): String = {
         "(empty query)"
     } else {
         let qLower = toLowerAsciiRouter(qClean);
-        let maxHits = if (limit > 0 && limit <= 50) { limit } else { 8 };
+        let maxHits = if (limit > 0 && limit <= 50) limit else 8;
         let all = sortTasksByPriority(listTasks(dataDir));
         let b = bufNew();
         let found = cell 0;
@@ -364,12 +369,11 @@ pub def searchTasks(dataDir: String, query: String, limit: Int): String = {
             }
         };
         let out = bufToString(b);
-        if (out == "") { "(no matching tasks)" } else { out }
+        if (out == "") "(no matching tasks)" else out
     }
 }
 
-/// Lightweight read-only consultation of a Task's isolated Worker transcript (`task_ask` / `memory.ask_worker`).
-/// Returns a concise distilled answer so raw Worker tool logs never pollute Router's context window.
+/// Lightweight read-only consultation of a Task's isolated Worker transcript (`task_ask`).
 pub def askTaskWorker(cfg: LoomConfig, taskId: String, question: String): Result String String = {
     let tid = strTrim(taskId);
     let q = strTrim(question);
@@ -393,7 +397,6 @@ pub def askTaskWorker(cfg: LoomConfig, taskId: String, question: String): Result
             ()
         };
         let _ = bufPushStr(b, "\n\nIsolated Worker Transcript:\n");
-        // Keep consultation payload bounded (~24 KB) starting from the newest entries backward, then emit in order.
         let revEntries = listRev(sess.entries);
         let kept = cell Nil;
         let usedBytes = cell 0;
@@ -414,7 +417,7 @@ pub def askTaskWorker(cfg: LoomConfig, taskId: String, question: String): Result
                 },
             }
         };
-        let kc = cell @kept;
+        let kc = cell @ kept;
         let kdone = cell false;
         while (!@kdone) {
             match @kc {
@@ -435,7 +438,7 @@ pub def applyMemoryUpdate(
     prev: WorkspaceMemory,
     mode: String,
     body: String,
-    nowMs: Int64
+    nowMs: Int
 ): Result (WorkspaceMemory, String) String = {
     let nextContent = if (mode == "replace") {
         strTrim(body)
@@ -475,7 +478,7 @@ def formatEntries(entries: List TranscriptEntry): String = {
         }
     };
     let s = bufToString(b);
-    if (s == "") { "(no matches)" } else { s }
+    if (s == "") "(no matches)" else s
 }
 
 def buildRouterSystemPrompt(
@@ -487,7 +490,7 @@ def buildRouterSystemPrompt(
     let b = bufNew();
     let _ = bufPushStr(b, "You are Loom's sessionless Router.\n");
     let _ = bufPushStr(b, "Answer quick questions directly (you may use read-only `read_file` and `web_fetch` directly).\n");
-    let _ = bufPushStr(b, "Delegate multi-step edits, shell commands, coding, or heavy research via `task_create`, and recurring watches via `loop_create`.\n");
+    let _ = bufPushStr(b, "Delegate multi-step edits, shell commands, coding, browser automation, or heavy research via `task_create`, and recurring watches via `loop_create`.\n");
     let _ = bufPushStr(b, "Keep this conversation lightweight: use `task_search` to find past tasks and `task_ask` to query a task's isolated Worker transcript without pulling raw logs into Router.\n");
     let _ = bufPushStr(b, "Keep Shared Workspace Memory concise (<= 4 KB); use `memory_update` with `mode: \"replace\"` to consolidate or remove outdated facts.\n\n");
     if (memory.content != "") {
@@ -511,42 +514,47 @@ def buildRouterSystemPrompt(
     bufToString(b)
 }
 
-def nextTaskId(dataDir: String): String = {
-    let existing = listTasks(dataDir);
-    let count = cell 1;
-    let cur = cell existing;
-    let done = cell false;
-    while (!@done) {
-        match @cur {
-            Nil -> done <- true,
-            Cons(_, rest) -> {
-                count <- @count + 1;
-                cur <- rest
-            },
-        }
-    };
-    "t" + intToStr(@count)
-}
-
 def updateRouterUsage(s: SessionState, usage: UsageInfo, model: String): SessionState = SessionState {
     sessionId: s.sessionId,
     generation: s.generation,
     compactedThrough: s.compactedThrough,
     lastCallAtMs: s.lastCallAtMs,
     lastModel: model,
-    lastPromptTokens: if (usage.promptTokens > 0) { usage.promptTokens } else { s.lastPromptTokens },
+    lastPromptTokens: if (usage.promptTokens > 0) usage.promptTokens else s.lastPromptTokens,
     estPromptTokens: s.estPromptTokens,
     entries: s.entries,
     lastHandover: s.lastHandover,
 }
 
-/// Send a user message to the continuous sessionless Router.
-/// When `asyncCh` is `Some(ch)`, `task_create` spawns Workers asynchronously in the background
-/// so Router replies immediately without blocking.
-pub def routerChatTurnEx(
+def allocateAndSaveTask(
     cfg: LoomConfig,
+    hub: RuntimeHub,
+    title: String,
+    content: String,
+    backend: WorkerBackend,
+    workdir: String,
+    isolateBranch: Bool,
+    nowMs: Int
+): Result TaskRecord String = withIdLock(hub, () -> {
+    let tid = computeNextTaskId(cfg.dataDir);
+    let baseTask = newOneShotTask(tid, title, content, backend, workdir, nowMs);
+    let finalTask = if (isolateBranch) {
+        let (wtPath, wtBranch) = createGitWorktree(cfg.dataDir, tid, workdir)?;
+        withTaskWorktree(baseTask, wtPath, wtBranch, nowMs)
+    } else {
+        baseTask
+    };
+    let _ = saveTask(cfg.dataDir, finalTask)?;
+    Ok(finalTask)
+})
+
+/// Send a user message to the continuous sessionless Router with shared `RuntimeHub` and `McpPool`.
+pub def routerChatTurnWithHub(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    mcpPool: McpPool,
     userText: String,
-    nowMs: Int64,
+    nowMs: Int,
     asyncCh: Option (Chan String)
 ): Result String String = {
     let _ = ensureLayout(cfg.dataDir)?;
@@ -555,7 +563,6 @@ pub def routerChatTurnEx(
     let memory = loadMemory(cfg.dataDir);
     let skills = loadSkills(cfg.dataDir);
 
-    // 1. Check automatic Zero-LLM Context Handover (ContextLimit / ColdCache / ModelSwitch).
     let sessAfterHandover = match checkHandoverTrigger(sess0, cfg.model, nowMs, cfg) {
         None -> sess0,
         Some(reason) -> {
@@ -565,21 +572,11 @@ pub def routerChatTurnEx(
         },
     };
 
-    // 2. Append user message to Router transcript.
-    let userEntry = TranscriptEntry {
-        seq: nextSeq(sessAfterHandover.entries),
-        tsMs: nowMs,
-        generation: sessAfterHandover.generation,
-        role: RoleUser,
-        content: userText,
-        toolName: "",
-        toolCallId: "",
-    };
+    let userEntry = plainEntry(nextSeq(sessAfterHandover.entries), nowMs, sessAfterHandover.generation, RoleUser, userText, "", "");
     let sess = cell appendSessionEntry(cfg.dataDir, sessAfterHandover, userEntry)?;
     let sysPrompt = buildRouterSystemPrompt(openTasks, memory, skills, userText);
     let tools = routerToolSpecs();
 
-    // 3. Bounded Router turn loop (executes ALL tool calls returned in each turn).
     let step = cell 0;
     let finalReply = cell None;
     let memCell = cell memory;
@@ -593,15 +590,7 @@ pub def routerChatTurnEx(
                 sess <- updateRouterUsage(@sess, usage, cfg.model);
                 match toolCalls {
                     Nil -> {
-                        let asstEntry = TranscriptEntry {
-                            seq: nextSeq((@sess).entries),
-                            tsMs: nowMs,
-                            generation: (@sess).generation,
-                            role: RoleAssistant,
-                            content: text,
-                            toolName: "",
-                            toolCallId: "",
-                        };
+                        let asstEntry = plainEntry(nextSeq((@sess).entries), nowMs, (@sess).generation, RoleAssistant, text, "", "");
                         sess <- appendSessionEntry(cfg.dataDir, @sess, asstEntry)?;
                         finalReply <- Some(text)
                     },
@@ -612,47 +601,32 @@ pub def routerChatTurnEx(
                             match @tcCur {
                                 Nil -> tcDone <- true,
                                 Cons(tc, tcRest) -> {
-                                    let callEntry = TranscriptEntry {
-                                        seq: nextSeq((@sess).entries),
-                                        tsMs: nowMs,
-                                        generation: (@sess).generation,
-                                        role: RoleToolCall,
-                                        content: jsonStringify(tc.args),
-                                        toolName: tc.name,
-                                        toolCallId: tc.id,
-                                    };
+                                    let callEntry = plainEntry(
+                                        nextSeq((@sess).entries), nowMs, (@sess).generation,
+                                        RoleToolCall, jsonStringify(tc.args), tc.name, tc.id
+                                    );
                                     sess <- appendSessionEntry(cfg.dataDir, @sess, callEntry)?;
 
                                     let toolResult = if (tc.name == "task_create") {
                                         let title = valStr(tc.args, "title", "Untitled Task");
                                         let content = valStr(tc.args, "content", title);
-                                        let backend = parseBackend(valStr(tc.args, "backend", "builtin"));
+                                        let backendStr = strTrim(valStr(tc.args, "backend", ""));
+                                        let backend = if (backendStr != "") parseBackend(backendStr) else cfg.defaultWorkerBackend;
                                         let workdir = valStr(tc.args, "workdir", "");
-                                        let tid = nextTaskId(cfg.dataDir);
-                                        let newTask = TaskRecord {
-                                            id: tid,
-                                            title: title,
-                                            content: content,
-                                            kind: OneShotTask,
-                                            status: TaskActive,
-                                            version: 0,
-                                            backend: backend,
-                                            workdir: workdir,
-                                            cliSessionId: "",
-                                            createdAtMs: nowMs,
-                                            updatedAtMs: nowMs,
-                                            lastResult: "",
-                                        };
-                                        let _ = saveTask(cfg.dataDir, newTask)?;
-                                        match asyncCh {
-                                            Some(ch) -> {
-                                                let _ = spawnAsyncWorker(cfg.dataDir, tid, content, nowMs, ch);
-                                                "Spawned Task " + tid + " [active] in background: " + title
-                                            },
-                                            None -> match runTaskWorker(cfg, newTask, content, @memCell, skills, nowMs) {
-                                                Ok(doneTask) ->
-                                                    "Task " + doneTask.id + " [" + taskStatusLabel(doneTask.status) + "]: " + doneTask.lastResult,
-                                                Err(e) -> "Task " + tid + " worker error: " + e,
+                                        let isolateBranch = valBool(tc.args, "isolate_branch", false);
+                                        match allocateAndSaveTask(cfg, hub, title, content, backend, workdir, isolateBranch, nowMs) {
+                                            Err(e) -> "error creating task: " + e,
+                                            Ok(newTask) -> match asyncCh {
+                                                Some(ch) -> {
+                                                    let _ = spawnAsyncWorkerEx(cfg.dataDir, hub, mcpPool, newTask.id, content, nowMs, ch);
+                                                    "Spawned Task " + newTask.id + " [active] in background: " + title
+                                                        + (if (newTask.worktreeBranch != "") " (branch " + newTask.worktreeBranch + ")" else "")
+                                                },
+                                                None -> match runTaskWorkerEx(cfg, hub, mcpPool, newTask, content, @memCell, skills, nowMs) {
+                                                    Ok(doneTask) ->
+                                                        "Task " + doneTask.id + " [" + taskStatusLabel(doneTask.status) + "]: " + doneTask.lastResult,
+                                                    Err(e) -> "Task " + newTask.id + " worker error: " + e,
+                                                },
                                             },
                                         }
                                     } else if (tc.name == "loop_create") {
@@ -661,29 +635,15 @@ pub def routerChatTurnEx(
                                         let checkCmd = valStr(tc.args, "check_cmd", "echo ok");
                                         let untilCond = valStr(tc.args, "until", "");
                                         let maxRuns = valInt(tc.args, "max_runs", 0);
-                                        let tid = nextTaskId(cfg.dataDir);
-                                        let loopTask = TaskRecord {
-                                            id: tid,
-                                            title: title,
-                                            content: content,
-                                            kind: LoopTask {
-                                                checkCmd: checkCmd,
-                                                until: untilCond,
-                                                maxRuns: maxRuns,
-                                                runCount: 0,
-                                                lastDigest: "",
-                                            },
-                                            status: TaskActive,
-                                            version: 0,
-                                            backend: BuiltinWorker,
-                                            workdir: "",
-                                            cliSessionId: "",
-                                            createdAtMs: nowMs,
-                                            updatedAtMs: nowMs,
-                                            lastResult: "",
-                                        };
-                                        let _ = saveTask(cfg.dataDir, loopTask)?;
-                                        "Created LoopTask " + tid + " [active], sentinel: `" + checkCmd + "`"
+                                        let intervalMs = valInt(tc.args, "interval_ms", 15000);
+                                        let workdir = valStr(tc.args, "workdir", "");
+                                        let loopTask = withIdLock(hub, () -> {
+                                            let tid = computeNextTaskId(cfg.dataDir);
+                                            let lt = newLoopTask(tid, title, content, checkCmd, untilCond, maxRuns, intervalMs, workdir, nowMs);
+                                            let _ = saveTask(cfg.dataDir, lt);
+                                            lt
+                                        });
+                                        "Created LoopTask " + loopTask.id + " [active], sentinel: `" + checkCmd + "`"
                                     } else if (tc.name == "read_file") {
                                         let p = valStr(tc.args, "path", "");
                                         readFileTool(cfg.dataDir, "router", tc.id, p, cfg.maxToolOutputBytes)
@@ -711,6 +671,7 @@ pub def routerChatTurnEx(
                                                 Err(e) -> "error: " + e,
                                                 Ok(doneT) -> {
                                                     let _ = saveTask(cfg.dataDir, doneT)?;
+                                                    cleanupGitWorktree(doneT.worktreePath);
                                                     "Task " + doneT.id + " marked completed."
                                                 },
                                             },
@@ -760,15 +721,10 @@ pub def routerChatTurnEx(
                                         "error: unknown router tool " + tc.name
                                     };
 
-                                    let resEntry = TranscriptEntry {
-                                        seq: nextSeq((@sess).entries),
-                                        tsMs: nowMs,
-                                        generation: (@sess).generation,
-                                        role: RoleToolResult,
-                                        content: toolResult,
-                                        toolName: tc.name,
-                                        toolCallId: tc.id,
-                                    };
+                                    let resEntry = plainEntry(
+                                        nextSeq((@sess).entries), nowMs, (@sess).generation,
+                                        RoleToolResult, toolResult, tc.name, tc.id
+                                    );
                                     sess <- appendSessionEntry(cfg.dataDir, @sess, resEntry)?;
                                     tcCur <- tcRest
                                 },
@@ -787,12 +743,19 @@ pub def routerChatTurnEx(
     }
 }
 
-/// Synchronous convenience wrapper for one-shot CLI calls and tests.
-pub def routerChatTurn(cfg: LoomConfig, userText: String, nowMs: Int64): Result String String =
+pub def routerChatTurnEx(
+    cfg: LoomConfig,
+    userText: String,
+    nowMs: Int,
+    asyncCh: Option (Chan String)
+): Result String String =
+    routerChatTurnWithHub(cfg, newStandaloneHub(), newMcpPool(), userText, nowMs, asyncCh)
+
+pub def routerChatTurn(cfg: LoomConfig, userText: String, nowMs: Int): Result String String =
     routerChatTurnEx(cfg, userText, nowMs, None)
 
 /// Trigger a manual Zero-LLM Context Handover on the Router session.
-pub def manualHandover(cfg: LoomConfig, pendingNote: String, nowMs: Int64): Result HandoverRecord String = {
+pub def manualHandover(cfg: LoomConfig, pendingNote: String, nowMs: Int): Result HandoverRecord String = {
     let _ = ensureLayout(cfg.dataDir)?;
     let sess0 = loadSession(cfg.dataDir, "router");
     let openTasks = listOpenTasks(cfg.dataDir);
@@ -805,62 +768,88 @@ pub def manualHandover(cfg: LoomConfig, pendingNote: String, nowMs: Int64): Resu
 }
 
 /// Exact-version human review acceptance for a Task in ReadyForReview(v).
-pub def humanApproveTask(cfg: LoomConfig, taskId: String, expectedVersion: Int, nowMs: Int64): Result TaskRecord String = {
+pub def humanApproveTask(cfg: LoomConfig, taskId: String, expectedVersion: Int, nowMs: Int): Result TaskRecord String = {
     let t = loadTask(cfg.dataDir, taskId)?;
     let approved = approveTask(t, expectedVersion, nowMs)?;
     let _ = saveTask(cfg.dataDir, approved)?;
+    cleanupGitWorktree(approved.worktreePath);
     Ok(approved)
 }
 
-/// Human cancels an open Task.
-pub def humanCancelTask(cfg: LoomConfig, taskId: String, nowMs: Int64): Result TaskRecord String = {
+/// Human cancels an open Task, terminating any running child process group and cleaning up worktree.
+pub def humanCancelTaskWithHub(cfg: LoomConfig, hub: RuntimeHub, taskId: String, nowMs: Int): Result TaskRecord String = {
     let t = loadTask(cfg.dataDir, taskId)?;
     let cancelled = cancelTask(t, nowMs)?;
     let _ = saveTask(cfg.dataDir, cancelled)?;
+    let _ = cancelTaskChild(hub, taskId);
+    cleanupGitWorktree(cancelled.worktreePath);
     Ok(cancelled)
 }
 
-/// Human directly creates a OneShot Task (optionally spawning its Worker asynchronously).
+pub def humanCancelTask(cfg: LoomConfig, taskId: String, nowMs: Int): Result TaskRecord String =
+    humanCancelTaskWithHub(cfg, newStandaloneHub(), taskId, nowMs)
+
+/// Human directly creates a OneShot Task with shared `RuntimeHub` and `McpPool`.
+pub def humanCreateTaskWithHub(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    mcpPool: McpPool,
+    title: String,
+    content: String,
+    backend: WorkerBackend,
+    workdir: String,
+    isolateBranch: Bool,
+    nowMs: Int,
+    asyncCh: Option (Chan String)
+): Result TaskRecord String = {
+    let _ = ensureLayout(cfg.dataDir)?;
+    let newTask = allocateAndSaveTask(cfg, hub, title, content, backend, workdir, isolateBranch, nowMs)?;
+    match asyncCh {
+        Some(ch) -> {
+            let _ = spawnAsyncWorkerEx(cfg.dataDir, hub, mcpPool, newTask.id, content, nowMs, ch);
+            Ok(newTask)
+        },
+        None -> {
+            let memory = loadMemory(cfg.dataDir);
+            let skills = loadSkills(cfg.dataDir);
+            runTaskWorkerEx(cfg, hub, mcpPool, newTask, content, memory, skills, nowMs)
+        },
+    }
+}
+
 pub def humanCreateTask(
     cfg: LoomConfig,
     title: String,
     content: String,
     backend: WorkerBackend,
     workdir: String,
-    nowMs: Int64,
+    nowMs: Int,
     asyncCh: Option (Chan String)
-): Result TaskRecord String = {
-    let _ = ensureLayout(cfg.dataDir)?;
-    let tid = nextTaskId(cfg.dataDir);
-    let newTask = TaskRecord {
-        id: tid,
-        title: title,
-        content: content,
-        kind: OneShotTask,
-        status: TaskActive,
-        version: 0,
-        backend: backend,
-        workdir: workdir,
-        cliSessionId: "",
-        createdAtMs: nowMs,
-        updatedAtMs: nowMs,
-        lastResult: "",
-    };
-    let _ = saveTask(cfg.dataDir, newTask)?;
-    match asyncCh {
-        Some(ch) -> {
-            let _ = spawnAsyncWorker(cfg.dataDir, tid, content, nowMs, ch);
-            Ok(newTask)
-        },
-        None -> {
-            let memory = loadMemory(cfg.dataDir);
-            let skills = loadSkills(cfg.dataDir);
-            runTaskWorker(cfg, newTask, content, memory, skills, nowMs)
-        },
-    }
-}
+): Result TaskRecord String =
+    humanCreateTaskWithHub(cfg, newStandaloneHub(), newMcpPool(), title, content, backend, workdir, false, nowMs, asyncCh)
 
 /// Human directly creates a zero-token persistent LoopTask.
+pub def humanCreateLoopTaskWithHub(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    title: String,
+    content: String,
+    checkCmd: String,
+    untilCond: String,
+    maxRuns: Int,
+    intervalMs: Int,
+    workdir: String,
+    nowMs: Int
+): Result TaskRecord String = {
+    let _ = ensureLayout(cfg.dataDir)?;
+    withIdLock(hub, () -> {
+        let tid = computeNextTaskId(cfg.dataDir);
+        let loopTask = newLoopTask(tid, title, content, checkCmd, untilCond, maxRuns, intervalMs, workdir, nowMs);
+        let _ = saveTask(cfg.dataDir, loopTask)?;
+        Ok(loopTask)
+    })
+}
+
 pub def humanCreateLoopTask(
     cfg: LoomConfig,
     title: String,
@@ -868,40 +857,18 @@ pub def humanCreateLoopTask(
     checkCmd: String,
     untilCond: String,
     maxRuns: Int,
-    nowMs: Int64
-): Result TaskRecord String = {
-    let _ = ensureLayout(cfg.dataDir)?;
-    let tid = nextTaskId(cfg.dataDir);
-    let loopTask = TaskRecord {
-        id: tid,
-        title: title,
-        content: content,
-        kind: LoopTask {
-            checkCmd: checkCmd,
-            until: untilCond,
-            maxRuns: maxRuns,
-            runCount: 0,
-            lastDigest: "",
-        },
-        status: TaskActive,
-        version: 0,
-        backend: BuiltinWorker,
-        workdir: "",
-        cliSessionId: "",
-        createdAtMs: nowMs,
-        updatedAtMs: nowMs,
-        lastResult: "",
-    };
-    let _ = saveTask(cfg.dataDir, loopTask)?;
-    Ok(loopTask)
-}
+    nowMs: Int
+): Result TaskRecord String =
+    humanCreateLoopTaskWithHub(cfg, newStandaloneHub(), title, content, checkCmd, untilCond, maxRuns, 15000, "", nowMs)
 
 /// Human replies to an Escalated Task, resuming it and running the Worker synchronously or asynchronously.
-pub def humanReplyEscalatedEx(
+pub def humanReplyEscalatedWithHub(
     cfg: LoomConfig,
+    hub: RuntimeHub,
+    mcpPool: McpPool,
     taskId: String,
     answer: String,
-    nowMs: Int64,
+    nowMs: Int,
     asyncCh: Option (Chan String)
 ): Result TaskRecord String = {
     let t = loadTask(cfg.dataDir, taskId)?;
@@ -909,28 +876,37 @@ pub def humanReplyEscalatedEx(
     let _ = saveTask(cfg.dataDir, resumed)?;
     match asyncCh {
         Some(ch) -> {
-            let _ = spawnAsyncWorker(cfg.dataDir, taskId, "Human reply: " + answer, nowMs, ch);
+            let _ = spawnAsyncWorkerEx(cfg.dataDir, hub, mcpPool, taskId, "Human reply: " + answer, nowMs, ch);
             Ok(resumed)
         },
         None -> {
             let memory = loadMemory(cfg.dataDir);
             let skills = loadSkills(cfg.dataDir);
-            runTaskWorker(cfg, resumed, "Human reply: " + answer, memory, skills, nowMs)
+            runTaskWorkerEx(cfg, hub, mcpPool, resumed, "Human reply: " + answer, memory, skills, nowMs)
         },
     }
 }
 
-/// Human replies to an Escalated Task, resuming it and re-running the Worker synchronously.
-pub def humanReplyEscalated(cfg: LoomConfig, taskId: String, answer: String, nowMs: Int64): Result TaskRecord String =
+pub def humanReplyEscalatedEx(
+    cfg: LoomConfig,
+    taskId: String,
+    answer: String,
+    nowMs: Int,
+    asyncCh: Option (Chan String)
+): Result TaskRecord String =
+    humanReplyEscalatedWithHub(cfg, newStandaloneHub(), newMcpPool(), taskId, answer, nowMs, asyncCh)
+
+pub def humanReplyEscalated(cfg: LoomConfig, taskId: String, answer: String, nowMs: Int): Result TaskRecord String =
     humanReplyEscalatedEx(cfg, taskId, answer, nowMs, None)
 
 /// Human sends a direct follow-up message inside an open Task's isolated Worker session.
-/// Works for Active, Escalated, and ReadyForReview tasks; refuses closed tasks (Messages never reopen Tasks).
-pub def humanMessageTaskEx(
+pub def humanMessageTaskWithHub(
     cfg: LoomConfig,
+    hub: RuntimeHub,
+    mcpPool: McpPool,
     taskId: String,
     message: String,
-    nowMs: Int64,
+    nowMs: Int,
     asyncCh: Option (Chan String)
 ): Result TaskRecord String = {
     let t = loadTask(cfg.dataDir, taskId)?;
@@ -938,19 +914,30 @@ pub def humanMessageTaskEx(
     let _ = saveTask(cfg.dataDir, updated)?;
     match asyncCh {
         Some(ch) -> {
-            let _ = spawnAsyncWorker(cfg.dataDir, taskId, message, nowMs, ch);
+            let _ = spawnAsyncWorkerEx(cfg.dataDir, hub, mcpPool, taskId, message, nowMs, ch);
             Ok(updated)
         },
         None -> {
             let memory = loadMemory(cfg.dataDir);
             let skills = loadSkills(cfg.dataDir);
-            runTaskWorker(cfg, updated, message, memory, skills, nowMs)
+            runTaskWorkerEx(cfg, hub, mcpPool, updated, message, memory, skills, nowMs)
         },
     }
 }
 
+pub def humanMessageTaskEx(
+    cfg: LoomConfig,
+    taskId: String,
+    message: String,
+    nowMs: Int,
+    asyncCh: Option (Chan String)
+): Result TaskRecord String =
+    humanMessageTaskWithHub(cfg, newStandaloneHub(), newMcpPool(), taskId, message, nowMs, asyncCh)
+
 /// Run one zero-token sentinel tick across all active LoopTasks. Returns count of woken workers.
-pub def tickAllLoops(cfg: LoomConfig, nowMs: Int64): Result Int String = {
+pub def tickAllLoops(cfg: LoomConfig, nowMs: Int): Result Int String = {
+    let hub = newStandaloneHub();
+    let mcpPool = newMcpPool();
     let tasks = listOpenTasks(cfg.dataDir);
     let memory = loadMemory(cfg.dataDir);
     let skills = loadSkills(cfg.dataDir);
@@ -961,7 +948,7 @@ pub def tickAllLoops(cfg: LoomConfig, nowMs: Int64): Result Int String = {
         match @cur {
             Nil -> done <- true,
             Cons(t, rest) -> {
-                let (_, didWake) = runLoopTick(cfg, t, memory, skills, nowMs)?;
+                let (_, didWake) = runLoopTickEx(cfg, hub, mcpPool, t, memory, skills, nowMs)?;
                 if (didWake) {
                     woken <- @woken + 1
                 };

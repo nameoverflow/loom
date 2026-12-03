@@ -4,24 +4,40 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Ge
 
 ## Core Design
 
-1. **Sessionless Router + Isolated Tasks**: One continuous `router` conversation handles quick questions directly (including read-only `read_file` and `web_fetch`) and delegates multi-step edits, shell commands, coding, and background loops into isolated `task_<id>` Worker sessions so tool logs never pollute your main chat.
-2. **Strict Ownership, Direct Task Follow-ups & Exact-Version Review**: Workers only submit results (`ReadyForReview(v)`) or escalate blocking questions (`Escalated`); they never mark tasks `Completed`. Users can send follow-up instructions inside any open Task (`active` / `escalated` / `ready_for_review`), while closed tasks are never reopened by messages. Human approval requires matching the exact review version (`loom approve <id> <ver>`).
-3. **Anti-Amnesia & Bounded Router Context**:
-   - **Zero-LLM Context Handover (`afresh`)**: Advances context generations at a tool-closed boundary without calling any model to summarize, generating a deterministic metadata preamble (preserving prompt cache prefixes) with full JSONL history searchable via `history_search` / `history_read`.
-   - **Bounded Open Tasks**: Router's system prompt shows only the top 8 priority open tasks with truncated excerpts.
-   - **Cross-Task Search & Read-Only Worker Consultation**: `task_search` (and `loom search <query>`) searches all open and archived tasks + isolated transcripts; `task_ask` consults an isolated Task's Worker transcript in read-only mode so Router gets a concise answer without pulling raw logs into its context.
-   - **Organizable Shared Workspace Memory**: `WORKSPACE_MEMORY.md` supports both `append` and `replace` consolidation with a 4 KB soft cap.
-4. **Two-Tier Hot-Reloaded Skills**: Read-only built-in layer overlaid by writable user skills in `<dataDir>/skills/*/SKILL.md` (`regular` and CJK-friendly `per-message` miniskills), with Copy-on-Write (`skill_copy`), frontmatter validation, and `mtime` hot reload.
-5. **Flexible Model Providers & External CLI Workers**:
-   - Official local CLI providers (`agy`, `codex`, `claude`) requiring zero extra API keys, plus direct HTTP/HTTPS (`openai` compatible & `anthropic` via `net.gsa`) and an offline `mock` provider for testing.
-   - External CLI Workers (`cli:agy`, `cli:codex`, `cli:claude`) with `workdir` isolation and session resume.
-6. **Built-in Pure-Flat WebUI & Zero-Token Loop Daemon**:
-   - `loom serve` launches a single-binary HTTP/1.1 + Gzip + SSE WebUI (powered by `geisha-lang/web.gsa`) with a minimal sidebar, natural-language Router stream, clickable delegated Task cards, direct Task follow-up composer, Skills/Memory editors, and integrated background Loop sentinel & watchdog ticker.
+1. **Sessionless Router + Isolated Tasks**: One continuous `router` conversation handles quick questions directly (including read-only `read_file` and `web_fetch`) and delegates multi-step coding, shell commands, browser automation, and background loops into isolated `task_<id>` Worker sessions so tool logs never pollute your main chat.
+2. **Strict Ownership, Direct Task Follow-ups & Exact-Version Review**: Workers only submit results (`ReadyForReview(v)`) or escalate blocking questions (`Escalated`); they never mark one-shot tasks `Completed`. Users can send follow-up instructions inside any open Task (`active` / `escalated` / `ready_for_review`), while closed tasks are never reopened by messages. Human approval requires matching the exact review version (`loom approve <id> <ver>`).
+3. **Production-Ready External CLI Workers (`src/cli_worker.gsa`, `src/runtime.gsa`)**:
+   - Supports `cli:claude`, `cli:codex`, and `cli:agy` via `sys.proc.spawn` piped streaming (no fixed 120s timeout; configurable `cli_worker_timeout_ms`, default 30 minutes).
+   - Automatically extracts and persists `cliSessionId` (`session_id` / `thread_id` / `conversation_id`) so follow-up messages truly `--resume` the existing CLI session.
+   - Streams live progress to WebUI SSE, serializes concurrent follow-ups via per-task `MVar` locks, and terminates running child process groups (`SigTerm` -> `SigKill`) on `cancel`.
+   - Passes configured `[[mcp_servers]]` through to `cli:claude` (`--mcp-config`) and `cli:codex`.
+4. **Built-in Coding Tools & Zero-VM Git Worktree Isolation (`src/dev_tools.gsa`)**:
+   - Exact unique-match `edit_file`, bounded `grep` / `glob`, configurable-timeout `shell`, and managed background processes (`proc_start` / `proc_list` / `proc_tail` / `proc_stop`).
+   - Optional `isolate_branch: true` on `task_create` spins up an isolated `git worktree` under `<dataDir>/worktrees/<tid>` on branch `loom/<tid>` and cleans up the worktree on approve/cancel.
+5. **Persistent Stdio MCP Client & Browser Automation (`src/mcp.gsa`, `src/media.gsa`)**:
+   - Pure Geisha stdio JSON-RPC 2.0 MCP Client with lazy-started persistent server processes (so `@playwright/mcp` keeps browsers and tabs alive across turns, with `--user-data-dir` preserving logins).
+   - Binary-safe Base64 `file_ref` attachment pipeline: MCP screenshots are persisted under `<dataDir>/artifacts/`, referenced cleanly in JSONL without bloating transcripts, loaded on-demand as multimodal image blocks for OpenAI/Anthropic, and served safely via `GET /api/artifacts/:name` for inline WebUI preview.
+6. **Anti-Amnesia, Hot-Reloaded Skills & Zero-Token Loop Daemon**:
+   - **Zero-LLM Context Handover (`afresh`)**, Top-8 bounded open tasks, cross-task `task_search` / read-only `task_ask`, and 4 KB replaceable `WORKSPACE_MEMORY.md`.
+   - Two-layer built-in/user hot-reloaded Skills (`regular` + CJK-friendly `per-message` miniskills).
+   - Zero-token `LoopTask` sentinels with per-task `interval_ms`, explicit `loop_stop` for `until` completion, and 3-failure auto-pause escalation.
+
+## Module Architecture (`src/`)
+
+- `types.gsa` — Closed domain ADTs (`TaskStatus`, `TaskKind`/`LoopSpec`, `WorkerBackend`, `AttachmentRef`, `McpServerConfig`) and pure state transitions
+- `media.gsa` — `SafeArtifactName` opaque boundary, binary-safe RFC 4648 Base64 codec (`ImmArray Int`), and `file_ref` attachment I/O
+- `runtime.gsa` — `Send`-safe `RuntimeHub` (per-task `MVar` locks, active `Child` process-group registry, live SSE progress, managed background processes)
+- `cli_worker.gsa` — Streaming external CLI Worker engine (`claude`, `codex`, `agy`) with session resume and MCP passthrough
+- `dev_tools.gsa` — `edit_file`, `grep`, `glob`, and git worktree isolation
+- `mcp.gsa` — Pure Geisha stdio MCP Client (`McpPool`)
+- `store.gsa` — `loom.toml`, append-only JSONL transcripts, atomic Task JSON, monotonic ID allocation, memory & notifications
+- `provider.gsa` — OpenAI/Anthropic HTTP/HTTPS (with on-demand multimodal image blocks), CLI providers (`agy`/`codex`/`claude`), and `mock`
+- `worker.gsa` / `router.gsa` / `daemon.gsa` / `handover.gsa` / `skills.gsa` / `webui.gsa` / `main.gsa`
 
 ## Quick Start
 
 ```sh
-# Run the test suite
+# Run the test suite (18 integration tests)
 MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
 
 # Build single native binary
@@ -44,19 +60,18 @@ MACOSX_DEPLOYMENT_TARGET=14.0 geisha build --release -o build/loom
 
 ```toml
 # Official CLI providers (zero extra API key needed, reuses your local logged-in CLI):
-provider = "agy"             # "agy" | "codex" | "claude" | "openai" | "anthropic" | "mock"
-model = ""                   # optional model override; empty uses CLI default
-notify_macos = true          # optional macOS desktop notification on background task finish
+provider = "agy"                # "agy" | "codex" | "claude" | "openai" | "anthropic" | "mock"
+model = ""                      # optional model override; empty uses CLI default
+default_worker_backend = "builtin" # "builtin" | "cli:claude" | "cli:codex" | "cli:agy"
+cli_worker_timeout_ms = 1800000 # 30 min timeout for external CLI workers
+shell_timeout_ms = 60000        # 60s default timeout for built-in shell tool
+notify_macos = true
 
-# Or direct HTTP/HTTPS API:
-# provider = "openai"        # or "anthropic"
-# host = "api.openai.com"    # or "127.0.0.1" for local Ollama/MLX
-# port = 443
-# use_tls = true
-# path = "/v1/chat/completions"
-# api_key = "sk-..."
-# model = "gpt-4o-mini"
-# decide_model = "gpt-4o-mini"
+# Optional persistent stdio MCP servers (e.g. Playwright browser automation):
+# [[mcp_servers]]
+# name = "browser"
+# command = "npx"
+# args = ["-y", "@playwright/mcp", "--user-data-dir", "/Users/you/.loom/browser-profile"]
 
 context_soft_cap = 120000
 cache_ttl_ms = 300000
