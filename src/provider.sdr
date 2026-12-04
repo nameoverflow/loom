@@ -5,13 +5,20 @@ use std.path.{pathJoin}
 use std.str.{intToStr, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use std.sync.{AtomicInt, atomicAdd, atomicNew}
 use sys.fs.{fileExists, readFile, removeFile, writeFileAtomic}
-use sys.proc.{ExitStatus, Exited, Output, Signaled, cmdOwnGroup, command, runTimeout}
-use sys.time.{monotonicMs, sleepMs}
+use sys.proc.{Command, ExitStatus, Exited, Output, Signaled, cmdOwnGroup, command, runTimeout}
+use sys.time.{monotonicMs, nowMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use net_sdr.http.{HttpHeader, HttpResponse, MkHttpResponse, httpRequest, httpsRequest}
 use types.*
 use store.{ensureLayout, valInt, valStr}
 use media.{loadAttachmentBase64, parseArtifactName}
+use accounts.{
+    AccountLease, FailAuth, FailOther, FailRateLimit,
+    acquireAccount, buildAgyEnvCommand, buildClaudeEnvCommand, buildCodexEnvCommand,
+    candidateAccountsFor, classifyProviderFailure, configForAccount,
+    markAccountAuthFailed, markAccountSpent, releaseAccount,
+}
+use runtime.{RuntimeHub, hubAccountPool, newStandaloneHub}
 
 /// Schema description of a tool exposed to an LLM.
 pub data ToolSpec {
@@ -38,6 +45,54 @@ pub data LlmReply {
     text: String,
     toolCalls: List ToolCallReq,
     usage: UsageInfo,
+}
+
+/// Result of a pool-dispatched model turn, including which account & model actually served it.
+pub data ModelCallOutcome {
+    reply: LlmReply,
+    accountId: String,
+    model: String,
+}
+
+def toLowerAsciiProv(s: String): String = {
+    let n = strLen(s);
+    let b = bufNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i);
+        if (ch >= 65 && ch <= 90) {
+            let _ = bufPushStr(b, strSlice("abcdefghijklmnopqrstuvwxyz", ch - 65, ch - 64));
+            ()
+        } else {
+            let _ = bufPushStr(b, strSlice(s, @i, @i + 1));
+            ()
+        };
+        i <- @i + 1
+    };
+    bufToString(b)
+}
+
+/// Detect CLI inline warning notices (e.g. `agy`'s `⚠ Individual quota reached...` emitted with exit code 0).
+pub def detectCliNoticeError(text: String): Option String = {
+    let trimmed = strTrim(text);
+    if (trimmed == "") {
+        None
+    } else {
+        let lines = listRev(strSplitChar(trimmed, '\n'));
+        let lastLine = match lines {
+            Cons(h, _) -> strTrim(h),
+            Nil -> trimmed,
+        };
+        let lower = toLowerAsciiProv(lastLine);
+        let hit = strStartsWith(lower, "⚠ individual quota reached")
+            || strStartsWith(lower, "⚠ third-party quota reached")
+            || strStartsWith(lower, "⚠ unauthenticated")
+            || strStartsWith(lower, "⚠ verification required")
+            || strStartsWith(lower, "⚠ agent executor error:")
+            || lower == "⚠ agent execution terminated due to error."
+            || (strStartsWith(lower, "⚠") && strContains(lower, "user location is not supported"));
+        if (hit) Some(lastLine) else None
+    }
 }
 
 pub def emptyUsage(): UsageInfo = UsageInfo { promptTokens: 0, completionTokens: 0 }
@@ -79,14 +134,16 @@ def asList(v: Value): List Value = match v {
     _ -> Nil,
 }
 
-def isRetryableStatus(status: Int): Bool =
-    status == 429 || status == 500 || status == 502 || status == 503 || status == 529
+def isRetryableStatus(status: Int, allow429Retry: Bool): Bool =
+    (allow429Retry && status == 429) || status == 500 || status == 502 || status == 503 || status == 529
 
-/// Execute an HTTP/HTTPS POST with exponential backoff on 429/5xx transient errors.
+/// Execute an HTTP/HTTPS POST with exponential backoff on transient errors.
+/// When `allow429Retry` is `false` (multi-account pool has failover peers), HTTP 429 returns immediately.
 def postWithRetry(
     cfg: LoomConfig,
     headers: List HttpHeader,
-    body: String
+    body: String,
+    allow429Retry: Bool
 ): Result HttpResponse String = {
     let attempt = cell 0;
     let delayMs = cell 1000;
@@ -101,7 +158,7 @@ def postWithRetry(
         match respRes {
             Ok(resp) -> {
                 let MkHttpResponse { status, headers: _, body: _ } = resp;
-                if (isRetryableStatus(status) && @attempt < 3) {
+                if (isRetryableStatus(status, allow429Retry) && @attempt < 3) {
                     sleepMs(@delayMs);
                     delayMs <- @delayMs * 2;
                     attempt <- @attempt + 1
@@ -368,7 +425,7 @@ def callOpenAi(
         HttpHeader("Content-Type", "application/json"),
         HttpHeader("Authorization", "Bearer " + cfg.apiKey),
     ];
-    let resp = postWithRetry(cfg, headers, body)?;
+    let resp = postWithRetry(cfg, headers, body, listLen(cfg.accounts) <= 1)?;
     let MkHttpResponse { status, headers: _, body: respBody } = resp;
     if (status < 200 || status >= 300) {
         Err("openai HTTP " + intToStr(status) + ": " + respBody)
@@ -538,7 +595,7 @@ def callAnthropic(
         HttpHeader("x-api-key", cfg.apiKey),
         HttpHeader("anthropic-version", "2023-06-01"),
     ];
-    let resp = postWithRetry(cfg, headers, body)?;
+    let resp = postWithRetry(cfg, headers, body, listLen(cfg.accounts) <= 1)?;
     let MkHttpResponse { status, headers: _, body: respBody } = resp;
     if (status < 200 || status >= 300) {
         Err("anthropic HTTP " + intToStr(status) + ": " + respBody)
@@ -1088,7 +1145,7 @@ def extractJsonPayload(raw: String): String = {
 /// `{ "response": "..." }` (agy), fenced JSON, error envelopes (`status: "ERROR"`), and plain-text fallback.
 pub def parseCliEnvelopeResult(raw: String): Result LlmReply String = {
     let cleaned = extractJsonPayload(raw);
-    match jsonParse(cleaned) {
+    let parsedRes = match jsonParse(cleaned) {
         Err(_) -> Ok(LlmReply { text: strTrim(raw), toolCalls: Nil, usage: emptyUsage() }),
         Ok(root) -> {
             let statusStr = valStr(root, "status", "");
@@ -1142,30 +1199,63 @@ pub def parseCliEnvelopeResult(raw: String): Result LlmReply String = {
                 }
             }
         },
+    };
+    match parsedRes {
+        Err(e) -> Err(e),
+        Ok(rep) -> match rep.toolCalls {
+            Nil -> match detectCliNoticeError(rep.text) {
+                Some(notice) -> Err("cli notice error: " + notice),
+                None -> Ok(rep),
+            },
+            Cons(_, _) -> Ok(rep),
+        },
     }
 }
 
-def runCliProcess(program: String, args: List String, timeoutMs: Int): Result String String = {
-    let cmd = cmdOwnGroup(command(program, args), true);
+def runCliCommand(baseCmd: Command, label: String, timeoutMs: Int): Result String String = {
+    let cmd = cmdOwnGroup(baseCmd, true);
     match runTimeout(cmd, timeoutMs) {
-        Err(e) -> Err(program + " launch failed: " + e),
-        Ok(None) -> Err(program + " timed out after " + intToStr(timeoutMs) + "ms"),
+        Err(e) -> Err(label + " launch failed: " + e),
+        Ok(None) -> Err(label + " timed out after " + intToStr(timeoutMs) + "ms"),
         Ok(Some(out)) -> {
             let Output { status, stdout, stderr } = out;
             match status {
                 Exited(0) -> Ok(stdout),
-                Exited(code) -> Err(program + " exited with code " + intToStr(code) + ": " + strTrim(stderr) + " " + strTrim(stdout)),
-                Signaled(sig) -> Err(program + " killed by signal " + intToStr(sig)),
+                Exited(code) -> Err(label + " exited with code " + intToStr(code) + ": " + strTrim(stderr) + " " + strTrim(stdout)),
+                Signaled(sig) -> Err(label + " killed by signal " + intToStr(sig)),
             }
         },
     }
 }
 
-/// Official Antigravity CLI (`agy`) provider:
-/// Scrubs inherited nested `ANTIGRAVITY_*` / `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` vars so `agy`
-/// cleanly reuses the user's own local login even when `loom` is invoked inside another `agy` session.
+def defaultAccForCfg(cfg: LoomConfig): AccountConfig = AccountConfig {
+    id: "default",
+    name: providerKindLabel(cfg.providerKind),
+    enabled: true,
+    providerKind: cfg.providerKind,
+    home: "",
+    machine: true,
+    billedPerUse: defaultBilledPerUse(cfg.providerKind),
+    fallback: false,
+    priority: 1000000,
+    maxConcurrentSessions: 0,
+    accountKey: "",
+    host: cfg.host,
+    port: cfg.port,
+    useTls: cfg.useTls,
+    path: cfg.path,
+    apiKey: cfg.apiKey,
+    model: cfg.model,
+    decideModel: cfg.decideModel,
+    models: Nil,
+    disabledModels: Nil,
+    env: Nil,
+}
+
+/// Official Antigravity CLI (`agy`) provider with per-account home isolation.
 def callAgyCli(
     cfg: LoomConfig,
+    acc: AccountConfig,
     modelOverride: String,
     systemPrompt: String,
     messages: List TranscriptEntry,
@@ -1174,34 +1264,25 @@ def callAgyCli(
     let useModel = if (modelOverride != "") { modelOverride } else { cfg.model };
     let prompt = formatCliPrompt(systemPrompt, messages, tools);
     let schema = cliEnvelopeSchema();
-    let scrubPrefix = [
-        "-u", "ANTIGRAVITY_GEMINI_DIR",
-        "-u", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
-        "-u", "ANTIGRAVITY_APP_DATA_DIR",
-        "-u", "ANTIGRAVITY_AGENT",
-        "-u", "ANTIGRAVITY_LS_ADDRESS",
-        "-u", "ANTIGRAVITY_CONVERSATION_ID",
-        "-u", "ANTIGRAVITY_TRAJECTORY_ID",
-        "-u", "ANTIGRAVITY_SOURCE_METADATA",
-        "agy",
+    let baseArgs = [
         "--output-format", "json",
         "--disable-slash-commands",
         "--effort", "low",
         "--json-schema", schema,
     ];
-    let args = if (useModel != "" && useModel != "mock-loom-v1") {
-        listAppend(scrubPrefix, ["--model", useModel, "-p", prompt])
+    let agyArgs = if (useModel != "" && useModel != "mock-loom-v1") {
+        listAppend(baseArgs, ["--model", useModel, "-p", prompt])
     } else {
-        listAppend(scrubPrefix, ["-p", prompt])
+        listAppend(baseArgs, ["-p", prompt])
     };
-    let stdout = runCliProcess("/usr/bin/env", args, 120000)?;
+    let stdout = runCliCommand(buildAgyEnvCommand(acc, agyArgs), "agy", 120000)?;
     parseCliEnvelopeResult(stdout)
 }
 
-/// Official Claude Code CLI (`claude`) provider:
-/// Uses `-p --tools "" --output-format json --no-session-persistence --json-schema <schema>`.
+/// Official Claude Code CLI (`claude`) provider with per-account `CLAUDE_CONFIG_DIR` isolation.
 def callClaudeCli(
     cfg: LoomConfig,
+    acc: AccountConfig,
     modelOverride: String,
     systemPrompt: String,
     messages: List TranscriptEntry,
@@ -1230,14 +1311,14 @@ def callClaudeCli(
             prompt,
         ]
     };
-    let stdout = runCliProcess("claude", args, 120000)?;
+    let stdout = runCliCommand(buildClaudeEnvCommand(acc, args), "claude", 120000)?;
     parseCliEnvelopeResult(stdout)
 }
 
-/// Official Codex CLI (`codex`) provider:
-/// Uses `codex exec --skip-git-repo-check --sandbox read-only --output-schema <file> -o <outFile>`.
+/// Official Codex CLI (`codex`) provider with per-account `CODEX_HOME` isolation.
 def callCodexCli(
     cfg: LoomConfig,
+    acc: AccountConfig,
     modelOverride: String,
     systemPrompt: String,
     messages: List TranscriptEntry,
@@ -1274,7 +1355,7 @@ def callCodexCli(
             prompt,
         ]
     };
-    let stdoutRes = runCliProcess("codex", args, 120000);
+    let stdoutRes = runCliCommand(buildCodexEnvCommand(acc, args), "codex", 120000);
     let rawRes = match stdoutRes {
         Err(e) -> Err(e),
         Ok(stdout) -> {
@@ -1295,25 +1376,112 @@ def callCodexCli(
     parseCliEnvelopeResult(raw)
 }
 
-/// Dispatch an LLM turn using the configured provider.
+def dispatchAccountCall(
+    cfg: LoomConfig,
+    acc: AccountConfig,
+    modelOverride: String,
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result LlmReply String = {
+    let effCfg = configForAccount(cfg, acc);
+    match effCfg.providerKind {
+        ProviderOpenAI -> callOpenAi(effCfg, modelOverride, systemPrompt, messages, tools),
+        ProviderAnthropic -> callAnthropic(effCfg, modelOverride, systemPrompt, messages, tools),
+        ProviderAgyCli -> callAgyCli(effCfg, acc, modelOverride, systemPrompt, messages, tools),
+        ProviderCodexCli -> callCodexCli(effCfg, acc, modelOverride, systemPrompt, messages, tools),
+        ProviderClaudeCli -> callClaudeCli(effCfg, acc, modelOverride, systemPrompt, messages, tools),
+        ProviderMock -> callMock(systemPrompt, messages, tools),
+    }
+}
+
+/// Dispatch an LLM turn using `RuntimeHub`'s multi-account load balancer with automatic
+/// rate-limit / auth failover and retry across eligible accounts.
+pub def callModelWithHub(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    targetKey: String,
+    preferredAccountId: String,
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    tools: List ToolSpec
+): Result ModelCallOutcome String = {
+    let pool = hubAccountPool(hub);
+    let cands0 = candidateAccountsFor(cfg, cfg.providerKind, cfg.model, true, Nil);
+    match cands0 {
+        Nil -> {
+            let defAcc = defaultAccForCfg(cfg);
+            let rep = dispatchAccountCall(cfg, defAcc, "", systemPrompt, messages, tools)?;
+            Ok(ModelCallOutcome { reply: rep, accountId: defAcc.id, model: cfg.model })
+        },
+        Cons(_, _) -> {
+            let maxAttempts = listLen(cands0);
+            let tried = cell Nil;
+            let attempts = cell 0;
+            let lastErr = cell "no eligible accounts";
+            let outcome: Cell (Option (Result ModelCallOutcome String)) = cell None;
+            while (@attempts < maxAttempts) {
+                match @outcome {
+                    Some(_) -> attempts <- maxAttempts,
+                    None -> {
+                        let tsNow = nowMs();
+                        match acquireAccount(pool, cfg, targetKey, preferredAccountId, cfg.providerKind, cfg.model, true, @tried, tsNow) {
+                            None -> outcome <- Some(Err(@lastErr)),
+                            Some(AccountLease { account: acc, scope: _, switchedFrom: _ }) -> {
+                                let effCfg = configForAccount(cfg, acc);
+                                let res = dispatchAccountCall(cfg, acc, "", systemPrompt, messages, tools);
+                                releaseAccount(pool, acc.id);
+                                match res {
+                                    Ok(rep) -> outcome <- Some(Ok(ModelCallOutcome {
+                                        reply: rep,
+                                        accountId: acc.id,
+                                        model: effCfg.model,
+                                    })),
+                                    Err(errMsg) -> {
+                                        let cls = classifyProviderFailure(errMsg);
+                                        if (cls == FailRateLimit) {
+                                            markAccountSpent(pool, cfg, acc, effCfg.model, errMsg, nowMs());
+                                            tried <- Cons(acc.id, @tried);
+                                            lastErr <- errMsg;
+                                            attempts <- @attempts + 1
+                                        } else if (cls == FailAuth) {
+                                            markAccountAuthFailed(pool, acc, errMsg, nowMs());
+                                            tried <- Cons(acc.id, @tried);
+                                            lastErr <- errMsg;
+                                            attempts <- @attempts + 1
+                                        } else {
+                                            outcome <- Some(Err(errMsg))
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            };
+            match @outcome {
+                Some(res) -> res,
+                None -> Err(@lastErr),
+            }
+        },
+    }
+}
+
+/// Dispatch an LLM turn using the configured provider (standalone wrapper).
 pub def callModel(
     cfg: LoomConfig,
     systemPrompt: String,
     messages: List TranscriptEntry,
     tools: List ToolSpec
-): Result LlmReply String = match cfg.providerKind {
-    ProviderOpenAI -> callOpenAi(cfg, "", systemPrompt, messages, tools),
-    ProviderAnthropic -> callAnthropic(cfg, "", systemPrompt, messages, tools),
-    ProviderAgyCli -> callAgyCli(cfg, "", systemPrompt, messages, tools),
-    ProviderCodexCli -> callCodexCli(cfg, "", systemPrompt, messages, tools),
-    ProviderClaudeCli -> callClaudeCli(cfg, "", systemPrompt, messages, tools),
-    ProviderMock -> callMock(systemPrompt, messages, tools),
+): Result LlmReply String = {
+    let defAcc = defaultAccForCfg(cfg);
+    dispatchAccountCall(cfg, defAcc, "", systemPrompt, messages, tools)
 }
 
-/// Stateless lightweight `decide` classifier (no tools, no side effects, explicit `None` allowed).
-/// Used for Miniskill selection and Loop event filtering when a live model is configured.
-pub def decideChoice(
+/// Stateless lightweight `decide` classifier with multi-account pool failover.
+pub def decideChoiceWithHub(
     cfg: LoomConfig,
+    hub: RuntimeHub,
     question: String,
     candidates: List (String, String)
 ): Result (Option String) String = match cfg.providerKind {
@@ -1356,13 +1524,55 @@ pub def decideChoice(
             }
         };
         let entry = plainEntry(1, 0, 1, RoleUser, question, "", "");
-        let reply = match cfg.providerKind {
-            ProviderOpenAI -> callOpenAi(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
-            ProviderAnthropic -> callAnthropic(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
-            ProviderAgyCli -> callAgyCli(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
-            ProviderCodexCli -> callCodexCli(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
-            ProviderClaudeCli -> callClaudeCli(cfg, cfg.decideModel, bufToString(b), [entry], Nil)?,
-            ProviderMock -> LlmReply { text: "NONE", toolCalls: Nil, usage: emptyUsage() },
+        let sys = bufToString(b);
+        let pool = hubAccountPool(hub);
+        let cands0 = candidateAccountsFor(cfg, cfg.providerKind, cfg.decideModel, true, Nil);
+        let reply = match cands0 {
+            Nil -> dispatchAccountCall(cfg, defaultAccForCfg(cfg), cfg.decideModel, sys, [entry], Nil)?,
+            Cons(_, _) -> {
+                let maxAttempts = listLen(cands0);
+                let tried = cell Nil;
+                let attempts = cell 0;
+                let lastErr = cell "no eligible accounts";
+                let outcome: Cell (Option (Result LlmReply String)) = cell None;
+                while (@attempts < maxAttempts) {
+                    match @outcome {
+                        Some(_) -> attempts <- maxAttempts,
+                        None -> match acquireAccount(pool, cfg, "decide", "", cfg.providerKind, cfg.decideModel, true, @tried, nowMs()) {
+                            None -> outcome <- Some(Err(@lastErr)),
+                            Some(AccountLease { account: acc, scope: _, switchedFrom: _ }) -> {
+                                let effCfg = configForAccount(cfg, acc);
+                                let useModel = if (effCfg.decideModel != "") effCfg.decideModel else effCfg.model;
+                                let res = dispatchAccountCall(cfg, acc, effCfg.decideModel, sys, [entry], Nil);
+                                releaseAccount(pool, acc.id);
+                                match res {
+                                    Ok(rep) -> outcome <- Some(Ok(rep)),
+                                    Err(errMsg) -> {
+                                        let cls = classifyProviderFailure(errMsg);
+                                        if (cls == FailRateLimit) {
+                                            markAccountSpent(pool, cfg, acc, useModel, errMsg, nowMs());
+                                            tried <- Cons(acc.id, @tried);
+                                            lastErr <- errMsg;
+                                            attempts <- @attempts + 1
+                                        } else if (cls == FailAuth) {
+                                            markAccountAuthFailed(pool, acc, errMsg, nowMs());
+                                            tried <- Cons(acc.id, @tried);
+                                            lastErr <- errMsg;
+                                            attempts <- @attempts + 1
+                                        } else {
+                                            outcome <- Some(Err(errMsg))
+                                        }
+                                    },
+                                }
+                            },
+                        },
+                    }
+                };
+                match @outcome {
+                    Some(r) -> r?,
+                    None -> Err(@lastErr)?,
+                }
+            },
         };
         let ans = strTrim(reply.text);
         if (ans == "" || ans == "NONE" || ans == "none") {
@@ -1373,11 +1583,17 @@ pub def decideChoice(
     },
 }
 
-/// Stateless, zero-tool read-only consultation call (used by `task_ask` / `memory.ask_worker`).
-/// Prefers `cfg.decideModel` when configured so Router can query old isolated Task transcripts
-/// cheaply without pulling raw Worker tool logs into the Router's context window.
-pub def consultReadOnly(
+pub def decideChoice(
     cfg: LoomConfig,
+    question: String,
+    candidates: List (String, String)
+): Result (Option String) String =
+    decideChoiceWithHub(cfg, newStandaloneHub(), question, candidates)
+
+/// Stateless, zero-tool read-only consultation call with multi-account pool failover.
+pub def consultReadOnlyWithHub(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
     contextText: String,
     question: String
 ): Result String String = match cfg.providerKind {
@@ -1415,14 +1631,62 @@ pub def consultReadOnly(
             + "If the transcript does not contain the answer, say so plainly.\n\n"
             + contextText;
         let entry = plainEntry(1, 0, 1, RoleUser, question, "", "");
-        let reply = match cfg.providerKind {
-            ProviderOpenAI -> callOpenAi(cfg, cfg.decideModel, sys, [entry], Nil)?,
-            ProviderAnthropic -> callAnthropic(cfg, cfg.decideModel, sys, [entry], Nil)?,
-            ProviderAgyCli -> callAgyCli(cfg, cfg.decideModel, sys, [entry], Nil)?,
-            ProviderCodexCli -> callCodexCli(cfg, cfg.decideModel, sys, [entry], Nil)?,
-            ProviderClaudeCli -> callClaudeCli(cfg, cfg.decideModel, sys, [entry], Nil)?,
-            ProviderMock -> LlmReply { text: "", toolCalls: Nil, usage: emptyUsage() },
+        let pool = hubAccountPool(hub);
+        let cands0 = candidateAccountsFor(cfg, cfg.providerKind, cfg.decideModel, true, Nil);
+        let reply = match cands0 {
+            Nil -> dispatchAccountCall(cfg, defaultAccForCfg(cfg), cfg.decideModel, sys, [entry], Nil)?,
+            Cons(_, _) -> {
+                let maxAttempts = listLen(cands0);
+                let tried = cell Nil;
+                let attempts = cell 0;
+                let lastErr = cell "no eligible accounts";
+                let outcome: Cell (Option (Result LlmReply String)) = cell None;
+                while (@attempts < maxAttempts) {
+                    match @outcome {
+                        Some(_) -> attempts <- maxAttempts,
+                        None -> match acquireAccount(pool, cfg, "consult", "", cfg.providerKind, cfg.decideModel, true, @tried, nowMs()) {
+                            None -> outcome <- Some(Err(@lastErr)),
+                            Some(AccountLease { account: acc, scope: _, switchedFrom: _ }) -> {
+                                let effCfg = configForAccount(cfg, acc);
+                                let useModel = if (effCfg.decideModel != "") effCfg.decideModel else effCfg.model;
+                                let res = dispatchAccountCall(cfg, acc, effCfg.decideModel, sys, [entry], Nil);
+                                releaseAccount(pool, acc.id);
+                                match res {
+                                    Ok(rep) -> outcome <- Some(Ok(rep)),
+                                    Err(errMsg) -> {
+                                        let cls = classifyProviderFailure(errMsg);
+                                        if (cls == FailRateLimit) {
+                                            markAccountSpent(pool, cfg, acc, useModel, errMsg, nowMs());
+                                            tried <- Cons(acc.id, @tried);
+                                            lastErr <- errMsg;
+                                            attempts <- @attempts + 1
+                                        } else if (cls == FailAuth) {
+                                            markAccountAuthFailed(pool, acc, errMsg, nowMs());
+                                            tried <- Cons(acc.id, @tried);
+                                            lastErr <- errMsg;
+                                            attempts <- @attempts + 1
+                                        } else {
+                                            outcome <- Some(Err(errMsg))
+                                        }
+                                    },
+                                }
+                            },
+                        },
+                    }
+                };
+                match @outcome {
+                    Some(r) -> r?,
+                    None -> Err(@lastErr)?,
+                }
+            },
         };
         Ok(strTrim(reply.text))
     },
 }
+
+pub def consultReadOnly(
+    cfg: LoomConfig,
+    contextText: String,
+    question: String
+): Result String String =
+    consultReadOnlyWithHub(cfg, newStandaloneHub(), contextText, question)

@@ -67,7 +67,41 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
 ./build/loom approve t1 1
 ./build/loom handover "moving to next milestone"
 ./build/loom wechat-login
+./build/loom accounts --refresh
+./build/loom account-login agy_work
 ./build/loom daemon
+```
+
+## Multi-Account Load Balancing (`[[accounts]]`)
+
+Loom implements `still.fail`-compatible multi-account load balancing, quota inspection, and automatic rate-limit failover:
+
+- **Isolated CLI Homes & API Keys**: Configure multiple `agy`, `claude`, `codex`, `openai`, or `anthropic` entries under `[[accounts]]` in `~/.loom/loom.toml`. Each CLI account runs with isolated `HOME` / `ANTIGRAVITY_GEMINI_DIR` (+ `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`), `CLAUDE_CONFIG_DIR`, or `CODEX_HOME` (compatible with `~/.stillfail/homes/<profile>`).
+- **Urgency-Weighted Pool**: Prefers subscriptions over pay-as-you-go (`billed_per_use = true`) fallbacks, avoids crowded 5-hour windows (`>= 80%`), weighs expiring weekly quota (`pace * short_room`), distributes active load by `(active_load + 1) / weight`, and handles `agy`'s separate `gemini` and `3p` (Claude/GPT) quota scopes independently.
+- **Sticky & Auto-Failover**: Router and Tasks keep their assigned account while usable to preserve prompt caches and CLI sessions, automatically failing over and retrying on the next healthy account upon `429` / quota-reached / auth errors (with WebUI status & manual cooldown reset in the **Accounts** tab).
+
+```toml
+[[accounts]]
+id = "agy_1"
+name = "Personal Google"
+provider = "agy"
+home = "~/.stillfail/homes/cyhwang1021-gmail-com"
+
+[[accounts]]
+id = "agy_2"
+name = "Secondary Google"
+provider = "agy"
+home = "~/.loom/accounts/agy_2"
+
+[[accounts]]
+id = "anthropic_fallback"
+name = "Anthropic API Fallback"
+provider = "anthropic"
+api_key = "sk-ant-..."
+model = "claude-sonnet-4-6"
+billed_per_use = true
+fallback = true
+priority = 1
 ```
 
 ## Configuration (`~/.loom/loom.toml`)

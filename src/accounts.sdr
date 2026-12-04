@@ -1,0 +1,2226 @@
+/// Multi-account pool, quota probing, urgency-weighted load balancing, and failover (`accounts`):
+/// - Mirrors `still.fail` `pool.ts` + `accounts.ts` + `quota.ts` / `agy-quota.ts`
+/// - Supports isolated CLI homes (`agy`, `claude`, `codex`) and HTTP API accounts (`openai`, `anthropic`)
+/// - Scoped quota windows for `agy` (`gemini` vs `3p`), 5h crowding avoidance, weekly pace weighting,
+///   load-balanced `(activeLoad + 1) / weight` selection, sticky ownership, pay-as-you-go fallback,
+///   and automatic rate-limit/auth failover cooldowns.
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{Value, VArr, VBool, VFloat, VInt, VObj, VStr}
+use std.conc.{MVar, mvarNew, mvarPut, mvarTake}
+use std.list.{listAppend, listFilter, listLen, listMap, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseFloat, parseInt, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{fileExists, isDir, mkdirAll, readFile}
+use sys.proc.{Command, Exited, Output, Signaled, cmdEnv, cmdOwnGroup, command, runTimeout}
+use sys.time.{nowMs}
+use json_sdr.{parse as jsonParse}
+use types.*
+use store.{valBool, valField, valInt, valStr}
+
+// ---------------------------------------------------------------------------
+// Constants & Domain Types
+// ---------------------------------------------------------------------------
+
+def dayMs(): Int = 86400000
+def weekMinutes(): Int = 10080
+def monthMinutes(): Int = 43200
+def crowdedPercent(): Int = 80
+def nearExhaustedPercent(): Int = 96
+def spentCooldownMs(): Int = 3600000
+def minWeight(): Float = 0.01
+
+/// One rate-limit / allowance window for an account.
+pub data QuotaWindow : Eq {
+    label: String,
+    scope: String,
+    usedPercent: Int,
+    resetsAtMs: Int,
+    minutes: Int,
+}
+
+/// Allowance status reported for an account (`state`: "ok" | "unavailable" | "unsupported" | "blocked").
+pub data AccountQuota : Eq {
+    state: String,
+    windows: List QuotaWindow,
+    detail: String,
+    checkedAtMs: Int,
+    email: String,
+}
+
+/// Sign-in / credential check state (`state`: "ok" | "login" | "failed" | "unknown").
+pub data AccountCheck : Eq {
+    state: String,
+    detail: String,
+    checkedAtMs: Int,
+    email: String,
+}
+
+/// Urgency metrics mirroring `still.fail` `pool.ts`:
+/// - `crowded`: whether a short window (<= 1d) is >= 80% used while a long window (> 1d) exists
+/// - `pace`: rate at which expiring quota must be spent not to be lost
+/// - `weight`: `max(pace * shortRoom, 0.01)` used by `(activeLoad + 1) / weight`
+pub data AccountUrgency : Eq {
+    crowded: Bool,
+    pace: Float,
+    weight: Float,
+}
+
+/// Classification of provider/CLI turn failures for automatic failover.
+pub data FailureClass : Eq {
+    FailRateLimit,
+    FailAuth,
+    FailOther,
+}
+
+/// Active lease acquired from `AccountPool` (must be released via `releaseAccount`).
+pub data AccountLease {
+    account: AccountConfig,
+    scope: String,
+    switchedFrom: String,
+}
+
+/// Snapshot of one account's live status for CLI, REST API, and WebUI.
+pub data AccountRuntimeInfo {
+    account: AccountConfig,
+    resolvedKey: String,
+    check: AccountCheck,
+    quota: AccountQuota,
+    activeLoad: Int,
+    lastPickedMs: Int,
+    spentUntilMs: Int,
+    scopeSpent: List String,
+    urgency: AccountUrgency,
+    usableNow: Bool,
+}
+
+data CooldownEntry {
+    key: String,
+    atMs: Int,
+    untilMs: Int,
+}
+
+data PoolState {
+    checks: List (String, AccountCheck),
+    quotas: List (String, AccountQuota),
+    activeLoads: List (String, Int),
+    lastPicked: List (String, Int),
+    spent: List CooldownEntry,
+    scopeSpent: List CooldownEntry,
+    sticky: List (String, String),
+}
+
+/// Thread-safe (`Send`-safe) shared multi-account load balancer & quota cache.
+pub opaque data AccountPool {
+    stateMu: MVar PoolState,
+}
+
+pub def newAccountPool(): AccountPool = AccountPool {
+    stateMu: mvarNew(PoolState {
+        checks: Nil,
+        quotas: Nil,
+        activeLoads: Nil,
+        lastPicked: Nil,
+        spent: Nil,
+        scopeSpent: Nil,
+        sticky: Nil,
+    }),
+}
+
+// ---------------------------------------------------------------------------
+// Generic Assoc / String Helpers
+// ---------------------------------------------------------------------------
+
+def assocGet(xs: List (String, a), key: String): Option a = {
+    let cur = cell xs;
+    let found = cell None;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons((k, v), rest) ->
+                if (k == key) {
+                    found <- Some(v);
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    @found
+}
+
+def assocSet(xs: List (String, a), key: String, val: a): List (String, a) =
+    Cons((key, val), listFilter(xs, (pair) -> match pair { (k, _) -> k != key }))
+
+def strInList(xs: List String, target: String): Bool = {
+    let cur = cell xs;
+    let found = cell false;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(x, rest) ->
+                if (x == target) {
+                    found <- true;
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    @found
+}
+
+def toLowerAsciiAcc(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i);
+        if (ch >= 65 && ch <= 90) {
+            let _ = bytesPushStr(b, strSlice("abcdefghijklmnopqrstuvwxyz", ch - 65, ch - 64));
+            ()
+        } else {
+            let _ = bytesPushStr(b, strSlice(s, @i, @i + 1));
+            ()
+        };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def valFloatNum(v: Value, key: String, fallback: Float): Float = match valField(v, key) {
+    Some(VFloat(f)) -> f,
+    Some(VInt(n)) -> intToFloat(n),
+    Some(VStr(s)) -> match parseFloat(strTrim(s)) {
+        Ok(f) -> f,
+        Err(_) -> fallback,
+    },
+    _ -> fallback,
+}
+
+def clampPercentFloat(f: Float): Int = {
+    let rounded = floatToInt(f + 0.5);
+    if (rounded < 0) 0 else if (rounded > 100) 100 else rounded
+}
+
+// ---------------------------------------------------------------------------
+// Time & Duration Parsing (RFC 3339 -> epoch ms, reset duration hints)
+// ---------------------------------------------------------------------------
+
+def parseDigits(s: String, start: Int, len: Int): Option Int =
+    if (start < 0 || start + len > strLen(s)) None
+    else match parseInt(strSlice(s, start, start + len)) {
+        Ok(n) -> Some(n),
+        Err(_) -> None,
+    }
+
+/// Howard Hinnant's exact civil-date to Unix epoch days algorithm.
+def daysFromCivil(y0: Int, m: Int, d: Int): Int = {
+    let y = if (m <= 2) y0 - 1 else y0;
+    let era = (if (y >= 0) y else y - 399) / 400;
+    let yoe = y - era * 400;
+    let mp = if (m > 2) m - 3 else m + 9;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Parse an RFC 3339 timestamp (e.g. `2026-12-04T06:00:00Z` or `+00:00`) into UTC epoch ms (0 on failure).
+pub def parseIsoTimeMs(raw: String): Int = {
+    let s = strTrim(raw);
+    let n = strLen(s);
+    if (n < 19 || strByteAt(s, 4) != 45 || strByteAt(s, 7) != 45 || (strByteAt(s, 10) != 84 && strByteAt(s, 10) != 116)) {
+        0
+    } else {
+        match (parseDigits(s, 0, 4), parseDigits(s, 5, 2), parseDigits(s, 8, 2),
+               parseDigits(s, 11, 2), parseDigits(s, 14, 2), parseDigits(s, 17, 2)) {
+            (Some(yr), Some(mo), Some(dy), Some(hr), Some(mn), Some(sc)) -> {
+                let baseSec = daysFromCivil(yr, mo, dy) * 86400 + hr * 3600 + mn * 60 + sc;
+                // Parse optional timezone offset (`+HH:MM` / `-HH:MM`) after fractional seconds.
+                let pos = cell 19;
+                if (@pos < n && strByteAt(s, @pos) == 46) {
+                    pos <- @pos + 1;
+                    while (@pos < n && strByteAt(s, @pos) >= 48 && strByteAt(s, @pos) <= 57) {
+                        pos <- @pos + 1
+                    }
+                };
+                let tzOffsetSec = cell 0;
+                if (@pos < n) {
+                    let tzCh = strByteAt(s, @pos);
+                    if (tzCh == 43 || tzCh == 45) {
+                        match (parseDigits(s, @pos + 1, 2), parseDigits(s, @pos + 4, 2)) {
+                            (Some(oh), Some(om)) -> {
+                                let mag = oh * 3600 + om * 60;
+                                tzOffsetSec <- if (tzCh == 43) mag else -mag
+                            },
+                            _ -> (),
+                        }
+                    }
+                };
+                (baseSec - @tzOffsetSec) * 1000
+            },
+            _ -> 0,
+        }
+    }
+}
+
+def parseTimestampVal(v: Value, key: String): Int = match valField(v, key) {
+    Some(VInt(n)) -> if (n > 1000000000000) n else if (n > 0) n * 1000 else 0,
+    Some(VFloat(f)) -> {
+        let n = floatToInt(f);
+        if (n > 1000000000000) n else if (n > 0) n * 1000 else 0
+    },
+    Some(VStr(s)) -> {
+        let t = strTrim(s);
+        if (t == "") 0
+        else {
+            let iso = parseIsoTimeMs(t);
+            if (iso > 0) iso
+            else match parseInt(t) {
+                Ok(n) -> if (n > 1000000000000) n else if (n > 0) n * 1000 else 0,
+                Err(_) -> 0,
+            }
+        }
+    },
+    _ -> 0,
+}
+
+/// Extract a cooldown hint in ms from messages like `Resets in 56m33s` or `4h46m59s` (`0` if none found).
+pub def parseDurationHintMs(text: String): Int = {
+    let lower = toLowerAsciiAcc(text);
+    let n = strLen(lower);
+    let totalSec = cell 0;
+    let curNum = cell 0;
+    let hasDigits = cell false;
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(lower, @i);
+        if (ch >= 48 && ch <= 57) {
+            curNum <- @curNum * 10 + (ch - 48);
+            hasDigits <- true
+        } else if (@hasDigits && (ch == 104 || ch == 109 || ch == 115 || ch == 100)) {
+            let nextIsAlpha = @i + 1 < n && strByteAt(lower, @i + 1) >= 97 && strByteAt(lower, @i + 1) <= 122;
+            if (!nextIsAlpha) {
+                let mult = if (ch == 100) 86400 else if (ch == 104) 3600 else if (ch == 109) 60 else 1;
+                totalSec <- @totalSec + (@curNum * mult)
+            };
+            curNum <- 0;
+            hasDigits <- false
+        } else {
+            curNum <- 0;
+            hasDigits <- false
+        };
+        i <- @i + 1
+    };
+    if (@totalSec > 0) @totalSec * 1000 else 0
+}
+
+// ---------------------------------------------------------------------------
+// Config Synthesis & Model / Scope Matching
+// ---------------------------------------------------------------------------
+
+/// Return `cfg.accounts` if configured, otherwise synthesize a single default account from top-level `cfg`.
+pub def effectiveAccounts(cfg: LoomConfig): List AccountConfig = match cfg.accounts {
+    Cons(_, _) -> cfg.accounts,
+    Nil -> [AccountConfig {
+        id: "default",
+        name: providerKindLabel(cfg.providerKind),
+        enabled: true,
+        providerKind: cfg.providerKind,
+        home: "",
+        machine: true,
+        billedPerUse: defaultBilledPerUse(cfg.providerKind),
+        fallback: false,
+        priority: 1000000,
+        maxConcurrentSessions: 0,
+        accountKey: "",
+        host: cfg.host,
+        port: cfg.port,
+        useTls: cfg.useTls,
+        path: cfg.path,
+        apiKey: cfg.apiKey,
+        model: cfg.model,
+        decideModel: cfg.decideModel,
+        models: Nil,
+        disabledModels: Nil,
+        env: Nil,
+    }],
+}
+
+/// Derive a `LoomConfig` tailored to run on `acc` (preserving global timeouts/tools/IM/MCP settings).
+pub def configForAccount(cfg: LoomConfig, acc: AccountConfig): LoomConfig = LoomConfig {
+    dataDir: cfg.dataDir,
+    providerKind: acc.providerKind,
+    host: if (acc.host != "") acc.host else cfg.host,
+    port: if (acc.port > 0) acc.port else cfg.port,
+    useTls: acc.useTls,
+    path: if (acc.path != "") acc.path else cfg.path,
+    apiKey: if (acc.apiKey != "") acc.apiKey else cfg.apiKey,
+    model: if (acc.model != "") acc.model else cfg.model,
+    decideModel: if (acc.decideModel != "") acc.decideModel else cfg.decideModel,
+    contextSoftCap: cfg.contextSoftCap,
+    cacheTtlMs: cfg.cacheTtlMs,
+    coldCacheTokenThreshold: cfg.coldCacheTokenThreshold,
+    maxWorkerRounds: cfg.maxWorkerRounds,
+    maxRepeatToolResults: cfg.maxRepeatToolResults,
+    maxToolOutputBytes: cfg.maxToolOutputBytes,
+    notifyMacOs: cfg.notifyMacOs,
+    notifyWebhook: cfg.notifyWebhook,
+    searchCli: cfg.searchCli,
+    defaultWorkerBackend: cfg.defaultWorkerBackend,
+    cliWorkerTimeoutMs: cfg.cliWorkerTimeoutMs,
+    shellTimeoutMs: cfg.shellTimeoutMs,
+    mcpServers: cfg.mcpServers,
+    imChannels: cfg.imChannels,
+    accounts: cfg.accounts,
+}
+
+def stripPrefixBefore(s: String, sepByte: Int): String = {
+    let cur = cell s;
+    let done = cell false;
+    while (!@done) {
+        match strIndexOfByte(@cur, sepByte, 0) {
+            Some(idx) -> cur <- strSlice(@cur, idx + 1, strLen(@cur)),
+            None -> done <- true,
+        }
+    };
+    @cur
+}
+
+def stripSuffixFrom(s: String, sepByte: Int): String = match strIndexOfByte(s, sepByte, 0) {
+    Some(idx) -> strSlice(s, 0, idx),
+    None -> s,
+}
+
+/// Normalize a model string for loose equivalence (matches `still.fail` `modelKey` / `sameModel`).
+pub def canonicalModelKey(raw: String): String = {
+    let lower = toLowerAsciiAcc(strTrim(raw));
+    let noBracket = stripSuffixFrom(lower, 91); // '['
+    let noSlash = stripPrefixBefore(noBracket, 47); // '/'
+    let noAt = stripSuffixFrom(noSlash, 64); // '@'
+    noAt
+}
+
+pub def sameModelName(a: String, b: String): Bool = {
+    let ta = strTrim(a);
+    let tb = strTrim(b);
+    ta == tb || (ta != "" && tb != "" && canonicalModelKey(ta) == canonicalModelKey(tb))
+}
+
+/// Antigravity quota scope for a model (`"gemini"` vs `"3p"` for Claude/GPT models), mirroring `agyScopeForModel`.
+pub def agyScopeForModel(model: String): String = {
+    let bare = canonicalModelKey(model);
+    if (bare == "" || strStartsWith(bare, "gemini") || strStartsWith(bare, "gemma") || strContains(bare, ".gemini")) {
+        "gemini"
+    } else {
+        "3p"
+    }
+}
+
+/// Whether `acc` permits running `model` (`""` means account's own default).
+pub def accountServesModel(acc: AccountConfig, model: String): Bool = {
+    let m = strTrim(model);
+    let disabledAll = strInList(acc.disabledModels, "*");
+    if (m == "") {
+        !disabledAll
+    } else if (disabledAll) {
+        false
+    } else {
+        let isDis = cell false;
+        let dc = cell acc.disabledModels;
+        let ddone = cell false;
+        while (!@ddone) {
+            match @dc {
+                Nil -> ddone <- true,
+                Cons(dm, rest) ->
+                    if (sameModelName(dm, m)) {
+                        isDis <- true;
+                        ddone <- true
+                    } else {
+                        dc <- rest
+                    },
+            }
+        };
+        if (@isDis) false
+        else match acc.models {
+            Nil -> true,
+            Cons(_, _) -> {
+                let ok = cell false;
+                let mc = cell acc.models;
+                let mdone = cell false;
+                while (!@mdone) {
+                    match @mc {
+                        Nil -> mdone <- true,
+                        Cons(allowed, rest) ->
+                            if (sameModelName(allowed, m)) {
+                                ok <- true;
+                                mdone <- true
+                            } else {
+                                mc <- rest
+                            },
+                    }
+                };
+                @ok
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pool Health, Quota Windows, Urgency & Weighted Selection (`still.fail` pool.ts)
+// ---------------------------------------------------------------------------
+
+def defaultCheck(): AccountCheck = AccountCheck {
+    state: "unknown",
+    detail: "",
+    checkedAtMs: 0,
+    email: "",
+}
+
+def defaultQuota(acc: AccountConfig): AccountQuota =
+    if (acc.providerKind == ProviderOpenAI || acc.providerKind == ProviderAnthropic) {
+        AccountQuota {
+            state: "unsupported",
+            windows: Nil,
+            detail: "pay-as-you-go API",
+            checkedAtMs: 0,
+            email: "",
+        }
+    } else {
+        AccountQuota {
+            state: "unavailable",
+            windows: Nil,
+            detail: "",
+            checkedAtMs: 0,
+            email: "",
+        }
+    }
+
+def freshWindows(windows: List QuotaWindow, now: Int): List QuotaWindow =
+    listMap(windows, (w: QuotaWindow) ->
+        if (w.resetsAtMs > 0 && w.resetsAtMs <= now) {
+            QuotaWindow {
+                label: w.label,
+                scope: w.scope,
+                usedPercent: 0,
+                resetsAtMs: w.resetsAtMs,
+                minutes: w.minutes,
+            }
+        } else {
+            w
+        }
+    )
+
+def okWindowsOf(q: AccountQuota, now: Int): List QuotaWindow =
+    if (q.state == "ok") freshWindows(q.windows, now) else Nil
+
+/// Filter scoped `agy` windows (`gemini` vs `3p`) for `model`, mirroring `Accounts.quotaForModel`.
+pub def scopedQuotaForModel(acc: AccountConfig, q: AccountQuota, model: String): AccountQuota = {
+    if (q.state != "ok") {
+        q
+    } else {
+        let hasScoped = cell false;
+        let cur = cell q.windows;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons(w, rest) -> {
+                    if (w.scope == "gemini" || w.scope == "3p") {
+                        hasScoped <- true;
+                        done <- true
+                    } else {
+                        cur <- rest
+                    }
+                },
+            }
+        };
+        if (!@hasScoped) {
+            q
+        } else {
+            let effectiveModel = if (strTrim(model) != "") model else acc.model;
+            let want = agyScopeForModel(effectiveModel);
+            let filtered = listFilter(q.windows, (w: QuotaWindow) -> w.scope == "" || w.scope == want);
+            match filtered {
+                Nil -> q,
+                Cons(_, _) -> AccountQuota {
+                    state: q.state,
+                    windows: filtered,
+                    detail: q.detail,
+                    checkedAtMs: q.checkedAtMs,
+                    email: q.email,
+                },
+            }
+        }
+    }
+}
+
+/// Tightest used percent across fresh windows (`50` when unknown).
+pub def usedPercentMax(q: AccountQuota, now: Int): Int = {
+    let wins = okWindowsOf(q, now);
+    match wins {
+        Nil -> 50,
+        Cons(first, rest) -> {
+            let maxP = cell first.usedPercent;
+            let cur = cell rest;
+            let done = cell false;
+            while (!@done) {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(w, more) -> {
+                        if (w.usedPercent > @maxP) {
+                            maxP <- w.usedPercent
+                        };
+                        cur <- more
+                    },
+                }
+            };
+            @maxP
+        },
+    }
+}
+
+pub def withinWindows(q: AccountQuota, now: Int): Bool =
+    usedPercentMax(q, now) < 100
+
+pub def hasHeadroom(q: AccountQuota, now: Int): Bool =
+    usedPercentMax(q, now) < nearExhaustedPercent()
+
+pub def signsInCheck(chk: AccountCheck, q: AccountQuota): Bool =
+    chk.state != "login" && chk.state != "failed" && q.state != "blocked"
+
+def floatMax(a: Float, b: Float): Float = if (a >= b) a else b
+def floatMin(a: Float, b: Float): Float = if (a <= b) a else b
+
+/// Compute `still.fail`-compatible urgency (`crowded`, `pace`, `weight`) from quota windows.
+pub def computeUrgency(q: AccountQuota, now: Int, cappedSubscription: Bool): AccountUrgency = {
+    let wins = listFilter(okWindowsOf(q, now), (w: QuotaWindow) -> w.minutes > 0);
+    let longWins = listFilter(wins, (w: QuotaWindow) -> w.minutes * 60000 > dayMs());
+    let shortWins = listFilter(wins, (w: QuotaWindow) -> w.minutes * 60000 <= dayMs());
+    let hasLong = match longWins { Nil -> false, Cons(_, _) -> true };
+
+    let crowded = cell false;
+    if (hasLong) {
+        let sc = cell shortWins;
+        let sdone = cell false;
+        while (!@sdone) {
+            match @sc {
+                Nil -> sdone <- true,
+                Cons(w, rest) -> {
+                    if (w.usedPercent >= crowdedPercent()) {
+                        crowded <- true;
+                        sdone <- true
+                    } else {
+                        sc <- rest
+                    }
+                },
+            }
+        }
+    };
+
+    let room = cell 1.0;
+    if (hasLong) {
+        let sc = cell shortWins;
+        let sdone = cell false;
+        while (!@sdone) {
+            match @sc {
+                Nil -> sdone <- true,
+                Cons(w, rest) -> {
+                    let r = floatMax(0.0, intToFloat(100 - w.usedPercent) / 100.0);
+                    if (r < @room) {
+                        room <- r
+                    };
+                    sc <- rest
+                },
+            }
+        }
+    };
+
+    let weighedBase = if (hasLong) longWins else shortWins;
+    let weighed = listFilter(weighedBase, (w: QuotaWindow) -> w.resetsAtMs > 0);
+    let pace = match weighed {
+        Nil -> floatMax(0.0, intToFloat(100 - usedPercentMax(q, now)) / 100.0),
+        Cons(first, rest) -> {
+            let calcPace = (w: QuotaWindow) -> {
+                let left = floatMax(0.0, intToFloat(100 - w.usedPercent) / 100.0);
+                let lengthF = intToFloat(w.minutes * 60000);
+                let rawRem = w.resetsAtMs - now;
+                let remF = if (rawRem > 0) floatMin(lengthF, intToFloat(rawRem)) else lengthF;
+                let dayF = intToFloat(dayMs());
+                let denom = if (w.minutes * 60000 > dayMs()) floatMax(remF, dayF) else remF;
+                if (denom > 0.0) (left * lengthF) / denom else left
+            };
+            let minP = cell calcPace(first);
+            let wc = cell rest;
+            let wdone = cell false;
+            while (!@wdone) {
+                match @wc {
+                    Nil -> wdone <- true,
+                    Cons(w, more) -> {
+                        let p = calcPace(w);
+                        if (p < @minP) {
+                            minP <- p
+                        };
+                        wc <- more
+                    },
+                }
+            };
+            @minP
+        },
+    };
+    let effPace = if (cappedSubscription && pace > 1.0) 1.0 else pace;
+    let weight = floatMax(effPace * @room, minWeight());
+    AccountUrgency {
+        crowded: @crowded,
+        pace: effPace,
+        weight: weight,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pool State Queries & Cooldowns
+// ---------------------------------------------------------------------------
+
+def resolveAccountKeyInState(st: PoolState, acc: AccountConfig): String =
+    if (acc.accountKey != "") {
+        "account:" + acc.accountKey
+    } else {
+        let qEmail = match assocGet(st.quotas, acc.id) {
+            Some(q) -> q.email,
+            None -> "",
+        };
+        if (qEmail != "") {
+            "account:" + qEmail
+        } else {
+            let cEmail = match assocGet(st.checks, acc.id) {
+                Some(c) -> c.email,
+                None -> "",
+            };
+            if (cEmail != "") "account:" + cEmail else "profile:" + acc.id
+        }
+    }
+
+def effectiveQuotaInState(st: PoolState, cfg: LoomConfig, acc: AccountConfig): AccountQuota = {
+    let own = match assocGet(st.quotas, acc.id) {
+        Some(q) -> q,
+        None -> defaultQuota(acc),
+    };
+    let key = resolveAccountKeyInState(st, acc);
+    if (!strStartsWith(key, "account:") || own.state == "blocked") {
+        own
+    } else {
+        let best = cell own;
+        let cur = cell effectiveAccounts(cfg);
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons(other, rest) -> {
+                    if (other.id != acc.id && resolveAccountKeyInState(st, other) == key) {
+                        match assocGet(st.quotas, other.id) {
+                            Some(oq) if (oq.state == "ok") ->
+                                if ((@best).state != "ok" || oq.checkedAtMs > (@best).checkedAtMs) {
+                                    best <- oq
+                                },
+                            _ -> (),
+                        }
+                    };
+                    cur <- rest
+                },
+            }
+        };
+        @best
+    }
+}
+
+def findCooldown(entries: List CooldownEntry, key: String): Option CooldownEntry = {
+    let cur = cell entries;
+    let found = cell None;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) ->
+                if (e.key == key) {
+                    found <- Some(e);
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    @found
+}
+
+def setCooldown(entries: List CooldownEntry, entry: CooldownEntry): List CooldownEntry =
+    Cons(entry, listFilter(entries, (e: CooldownEntry) -> e.key != entry.key))
+
+def removeCooldown(entries: List CooldownEntry, key: String): List CooldownEntry =
+    listFilter(entries, (e: CooldownEntry) -> e.key != key)
+
+def activeCooldownUntil(
+    entries: List CooldownEntry,
+    key: String,
+    q: AccountQuota,
+    now: Int
+): Int = match findCooldown(entries, key) {
+    None -> 0,
+    Some(ce) -> {
+        let expiredByTime = now >= ce.untilMs;
+        let clearedByRefresh = q.state == "ok" && q.checkedAtMs > ce.atMs && hasHeadroom(q, now);
+        if (expiredByTime || clearedByRefresh) 0 else ce.untilMs
+    },
+}
+
+def loadOfInState(st: PoolState, accId: String): Int = match assocGet(st.activeLoads, accId) {
+    Some(n) if (n > 0) -> n,
+    _ -> 0,
+}
+
+def lastPickedInState(st: PoolState, accId: String): Int = match assocGet(st.lastPicked, accId) {
+    Some(t) -> t,
+    None -> 0,
+}
+
+def isAccountCapped(acc: AccountConfig, load: Int): Bool =
+    !acc.billedPerUse && acc.maxConcurrentSessions > 0 && load >= acc.maxConcurrentSessions
+
+def scopeNameForAccount(acc: AccountConfig, model: String): String =
+    if (acc.providerKind == ProviderAgyCli) {
+        let eff = if (strTrim(model) != "") model else acc.model;
+        agyScopeForModel(eff)
+    } else {
+        ""
+    }
+
+def isAccountUsableInState(
+    st: PoolState,
+    cfg: LoomConfig,
+    acc: AccountConfig,
+    model: String,
+    now: Int
+): Bool = {
+    let chk = match assocGet(st.checks, acc.id) {
+        Some(c) -> c,
+        None -> defaultCheck(),
+    };
+    let rawQ = effectiveQuotaInState(st, cfg, acc);
+    let q = scopedQuotaForModel(acc, rawQ, model);
+    let key = resolveAccountKeyInState(st, acc);
+    let acctSpent = activeCooldownUntil(st.spent, key, rawQ, now) > 0;
+    let sc = scopeNameForAccount(acc, model);
+    let scSpent = if (sc != "") activeCooldownUntil(st.scopeSpent, key + "\0" + sc, q, now) > 0 else false;
+    !acctSpent && !scSpent && signsInCheck(chk, rawQ) && withinWindows(q, now)
+}
+
+def candidateBeats(
+    st: PoolState,
+    cfg: LoomConfig,
+    a: AccountConfig,
+    b: AccountConfig,
+    model: String,
+    now: Int
+): Bool = {
+    // Subscriptions always beat billed-per-use accounts inside the pool comparator.
+    if (a.billedPerUse != b.billedPerUse) {
+        !a.billedPerUse
+    } else if (a.billedPerUse && b.billedPerUse && a.priority != b.priority) {
+        a.priority < b.priority
+    } else {
+        let qa = scopedQuotaForModel(a, effectiveQuotaInState(st, cfg, a), model);
+        let qb = scopedQuotaForModel(b, effectiveQuotaInState(st, cfg, b), model);
+        let overA = !withinWindows(qa, now);
+        let overB = !withinWindows(qb, now);
+        if (overA != overB) {
+            !overA
+        } else {
+            let loadA = loadOfInState(st, a.id);
+            let loadB = loadOfInState(st, b.id);
+            let ua = computeUrgency(qa, now, !a.billedPerUse && a.maxConcurrentSessions > 0);
+            let ub = computeUrgency(qb, now, !b.billedPerUse && b.maxConcurrentSessions > 0);
+            if (ua.crowded != ub.crowded) {
+                !ua.crowded
+            } else {
+                let scoreA = intToFloat(loadA + 1) / ua.weight;
+                let scoreB = intToFloat(loadB + 1) / ub.weight;
+                if (scoreA != scoreB) {
+                    scoreA < scoreB
+                } else {
+                    lastPickedInState(st, a.id) < lastPickedInState(st, b.id)
+                }
+            }
+        }
+    }
+}
+
+/// Rank-based account selection mirroring `still.fail` `pickProfile`.
+def pickBestInState(
+    st: PoolState,
+    cfg: LoomConfig,
+    candidates: List AccountConfig,
+    model: String,
+    now: Int
+): Option AccountConfig = match candidates {
+    Nil -> None,
+    Cons(_, _) -> {
+        let usableList = listFilter(candidates, (a: AccountConfig) -> isAccountUsableInState(st, cfg, a, model, now));
+        let paidUsable = listFilter(usableList, (a: AccountConfig) -> !a.billedPerUse);
+        let healthyOf = (xs: List AccountConfig) -> listFilter(xs, (a: AccountConfig) -> {
+            let q = effectiveQuotaInState(st, cfg, a);
+            q.state != "unavailable"
+        });
+        let uncappedOf = (xs: List AccountConfig) -> listFilter(xs, (a: AccountConfig) -> !isAccountCapped(a, loadOfInState(st, a.id)));
+
+        let paidHealthyUncapped = uncappedOf(healthyOf(paidUsable));
+        let paidUncapped = uncappedOf(paidUsable);
+        let usableHealthy = healthyOf(usableList);
+        let signedInList = listFilter(candidates, (a: AccountConfig) -> {
+            let chk = match assocGet(st.checks, a.id) { Some(c) -> c, None -> defaultCheck() };
+            let q = effectiveQuotaInState(st, cfg, a);
+            signsInCheck(chk, q)
+        });
+        let signedInHealthy = healthyOf(signedInList);
+
+        let pool = match paidHealthyUncapped {
+            Cons(_, _) -> paidHealthyUncapped,
+            Nil -> match paidUncapped {
+                Cons(_, _) -> paidUncapped,
+                Nil -> match paidUsable {
+                    Cons(_, _) -> paidUsable,
+                    Nil -> match usableHealthy {
+                        Cons(_, _) -> usableHealthy,
+                        Nil -> match usableList {
+                            Cons(_, _) -> usableList,
+                            Nil -> match signedInHealthy {
+                                Cons(_, _) -> signedInHealthy,
+                                Nil -> match signedInList {
+                                    Cons(_, _) -> signedInList,
+                                    Nil -> candidates,
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        };
+
+        match pool {
+            Nil -> None,
+            Cons(first, rest) -> {
+                let best = cell first;
+                let cur = cell rest;
+                let done = cell false;
+                while (!@done) {
+                    match @cur {
+                        Nil -> done <- true,
+                        Cons(cand, more) -> {
+                            if (candidateBeats(st, cfg, cand, @best, model, now)) {
+                                best <- cand
+                            };
+                            cur <- more
+                        },
+                    }
+                };
+                Some(@best)
+            },
+        }
+    },
+}
+
+/// Candidate accounts for a given primary `ProviderKind` and `model` (includes explicit `fallback = true` accounts).
+pub def candidateAccountsFor(
+    cfg: LoomConfig,
+    primaryKind: ProviderKind,
+    model: String,
+    allowCrossProviderFallback: Bool,
+    excludedIds: List String
+): List AccountConfig = {
+    let all = effectiveAccounts(cfg);
+    listFilter(all, (acc: AccountConfig) ->
+        acc.enabled
+        && !strInList(excludedIds, acc.id)
+        && (acc.providerKind == primaryKind || (allowCrossProviderFallback && acc.fallback))
+        && accountServesModel(acc, model)
+    )
+}
+
+/// Check if an account is clean enough to pull a session back off a billed-per-use fallback.
+def canReturnToSubscription(
+    st: PoolState,
+    cfg: LoomConfig,
+    acc: AccountConfig,
+    model: String,
+    now: Int
+): Bool = {
+    if (acc.billedPerUse || !isAccountUsableInState(st, cfg, acc, model, now)) {
+        false
+    } else if (isAccountCapped(acc, loadOfInState(st, acc.id))) {
+        false
+    } else {
+        let q = scopedQuotaForModel(acc, effectiveQuotaInState(st, cfg, acc), model);
+        let u = computeUrgency(q, now, acc.maxConcurrentSessions > 0);
+        !u.crowded && hasHeadroom(q, now)
+    }
+}
+
+/// Acquire the best account for `targetKey` (`"router"` or `"task_<id>"`), respecting sticky ownership
+/// while usable and automatically failing over or returning from billed-per-use fallback.
+pub def acquireAccount(
+    pool: AccountPool,
+    cfg: LoomConfig,
+    targetKey: String,
+    preferredAccountId: String,
+    primaryKind: ProviderKind,
+    model: String,
+    allowCrossProviderFallback: Bool,
+    excludedIds: List String,
+    now: Int
+): Option AccountLease = {
+    let candidates = candidateAccountsFor(cfg, primaryKind, model, allowCrossProviderFallback, excludedIds);
+    match candidates {
+        Nil -> None,
+        Cons(_, _) -> {
+            let st = mvarTake(pool.stateMu);
+            let stickyId = if (preferredAccountId != "" && !strInList(excludedIds, preferredAccountId)) {
+                preferredAccountId
+            } else {
+                match assocGet(st.sticky, targetKey) {
+                    Some(sid) -> sid,
+                    None -> "",
+                }
+            };
+            let stickyCand = if (stickyId == "") None else {
+                let cur = cell candidates;
+                let found = cell None;
+                let done = cell false;
+                while (!@done) {
+                    match @cur {
+                        Nil -> done <- true,
+                        Cons(a, rest) ->
+                            if (a.id == stickyId) {
+                                found <- Some(a);
+                                done <- true
+                            } else {
+                                cur <- rest
+                            },
+                    }
+                };
+                @found
+            };
+
+            let keepSticky = match stickyCand {
+                None -> false,
+                Some(sc) ->
+                    if (!isAccountUsableInState(st, cfg, sc, model, now)) false
+                    else if (isAccountCapped(sc, loadOfInState(st, sc.id))) false
+                    else if (sc.billedPerUse) {
+                        // Return off a billed-per-use fallback as soon as a subscription has headroom.
+                        let hasPaid = cell false;
+                        let cc = cell candidates;
+                        let cdone = cell false;
+                        while (!@cdone) {
+                            match @cc {
+                                Nil -> cdone <- true,
+                                Cons(p, rest) ->
+                                    if (canReturnToSubscription(st, cfg, p, model, now)) {
+                                        hasPaid <- true;
+                                        cdone <- true
+                                    } else {
+                                        cc <- rest
+                                    },
+                            }
+                        };
+                        !@hasPaid
+                    } else {
+                        true
+                    },
+            };
+
+            let chosenOpt = if (keepSticky) stickyCand else pickBestInState(st, cfg, candidates, model, now);
+            match chosenOpt {
+                None -> {
+                    mvarPut(pool.stateMu, st);
+                    None
+                },
+                Some(chosen) -> {
+                    let prevLoad = loadOfInState(st, chosen.id);
+                    let nextLoads = assocSet(st.activeLoads, chosen.id, prevLoad + 1);
+                    let nextPicked = assocSet(st.lastPicked, chosen.id, now);
+                    let nextSticky = if (targetKey != "") assocSet(st.sticky, targetKey, chosen.id) else st.sticky;
+                    let switchedFrom = if (stickyId != "" && stickyId != chosen.id) stickyId else "";
+                    mvarPut(pool.stateMu, PoolState {
+                        checks: st.checks,
+                        quotas: st.quotas,
+                        activeLoads: nextLoads,
+                        lastPicked: nextPicked,
+                        spent: st.spent,
+                        scopeSpent: st.scopeSpent,
+                        sticky: nextSticky,
+                    });
+                    Some(AccountLease {
+                        account: chosen,
+                        scope: scopeNameForAccount(chosen, model),
+                        switchedFrom: switchedFrom,
+                    })
+                },
+            }
+        },
+    }
+}
+
+/// Release one active execution slot on `accountId`.
+pub def releaseAccount(pool: AccountPool, accountId: String): Void = {
+    let st = mvarTake(pool.stateMu);
+    let prev = loadOfInState(st, accountId);
+    let next = if (prev > 0) prev - 1 else 0;
+    mvarPut(pool.stateMu, PoolState {
+        checks: st.checks,
+        quotas: st.quotas,
+        activeLoads: assocSet(st.activeLoads, accountId, next),
+        lastPicked: st.lastPicked,
+        spent: st.spent,
+        scopeSpent: st.scopeSpent,
+        sticky: st.sticky,
+    })
+}
+
+/// Record a rate-limit / quota exhaustion against `acc` (and its `agy` scope when applicable).
+pub def markAccountSpent(
+    pool: AccountPool,
+    cfg: LoomConfig,
+    acc: AccountConfig,
+    model: String,
+    errorText: String,
+    now: Int
+): Void = {
+    let _ = cfg;
+    let st = mvarTake(pool.stateMu);
+    let key = resolveAccountKeyInState(st, acc);
+    let hintMs = parseDurationHintMs(errorText);
+    let waitMs = if (hintMs > 0 && hintMs < spentCooldownMs()) hintMs else spentCooldownMs();
+    let ce = CooldownEntry { key: key, atMs: now, untilMs: now + waitMs };
+    let sc = scopeNameForAccount(acc, model);
+    let (nextSpent, nextScopeSpent) = if (sc != "") {
+        let sce = CooldownEntry { key: key + "\0" + sc, atMs: now, untilMs: now + waitMs };
+        (st.spent, setCooldown(st.scopeSpent, sce))
+    } else {
+        (setCooldown(st.spent, ce), st.scopeSpent)
+    };
+    mvarPut(pool.stateMu, PoolState {
+        checks: st.checks,
+        quotas: st.quotas,
+        activeLoads: st.activeLoads,
+        lastPicked: st.lastPicked,
+        spent: nextSpent,
+        scopeSpent: nextScopeSpent,
+        sticky: st.sticky,
+    })
+}
+
+/// Record an auth / sign-in rejection against `acc`.
+pub def markAccountAuthFailed(pool: AccountPool, acc: AccountConfig, detail: String, now: Int): Void = {
+    let st = mvarTake(pool.stateMu);
+    let prevEmail = match assocGet(st.checks, acc.id) {
+        Some(c) -> c.email,
+        None -> "",
+    };
+    let lower = toLowerAsciiAcc(detail);
+    let nextState = if (strContains(lower, "invalid api key") || strContains(lower, "403") || strContains(lower, "verification")) {
+        "failed"
+    } else {
+        "login"
+    };
+    let chk = AccountCheck {
+        state: nextState,
+        detail: strTrim(detail),
+        checkedAtMs: now,
+        email: prevEmail,
+    };
+    mvarPut(pool.stateMu, PoolState {
+        checks: assocSet(st.checks, acc.id, chk),
+        quotas: st.quotas,
+        activeLoads: st.activeLoads,
+        lastPicked: st.lastPicked,
+        spent: st.spent,
+        scopeSpent: st.scopeSpent,
+        sticky: st.sticky,
+    })
+}
+
+/// Manually clear all cooldowns and failed-check blocks for `accountId`.
+pub def resetAccountCooldown(pool: AccountPool, cfg: LoomConfig, accountId: String): Bool = {
+    let found = cell None;
+    let cur = cell effectiveAccounts(cfg);
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(a, rest) ->
+                if (a.id == accountId) {
+                    found <- Some(a);
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    match @found {
+        None -> false,
+        Some(acc) -> {
+            let st = mvarTake(pool.stateMu);
+            let key = resolveAccountKeyInState(st, acc);
+            let nextSpent = removeCooldown(st.spent, key);
+            let nextScope1 = removeCooldown(st.scopeSpent, key + "\0gemini");
+            let nextScope2 = removeCooldown(nextScope1, key + "\03p");
+            let nextChecks = match assocGet(st.checks, acc.id) {
+                Some(c) if (c.state == "login" || c.state == "failed") ->
+                    assocSet(st.checks, acc.id, AccountCheck {
+                        state: "unknown",
+                        detail: "cooldown reset",
+                        checkedAtMs: c.checkedAtMs,
+                        email: c.email,
+                    }),
+                _ -> st.checks,
+            };
+            mvarPut(pool.stateMu, PoolState {
+                checks: nextChecks,
+                quotas: st.quotas,
+                activeLoads: st.activeLoads,
+                lastPicked: st.lastPicked,
+                spent: nextSpent,
+                scopeSpent: nextScope2,
+                sticky: st.sticky,
+            });
+            true
+        },
+    }
+}
+
+/// Inject check and quota directly (used in tests and external probes).
+pub def setAccountHealth(
+    pool: AccountPool,
+    accountId: String,
+    check: AccountCheck,
+    quota: AccountQuota
+): Void = {
+    let st = mvarTake(pool.stateMu);
+    mvarPut(pool.stateMu, PoolState {
+        checks: assocSet(st.checks, accountId, check),
+        quotas: assocSet(st.quotas, accountId, quota),
+        activeLoads: st.activeLoads,
+        lastPicked: st.lastPicked,
+        spent: st.spent,
+        scopeSpent: st.scopeSpent,
+        sticky: st.sticky,
+    })
+}
+
+/// Read sticky account ID currently assigned to `targetKey` (e.g. `"router"`).
+pub def getStickyAccountId(pool: AccountPool, targetKey: String): String = {
+    let st = mvarTake(pool.stateMu);
+    let res = match assocGet(st.sticky, targetKey) {
+        Some(id) -> id,
+        None -> "",
+    };
+    mvarPut(pool.stateMu, st);
+    res
+}
+
+/// List live runtime telemetry for every configured account.
+pub def inspectAccounts(pool: AccountPool, cfg: LoomConfig, now: Int): List AccountRuntimeInfo = {
+    let all = effectiveAccounts(cfg);
+    let st = mvarTake(pool.stateMu);
+    let infos = listMap(all, (acc: AccountConfig) -> {
+        let key = resolveAccountKeyInState(st, acc);
+        let chk = match assocGet(st.checks, acc.id) {
+            Some(c) -> c,
+            None -> defaultCheck(),
+        };
+        let q = effectiveQuotaInState(st, cfg, acc);
+        let load = loadOfInState(st, acc.id);
+        let lastMs = lastPickedInState(st, acc.id);
+        let spentUntil = activeCooldownUntil(st.spent, key, q, now);
+        let scList = cell Nil;
+        let gUntil = activeCooldownUntil(st.scopeSpent, key + "\0gemini", scopedQuotaForModel(acc, q, "gemini"), now);
+        if (gUntil > 0) {
+            scList <- Cons("gemini", @scList)
+        };
+        let pUntil = activeCooldownUntil(st.scopeSpent, key + "\03p", scopedQuotaForModel(acc, q, "claude"), now);
+        if (pUntil > 0) {
+            scList <- Cons("3p", @scList)
+        };
+        let urg = computeUrgency(q, now, !acc.billedPerUse && acc.maxConcurrentSessions > 0);
+        let okNow = acc.enabled && isAccountUsableInState(st, cfg, acc, "", now);
+        AccountRuntimeInfo {
+            account: acc,
+            resolvedKey: key,
+            check: chk,
+            quota: q,
+            activeLoad: load,
+            lastPickedMs: lastMs,
+            spentUntilMs: spentUntil,
+            scopeSpent: listRev(@scList),
+            urgency: urg,
+            usableNow: okNow,
+        }
+    });
+    mvarPut(pool.stateMu, st);
+    infos
+}
+
+// ---------------------------------------------------------------------------
+// Error Classification (mirroring `still.fail` claude.ts / codex.ts / agy.ts)
+// ---------------------------------------------------------------------------
+
+pub def classifyProviderFailure(errText: String): FailureClass = {
+    let lower = toLowerAsciiAcc(errText);
+    let isAuth = strContains(lower, "http 401")
+        || strContains(lower, "http 403")
+        || strContains(lower, " 401 ")
+        || strContains(lower, " 403 ")
+        || strContains(lower, "unauthenticated")
+        || strContains(lower, "unauthorized")
+        || strContains(lower, "authentication required")
+        || strContains(lower, "not logged into antigravity")
+        || strContains(lower, "authentication expired")
+        || strContains(lower, "invalid_grant")
+        || strContains(lower, "token expired")
+        || strContains(lower, "invalid api key")
+        || strContains(lower, "invalid_api_key")
+        || strContains(lower, "verification required");
+    if (isAuth) {
+        FailAuth
+    } else {
+        let isLimit = strContains(lower, "http 429")
+            || strContains(lower, "http 402")
+            || strContains(lower, " 429 ")
+            || strContains(lower, "status 429")
+            || strContains(lower, "code 429")
+            || strContains(lower, "resource_exhausted")
+            || strContains(lower, "rate limit")
+            || strContains(lower, "rate-limit")
+            || strContains(lower, "rate_limit")
+            || strContains(lower, "ratelimit")
+            || strContains(lower, "usage limit")
+            || strContains(lower, "usagelimitexceeded")
+            || strContains(lower, "ratelimitexceeded")
+            || strContains(lower, "insufficient_quota")
+            || strContains(lower, "insufficient credits")
+            || strContains(lower, "quota reached")
+            || strContains(lower, "quota exceeded")
+            || strContains(lower, "individual quota")
+            || strContains(lower, "third-party quota")
+            || strContains(lower, "you've hit your limit")
+            || strContains(lower, "hit your weekly limit")
+            || strContains(lower, "hit your session limit")
+            || strContains(lower, "hit your daily limit")
+            || strContains(lower, "overloaded");
+        if (isLimit) FailRateLimit else FailOther
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Isolated CLI Environment Builders (`agy` / `claude` / `codex`)
+// ---------------------------------------------------------------------------
+
+/// Resolve `(agyHomeDir, agyGeminiDir)` for an isolated `agy` account directory.
+/// Supports both `still.fail` layout (`<home>/agy/.gemini`) and direct `<home>/.gemini`.
+pub def resolveAgyDirs(home: String): (String, String) = {
+    let nestedAgy = pathJoin(home, "agy");
+    let nestedGemini = pathJoin(nestedAgy, ".gemini");
+    let directGemini = pathJoin(home, ".gemini");
+    if (isDir(nestedGemini) || isDir(nestedAgy) || !isDir(directGemini)) {
+        (nestedAgy, nestedGemini)
+    } else {
+        (home, directGemini)
+    }
+}
+
+pub def agyTokenFilePath(home: String): String = {
+    let (_, gemDir) = resolveAgyDirs(home);
+    pathJoin(pathJoin(gemDir, "antigravity-cli"), "antigravity-oauth-token")
+}
+
+/// Build `/usr/bin/env` arguments for `agy` that scrub inherited session vars AND then inject
+/// the target account's isolated `HOME` / `ANTIGRAVITY_GEMINI_DIR` / `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`.
+pub def buildAgyEnvCommand(acc: AccountConfig, agyArgs: List String): Command = {
+    let baseScrub = [
+        "-u", "ANTIGRAVITY_GEMINI_DIR",
+        "-u", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+        "-u", "ANTIGRAVITY_APP_DATA_DIR",
+        "-u", "ANTIGRAVITY_AGENT",
+        "-u", "ANTIGRAVITY_LS_ADDRESS",
+        "-u", "ANTIGRAVITY_CONVERSATION_ID",
+        "-u", "ANTIGRAVITY_TRAJECTORY_ID",
+        "-u", "ANTIGRAVITY_SOURCE_METADATA",
+        "-u", "GEMINI_API_KEY",
+        "-u", "GOOGLE_API_KEY",
+        "-u", "GOOGLE_GENAI_USE_VERTEXAI",
+        "-u", "GOOGLE_APPLICATION_CREDENTIALS",
+        "-u", "GOOGLE_CLOUD_PROJECT",
+        "-u", "GOOGLE_CLOUD_LOCATION",
+        "-u", "AGY_ADC_AUTH",
+        "-u", "AGY_ACCOUNT",
+    ];
+    let withAcctEnv = if (!acc.machine && acc.home != "") {
+        let (agyH, gemDir) = resolveAgyDirs(acc.home);
+        listAppend(baseScrub, [
+            "HOME=" + agyH,
+            "ANTIGRAVITY_GEMINI_DIR=" + gemDir,
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+            "SSH_CLIENT=127.0.0.1 0 0",
+            "AGY_CLI_DISABLE_AUTO_UPDATE=1",
+        ])
+    } else {
+        listAppend(baseScrub, ["AGY_CLI_DISABLE_AUTO_UPDATE=1"])
+    };
+    let withCustom = listAppend(
+        withAcctEnv,
+        listMap(acc.env, (kv: (String, String)) -> match kv { (k, v) -> k + "=" + v })
+    );
+    let fullArgs = listAppend(withCustom, Cons("agy", agyArgs));
+    command("/usr/bin/env", fullArgs)
+}
+
+/// Build `/usr/bin/env` command for `claude` with scrubbed auth vars and optional isolated `CLAUDE_CONFIG_DIR`.
+pub def buildClaudeEnvCommand(acc: AccountConfig, claudeArgs: List String): Command = {
+    let baseScrub = [
+        "-u", "ANTHROPIC_API_KEY",
+        "-u", "ANTHROPIC_AUTH_TOKEN",
+        "-u", "ANTHROPIC_BASE_URL",
+        "-u", "CLAUDE_CONFIG_DIR",
+        "-u", "CLAUDE_CODE_OAUTH_TOKEN",
+        "-u", "CLAUDECODE",
+        "-u", "CLAUDE_CODE_ENTRYPOINT",
+    ];
+    let withAcctEnv = if (!acc.machine && acc.home != "") {
+        listAppend(baseScrub, ["CLAUDE_CONFIG_DIR=" + acc.home])
+    } else {
+        baseScrub
+    };
+    let withCustom = listAppend(
+        withAcctEnv,
+        listMap(acc.env, (kv: (String, String)) -> match kv { (k, v) -> k + "=" + v })
+    );
+    let fullArgs = listAppend(withCustom, Cons("claude", claudeArgs));
+    command("/usr/bin/env", fullArgs)
+}
+
+/// Build `/usr/bin/env` command for `codex` with scrubbed auth vars and optional isolated `CODEX_HOME`.
+pub def buildCodexEnvCommand(acc: AccountConfig, codexArgs: List String): Command = {
+    let baseScrub = [
+        "-u", "OPENAI_API_KEY",
+        "-u", "CODEX_HOME",
+    ];
+    let withAcctEnv = if (!acc.machine && acc.home != "") {
+        listAppend(baseScrub, ["CODEX_HOME=" + acc.home])
+    } else {
+        baseScrub
+    };
+    let withCustom = listAppend(
+        withAcctEnv,
+        listMap(acc.env, (kv: (String, String)) -> match kv { (k, v) -> k + "=" + v })
+    );
+    let fullArgs = listAppend(withCustom, Cons("codex", codexArgs));
+    command("/usr/bin/env", fullArgs)
+}
+
+// ---------------------------------------------------------------------------
+// Quota Probing (Agy `/usage`, Claude OAuth `/usage`, Codex `wham/usage`)
+// ---------------------------------------------------------------------------
+
+def curlGetWithStatus(url: String, headers: List (String, String), timeoutSec: Int): Result (Int, String) String = {
+    let marker = "\n__LOOM_STATUS__:";
+    let baseArgs = [
+        "-sS",
+        "-L",
+        "--max-time", intToStr(if (timeoutSec > 0) timeoutSec else 15),
+        "-w", marker + "%{http_code}",
+    ];
+    let hArgs = cell Nil;
+    let cur = cell headers;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons((k, v), rest) -> {
+                hArgs <- Cons("-H", Cons(k + ": " + v, @hArgs));
+                cur <- rest
+            },
+        }
+    };
+    let args = listAppend(baseArgs, listAppend(listRev(@hArgs), [url]));
+    match runTimeout(cmdOwnGroup(command("curl", args), true), (timeoutSec + 3) * 1000) {
+        Err(e) -> Err("curl launch failed: " + e),
+        Ok(None) -> Err("curl timed out"),
+        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+            let markerPrefix = "__LOOM_STATUS__:";
+            let lines = listRev(strSplitChar(stdout, '\n'));
+            match lines {
+                Cons(lastLine, revRest) if (strStartsWith(lastLine, markerPrefix)) -> {
+                    let codeStr = strTrim(strSlice(lastLine, strLen(markerPrefix), strLen(lastLine)));
+                    let statusCode = match parseInt(codeStr) {
+                        Ok(c) -> c,
+                        Err(_) -> 0,
+                    };
+                    let bodyLines = listRev(revRest);
+                    let b = bytesNew();
+                    let lc = cell bodyLines;
+                    let first = cell true;
+                    let ldone = cell false;
+                    while (!@ldone) {
+                        match @lc {
+                            Nil -> ldone <- true,
+                            Cons(ln, lr) -> {
+                                if (!@first) {
+                                    let _ = bytesPushStr(b, "\n");
+                                    ()
+                                };
+                                let _ = bytesPushStr(b, ln);
+                                first <- false;
+                                lc <- lr
+                            },
+                        }
+                    };
+                    Ok((statusCode, bytesToString(b)))
+                },
+                _ -> Ok((200, stdout)),
+            }
+        },
+        Ok(Some(Output { status: Exited(c), stdout: _, stderr })) ->
+            Err("curl exit=" + intToStr(c) + ": " + strTrim(stderr)),
+        Ok(Some(Output { status: Signaled(sig), stdout: _, stderr: _ })) ->
+            Err("curl killed by signal " + intToStr(sig)),
+    }
+}
+
+def readAgyEmailFromTokenFile(path: String): String =
+    if (!fileExists(path)) ""
+    else match readFile(path) {
+        Err(_) -> "",
+        Ok(raw) -> match jsonParse(raw) {
+            Err(_) -> "",
+            Ok(v) -> strTrim(valStr(v, "id_token_email", valStr(v, "email", ""))),
+        },
+    }
+
+def parseAgyWindowDuration(rawWin: String, bucketId: String): (Int, String) = {
+    let w = toLowerAsciiAcc(strTrim(rawWin));
+    let id = toLowerAsciiAcc(strTrim(bucketId));
+    if (w == "weekly" || strEndsWith(id, "-weekly")) {
+        (weekMinutes(), "每周")
+    } else if (w == "monthly" || strEndsWith(id, "-monthly")) {
+        (monthMinutes(), "每月")
+    } else if (w == "daily" || strEndsWith(id, "-daily")) {
+        (1440, "1 天")
+    } else if (strContains(w, "5") && strContains(w, "h")) {
+        (300, "5 小时")
+    } else if (strEndsWith(id, "-5h") || strEndsWith(w, "5h")) {
+        (300, "5 小时")
+    } else if (strTrim(rawWin) != "") {
+        (0, strTrim(rawWin))
+    } else {
+        (0, "限额")
+    }
+}
+
+def parseAgyGroupMeta(groupName: String, bucketId: String): (String, String) = {
+    let g = toLowerAsciiAcc(strTrim(groupName));
+    let id = toLowerAsciiAcc(strTrim(bucketId));
+    if (strStartsWith(id, "gemini-") || g == "gemini models" || g == "gemini") {
+        ("Gemini", "gemini")
+    } else if (strStartsWith(id, "3p-") || (strContains(g, "claude") && strContains(g, "gpt")) || g == "claude / gpt") {
+        ("Claude / GPT", "3p")
+    } else {
+        (strTrim(groupName), "")
+    }
+}
+
+/// Parse `agy -p /usage --output-format json` JSON output into `QuotaWindow`s (`still.fail` `agyAllowance`).
+pub def parseAgyUsageJson(rawJson: String, checkedAtMs: Int, email: String): AccountQuota =
+    match jsonParse(strTrim(rawJson)) {
+        Err(e) -> AccountQuota {
+            state: "unavailable",
+            windows: Nil,
+            detail: "invalid agy usage JSON: " + e,
+            checkedAtMs: checkedAtMs,
+            email: email,
+        },
+        Ok(root) -> {
+            let statusStr = valStr(root, "status", "");
+            let errStr = strTrim(valStr(root, "error", ""));
+            if (statusStr == "ERROR" || errStr != "") {
+                let lower = toLowerAsciiAcc(errStr);
+                let st = if (strContains(lower, "verify your account") || strContains(lower, "validation_required")) "blocked"
+                    else "unavailable";
+                AccountQuota {
+                    state: st,
+                    windows: Nil,
+                    detail: if (errStr != "") errStr else "agy /usage failed",
+                    checkedAtMs: checkedAtMs,
+                    email: email,
+                }
+            } else {
+                let groupsOpt = match valField(root, "command") {
+                    Some(cmd) -> match valField(cmd, "data") {
+                        Some(dat) -> valField(dat, "groups"),
+                        None -> None,
+                    },
+                    None -> match valField(root, "quotaSummary") {
+                        Some(qs) -> valField(qs, "groups"),
+                        None -> valField(root, "groups"),
+                    },
+                };
+                let groups = match groupsOpt {
+                    Some(VArr(xs)) -> xs,
+                    _ -> Nil,
+                };
+                let multiGroup = listLen(groups) > 1;
+                let winsAcc = cell Nil;
+                let gc = cell groups;
+                let gdone = cell false;
+                while (!@gdone) {
+                    match @gc {
+                        Nil -> gdone <- true,
+                        Cons(grp, grest) -> {
+                            let gName = valStr(grp, "displayName", valStr(grp, "name", ""));
+                            let buckets = match valField(grp, "buckets") {
+                                Some(VArr(bs)) -> bs,
+                                _ -> Nil,
+                            };
+                            let bc = cell buckets;
+                            let bdone = cell false;
+                            while (!@bdone) {
+                                match @bc {
+                                    Nil -> bdone <- true,
+                                    Cons(b, brest) -> {
+                                        let disabled = valBool(b, "disabled", false);
+                                        let hasFrac = match valField(b, "remainingFraction") {
+                                            Some(_) -> true,
+                                            None -> match valField(b, "remaining_fraction") {
+                                                Some(_) -> true,
+                                                None -> false,
+                                            },
+                                        };
+                                        if (hasFrac || disabled) {
+                                            let frac = match valField(b, "remainingFraction") {
+                                                Some(_) -> valFloatNum(b, "remainingFraction", 0.0),
+                                                None -> valFloatNum(b, "remaining_fraction", 0.0),
+                                            };
+                                            let usedPct = if (disabled) 100 else clampPercentFloat((1.0 - frac) * 100.0);
+                                            let bId = valStr(b, "bucketId", valStr(b, "id", ""));
+                                            let rawWin = valStr(b, "refreshWindowLabel", valStr(b, "window", ""));
+                                            let (mins, baseLabel) = parseAgyWindowDuration(rawWin, bId);
+                                            let (suffix, scope) = parseAgyGroupMeta(gName, bId);
+                                            let label = if ((multiGroup || scope != "") && suffix != "") {
+                                                baseLabel + " · " + suffix
+                                            } else {
+                                                baseLabel
+                                            };
+                                            let resetsAt = {
+                                                let r1 = parseTimestampVal(b, "resetTime");
+                                                if (r1 > 0) r1 else parseTimestampVal(b, "reset_time")
+                                            };
+                                            winsAcc <- Cons(QuotaWindow {
+                                                label: label,
+                                                scope: scope,
+                                                usedPercent: usedPct,
+                                                resetsAtMs: resetsAt,
+                                                minutes: mins,
+                                            }, @winsAcc)
+                                        };
+                                        bc <- brest
+                                    },
+                                }
+                            };
+                            gc <- grest
+                        },
+                    }
+                };
+                let windows = listRev(@winsAcc);
+                match windows {
+                    Nil -> AccountQuota {
+                        state: "unavailable",
+                        windows: Nil,
+                        detail: "no quota windows reported",
+                        checkedAtMs: checkedAtMs,
+                        email: email,
+                    },
+                    Cons(_, _) -> AccountQuota {
+                        state: "ok",
+                        windows: windows,
+                        detail: "",
+                        checkedAtMs: checkedAtMs,
+                        email: email,
+                    },
+                }
+            }
+        },
+    }
+
+def checkAgyAccount(acc: AccountConfig, now: Int): (AccountCheck, AccountQuota) = {
+    let tokPath = if (!acc.machine && acc.home != "") agyTokenFilePath(acc.home) else {
+        match getEnv("HOME") {
+            Some(uh) -> pathJoin(uh, ".gemini/antigravity-cli/antigravity-oauth-token"),
+            None -> "",
+        }
+    };
+    let email = if (tokPath != "") readAgyEmailFromTokenFile(tokPath) else "";
+    if (!acc.machine && acc.home != "" && !fileExists(tokPath)) {
+        (
+            AccountCheck { state: "login", detail: "not signed in (no token file)", checkedAtMs: now, email: "" },
+            AccountQuota { state: "unavailable", windows: Nil, detail: "sign in required", checkedAtMs: now, email: "" },
+        )
+    } else {
+        let cmd = cmdOwnGroup(buildAgyEnvCommand(acc, ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"]), true);
+        match runTimeout(cmd, 25000) {
+            Err(e) -> (
+                AccountCheck { state: "unknown", detail: "agy launch failed: " + e, checkedAtMs: now, email: email },
+                AccountQuota { state: "unavailable", windows: Nil, detail: e, checkedAtMs: now, email: email },
+            ),
+            Ok(None) -> (
+                AccountCheck { state: "unknown", detail: "agy /usage timed out", checkedAtMs: now, email: email },
+                AccountQuota { state: "unavailable", windows: Nil, detail: "timed out", checkedAtMs: now, email: email },
+            ),
+            Ok(Some(Output { status: _, stdout, stderr })) -> {
+                let q = parseAgyUsageJson(stdout, now, email);
+                if (q.state == "ok") {
+                    (AccountCheck { state: "ok", detail: if (email != "") email else "signed in", checkedAtMs: now, email: email }, q)
+                } else {
+                    let combined = toLowerAsciiAcc(stdout + "\n" + stderr + "\n" + q.detail);
+                    if (strContains(combined, "authentication required") || strContains(combined, "not logged into") || strContains(combined, "invalid_grant")) {
+                        (AccountCheck { state: "login", detail: "sign-in expired", checkedAtMs: now, email: email }, q)
+                    } else if (q.state == "blocked") {
+                        (AccountCheck { state: "failed", detail: q.detail, checkedAtMs: now, email: email }, q)
+                    } else {
+                        (AccountCheck { state: "ok", detail: if (email != "") email else "signed in", checkedAtMs: now, email: email }, q)
+                    }
+                }
+            },
+        }
+    }
+}
+
+def readClaudeAccessToken(acc: AccountConfig): Result String String =
+    if (!acc.machine && acc.home != "") {
+        let p = pathJoin(acc.home, ".credentials.json");
+        if (!fileExists(p)) Err("not signed in (no .credentials.json)")
+        else {
+            let raw = readFile(p)?;
+            let v = jsonParse(raw)?;
+            match valField(v, "claudeAiOauth") {
+                Some(oa) -> {
+                    let tok = strTrim(valStr(oa, "accessToken", ""));
+                    if (tok == "") Err("missing accessToken") else Ok(tok)
+                },
+                None -> Err("missing claudeAiOauth"),
+            }
+        }
+    } else {
+        // Machine profile: try macOS Keychain first, then `~/.claude/.credentials.json`.
+        let kcOut = runTimeout(
+            cmdOwnGroup(command("security", ["find-generic-password", "-w", "-s", "Claude Code-credentials"]), true),
+            5000
+        );
+        let kcTok = match kcOut {
+            Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> match jsonParse(strTrim(stdout)) {
+                Ok(v) -> match valField(v, "claudeAiOauth") {
+                    Some(oa) -> strTrim(valStr(oa, "accessToken", "")),
+                    None -> "",
+                },
+                Err(_) -> "",
+            },
+            _ -> "",
+        };
+        if (kcTok != "") Ok(kcTok)
+        else {
+            let uh = match getEnv("HOME") { Some(h) -> h, None -> "." };
+            let p = pathJoin(pathJoin(uh, ".claude"), ".credentials.json");
+            if (!fileExists(p)) Err("no Claude Code login")
+            else {
+                let raw = readFile(p)?;
+                let v = jsonParse(raw)?;
+                match valField(v, "claudeAiOauth") {
+                    Some(oa) -> {
+                        let tok = strTrim(valStr(oa, "accessToken", ""));
+                        if (tok == "") Err("missing accessToken") else Ok(tok)
+                    },
+                    None -> Err("missing claudeAiOauth"),
+                }
+            }
+        }
+    }
+
+/// Parse Anthropic `/api/oauth/usage` JSON body into `QuotaWindow`s.
+pub def parseClaudeUsageJson(rawJson: String, checkedAtMs: Int): AccountQuota =
+    match jsonParse(strTrim(rawJson)) {
+        Err(e) -> AccountQuota {
+            state: "unavailable",
+            windows: Nil,
+            detail: "invalid claude usage JSON: " + e,
+            checkedAtMs: checkedAtMs,
+            email: "",
+        },
+        Ok(root) -> {
+            let specs = [
+                ("five_hour", "5 小时", 300),
+                ("seven_day", "每周", weekMinutes()),
+                ("seven_day_opus", "每周 · Opus", weekMinutes()),
+                ("seven_day_sonnet", "每周 · Sonnet", weekMinutes()),
+            ];
+            let acc = cell Nil;
+            let cur = cell specs;
+            let done = cell false;
+            while (!@done) {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons((key, label, mins), rest) -> {
+                        match valField(root, key) {
+                            Some(VObj(_)) -> {
+                                match valField(root, key) {
+                                    Some(wObj) -> {
+                                        let used = clampPercentFloat(valFloatNum(wObj, "utilization", 0.0));
+                                        let resetsAt = parseTimestampVal(wObj, "resets_at");
+                                        acc <- Cons(QuotaWindow {
+                                            label: label,
+                                            scope: "",
+                                            usedPercent: used,
+                                            resetsAtMs: resetsAt,
+                                            minutes: mins,
+                                        }, @acc)
+                                    },
+                                    None -> (),
+                                }
+                            },
+                            _ -> (),
+                        };
+                        cur <- rest
+                    },
+                }
+            };
+            let wins = listRev(@acc);
+            match wins {
+                Nil -> AccountQuota {
+                    state: "unavailable",
+                    windows: Nil,
+                    detail: "no claude usage windows",
+                    checkedAtMs: checkedAtMs,
+                    email: "",
+                },
+                Cons(_, _) -> AccountQuota {
+                    state: "ok",
+                    windows: wins,
+                    detail: "",
+                    checkedAtMs: checkedAtMs,
+                    email: "",
+                },
+            }
+        },
+    }
+
+def checkClaudeAccount(acc: AccountConfig, now: Int): (AccountCheck, AccountQuota) =
+    match readClaudeAccessToken(acc) {
+        Err(e) -> (
+            AccountCheck { state: "login", detail: e, checkedAtMs: now, email: "" },
+            AccountQuota { state: "unavailable", windows: Nil, detail: e, checkedAtMs: now, email: "" },
+        ),
+        Ok(tok) -> {
+            let hdrs = [
+                ("Authorization", "Bearer " + tok),
+                ("anthropic-beta", "oauth-2025-04-20"),
+            ];
+            match curlGetWithStatus("https://api.anthropic.com/api/oauth/usage", hdrs, 15) {
+                Err(e) -> (
+                    AccountCheck { state: "unknown", detail: e, checkedAtMs: now, email: "" },
+                    AccountQuota { state: "unavailable", windows: Nil, detail: e, checkedAtMs: now, email: "" },
+                ),
+                Ok((401, _)) -> (
+                    AccountCheck { state: "login", detail: "Claude token expired (401)", checkedAtMs: now, email: "" },
+                    AccountQuota { state: "unavailable", windows: Nil, detail: "401", checkedAtMs: now, email: "" },
+                ),
+                Ok((403, body)) -> (
+                    AccountCheck { state: "failed", detail: "Claude refused (403)", checkedAtMs: now, email: "" },
+                    AccountQuota { state: "blocked", windows: Nil, detail: body, checkedAtMs: now, email: "" },
+                ),
+                Ok((code, body)) if (code >= 200 && code < 300) -> {
+                    let q = parseClaudeUsageJson(body, now);
+                    (AccountCheck { state: "ok", detail: "signed in", checkedAtMs: now, email: "" }, q)
+                },
+                Ok((code, body)) -> (
+                    AccountCheck { state: "unknown", detail: "HTTP " + intToStr(code), checkedAtMs: now, email: "" },
+                    AccountQuota { state: "unavailable", windows: Nil, detail: body, checkedAtMs: now, email: "" },
+                ),
+            }
+        },
+    }
+
+/// Parse ChatGPT `/backend-api/wham/usage` JSON body into `QuotaWindow`s.
+pub def parseCodexUsageJson(rawJson: String, checkedAtMs: Int): AccountQuota =
+    match jsonParse(strTrim(rawJson)) {
+        Err(e) -> AccountQuota {
+            state: "unavailable",
+            windows: Nil,
+            detail: "invalid codex usage JSON: " + e,
+            checkedAtMs: checkedAtMs,
+            email: "",
+        },
+        Ok(root) -> match valField(root, "rate_limit") {
+            None -> AccountQuota {
+                state: "unavailable",
+                windows: Nil,
+                detail: "no rate_limit field",
+                checkedAtMs: checkedAtMs,
+                email: "",
+            },
+            Some(rl) -> {
+                let specs = [
+                    ("primary_window", "5 小时", 300),
+                    ("secondary_window", "每周", weekMinutes()),
+                ];
+                let acc = cell Nil;
+                let cur = cell specs;
+                let done = cell false;
+                while (!@done) {
+                    match @cur {
+                        Nil -> done <- true,
+                        Cons((key, defLabel, defMins), rest) -> {
+                            match valField(rl, key) {
+                                Some(wObj) -> {
+                                    let secs = valInt(wObj, "limit_window_seconds", 0);
+                                    let mins = if (secs > 0) secs / 60 else defMins;
+                                    let label = if (mins <= 360) intToStr((mins + 30) / 60) + " 小时"
+                                        else if (mins >= 6 * 1440 && mins <= 8 * 1440) "每周"
+                                        else if (mins >= 27 * 1440) "每月"
+                                        else defLabel;
+                                    let used = clampPercentFloat(valFloatNum(wObj, "used_percent", 0.0));
+                                    let resetsAt = parseTimestampVal(wObj, "reset_at");
+                                    acc <- Cons(QuotaWindow {
+                                        label: label,
+                                        scope: "",
+                                        usedPercent: used,
+                                        resetsAtMs: resetsAt,
+                                        minutes: mins,
+                                    }, @acc)
+                                },
+                                None -> (),
+                            };
+                            cur <- rest
+                        },
+                    }
+                };
+                let wins = listRev(@acc);
+                match wins {
+                    Nil -> AccountQuota {
+                        state: "unavailable",
+                        windows: Nil,
+                        detail: "no codex quota windows",
+                        checkedAtMs: checkedAtMs,
+                        email: "",
+                    },
+                    Cons(_, _) -> AccountQuota {
+                        state: "ok",
+                        windows: wins,
+                        detail: "",
+                        checkedAtMs: checkedAtMs,
+                        email: "",
+                    },
+                }
+            },
+        },
+    }
+
+def checkCodexAccount(acc: AccountConfig, now: Int): (AccountCheck, AccountQuota) = {
+    let authPath = if (!acc.machine && acc.home != "") {
+        pathJoin(acc.home, "auth.json")
+    } else {
+        match getEnv("CODEX_HOME") {
+            Some(ch) if (strTrim(ch) != "") -> pathJoin(ch, "auth.json"),
+            _ -> {
+                let uh = match getEnv("HOME") { Some(h) -> h, None -> "." };
+                pathJoin(pathJoin(uh, ".codex"), "auth.json")
+            },
+        }
+    };
+    if (!fileExists(authPath)) {
+        (
+            AccountCheck { state: "login", detail: "no Codex auth.json", checkedAtMs: now, email: "" },
+            AccountQuota { state: "unavailable", windows: Nil, detail: "sign in required", checkedAtMs: now, email: "" },
+        )
+    } else {
+        match readFile(authPath) {
+            Err(e) -> (
+                AccountCheck { state: "login", detail: e, checkedAtMs: now, email: "" },
+                AccountQuota { state: "unavailable", windows: Nil, detail: e, checkedAtMs: now, email: "" },
+            ),
+            Ok(raw) -> match jsonParse(raw) {
+                Err(e) -> (
+                    AccountCheck { state: "failed", detail: e, checkedAtMs: now, email: "" },
+                    AccountQuota { state: "unavailable", windows: Nil, detail: e, checkedAtMs: now, email: "" },
+                ),
+                Ok(root) -> {
+                    let tokens = match valField(root, "tokens") { Some(t) -> t, None -> VObj(Nil) };
+                    let access = strTrim(valStr(tokens, "access_token", ""));
+                    let acctId = strTrim(valStr(tokens, "account_id", ""));
+                    if (access == "") {
+                        (
+                            AccountCheck { state: "login", detail: "missing access_token", checkedAtMs: now, email: "" },
+                            AccountQuota { state: "unavailable", windows: Nil, detail: "sign in required", checkedAtMs: now, email: "" },
+                        )
+                    } else {
+                        let baseHdrs = [
+                            ("Authorization", "Bearer " + access),
+                            ("User-Agent", "codex_cli_rs"),
+                        ];
+                        let hdrs = if (acctId != "") listAppend(baseHdrs, [("chatgpt-account-id", acctId)]) else baseHdrs;
+                        match curlGetWithStatus("https://chatgpt.com/backend-api/wham/usage", hdrs, 15) {
+                            Err(e) -> (
+                                AccountCheck { state: "unknown", detail: e, checkedAtMs: now, email: "" },
+                                AccountQuota { state: "unavailable", windows: Nil, detail: e, checkedAtMs: now, email: "" },
+                            ),
+                            Ok((401, _)) -> (
+                                AccountCheck { state: "login", detail: "Codex token expired (401)", checkedAtMs: now, email: "" },
+                                AccountQuota { state: "unavailable", windows: Nil, detail: "401", checkedAtMs: now, email: "" },
+                            ),
+                            Ok((403, body)) -> (
+                                AccountCheck { state: "failed", detail: "ChatGPT refused (403)", checkedAtMs: now, email: "" },
+                                AccountQuota { state: "blocked", windows: Nil, detail: body, checkedAtMs: now, email: "" },
+                            ),
+                            Ok((code, body)) if (code >= 200 && code < 300) -> {
+                                let q = parseCodexUsageJson(body, now);
+                                (AccountCheck { state: "ok", detail: "signed in", checkedAtMs: now, email: "" }, q)
+                            },
+                            Ok((code, body)) -> (
+                                AccountCheck { state: "unknown", detail: "HTTP " + intToStr(code), checkedAtMs: now, email: "" },
+                                AccountQuota { state: "unavailable", windows: Nil, detail: body, checkedAtMs: now, email: "" },
+                            ),
+                        }
+                    }
+                },
+            },
+        }
+    }
+}
+
+def checkOneAccount(cfg: LoomConfig, acc: AccountConfig, now: Int): (AccountCheck, AccountQuota) = {
+    let eff = configForAccount(cfg, acc);
+    match acc.providerKind {
+        ProviderAgyCli -> checkAgyAccount(acc, now),
+        ProviderClaudeCli -> checkClaudeAccount(acc, now),
+        ProviderCodexCli -> checkCodexAccount(acc, now),
+        ProviderOpenAI -> {
+            let hasKey = strTrim(eff.apiKey) != "" || (eff.host != "api.openai.com" && eff.host != "");
+            let chk = if (hasKey) {
+                AccountCheck { state: "ok", detail: eff.host, checkedAtMs: now, email: "" }
+            } else {
+                AccountCheck { state: "login", detail: "missing api_key", checkedAtMs: now, email: "" }
+            };
+            (chk, defaultQuota(acc))
+        },
+        ProviderAnthropic -> {
+            let hasKey = strTrim(eff.apiKey) != "";
+            let chk = if (hasKey) {
+                AccountCheck { state: "ok", detail: eff.host, checkedAtMs: now, email: "" }
+            } else {
+                AccountCheck { state: "login", detail: "missing api_key", checkedAtMs: now, email: "" }
+            };
+            (chk, defaultQuota(acc))
+        },
+        ProviderMock -> (
+            AccountCheck { state: "ok", detail: "mock ready", checkedAtMs: now, email: "" },
+            AccountQuota { state: "ok", windows: Nil, detail: "", checkedAtMs: now, email: "" },
+        ),
+    }
+}
+
+/// Refresh check + quota for a single account ID, storing the result in `pool`.
+pub def refreshOneAccount(pool: AccountPool, cfg: LoomConfig, accountId: String, now: Int): Option AccountRuntimeInfo = {
+    let all = effectiveAccounts(cfg);
+    let target = cell None;
+    let cur = cell all;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(a, rest) ->
+                if (a.id == accountId) {
+                    target <- Some(a);
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    match @target {
+        None -> None,
+        Some(acc) -> {
+            let (chk, q) = checkOneAccount(cfg, acc, now);
+            setAccountHealth(pool, acc.id, chk, q);
+            let infos = inspectAccounts(pool, cfg, now);
+            let ic = cell infos;
+            let idone = cell false;
+            let found = cell None;
+            while (!@idone) {
+                match @ic {
+                    Nil -> idone <- true,
+                    Cons(info, rest) ->
+                        if (info.account.id == acc.id) {
+                            found <- Some(info);
+                            idone <- true
+                        } else {
+                            ic <- rest
+                        },
+                }
+            };
+            @found
+        },
+    }
+}
+
+/// Refresh checks + quotas across all enabled accounts (skips `ProviderMock` if already ok or updates timestamp).
+pub def refreshAllAccounts(pool: AccountPool, cfg: LoomConfig, now: Int): List AccountRuntimeInfo = {
+    let all = effectiveAccounts(cfg);
+    let cur = cell all;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(acc, rest) -> {
+                if (acc.enabled) {
+                    let (chk, q) = checkOneAccount(cfg, acc, now);
+                    setAccountHealth(pool, acc.id, chk, q)
+                };
+                cur <- rest
+            },
+        }
+    };
+    inspectAccounts(pool, cfg, now)
+}
+
+/// Ensure isolated directories exist for an account before interactive login (`loom account-login <id>`).
+pub def prepareAccountLoginCommand(acc: AccountConfig): Result Command String = match acc.providerKind {
+    ProviderAgyCli -> {
+        if (!acc.machine && acc.home != "") {
+            let (_, gemDir) = resolveAgyDirs(acc.home);
+            let _ = mkdirAll(pathJoin(gemDir, "antigravity-cli"))?;
+            ()
+        };
+        Ok(buildAgyEnvCommand(acc, Nil))
+    },
+    ProviderClaudeCli -> {
+        if (!acc.machine && acc.home != "") {
+            let _ = mkdirAll(acc.home)?;
+            ()
+        };
+        Ok(buildClaudeEnvCommand(acc, ["auth", "login"]))
+    },
+    ProviderCodexCli -> {
+        if (!acc.machine && acc.home != "") {
+            let _ = mkdirAll(acc.home)?;
+            ()
+        };
+        Ok(buildCodexEnvCommand(acc, ["login"]))
+    },
+    _ -> Err("provider `" + providerKindLabel(acc.providerKind) + "` uses api_key in loom.toml and does not require CLI login"),
+}
+
+/// Format a compact single-line summary of all accounts for CLI / `/accounts` / notices.
+pub def formatAccountsSummary(pool: AccountPool, cfg: LoomConfig, now: Int): String = {
+    let infos = inspectAccounts(pool, cfg, now);
+    match infos {
+        Nil -> "(no accounts configured)",
+        Cons(_, _) -> {
+            let b = bytesNew();
+            let cur = cell infos;
+            let done = cell false;
+            while (!@done) {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(info, rest) -> {
+                        let a = info.account;
+                        let _ = bytesPushStr(b, "- ");
+                        let _ = bytesPushStr(b, a.id);
+                        if (a.name != a.id) {
+                            let _ = bytesPushStr(b, " (");
+                            let _ = bytesPushStr(b, a.name);
+                            let _ = bytesPushStr(b, ")");
+                            ()
+                        };
+                        let _ = bytesPushStr(b, " [");
+                        let _ = bytesPushStr(b, providerKindLabel(a.providerKind));
+                        let _ = bytesPushStr(b, "] state=");
+                        let _ = bytesPushStr(b, info.check.state);
+                        let _ = bytesPushStr(b, " quota=");
+                        let _ = bytesPushStr(b, info.quota.state);
+                        if (info.spentUntilMs > now) {
+                            let remMin = ((info.spentUntilMs - now) + 59999) / 60000;
+                            let _ = bytesPushStr(b, " cooldown=");
+                            let _ = bytesPushStr(b, intToStr(remMin));
+                            let _ = bytesPushStr(b, "m");
+                            ()
+                        };
+                        match info.scopeSpent {
+                            Nil -> (),
+                            Cons(_, _) -> {
+                                let _ = bytesPushStr(b, " scope_cooldown=");
+                                let sc = cell info.scopeSpent;
+                                let sfirst = cell true;
+                                let sdone = cell false;
+                                while (!@sdone) {
+                                    match @sc {
+                                        Nil -> sdone <- true,
+                                        Cons(s, sr) -> {
+                                            if (!@sfirst) {
+                                                let _ = bytesPushStr(b, ",");
+                                                ()
+                                            };
+                                            let _ = bytesPushStr(b, s);
+                                            sfirst <- false;
+                                            sc <- sr
+                                        },
+                                    }
+                                };
+                                ()
+                            },
+                        };
+                        let _ = bytesPushStr(b, " load=");
+                        let _ = bytesPushStr(b, intToStr(info.activeLoad));
+                        match info.quota.windows {
+                            Nil -> (),
+                            Cons(_, _) -> {
+                                let _ = bytesPushStr(b, " windows=[");
+                                let wc = cell info.quota.windows;
+                                let wfirst = cell true;
+                                let wdone = cell false;
+                                while (!@wdone) {
+                                    match @wc {
+                                        Nil -> wdone <- true,
+                                        Cons(w, wr) -> {
+                                            if (!@wfirst) {
+                                                let _ = bytesPushStr(b, ", ");
+                                                ()
+                                            };
+                                            let _ = bytesPushStr(b, w.label);
+                                            let _ = bytesPushStr(b, ":");
+                                            let _ = bytesPushStr(b, intToStr(w.usedPercent));
+                                            let _ = bytesPushStr(b, "%");
+                                            wfirst <- false;
+                                            wc <- wr
+                                        },
+                                    }
+                                };
+                                let _ = bytesPushStr(b, "]");
+                                ()
+                            },
+                        };
+                        let _ = bytesPushStr(b, "\n");
+                        cur <- rest
+                    },
+                }
+            };
+            strTrim(bytesToString(b))
+        },
+    }
+}
