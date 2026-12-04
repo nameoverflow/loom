@@ -59,6 +59,9 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
 # Start built-in WebUI + background Loop/Watchdog daemon
 ./build/loom serve --host 127.0.0.1 --port 7420
 
+# Start pure-Sidra WebUI HMR dev mode (watches ui/src + ui/web, auto-rebuilds WasmGC, stateful hot-swap via /__hmr)
+./build/loom serve --host 127.0.0.1 --port 7420 --hmr --ui-dir ui
+
 # CLI commands
 ./build/loom chat
 ./build/loom tasks
