@@ -4,8 +4,8 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Si
 
 ## Core Design
 
-1. **Sessionless Router + Isolated Tasks**: One continuous `router` conversation handles quick questions directly (including read-only `read_file`, `web_fetch`, `http_request`, and CLI-backed `web_search`) and delegates multi-step coding, shell commands, browser automation, and background loops into isolated `task_<id>` Worker sessions so tool logs never pollute your main chat.
-2. **Strict Ownership, Direct Task Follow-ups & Exact-Version Review**: Workers only submit results (`ReadyForReview(v)`) or escalate blocking questions (`Escalated`); they never mark one-shot tasks `Completed`. Users can send follow-up instructions inside any open Task (`active` / `escalated` / `ready_for_review`), while closed tasks are never reopened by messages. Human approval requires matching the exact review version (`loom approve <id> <ver>`).
+1. **Sessionless Async Router + Isolated Tasks**: One continuous, interruptible `router` conversation handles quick questions directly (with optimistic UI, live step status, `Stop` abort, read-only `read_file`/`web_fetch`/`http_request`/`web_search`), delegates multi-step work into isolated `task_<id>` Worker sessions, controls tasks inline (`task_message`/`task_reply`/`task_cancel`/`task_update`/`schedule_create`), and wakes proactively ("writes first") when background tasks finish, escalate, or scheduled reminders fire.
+2. **Strict Ownership, Direct Task Follow-ups, Crash Recovery & Exact-Version Review**: Workers only submit results (`ReadyForReview(v)`) or escalate blocking questions (`Escalated`); they never mark one-shot tasks `Completed`. On restart, orphaned `active` one-shot tasks are safely recovered to `Escalated` rather than blindly re-executing side effects. Tasks carry optional `project` and `tags` metadata for multi-project organization; human approval requires matching the exact review version (`loom approve <id> <ver>`).
 3. **Production-Ready External CLI Workers (`src/cli_worker.sdr`, `src/runtime.sdr`)**:
    - Supports `cli:claude`, `cli:codex`, and `cli:agy` via `sys.proc.spawn` piped streaming (no fixed 120s timeout; configurable `cli_worker_timeout_ms`, default 30 minutes).
    - Automatically extracts and persists `cliSessionId` (`session_id` / `thread_id` / `conversation_id`) so follow-up messages truly `--resume` the existing CLI session.
@@ -19,19 +19,23 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Si
    - Pure Sidra stdio JSON-RPC 2.0 MCP Client with lazy-started persistent server processes (so `@playwright/mcp` keeps browsers and tabs alive across turns, with `--user-data-dir` preserving logins) and a WebUI MCP Inspector (`GET /api/mcp`).
    - Included zero-dependency macOS Computer Use MCP server (`tools/macos-computer-use/main.swift` → `build/loom-macos-computer-use`) exposing `permissions_status`, `list_apps`, `get_app_state` (Accessibility Tree + window PNG screenshot), `click_element`, `click_point`, `type_text`, `press_key`, and `scroll`.
    - Binary-safe Base64 `file_ref` attachment pipeline: MCP screenshots are persisted under `<dataDir>/artifacts/`, referenced cleanly in JSONL without bloating transcripts, loaded on-demand as multimodal image blocks for OpenAI/Anthropic, and served safely via `GET /api/artifacts/:name` for inline WebUI preview.
-6. **Anti-Amnesia, Hot-Reloaded Skills, Loop Daemon & Webhook Notifications**:
+6. **Anti-Amnesia, Hot-Reloaded Skills, Cron/Schedule Engine & Notifications (`src/schedule.sdr`, `src/daemon.sdr`)**:
    - **Zero-LLM Context Handover (`afresh`)**, Top-8 bounded open tasks, cross-task `task_search` / read-only `task_ask`, and 4 KB replaceable `WORKSPACE_MEMORY.md`.
    - Two-layer built-in/user hot-reloaded Skills (`regular` + CJK-friendly `per-message` miniskills).
-   - Zero-token `LoopTask` sentinels with per-task `interval_ms`, explicit `loop_stop` for `until` completion, 3-failure auto-pause escalation, and optional async `notify_webhook` (Feishu bot & generic JSON).
-7. **Unified Explicit-Egress `send_message` & Multi-Platform IM Gateway (`src/im_send.sdr`, `src/im.sdr`)**:
+   - Pure-Sidra 5-field Cron (`@hourly`/`@daily`/`@weekly`/`@monthly` + timezone offset) and one-shot `ScheduleTask` reminders alongside zero-token `LoopTask` sentinels (interval or cron, optional empty `check_cmd` for direct scheduled briefings, `loop_stop`, 3-failure auto-pause escalation, and optional async `notify_webhook`).
+7. **Unified Explicit-Egress `send_message`, Multi-Platform IM Gateway & Thread-to-Task Binding (`src/im_send.sdr`, `src/im.sdr`)**:
    - Both Router and built-in Worker treat plain assistant text as silent internal `thought`; user-visible replies and proactive cross-channel IM deliveries go exclusively through the `send_message` tool (`channel = "current" | "internal" | "<im_channel>"`).
-   - Built-in IM adapters for WeChat Personal iLink Bot (QR scan, zero public IP), Telegram long polling, Slack Socket Mode, WeCom AI Bot WebSocket, Feishu Event Webhook, and generic signed Webhook — with per-channel allowlists and zero-token slash commands (`/status`, `/tasks`, `/approve`, `/cancel`, `/handover`).
+   - Built-in IM adapters for WeChat Personal iLink Bot (QR scan, zero public IP), Telegram long polling, Slack Socket Mode, WeCom AI Bot WebSocket, Feishu Event Webhook, and generic signed Webhook — with per-channel allowlists, direct chat/thread-to-Task binding (`/bind <task_id>`, `/unbind`, `im_bind_task`), and zero-token slash commands (`/status`, `/tasks`, `/approve`, `/cancel`, `/handover`).
+8. **Pure-Flat Carafe WasmGC WebUI, Auth Gate & macOS `launchd` Daemon (`ui/`, `src/webui.sdr`)**:
+   - Embedded pure-flat WasmGC SPA with Markdown headings/quotes/tables/links/code blocks, inline Needs Attention approval & escalation cards, optimistic chat + `Stop`, project filtering, New Task/Loop/Schedule modal, image lightbox, browser title/favicon badge + Web Notifications, and in-app **Settings** editor (`GET/PUT /api/config`).
+   - Constant-time `auth_token` / `LOOM_AUTH_TOKEN` Bearer & `HttpOnly` cookie middleware for safe remote/Tailscale access, plus `loom service install|uninstall|status` for persistent macOS LaunchAgent supervision.
 
 ## Module Architecture (`src/`)
 
-- `types.sdr` — Closed domain ADTs (`TaskStatus`, `TaskKind`/`LoopSpec`, `WorkerBackend`, `AttachmentRef`, `McpServerConfig`, `TurnSource`, `ImReplyTarget`) and pure state transitions
+- `types.sdr` — Closed domain ADTs (`TaskStatus`, `TaskKind`/`LoopSpec`/`ScheduleSpec`, `ImTaskBinding`, `WorkerBackend`, `AttachmentRef`, `McpServerConfig`, `TurnSource`, `ImReplyTarget`) and pure state transitions
+- `schedule.sdr` — Zero-dependency pure Sidra civil calendar, timezone offset detection, and 5-field Cron evaluator/validator
 - `media.sdr` — `SafeArtifactName` opaque boundary, binary-safe RFC 4648 Base64 codec (`ImmArray Int`), and `file_ref` attachment I/O
-- `runtime.sdr` — `Send`-safe `RuntimeHub` (per-task `MVar` locks, active `Child` process-group registry, live SSE progress, managed background processes, `Chan ImSinkReq` outbound IM sinks)
+- `runtime.sdr` — `Send`-safe `RuntimeHub` (async interruptible Router actor state, per-task `MVar` locks, live worker & active `Child` process-group registry, live SSE progress, managed background processes, `Chan ImSinkReq` outbound IM sinks)
 - `im_send.sdr` — Pure outbound IM senders (WeChat iLink, Telegram, Slack, WeCom WS sink, Feishu, Webhook) and WeChat credential persistence (zero circular deps with Router/Worker)
 - `im.sdr` — Inbound IM long-polling / WebSocket loops, webhook verification, zero-token slash commands, and async Task notification bridge
 - `cli_worker.sdr` — Streaming external CLI Worker engine (`claude`, `codex`, `agy`) with session resume and MCP passthrough
@@ -44,8 +48,9 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Si
 ## Quick Start
 
 ```sh
-# Run the test suite (22 integration tests)
+# Run backend & headless UI test suites (29 backend tests + Carafe UI spec)
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+(cd ui && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test)
 
 # Build single native binary
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
@@ -56,8 +61,13 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
   -framework AppKit -framework ApplicationServices -framework CoreGraphics \
   -o build/loom-macos-computer-use
 
-# Start built-in WebUI + background Loop/Watchdog daemon
+# Start built-in WebUI + background Loop/Schedule/Watchdog daemon (optional --auth-token or LOOM_AUTH_TOKEN)
 ./build/loom serve --host 127.0.0.1 --port 7420
+
+# Install / check / remove macOS LaunchAgent (~Library/LaunchAgents/com.loom.agent.plist)
+./build/loom service install --host 127.0.0.1 --port 7420
+./build/loom service status
+./build/loom service uninstall
 
 # Start pure-Sidra WebUI HMR dev mode (watches ui/src + ui/web, auto-rebuilds WasmGC, stateful hot-swap via /__hmr)
 ./build/loom serve --host 127.0.0.1 --port 7420 --hmr --ui-dir ui
@@ -119,6 +129,7 @@ cli_worker_timeout_ms = 1800000 # 30 min timeout for external CLI workers
 shell_timeout_ms = 60000        # 60s default timeout for built-in shell tool
 notify_macos = true
 notify_webhook = ""             # optional Feishu bot or generic JSON webhook URL
+auth_token = ""                 # optional WebUI/API bearer/cookie token (or set LOOM_AUTH_TOKEN)
 
 # Persistent stdio MCP servers (Playwright browser + native macOS Computer Use):
 [[mcp_servers]]
