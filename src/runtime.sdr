@@ -9,7 +9,7 @@ use std.buf.{bufNew, bufPushStr, bufToString}
 use std.list.{listFilter, listMap, listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, strJoin, strSplitChar, strTrim}
-use std.sync.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarTake}
+use std.sync.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarTake}
 use std.task.{spawn}
 use sys.fs.{fileExists, mkdirAll, readFile, writeFileAtomic}
 use sys.proc.{
@@ -49,6 +49,7 @@ pub opaque data RuntimeHub {
     taskLocks: MVar(List(String, MVar Void)),
     idLock: MVar Void,
     activeChildren: MVar(List(String, Child)),
+    liveWorkers: MVar(List String),
     progressMap: MVar(List(String, String)),
     managedProcs: MVar(List ManagedProcEntry),
     imSinks: MVar(List(String, Chan ImSinkReq)),
@@ -56,6 +57,11 @@ pub opaque data RuntimeHub {
     accountPool: AccountPool,
     procCounter: AtomicInt,
     stateVersion: AtomicInt,
+    routerRunning: AtomicInt,
+    routerAbortFlag: AtomicInt,
+    routerPendingWake: AtomicInt,
+    routerStatus: MVar String,
+    localTzOffsetMin: Int,
 }
 
 /// Create a `RuntimeHub` bound to a shared `stateVersion` atomic (used by WebUI SSE).
@@ -63,6 +69,7 @@ pub def newRuntimeHub(stateVersion: AtomicInt): RuntimeHub = RuntimeHub {
     taskLocks: mvarNew(Nil),
     idLock: mvarNew(()),
     activeChildren: mvarNew(Nil),
+    liveWorkers: mvarNew(Nil),
     progressMap: mvarNew(Nil),
     managedProcs: mvarNew(Nil),
     imSinks: mvarNew(Nil),
@@ -70,7 +77,35 @@ pub def newRuntimeHub(stateVersion: AtomicInt): RuntimeHub = RuntimeHub {
     accountPool: newAccountPool(),
     procCounter: atomicNew(0),
     stateVersion: stateVersion,
+    routerRunning: atomicNew(0),
+    routerAbortFlag: atomicNew(0),
+    routerPendingWake: atomicNew(0),
+    routerStatus: mvarNew(""),
+    localTzOffsetMin: 0,
 }
+
+/// Create a `RuntimeHub` initialized with an explicit local timezone offset (minutes east of UTC).
+pub def newRuntimeHubWithTz(stateVersion: AtomicInt, tzOffsetMin: Int): RuntimeHub = RuntimeHub {
+    taskLocks: mvarNew(Nil),
+    idLock: mvarNew(()),
+    activeChildren: mvarNew(Nil),
+    liveWorkers: mvarNew(Nil),
+    progressMap: mvarNew(Nil),
+    managedProcs: mvarNew(Nil),
+    imSinks: mvarNew(Nil),
+    imTxCounts: mvarNew(Nil),
+    accountPool: newAccountPool(),
+    procCounter: atomicNew(0),
+    stateVersion: stateVersion,
+    routerRunning: atomicNew(0),
+    routerAbortFlag: atomicNew(0),
+    routerPendingWake: atomicNew(0),
+    routerStatus: mvarNew(""),
+    localTzOffsetMin: tzOffsetMin,
+}
+
+/// Read the cached local UTC offset in minutes for Cron/Schedule evaluation.
+pub def hubTzOffsetMin(hub: RuntimeHub): Int = hub.localTzOffsetMin
 
 /// Create a standalone `RuntimeHub` for one-shot CLI commands and unit tests.
 pub def newStandaloneHub(): RuntimeHub = newRuntimeHub(atomicNew(1))
@@ -275,6 +310,114 @@ pub def getTaskProgress(hub: RuntimeHub, taskId: String): String = {
         None -> "",
     };
     mvarPut(hub.progressMap, cur);
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Router Actor Lifecycle, Live Step Status, Abort & Coalescing Wake Queue
+// ---------------------------------------------------------------------------
+
+/// Mark Router busy/idle with a short human-readable status label and bump SSE version.
+pub def setRouterRunning(hub: RuntimeHub, running: Bool, status: String): Void = {
+    atomicStore(hub.routerRunning, if (running) 1 else 0);
+    let _ = mvarTake(hub.routerStatus);
+    mvarPut(hub.routerStatus, status);
+    let _ = bumpHubVersion(hub);
+    ()
+}
+
+/// Update the live Router step status label (e.g. `"Running web_search…"`).
+pub def setRouterStatus(hub: RuntimeHub, status: String): Void = {
+    let _ = mvarTake(hub.routerStatus);
+    mvarPut(hub.routerStatus, status);
+    let _ = bumpHubVersion(hub);
+    ()
+}
+
+/// Return `true` while the Router actor is executing a turn.
+pub def isRouterRunning(hub: RuntimeHub): Bool = atomicLoad(hub.routerRunning) != 0
+
+/// Read the current Router live step status string (`""` when idle).
+pub def getRouterStatus(hub: RuntimeHub): String = {
+    let s = mvarTake(hub.routerStatus);
+    mvarPut(hub.routerStatus, s);
+    s
+}
+
+/// Clear any prior abort signal before starting a new Router turn.
+pub def clearRouterAbort(hub: RuntimeHub): Void = atomicStore(hub.routerAbortFlag, 0)
+
+/// Check whether the user requested stopping the in-flight Router turn.
+pub def isRouterAborted(hub: RuntimeHub): Bool = atomicLoad(hub.routerAbortFlag) != 0
+
+/// Request aborting the current Router turn and immediately terminate any running `"router"` child process.
+/// Returns `true` if the Router was running or a child process was signaled.
+pub def requestRouterAbort(hub: RuntimeHub): Bool = {
+    let wasRunning = atomicLoad(hub.routerRunning) != 0;
+    atomicStore(hub.routerAbortFlag, 1);
+    let killed = cancelTaskChild(hub, "router");
+    if (wasRunning || killed) {
+        setRouterStatus(hub, "Stopping…");
+        true
+    } else {
+        false
+    }
+}
+
+/// Coalescing wake flag: marks that new Router input arrived while busy so the actor runs another pass.
+pub def markRouterWakePending(hub: RuntimeHub): Void = atomicStore(hub.routerPendingWake, 1)
+
+/// Atomically check & clear the coalescing wake flag.
+pub def consumeRouterWakePending(hub: RuntimeHub): Bool = {
+    if (atomicLoad(hub.routerPendingWake) != 0) {
+        atomicStore(hub.routerPendingWake, 0);
+        true
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Task Worker Registry (for crash recovery & accurate watchdog liveness)
+// ---------------------------------------------------------------------------
+
+def strListHas(xs: List String, target: String): Bool = {
+    let cur = cell xs;
+    let found = cell false;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(h, rest) ->
+                if (h == target) {
+                    found <- true;
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    @found
+}
+
+/// Mark `taskId` as having a live worker executing in this process.
+pub def markTaskWorkerLive(hub: RuntimeHub, taskId: String): Void = {
+    let cur = mvarTake(hub.liveWorkers);
+    let next = if (strListHas(cur, taskId)) cur else Cons(taskId, cur);
+    mvarPut(hub.liveWorkers, next)
+}
+
+/// Remove `taskId` from the live worker registry once its execution returns.
+pub def clearTaskWorkerLive(hub: RuntimeHub, taskId: String): Void = {
+    let cur = mvarTake(hub.liveWorkers);
+    mvarPut(hub.liveWorkers, listFilter(cur, (id: String) -> id != taskId))
+}
+
+/// Return `true` iff `taskId` currently has an active in-process worker thread.
+pub def hasLiveTaskWorker(hub: RuntimeHub, taskId: String): Bool = {
+    let cur = mvarTake(hub.liveWorkers);
+    let res = strListHas(cur, taskId);
+    mvarPut(hub.liveWorkers, cur);
     res
 }
 

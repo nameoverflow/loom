@@ -20,8 +20,8 @@ use store.{appendSessionEntry, loadConfig, loadMemory, loadSession, loadTask, sa
 use skills.{interceptSkillFileWrite, loadSkills, officeDocsScriptPath, renderActivatedMiniskillsPrompt, renderSkillsPrompt}
 use provider.{LlmReply, ModelCallOutcome, ToolCallReq, ToolSpec, UsageInfo, callModelWithHub}
 use runtime.{
-    ManagedProcInfo, RuntimeHub, bumpHubVersion, clearTaskProgress, listManagedProcs,
-    newStandaloneHub, setTaskProgress, startManagedProc, stopManagedProc, tailManagedProc, withTaskLock,
+    ManagedProcInfo, RuntimeHub, bumpHubVersion, clearTaskProgress, clearTaskWorkerLive, listManagedProcs,
+    markTaskWorkerLive, newStandaloneHub, setTaskProgress, startManagedProc, stopManagedProc, tailManagedProc, withTaskLock,
 }
 use dev_tools.{editFileTool, globTool, grepTool, httpRequestTool}
 use im_send.{formatAvailableImChannels, sendImOutboundWithFiles}
@@ -486,6 +486,7 @@ def updateUsageOnSession(s: SessionState, usage: UsageInfo, model: String): Sess
 def isLoopKind(k: TaskKind): Bool = match k {
     LoopTask(_) -> true,
     OneShotTask -> false,
+    ScheduleTask(_) -> false,
 }
 
 /// Run Loom's built-in isolated LLM Worker loop with full coding tools, managed processes,
@@ -546,6 +547,7 @@ pub def runBuiltinWorkerEx(
                         let curTask = @activeTask;
                         let updated = match curTask.kind {
                             OneShotTask -> submitWorkerResult(curTask, finalResultText, nowMs)?,
+                            ScheduleTask(_) -> submitWorkerResult(curTask, finalResultText, nowMs)?,
                             LoopTask(lp) -> {
                                 let nextRuns = lp.runCount + 1;
                                 let nextKind = LoopTask(LoopSpec {
@@ -555,6 +557,8 @@ pub def runBuiltinWorkerEx(
                                     runCount: nextRuns,
                                     lastDigest: lp.lastDigest,
                                     intervalMs: lp.intervalMs,
+                                    cronExpr: lp.cronExpr,
+                                    tzOffsetMin: lp.tzOffsetMin,
                                     lastTickAtMs: lp.lastTickAtMs,
                                     consecutiveFailures: 0,
                                     paused: lp.paused,
@@ -573,6 +577,8 @@ pub def runBuiltinWorkerEx(
                                     version: curTask.version + 1,
                                     backend: curTask.backend,
                                     workdir: curTask.workdir,
+                                    project: curTask.project,
+                                    tags: curTask.tags,
                                     cliSessionId: curTask.cliSessionId,
                                     accountId: curTask.accountId,
                                     worktreePath: curTask.worktreePath,
@@ -900,13 +906,14 @@ pub def runTaskWorkerEx(
     skills: List Skill,
     nowMs: Int
 ): Result TaskRecord String = withTaskLock(hub, task.id, () -> {
+    markTaskWorkerLive(hub, task.id);
     // Reload latest task state inside the lock so sequential follow-ups always observe
     // the freshly persisted `cliSessionId`, `version`, and status.
     let liveTask = match loadTask(cfg.dataDir, task.id) {
         Ok(t) -> t,
         Err(_) -> task,
     };
-    match liveTask.backend {
+    let res = match liveTask.backend {
         BuiltinWorker -> runBuiltinWorkerEx(cfg, hub, mcpPool, liveTask, inputMessage, memory, skills, nowMs),
         CliWorker(cliName) -> {
             let miniPrompt = renderActivatedMiniskillsPrompt(skills, inputMessage);
@@ -917,7 +924,9 @@ pub def runTaskWorkerEx(
             };
             runCliWorkerEx(cfg, hub, liveTask, cliName, effectiveInput, nowMs)
         },
-    }
+    };
+    clearTaskWorkerLive(hub, task.id);
+    res
 })
 
 /// Backwards-compatible wrapper for synchronous one-shot CLI calls and tests.
@@ -970,55 +979,102 @@ pub def runLoopTickEx(
         Ok((task, false))
     } else match task.kind {
         OneShotTask -> Ok((task, false)),
+        ScheduleTask(_) -> Ok((task, false)),
         LoopTask(lp) ->
-            match runShellCmd(lp.checkCmd, task.workdir, 15000) {
-                Err(errMsg) -> {
-                    let (failedLoop, didPause) = recordLoopFailure(task, errMsg, nowMs);
-                    let _ = saveTask(cfg.dataDir, failedLoop)?;
-                    Ok((failedLoop, didPause))
-                },
-                Ok(checkOut) -> {
-                    let digest = intToStr(hash(checkOut));
-                    let stampedKind = LoopTask(LoopSpec {
-                        checkCmd: lp.checkCmd,
-                        until: lp.until,
-                        maxRuns: lp.maxRuns,
-                        runCount: lp.runCount,
-                        lastDigest: digest,
-                        intervalMs: lp.intervalMs,
-                        lastTickAtMs: nowMs,
-                        consecutiveFailures: 0,
-                        paused: lp.paused,
-                    });
-                    let stamped = TaskRecord {
-                        id: task.id,
-                        title: task.title,
-                        content: task.content,
-                        kind: stampedKind,
-                        status: task.status,
-                        version: task.version,
-                        backend: task.backend,
-                        workdir: task.workdir,
-                        cliSessionId: task.cliSessionId,
-                        accountId: task.accountId,
-                        worktreePath: task.worktreePath,
-                        worktreeBranch: task.worktreeBranch,
-                        createdAtMs: task.createdAtMs,
-                        updatedAtMs: nowMs,
-                        lastResult: task.lastResult,
-                    };
-                    if (digest == lp.lastDigest) {
-                        let _ = saveTask(cfg.dataDir, stamped)?;
-                        Ok((stamped, false))
-                    } else {
-                        let _ = saveTask(cfg.dataDir, stamped)?;
-                        let wakePrompt = "Loop event triggered (" + task.title + ").\nTask instructions: " + task.content
-                            + (if (lp.until != "") "\nStop condition (`until`): " + lp.until else "")
-                            + "\nSentinel output:\n" + checkOut;
-                        let afterWorker = runTaskWorkerEx(cfg, hub, mcpPool, stamped, wakePrompt, memory, skills, nowMs)?;
-                        Ok((afterWorker, true))
-                    }
-                },
+            if (strTrim(lp.checkCmd) == "" && strTrim(lp.cronExpr) != "") {
+                // Unconditional cron-scheduled LoopTask (e.g. daily report/briefing).
+                let stampedKind = LoopTask(LoopSpec {
+                    checkCmd: lp.checkCmd,
+                    until: lp.until,
+                    maxRuns: lp.maxRuns,
+                    runCount: lp.runCount,
+                    lastDigest: lp.lastDigest,
+                    intervalMs: lp.intervalMs,
+                    cronExpr: lp.cronExpr,
+                    tzOffsetMin: lp.tzOffsetMin,
+                    lastTickAtMs: nowMs,
+                    consecutiveFailures: 0,
+                    paused: lp.paused,
+                });
+                let stamped = TaskRecord {
+                    id: task.id,
+                    title: task.title,
+                    content: task.content,
+                    kind: stampedKind,
+                    status: task.status,
+                    version: task.version,
+                    backend: task.backend,
+                    workdir: task.workdir,
+                    project: task.project,
+                    tags: task.tags,
+                    cliSessionId: task.cliSessionId,
+                    accountId: task.accountId,
+                    worktreePath: task.worktreePath,
+                    worktreeBranch: task.worktreeBranch,
+                    createdAtMs: task.createdAtMs,
+                    updatedAtMs: nowMs,
+                    lastResult: task.lastResult,
+                };
+                let _ = saveTask(cfg.dataDir, stamped)?;
+                let wakePrompt = "Scheduled cron tick (`" + lp.cronExpr + "`) for " + task.title
+                    + ".\nTask instructions: " + task.content
+                    + (if (lp.until != "") "\nStop condition (`until`): " + lp.until else "");
+                let afterWorker = runTaskWorkerEx(cfg, hub, mcpPool, stamped, wakePrompt, memory, skills, nowMs)?;
+                Ok((afterWorker, true))
+            } else {
+                match runShellCmd(lp.checkCmd, task.workdir, 15000) {
+                    Err(errMsg) -> {
+                        let (failedLoop, didPause) = recordLoopFailure(task, errMsg, nowMs);
+                        let _ = saveTask(cfg.dataDir, failedLoop)?;
+                        Ok((failedLoop, didPause))
+                    },
+                    Ok(checkOut) -> {
+                        let digest = intToStr(hash(checkOut));
+                        let stampedKind = LoopTask(LoopSpec {
+                            checkCmd: lp.checkCmd,
+                            until: lp.until,
+                            maxRuns: lp.maxRuns,
+                            runCount: lp.runCount,
+                            lastDigest: digest,
+                            intervalMs: lp.intervalMs,
+                            cronExpr: lp.cronExpr,
+                            tzOffsetMin: lp.tzOffsetMin,
+                            lastTickAtMs: nowMs,
+                            consecutiveFailures: 0,
+                            paused: lp.paused,
+                        });
+                        let stamped = TaskRecord {
+                            id: task.id,
+                            title: task.title,
+                            content: task.content,
+                            kind: stampedKind,
+                            status: task.status,
+                            version: task.version,
+                            backend: task.backend,
+                            workdir: task.workdir,
+                            project: task.project,
+                            tags: task.tags,
+                            cliSessionId: task.cliSessionId,
+                            accountId: task.accountId,
+                            worktreePath: task.worktreePath,
+                            worktreeBranch: task.worktreeBranch,
+                            createdAtMs: task.createdAtMs,
+                            updatedAtMs: nowMs,
+                            lastResult: task.lastResult,
+                        };
+                        if (digest == lp.lastDigest) {
+                            let _ = saveTask(cfg.dataDir, stamped)?;
+                            Ok((stamped, false))
+                        } else {
+                            let _ = saveTask(cfg.dataDir, stamped)?;
+                            let wakePrompt = "Loop event triggered (" + task.title + ").\nTask instructions: " + task.content
+                                + (if (lp.until != "") "\nStop condition (`until`): " + lp.until else "")
+                                + "\nSentinel output:\n" + checkOut;
+                            let afterWorker = runTaskWorkerEx(cfg, hub, mcpPool, stamped, wakePrompt, memory, skills, nowMs)?;
+                            Ok((afterWorker, true))
+                        }
+                    },
+                }
             },
     }
 

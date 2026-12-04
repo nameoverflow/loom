@@ -6,14 +6,14 @@
 use std.codec.{Value, boolVal, object, strVal}
 use std.list.{listLen, listMap, listRev}
 use std.path.{pathJoin}
-use std.str.{intToStr, strStartsWith, strTrim}
-use std.sync.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, chanUnbounded, mvarNew, mvarPut, mvarTake}
+use std.str.{intToStr, strSplitChar, strStartsWith, strTrim}
+use std.sync.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarTake}
 use std.task.{spawn}
 use sys.fs.{fileExists, fileSize, isDir, mkdirAll, writeFile}
 use sys.time.{nowMs, sleepMs}
 use web_sdr.core.{
-    ApiError, BadRequest, Forbidden, FromJson, FromQuery, Internal, Json, NotFound, Path, Query, Response, Router, State, ToJson,
-    buildRouter, delete, get, post, put, responseBytes, responseHtml, responseSetHeader, responseText,
+    ApiError, BadRequest, Forbidden, FromJson, FromQuery, Internal, Json, Layer, NotFound, Path, Query, Request, Response, Router, State, ToJson,
+    buildRouter, delete, get, headersGet, post, put, responseBytes, responseHtml, responseJsonRaw, responseSetHeader, responseText,
     routerLayer, scope, sseEvent, sseStream,
 }
 use web_sdr.hmr.{
@@ -22,14 +22,22 @@ use web_sdr.hmr.{
 use web_sdr.layer.{corsLayerDefault, gzipLayerDefault}
 use web_sdr.server.{ServerConfig, serve, serverConfig}
 use types.*
+use schedule.{detectLocalTzOffsetMin, parseTzOffsetMin}
 use handover.{historySearch}
-use store.{ensureLayout, listTasks, loadConfig, loadMemory, loadSession, loadTask, readRecentNoticeRecords, saveMemory}
+use store.{
+    ConfigPatch, ensureLayout, listTasks, loadConfig, loadImBindings, loadMemory, loadSession, loadTask,
+    readRecentNoticeRecords, removeImBinding, saveEditableConfig, saveMemory, upsertImBinding,
+}
 use skills.{copySkill, createUserSkill, deleteUserSkill, loadSkills, updateUserSkillFile}
 use media.{
     artifactFullPath, artifactNameStr, base64DecodeBytes, loadAttachmentBytes, mimeTypeFromName,
     parseArtifactName, saveNamedBase64Attachment,
 }
-use runtime.{RuntimeHub, bumpHubVersion, getTaskProgress, hubAccountPool, hubVersion, newRuntimeHub, shutdownHub}
+use runtime.{
+    RuntimeHub, bumpHubVersion, consumeRouterWakePending, getRouterStatus, getTaskProgress,
+    hubAccountPool, hubTzOffsetMin, hubVersion, isRouterRunning, markRouterWakePending,
+    newRuntimeHubWithTz, requestRouterAbort, shutdownHub,
+}
 use accounts.{
     AccountRuntimeInfo, QuotaWindow, effectiveAccounts, getStickyAccountId, inspectAccounts,
     refreshAllAccounts, refreshOneAccount, resetAccountCooldown,
@@ -46,10 +54,12 @@ use im.{
     wechatPollLogin, wechatStartLogin,
 }
 use router.{
-    humanApproveTask, humanCancelTaskWithHub, humanCreateLoopTaskWithHub, humanCreateTaskWithHub,
-    humanMessageTaskWithAttachments, humanReplyEscalatedWithHub, manualHandover, routerChatTurnWithAttachments,
+    appendRouterUserMessage, humanApproveTask, humanCancelTaskWithHub, humanCreateLoopTaskEx,
+    humanCreateLoopTaskWithHub, humanCreateScheduleTaskWithHub, humanCreateTaskEx, humanCreateTaskWithHub,
+    humanMessageTaskWithAttachments, humanReplyEscalatedWithHub, humanUpdateTaskMeta, manualHandover,
+    routerChatTurnWithAttachments, routerSystemWakeTurn, runRouterPendingTurn,
 }
-use daemon.{formatDaemonEvent, runDaemonTickEx}
+use daemon.{formatDaemonEvent, recoverInterruptedTasks, runDaemonTickEx}
 use ui_assets.{uiGlueMjs, uiHostJs, uiIndexHtml, uiWasmBase64}
 
 // ---------------------------------------------------------------------------
@@ -72,6 +82,7 @@ pub data WebState {
 pub def newWebState(dataDir: String, asyncTasks: Bool): WebState = {
     let ver = atomicNew(1);
     let chatLk = mvarNew(());
+    let tzOff = detectLocalTzOffsetMin();
     WebState {
         dataDir: dataDir,
         eventCh: chanUnbounded(),
@@ -79,11 +90,112 @@ pub def newWebState(dataDir: String, asyncTasks: Bool): WebState = {
         stateVersion: ver,
         shutdownFlag: atomicNew(0),
         asyncTasks: asyncTasks,
-        hub: newRuntimeHub(ver),
+        hub: newRuntimeHubWithTz(ver, tzOff),
         mcpPool: newMcpPool(),
         imHub: newImHub(dataDir, chatLk),
         uiWasmCache: mvarNew(None),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Token Authentication Middleware (Bearer Header or HttpOnly Cookie)
+// ---------------------------------------------------------------------------
+
+def ctStrEq(a: String, b: String): Bool = {
+    let la = strLen(a);
+    let lb = strLen(b);
+    let maxL = if (la > lb) la else lb;
+    let diff = cell (la ^ lb);
+    let i = cell 0;
+    while (@i < maxL) {
+        let ba = if (@i < la) strByteAt(a, @i) else 0;
+        let bb = if (@i < lb) strByteAt(b, @i) else 0;
+        diff <- @diff | (ba ^ bb);
+        i <- @i + 1
+    };
+    @diff == 0
+}
+
+def extractCookieValue(cookieHeader: String, targetName: String): String = {
+    let parts = strSplitChar(cookieHeader, ';');
+    let cur = cell parts;
+    let found = cell "";
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(item, rest) -> {
+                let t = strTrim(item);
+                let prefix = targetName + "=";
+                if (strStartsWith(t, prefix)) {
+                    found <- strTrim(strSlice(t, strLen(prefix), strLen(t)));
+                    done <- true
+                } else {
+                    cur <- rest
+                }
+            },
+        }
+    };
+    @found
+}
+
+def isRequestAuthorized(req: Request, expectedToken: String): Bool = {
+    let tok = strTrim(expectedToken);
+    if (tok == "") {
+        true
+    } else {
+        let bearerOk = match headersGet(req.parts.headers, "authorization") {
+            Some(v) -> {
+                let tv = strTrim(v);
+                if (strStartsWith(tv, "Bearer ") || strStartsWith(tv, "bearer ")) {
+                    ctStrEq(strTrim(strSlice(tv, 7, strLen(tv))), tok)
+                } else {
+                    false
+                }
+            },
+            None -> false,
+        };
+        if (bearerOk) {
+            true
+        } else {
+            match headersGet(req.parts.headers, "cookie") {
+                Some(c) -> ctStrEq(extractCookieValue(c, "loom_token"), tok),
+                None -> false,
+            }
+        }
+    }
+}
+
+def isPublicPath(path: String): Bool =
+    path == "/"
+    || path == "/host.js"
+    || path == "/loom_ui.mjs"
+    || path == "/loom_ui.wasm"
+    || path == "/__hmr"
+    || path == "/api/health"
+    || path == "/api/auth/status"
+    || path == "/api/auth/login"
+    || path == "/api/auth/logout"
+    || strStartsWith(path, "/api/im/webhook/")
+    || strStartsWith(path, "/api/im/feishu/")
+
+pub data LoomAuthLayer { LoomAuthLayer }
+
+instance Layer LoomAuthLayer WebState {
+    def applyLayer(_layer: LoomAuthLayer, next: (Request, WebState) -> Response): (Request, WebState) -> Response =
+        (req: Request, st: WebState) -> {
+            if (isPublicPath(req.parts.path)) {
+                next(req, st)
+            } else {
+                let cfg = loadConfig(st.dataDir);
+                if (isRequestAuthorized(req, cfg.authToken)) {
+                    next(req, st)
+                } else {
+                    let r0 = responseJsonRaw(401, "{\"error\":\"unauthorized\",\"auth_required\":true}");
+                    responseSetHeader(r0, "www-authenticate", "Bearer realm=\"Loom\"")
+                }
+            }
+        }
 }
 
 def bumpVersion(st: WebState): Int = bumpHubVersion(st.hub)
@@ -109,14 +221,73 @@ pub data ConfigDto : FromJson, ToJson {
     decideModel: String,
     dataDir: String,
     contextSoftCap: Int,
+    shellTimeoutMs: Int,
+    cliWorkerTimeoutMs: Int,
     notifyMacOs: Bool,
+    notifyWebhook: String,
     notifyWebhookConfigured: Bool,
+    authEnabled: Bool,
+    tzOffsetMin: Int,
     searchCli: String,
     defaultWorkerBackend: String,
     mcpServerCount: Int,
     imChannelCount: Int,
     accountCount: Int,
     activeAccount: String,
+}
+
+pub data UpdateConfigReq : FromJson {
+    provider: Option String,
+    model: Option String,
+    decide_model: Option String,
+    default_worker_backend: Option String,
+    search_cli: Option String,
+    notify_macos: Option Bool,
+    notify_webhook: Option String,
+    context_soft_cap: Option Int,
+    shell_timeout_ms: Option Int,
+    cli_worker_timeout_ms: Option Int,
+    auth_token: Option String,
+}
+
+pub data AuthStatusResp : FromJson, ToJson {
+    required: Bool,
+    authenticated: Bool,
+}
+
+pub data AuthLoginReq : FromJson {
+    token: String,
+}
+
+pub data StopChatResp : FromJson, ToJson {
+    stopped: Bool,
+    version: Int,
+}
+
+pub data UpdateTaskMetaReq : FromJson {
+    project: Option String,
+    tags: Option (List String),
+}
+
+pub data ImBindingDto : FromJson, ToJson {
+    channelName: String,
+    chatId: String,
+    threadId: String,
+    taskId: String,
+    createdAtMs: Int,
+}
+
+pub data ImBindingReq : FromJson {
+    channel_name: String,
+    chat_id: String,
+    thread_id: Option String,
+    task_id: String,
+}
+
+pub data ImUnbindReq : FromJson {
+    channel_name: String,
+    chat_id: String,
+    thread_id: Option String,
 }
 
 pub data QuotaWindowDto : FromJson, ToJson {
@@ -304,6 +475,10 @@ pub data TaskDto : FromJson, ToJson {
     content: String,
     kind: String,
     checkCmd: String,
+    cronExpr: String,
+    tzOffsetMin: Int,
+    fireAtMs: Int,
+    scheduleChannel: String,
     until: String,
     maxRuns: Int,
     runCount: Int,
@@ -315,6 +490,8 @@ pub data TaskDto : FromJson, ToJson {
     version: Int,
     backend: String,
     workdir: String,
+    project: String,
+    tags: List String,
     cliSessionId: String,
     accountId: String,
     worktreeBranch: String,
@@ -355,6 +532,8 @@ pub data NoticeDto : FromJson, ToJson {
 
 pub data StateSnapshotDto : FromJson, ToJson {
     version: Int,
+    routerRunning: Bool,
+    routerStatus: String,
     config: ConfigDto,
     router: SessionDto,
     tasks: List TaskDto,
@@ -366,11 +545,13 @@ pub data StateSnapshotDto : FromJson, ToJson {
 pub data ChatReq : FromJson {
     message: String,
     async_mode: Option Bool,
+    background: Option Bool,
     attachments: Option (List AttachmentDto),
 }
 
 pub data ChatResp : FromJson, ToJson {
     reply: String,
+    accepted: Bool,
     version: Int,
 }
 
@@ -381,7 +562,14 @@ pub data CreateTaskReq : FromJson {
     backend: Option String,
     workdir: Option String,
     isolate_branch: Option Bool,
+    project: Option String,
+    tags: Option (List String),
     check_cmd: Option String,
+    cron: Option String,
+    tz: Option String,
+    in_minutes: Option Int,
+    fire_at_ms: Option Int,
+    channel: Option String,
     until: Option String,
     max_runs: Option Int,
     interval_ms: Option Int,
@@ -545,10 +733,12 @@ def taskToDto(hub: RuntimeHub, t: TaskRecord): TaskDto = {
         TaskFailed(err) -> ("failed", err, 0),
         TaskCancelled -> ("cancelled", "", 0),
     };
-    let (kindTag, checkCmd, untilCond, maxRuns, runCount, intervalMs, paused) = match t.kind {
-        OneShotTask -> ("one_shot", "", "", 0, 0, 0, false),
+    let (kindTag, checkCmd, cronExpr, tzOff, fireAtMs, schedCh, untilCond, maxRuns, runCount, intervalMs, paused) = match t.kind {
+        OneShotTask -> ("one_shot", "", "", 0, 0, "", "", 0, 0, 0, false),
         LoopTask(lp) ->
-            ("loop", lp.checkCmd, lp.until, lp.maxRuns, lp.runCount, lp.intervalMs, lp.paused),
+            ("loop", lp.checkCmd, lp.cronExpr, lp.tzOffsetMin, 0, "", lp.until, lp.maxRuns, lp.runCount, lp.intervalMs, lp.paused),
+        ScheduleTask(sp) ->
+            ("schedule", "", sp.cronExpr, sp.tzOffsetMin, sp.fireAtMs, sp.channel, "", sp.maxRuns, sp.runCount, 0, sp.paused),
     };
     TaskDto {
         id: t.id,
@@ -556,6 +746,10 @@ def taskToDto(hub: RuntimeHub, t: TaskRecord): TaskDto = {
         content: t.content,
         kind: kindTag,
         checkCmd: checkCmd,
+        cronExpr: cronExpr,
+        tzOffsetMin: tzOff,
+        fireAtMs: fireAtMs,
+        scheduleChannel: schedCh,
         until: untilCond,
         maxRuns: maxRuns,
         runCount: runCount,
@@ -567,6 +761,8 @@ def taskToDto(hub: RuntimeHub, t: TaskRecord): TaskDto = {
         version: t.version,
         backend: backendLabel(t.backend),
         workdir: t.workdir,
+        project: t.project,
+        tags: t.tags,
         cliSessionId: t.cliSessionId,
         accountId: t.accountId,
         worktreeBranch: t.worktreeBranch,
@@ -575,6 +771,35 @@ def taskToDto(hub: RuntimeHub, t: TaskRecord): TaskDto = {
         updatedAtMs: t.updatedAtMs,
         lastResult: t.lastResult,
     }
+}
+
+def configToDto(st: WebState, cfg: LoomConfig): ConfigDto = ConfigDto {
+    provider: providerKindLabel(cfg.providerKind),
+    model: cfg.model,
+    decideModel: cfg.decideModel,
+    dataDir: cfg.dataDir,
+    contextSoftCap: cfg.contextSoftCap,
+    shellTimeoutMs: cfg.shellTimeoutMs,
+    cliWorkerTimeoutMs: cfg.cliWorkerTimeoutMs,
+    notifyMacOs: cfg.notifyMacOs,
+    notifyWebhook: cfg.notifyWebhook,
+    notifyWebhookConfigured: strTrim(cfg.notifyWebhook) != "",
+    authEnabled: strTrim(cfg.authToken) != "",
+    tzOffsetMin: hubTzOffsetMin(st.hub),
+    searchCli: cfg.searchCli,
+    defaultWorkerBackend: backendLabel(cfg.defaultWorkerBackend),
+    mcpServerCount: listLen(cfg.mcpServers),
+    imChannelCount: listLen(mergeSavedWeChatChannels(st.dataDir, cfg.imChannels)),
+    accountCount: listLen(effectiveAccounts(cfg)),
+    activeAccount: getStickyAccountId(hubAccountPool(st.hub), "router"),
+}
+
+def imBindingToDto(b: ImTaskBinding): ImBindingDto = ImBindingDto {
+    channelName: b.channelName,
+    chatId: b.chatId,
+    threadId: b.threadId,
+    taskId: b.taskId,
+    createdAtMs: b.createdAtMs,
 }
 
 def skillToDto(sk: Skill): SkillDto = SkillDto {
@@ -674,21 +899,9 @@ def handleState(State(st): State WebState): Json StateSnapshotDto = {
     let notices = readRecentNoticeRecords(st.dataDir, 50);
     Json(StateSnapshotDto {
         version: hubVersion(st.hub),
-        config: ConfigDto {
-            provider: providerKindLabel(cfg.providerKind),
-            model: cfg.model,
-            decideModel: cfg.decideModel,
-            dataDir: cfg.dataDir,
-            contextSoftCap: cfg.contextSoftCap,
-            notifyMacOs: cfg.notifyMacOs,
-            notifyWebhookConfigured: strTrim(cfg.notifyWebhook) != "",
-            searchCli: cfg.searchCli,
-            defaultWorkerBackend: backendLabel(cfg.defaultWorkerBackend),
-            mcpServerCount: listLen(cfg.mcpServers),
-            imChannelCount: listLen(mergeSavedWeChatChannels(st.dataDir, cfg.imChannels)),
-            accountCount: listLen(effectiveAccounts(cfg)),
-            activeAccount: getStickyAccountId(hubAccountPool(st.hub), "router"),
-        },
+        routerRunning: isRouterRunning(st.hub),
+        routerStatus: getRouterStatus(st.hub),
+        config: configToDto(st, cfg),
         router: sessionToDto(routerSess),
         tasks: listMap(tasks, (t: TaskRecord) -> taskToDto(st.hub, t)),
         skills: listMap(skills, skillToDto),
@@ -738,6 +951,56 @@ def handleUpload(State(st): State WebState, Json(req): Json UploadReq): Result (
     }
 }
 
+/// Spawn the serialized background Router actor if idle, or coalesce a pending pass if already busy.
+def triggerAsyncRouterActor(st: WebState, triggerHint: String, useAsync: Bool): Void = {
+    if (isRouterRunning(st.hub)) {
+        markRouterWakePending(st.hub)
+    } else {
+        let dataDir = st.dataDir;
+        let hub = st.hub;
+        let mcpPool = st.mcpPool;
+        let chatLock = st.chatLock;
+        let asyncCh = if (useAsync) Some(st.eventCh) else None;
+        let _ = spawn(() -> {
+            let _ = mvarTake(chatLock);
+            let liveCfg = loadConfig(dataDir);
+            let _ = runRouterPendingTurn(liveCfg, hub, mcpPool, SourceInternal, triggerHint, nowMs(), asyncCh);
+            let looping = cell true;
+            while (@looping) {
+                if (consumeRouterWakePending(hub)) {
+                    let nextCfg = loadConfig(dataDir);
+                    let _ = runRouterPendingTurn(nextCfg, hub, mcpPool, SourceInternal, "", nowMs(), asyncCh);
+                    ()
+                } else {
+                    looping <- false
+                }
+            };
+            mvarPut(chatLock, ());
+            let _ = bumpHubVersion(hub);
+            ()
+        });
+        ()
+    }
+}
+
+/// Proactively wake the Router on a background event (Task finished/escalated/failed, Schedule due, Recovery).
+def triggerRouterSystemWake(st: WebState, wakeNotice: String): Void = {
+    let dataDir = st.dataDir;
+    let hub = st.hub;
+    let mcpPool = st.mcpPool;
+    let chatLock = st.chatLock;
+    let asyncCh = if (st.asyncTasks) Some(st.eventCh) else None;
+    let _ = spawn(() -> {
+        let _ = mvarTake(chatLock);
+        let liveCfg = loadConfig(dataDir);
+        let _ = routerSystemWakeTurn(liveCfg, hub, mcpPool, wakeNotice, nowMs(), asyncCh);
+        mvarPut(chatLock, ());
+        let _ = bumpHubVersion(hub);
+        ()
+    });
+    ()
+}
+
 def handleChat(State(st): State WebState, Json(req): Json ChatReq): Result (Json ChatResp) ApiError = {
     let msg = strTrim(req.message);
     match resolveUploadedAttachments(st.dataDir, req.attachments) {
@@ -752,18 +1015,147 @@ def handleChat(State(st): State WebState, Json(req): Json ChatReq): Result (Json
                     Some(b) -> b,
                     None -> st.asyncTasks,
                 };
-                let asyncCh = if (useAsync) Some(st.eventCh) else None;
-                let _ = mvarTake(st.chatLock);
-                let turnRes = routerChatTurnWithAttachments(cfg, st.hub, st.mcpPool, msg, atts, nowMs(), asyncCh);
-                mvarPut(st.chatLock, ());
-                match turnRes {
-                    Ok(reply) -> {
-                        let ver = bumpVersion(st);
-                        Ok(Json(ChatResp { reply: reply, version: ver }))
-                    },
-                    Err(e) -> Err(Internal(e)),
+                let bgMode = match req.background {
+                    Some(b) -> b,
+                    None -> false,
+                };
+                if (bgMode) {
+                    match appendRouterUserMessage(cfg, st.hub, msg, atts, nowMs()) {
+                        Err(e) -> Err(Internal(e)),
+                        Ok((_, effUserText)) -> {
+                            triggerAsyncRouterActor(st, effUserText, useAsync);
+                            Ok(Json(ChatResp {
+                                reply: "",
+                                accepted: true,
+                                version: hubVersion(st.hub),
+                            }))
+                        },
+                    }
+                } else {
+                    let asyncCh = if (useAsync) Some(st.eventCh) else None;
+                    let _ = mvarTake(st.chatLock);
+                    let turnRes = routerChatTurnWithAttachments(cfg, st.hub, st.mcpPool, msg, atts, nowMs(), asyncCh);
+                    mvarPut(st.chatLock, ());
+                    match turnRes {
+                        Ok(reply) -> {
+                            let ver = bumpVersion(st);
+                            Ok(Json(ChatResp { reply: reply, accepted: true, version: ver }))
+                        },
+                        Err(e) -> Err(Internal(e)),
+                    }
                 }
             }
+        },
+    }
+}
+
+def handleStopChat(State(st): State WebState): Json StopChatResp = {
+    let stopped = requestRouterAbort(st.hub);
+    let ver = bumpVersion(st);
+    Json(StopChatResp { stopped: stopped, version: ver })
+}
+
+def handleAuthStatus(State(st): State WebState, req: Request): Response = {
+    let cfg = loadConfig(st.dataDir);
+    let reqAuth = strTrim(cfg.authToken) != "";
+    let authed = isRequestAuthorized(req, cfg.authToken);
+    let body = "{\"required\":" + (if (reqAuth) "true" else "false")
+        + ",\"authenticated\":" + (if (authed) "true" else "false") + "}";
+    responseJsonRaw(200, body)
+}
+
+def handleAuthLogin(State(st): State WebState, Json(req): Json AuthLoginReq): Result Response ApiError = {
+    let cfg = loadConfig(st.dataDir);
+    let expected = strTrim(cfg.authToken);
+    if (expected == "") {
+        Ok(responseJsonRaw(200, "{\"ok\":true,\"required\":false}"))
+    } else if (ctStrEq(strTrim(req.token), expected)) {
+        let r0 = responseJsonRaw(200, "{\"ok\":true,\"authenticated\":true}");
+        Ok(responseSetHeader(r0, "set-cookie", "loom_token=" + expected + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"))
+    } else {
+        Err(Forbidden("invalid access token"))
+    }
+}
+
+def handleAuthLogout(): Response = {
+    let r0 = responseJsonRaw(200, "{\"ok\":true,\"authenticated\":false}");
+    responseSetHeader(r0, "set-cookie", "loom_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+def handleGetConfig(State(st): State WebState): Json ConfigDto = {
+    let cfg = loadConfig(st.dataDir);
+    Json(configToDto(st, cfg))
+}
+
+def handleUpdateConfig(State(st): State WebState, Json(req): Json UpdateConfigReq): Result (Json ConfigDto) ApiError = {
+    let patch = ConfigPatch {
+        provider: req.provider,
+        model: req.model,
+        decideModel: req.decide_model,
+        defaultWorkerBackend: req.default_worker_backend,
+        searchCli: req.search_cli,
+        notifyMacOs: req.notify_macos,
+        notifyWebhook: req.notify_webhook,
+        contextSoftCap: req.context_soft_cap,
+        shellTimeoutMs: req.shell_timeout_ms,
+        cliWorkerTimeoutMs: req.cli_worker_timeout_ms,
+        authToken: req.auth_token,
+    };
+    match saveEditableConfig(st.dataDir, patch) {
+        Err(e) -> Err(BadRequest(e)),
+        Ok(cfg) -> {
+            let _ = bumpVersion(st);
+            Ok(Json(configToDto(st, cfg)))
+        },
+    }
+}
+
+def handleUpdateTaskMeta(
+    State(st): State WebState,
+    Path(tid): Path String,
+    Json(req): Json UpdateTaskMetaReq,
+): Result (Json TaskDto) ApiError = {
+    let cfg = loadConfig(st.dataDir);
+    match loadTask(st.dataDir, tid) {
+        Err(e) -> Err(NotFound(e)),
+        Ok(existing) -> {
+            let proj = match req.project { Some(p) -> p, None -> existing.project };
+            let tags = match req.tags { Some(ts) -> ts, None -> existing.tags };
+            match humanUpdateTaskMeta(cfg, tid, proj, tags, nowMs()) {
+                Err(e) -> Err(BadRequest(e)),
+                Ok(t) -> {
+                    let _ = bumpVersion(st);
+                    Ok(Json(taskToDto(st.hub, t)))
+                },
+            }
+        },
+    }
+}
+
+def handleGetImBindings(State(st): State WebState): Json (List ImBindingDto) =
+    Json(listMap(loadImBindings(st.dataDir), imBindingToDto))
+
+def handleCreateImBinding(State(st): State WebState, Json(req): Json ImBindingReq): Result (Json ImBindingDto) ApiError = {
+    let th = match req.thread_id { Some(s) -> strTrim(s), None -> "" };
+    match loadTask(st.dataDir, strTrim(req.task_id)) {
+        Err(e) -> Err(NotFound(e)),
+        Ok(_) -> match upsertImBinding(st.dataDir, req.channel_name, req.chat_id, th, req.task_id, nowMs()) {
+            Err(e) -> Err(BadRequest(e)),
+            Ok(b) -> {
+                let _ = bumpVersion(st);
+                Ok(Json(imBindingToDto(b)))
+            },
+        },
+    }
+}
+
+def handleDeleteImBinding(State(st): State WebState, Json(req): Json ImUnbindReq): Result (Json DeleteResp) ApiError = {
+    let th = match req.thread_id { Some(s) -> strTrim(s), None -> "" };
+    match removeImBinding(st.dataDir, req.channel_name, req.chat_id, th) {
+        Err(e) -> Err(BadRequest(e)),
+        Ok(_) -> {
+            let ver = bumpVersion(st);
+            Ok(Json(DeleteResp { deleted: req.channel_name + ":" + req.chat_id, version: ver }))
         },
     }
 }
@@ -783,13 +1175,32 @@ def handleCreateTask(State(st): State WebState, Json(req): Json CreateTaskReq): 
             Some(w) -> strTrim(w),
             None -> "",
         };
+        let project = match req.project {
+            Some(p) -> strTrim(p),
+            None -> "",
+        };
+        let tags = match req.tags {
+            Some(ts) -> ts,
+            None -> Nil,
+        };
+        let tzOff = match req.tz {
+            Some(tzStr) if (strTrim(tzStr) != "") -> match parseTzOffsetMin(tzStr) {
+                Some(off) -> off,
+                None -> hubTzOffsetMin(st.hub),
+            },
+            _ -> hubTzOffsetMin(st.hub),
+        };
         let res = if (kindStr == "loop") {
+            let cronExpr = match req.cron {
+                Some(c) -> strTrim(c),
+                None -> "",
+            };
             let cmd = match req.check_cmd {
                 Some(c) -> strTrim(c),
                 None -> "",
             };
-            if (cmd == "") {
-                Err("check_cmd is required for loop tasks")
+            if (cmd == "" && cronExpr == "") {
+                Err("check_cmd or cron is required for loop tasks")
             } else {
                 let untilCond = match req.until {
                     Some(u) -> strTrim(u),
@@ -803,8 +1214,30 @@ def handleCreateTask(State(st): State WebState, Json(req): Json CreateTaskReq): 
                     Some(ms) if (ms >= 1000) -> ms,
                     _ -> 15000,
                 };
-                humanCreateLoopTaskWithHub(cfg, st.hub, title, content, cmd, untilCond, maxRuns, intervalMs, workdir, nowMs())
+                humanCreateLoopTaskEx(cfg, st.hub, title, content, cmd, cronExpr, tzOff, untilCond, maxRuns, intervalMs, workdir, project, tags, nowMs())
             }
+        } else if (kindStr == "schedule") {
+            let cronExpr = match req.cron {
+                Some(c) -> strTrim(c),
+                None -> "",
+            };
+            let nowTs = nowMs();
+            let fireAtMs = match req.fire_at_ms {
+                Some(ms) if (ms > 0) -> ms,
+                _ -> match req.in_minutes {
+                    Some(m) if (m > 0) -> nowTs + m * 60000,
+                    _ -> 0,
+                },
+            };
+            let channel = match req.channel {
+                Some(c) -> strTrim(c),
+                None -> "",
+            };
+            let maxRuns = match req.max_runs {
+                Some(n) if (n >= 0) -> n,
+                _ -> 0,
+            };
+            humanCreateScheduleTaskWithHub(cfg, st.hub, title, content, fireAtMs, cronExpr, tzOff, channel, maxRuns, project, tags, nowTs)
         } else {
             let backend = match req.backend {
                 Some(b) if (strTrim(b) != "") -> parseBackend(strTrim(b)),
@@ -815,7 +1248,7 @@ def handleCreateTask(State(st): State WebState, Json(req): Json CreateTaskReq): 
                 None -> false,
             };
             let asyncCh = if (st.asyncTasks) Some(st.eventCh) else None;
-            humanCreateTaskWithHub(cfg, st.hub, st.mcpPool, title, content, backend, workdir, isolate, nowMs(), asyncCh)
+            humanCreateTaskEx(cfg, st.hub, st.mcpPool, title, content, backend, workdir, isolate, project, tags, nowMs(), asyncCh)
         };
         match res {
             Ok(t) -> {
@@ -1337,7 +1770,7 @@ def handleLoopTick(State(st): State WebState): Result (Json LoopTickResp) ApiErr
 
 /// Bounded Server-Sent Events stream pushing `event: state` when `stateVersion` advances.
 def handleEvents(State(st): State WebState): Response = {
-    let lastVer = cellNew(-1);
+    let lastVer = cell (-1);
     let ticks = cell 0;
     sseStream(() -> {
         if (atomicLoad(st.shutdownFlag) != 0) {
@@ -1435,14 +1868,21 @@ def buildWebBaseRouter(st: WebState): Result (Router WebState) String =
         scope("/api", [
             get("/health", handleHealth),
             get("/version", handleVersion),
+            get("/auth/status", handleAuthStatus),
+            post("/auth/login", handleAuthLogin),
+            post("/auth/logout", handleAuthLogout),
+            get("/config", handleGetConfig),
+            put("/config", handleUpdateConfig),
             get("/state", handleState),
             get("/events", handleEvents),
             get("/artifacts/:name", handleArtifact),
             post("/uploads", handleUpload),
             post("/chat", handleChat),
+            post("/chat/stop", handleStopChat),
             post("/tasks", handleCreateTask),
             get("/tasks/:tid", handleGetTask),
             get("/tasks/:tid/diff", handleTaskDiff),
+            post("/tasks/:tid/meta", handleUpdateTaskMeta),
             post("/tasks/:tid/approve", handleApproveTask),
             post("/tasks/:tid/reply", handleReplyTask),
             post("/tasks/:tid/message", handleMessageTask),
@@ -1453,6 +1893,9 @@ def buildWebBaseRouter(st: WebState): Result (Router WebState) String =
             post("/accounts/:aid/refresh", handleRefreshOneAccount),
             post("/accounts/:aid/reset", handleResetAccount),
             get("/im", handleGetIm),
+            get("/im/bindings", handleGetImBindings),
+            post("/im/bindings", handleCreateImBinding),
+            delete("/im/bindings", handleDeleteImBinding),
             post("/im/wechat/login/start", handleWeChatLoginStart),
             post("/im/wechat/login/poll", handleWeChatLoginPoll),
             post("/im/webhook/:name", handleImWebhook),
@@ -1470,9 +1913,10 @@ def buildWebBaseRouter(st: WebState): Result (Router WebState) String =
 
 pub def buildWebRouterWithHmr(st: WebState, hmrHub: Option HmrHub): Result (Router WebState) String = {
     let base = buildWebBaseRouter(st)?;
+    let authed = routerLayer(LoomAuthLayer, base);
     match hmrHub {
-        None -> Ok(routerLayer((corsLayerDefault(), gzipLayerDefault()), base)),
-        Some(hub) -> Ok(routerLayer((corsLayerDefault(), hmrLayer(hub)), routerLayer(gzipLayerDefault(), base))),
+        None -> Ok(routerLayer((corsLayerDefault(), gzipLayerDefault()), authed)),
+        Some(hub) -> Ok(routerLayer((corsLayerDefault(), hmrLayer(hub)), routerLayer(gzipLayerDefault(), authed))),
     }
 }
 
@@ -1517,6 +1961,27 @@ pub def startWebServerWithHmr(
 
     let router = buildWebRouterWithHmr(st, hmrHubOpt)?;
 
+    // Startup crash recovery: mark orphaned `active` OneShotTasks safely as Escalated.
+    let recoveredEvs = recoverInterruptedTasks(cfg, st.hub, nowMs());
+    let recCur = cell recoveredEvs;
+    let recDone = cell false;
+    while (!@recDone) {
+        match @recCur {
+            Nil -> recDone <- true,
+            Cons(ev, rr) -> {
+                printLn(formatDaemonEvent(ev));
+                recCur <- rr
+            },
+        }
+    };
+    match recoveredEvs {
+        Nil -> (),
+        Cons(_, _) -> {
+            let _ = atomicAdd(st.stateVersion, 1);
+            ()
+        },
+    };
+
     let evCh = st.eventCh;
     let verAtom = st.stateVersion;
     let shutAtom = st.shutdownFlag;
@@ -1532,6 +1997,12 @@ pub def startWebServerWithHmr(
                     printLn(line);
                     notifyImTaskLine(evDataDir, hubEvRef, imHubRef, line);
                     let _ = atomicAdd(verAtom, 1);
+                    // Proactive "Writes first": wake Router when a background Task finishes/fails/escalates or a Schedule fires.
+                    if (strStartsWith(line, "[bg] Task ")) {
+                        triggerRouterSystemWake(st, "[Background Event] " + line)
+                    } else if (strStartsWith(line, "[schedule] ")) {
+                        triggerRouterSystemWake(st, "[Schedule Due] " + line)
+                    };
                     if (atomicLoad(shutAtom) != 0) {
                         done <- true
                     }
@@ -1588,7 +2059,15 @@ pub def startWebServerWithHmr(
                                     match @cur {
                                         Nil -> d <- true,
                                         Cons(ev, rest) -> {
-                                            printLn(formatDaemonEvent(ev));
+                                            let evLine = formatDaemonEvent(ev);
+                                            printLn(evLine);
+                                            match ev {
+                                                EvtScheduleDue { taskId: _, title: _, message: _, channel: _ } -> {
+                                                    let _ = chanSend(evCh, evLine);
+                                                    ()
+                                                },
+                                                _ -> (),
+                                            };
                                             cur <- rest
                                         },
                                     }
