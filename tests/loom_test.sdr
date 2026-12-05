@@ -14,10 +14,11 @@ use schedule.{cronMatchesEpochMs, epochMsToCivil, isCronDue, nextCronFireMs, par
 use handover.{buildRecentContextDigest, checkHandoverTrigger, computeToolClosedBoundary, estimateLiveTokens, historySearch, liveWindowBytes}
 use store.{
     ConfigPatch, appendSessionEntry, computeNextTaskId, createPendingCard, ensureLayout,
-    findCardById, findImBinding, findPendingCardForScope, formatCardForImText, loadCards,
-    loadConfig, loadImBindings, loadMemory, loadSession, loadTask, lookupCardOptionByNumber,
-    readRecentNotifications, removeImBinding, resolveCardById, saveEditableConfig, saveSessionMeta,
-    saveTask, truncateOrSpill, upsertImBinding, valStr,
+    findCardById, findImBinding, findPendingCardForScope, formatCardForImText, listBgJobs,
+    loadBgJob, loadCards, loadConfig, loadImBindings, loadMemory, loadSession, loadTask,
+    lookupCardOptionByNumber, readRecentNotifications, removeImBinding, resolveCardById,
+    saveBgJob, saveEditableConfig, saveSessionMeta, saveTask, truncateOrSpill, upsertImBinding,
+    valStr,
 }
 use skills.{loadSkills, officeDocsScriptPath, parseSkillFile, renderSkillsPrompt, renderSkillsSection, syncCliSkillLinks, upsertSkillFile}
 use provider.{
@@ -52,6 +53,7 @@ use cli_worker.{
     parseCliStreamLine, resolveSearchEngine, resolveTaskModel, resolveTaskThinkingLevel, runCliWorkerEx,
 }
 use mcp.{buildAgyMcpSettingsJson, buildClaudeMcpConfigJson, buildCodexMcpFlags, syncAgyMcpConfig, withBuiltinLoomMcp}
+use jobs.{formatBgJobsList, notifyBgJob, queryBgJobs, readBgJobLog, recoverOrphanedBgJobs, startBgJob, stopBgJob}
 use worker_mcp.{handleWorkerMcpJsonLine, workerAskHumanCore, workerPostUpdateCore, workerSearchCore, workerTriggerCreateCore}
 use im_send.{WeChatCreds, loadWeChatCreds, mergeSavedWeChatChannels, saveWeChatCreds, sendImOutboundWithFiles, splitImMessage, validateWeChatOrigin}
 use im.{
@@ -2986,9 +2988,9 @@ def testOriginRoutingCoalescingHeldPostAndControlClosure(): Void = {
     let cfg = defaultConfig(dir);
     let hub = newStandaloneHub();
 
-    // 1. Router toolset includes `task_update` and `skill_upsert` (12 orthogonal tools)
+    // 1. Router toolset includes `task_update`, `skill_upsert`, and `job_manage` (13 orthogonal tools)
     let specs = routerToolSpecs();
-    assert(listLen(specs) == 12);
+    assert(listLen(specs) == 13);
 
     // 2. `read_file` lists directory entries cleanly without spawning a Worker
     let subFile = pathJoin(dir, "sample_dir_file.txt");
@@ -3127,6 +3129,127 @@ def testOriginRoutingCoalescingHeldPostAndControlClosure(): Void = {
     printLn("PASS: testOriginRoutingCoalescingHeldPostAndControlClosure")
 }
 
+def testWorkerBackgroundJobsLifecycleNotifyAndMcp(): Void = {
+    let dir = freshDir("bg_jobs");
+    let _ = ensureLayout(dir);
+    let hub = newStandaloneHub();
+    let evCh: Chan String = chanUnbounded();
+
+    // 1. Worker MCP `tools/list` exposes all 4 job tools
+    let listResp = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}") {
+        Some(s) -> s,
+        None -> panic("expected tools/list"),
+    };
+    assert(strContains(listResp, "loom_job_start"));
+    assert(strContains(listResp, "loom_job_list"));
+    assert(strContains(listResp, "loom_job_log"));
+    assert(strContains(listResp, "loom_job_stop"));
+
+    // 2. Start a short job -> captures stdout/stderr to log, updates status to `exited`, emits completion event
+    let t1 = newJobTask("t1", "Build job owner", "Run build", CliWorker("echo ok"), dir, 1000);
+    let _ = saveTask(dir, t1);
+    let j1 = match startBgJob(dir, hub, "t1", "fast-build", "echo hello_from_job_1; echo line_two", dir, false, Some(evCh), 1100) {
+        Ok(j) -> j,
+        Err(e) -> panic("startBgJob failed: " + e),
+    };
+    assert(j1.id == "job_1");
+    assert(j1.status == "running");
+    // Wait up to 3s for exit
+    let waited = cell 0;
+    let exited = cell false;
+    while (@waited < 3000 && !@exited) {
+        match loadBgJob(dir, j1.id) {
+            Ok(curJ) if (curJ.status != "running") -> exited <- true,
+            _ -> {
+                sleepMs(50);
+                waited <- @waited + 50
+            },
+        }
+    };
+    match loadBgJob(dir, j1.id) {
+        Ok(doneJ) -> {
+            assert(doneJ.status == "exited");
+            assert(doneJ.exitCode == 0);
+            ()
+        },
+        Err(e) -> panic("loadBgJob failed: " + e),
+    };
+    match readBgJobLog(dir, j1.id, 20) {
+        Ok(logTxt) -> {
+            assert(strContains(logTxt, "hello_from_job_1"));
+            assert(strContains(logTxt, "line_two"));
+            ()
+        },
+        Err(e) -> panic("readBgJobLog failed: " + e),
+    };
+    match chanRecv(evCh) {
+        Some(evLine) -> {
+            assert(strContains(evLine, "[job] job_1 (fast-build) -> exited (exit=0) [task=t1]"));
+            assert(strContains(evLine, "hello_from_job_1"));
+            ()
+        },
+        None -> panic("expected job exit event on eventCh"),
+    };
+
+    // 3. Start a long-running watch job, send `notifyBgJob`, then cleanly stop its process group
+    let j2 = match startBgJob(dir, hub, "t1", "ci-watch", "echo watch_started; sleep 30", dir, true, Some(evCh), 2000) {
+        Ok(j) -> j,
+        Err(e) -> panic("startBgJob watch failed: " + e),
+    };
+    assert(j2.watch);
+    match notifyBgJob(dir, Some(hub), Some(evCh), j2.id, "t1", "CI checks turned green", 2100) {
+        Ok(nLine) -> assert(strContains(nLine, "[job-notify] job_2 (ci-watch) [task=t1]: CI checks turned green")),
+        Err(e) -> panic("notifyBgJob failed: " + e),
+    };
+    match chanRecv(evCh) {
+        Some(nEv) -> assert(strContains(nEv, "CI checks turned green")),
+        None -> panic("expected job-notify event"),
+    };
+    match stopBgJob(dir, hub, j2.id, 2200) {
+        Ok(stoppedJ) -> assert(stoppedJ.status == "stopped"),
+        Err(e) -> panic("stopBgJob failed: " + e),
+    };
+
+    // 4. Worker MCP `loom_job_list` and `loom_job_log` read live persisted jobs
+    let mcpList = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_job_list\",\"arguments\":{\"task_id\":\"t1\"}}}") {
+        Some(s) -> s,
+        None -> panic("expected loom_job_list"),
+    };
+    assert(strContains(mcpList, "job_1"));
+    assert(strContains(mcpList, "job_2"));
+    let mcpLog = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_job_log\",\"arguments\":{\"job_id\":\"job_1\",\"lines\":10}}}") {
+        Some(s) -> s,
+        None -> panic("expected loom_job_log"),
+    };
+    assert(strContains(mcpLog, "hello_from_job_1"));
+
+    // 5. Startup orphan recovery marks stale `"running"` jobs on disk as `"stopped"`
+    let orphan = BgJobRecord {
+        id: "job_99",
+        name: "orphaned",
+        taskId: "t1",
+        command: "sleep 999",
+        cwd: dir,
+        watch: true,
+        status: "running",
+        exitCode: -1,
+        logPath: "",
+        createdAtMs: 100,
+        updatedAtMs: 100,
+        endedAtMs: 0,
+    };
+    let _ = saveBgJob(dir, orphan);
+    let recCount = recoverOrphanedBgJobs(dir, hub, 5000);
+    assert(recCount == 1);
+    match loadBgJob(dir, "job_99") {
+        Ok(recJ) -> assert(recJ.status == "stopped"),
+        Err(e) -> panic(e),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWorkerBackgroundJobsLifecycleNotifyAndMcp")
+}
+
 def main(): Void = {
     testTaskDelegationAndDoneResume();
     testNeedsInputAndResume();
@@ -3159,5 +3282,6 @@ def main(): Void = {
     testRouterMultimodalAttachmentsAndSeamlessHandover();
     testWorkerMcpBridgeCardsAndPreservedNeedsInput();
     testOriginRoutingCoalescingHeldPostAndControlClosure();
+    testWorkerBackgroundJobsLifecycleNotifyAndMcp();
     printLn("ALL LOOM TESTS PASSED")
 }

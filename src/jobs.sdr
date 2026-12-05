@@ -1,0 +1,460 @@
+/// Persistent background shell job manager (`jobs`):
+/// - Runs long-lived shell commands (`sh -c`) outside any single CLI Worker turn
+/// - Managed inside Loom's own process (`RuntimeHub`) with process-group isolation (`cmdOwnGroup`)
+/// - Captures stdout+stderr into `<dataDir>/jobs/<id>.log` for on-demand tailing
+/// - Supports `loom job notify <msg>` milestones and automatic completion wakes to Router/Tasks
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{VObj, VStr}
+use std.conc.{Chan, chanSend, spawn}
+use std.list.{listAppend, listFilter, listLen, listRev}
+use std.str.{intToStr, strJoin, strSplitChar, strTrim}
+use sys.env.{exePath, getEnv}
+use sys.fs.{fileExists, readFile, writeFileAtomic}
+use sys.proc.{
+    Exited, Null, Signaled, childWait, cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio, command,
+    spawn as procSpawn,
+}
+use sys.time.{nowMs}
+use json_sdr.{stringify as jsonStringify}
+use types.*
+use handover.{nextSeq}
+use store.{
+    appendNotification, appendSessionEntry, bgJobLogPath, computeNextJobId, ensureLayout,
+    listBgJobs, loadBgJob, loadSession, loadTask, saveBgJob,
+}
+use dev_tools.{httpRequestTool}
+use runtime.{
+    RuntimeHub, bumpHubVersion, consumeJobStoppedIntent, getServerApiEndpoint, hasLiveJobChild,
+    registerJobChild, setTaskProgress, stopJobChild, unregisterJobChild, withIdLock,
+}
+
+def parentDirOfExe(p: String): String = {
+    let n = strLen(p);
+    let lastSlash = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(p, @i) == 47) {
+            lastSlash <- @i
+        };
+        i <- @i + 1
+    };
+    if (@lastSlash > 0) strSlice(p, 0, @lastSlash) else ""
+}
+
+def tailLinesOfString(raw: String, maxLines: Int): String = {
+    let cap = if (maxLines <= 0) 50 else if (maxLines > 400) 400 else maxLines;
+    let lines = strSplitChar(raw, '\n');
+    // Drop trailing empty line from final newline.
+    let rev0 = listRev(lines);
+    let revTrim = match rev0 {
+        Cons("", rest) -> rest,
+        other -> other,
+    };
+    let acc = cell Nil;
+    let n = cell 0;
+    let cur = cell revTrim;
+    let done = cell false;
+    while (!@done && @n < cap) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(ln, rest) -> {
+                acc <- Cons(ln, @acc);
+                n <- @n + 1;
+                cur <- rest
+            },
+        }
+    };
+    strJoin(@acc, "\n")
+}
+
+def compactJobTail(raw: String, maxLines: Int, maxBytes: Int): String = {
+    let tailed = strTrim(tailLinesOfString(raw, maxLines));
+    if (strLen(tailed) <= maxBytes) {
+        tailed
+    } else {
+        let start = cell (strLen(tailed) - maxBytes);
+        while (@start < strLen(tailed) && (strByteAt(tailed, @start) >= 128 && strByteAt(tailed, @start) < 192)) {
+            start <- @start + 1
+        };
+        "..." + strSlice(tailed, @start, strLen(tailed))
+    }
+}
+
+/// Read the last `lines` (default 50, max 400) of a background job's log file.
+pub def readBgJobLog(dataDir: String, jobId: String, lines: Int): Result String String = {
+    let j = loadBgJob(dataDir, jobId)?;
+    let lp = if (j.logPath != "") j.logPath else bgJobLogPath(dataDir, j.id);
+    if (!fileExists(lp)) {
+        Ok("(log empty)")
+    } else {
+        let raw = readFile(lp)?;
+        let out = tailLinesOfString(raw, lines);
+        Ok(if (strTrim(out) == "") "(log empty)" else out)
+    }
+}
+
+/// Format a concise multi-line listing of background jobs.
+pub def formatBgJobsList(jobs: List BgJobRecord): String = match jobs {
+    Nil -> "(no background jobs)",
+    Cons(_, _) -> {
+        let b = bytesNew();
+        let cur = cell jobs;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons(j, rest) -> {
+                    let _ = bytesPushStr(b, "- " + j.id + " [" + j.status);
+                    if (j.watch) { let _ = bytesPushStr(b, ", watch"); () };
+                    if (j.status != "running" && j.exitCode >= 0) {
+                        let _ = bytesPushStr(b, ", exit=" + intToStr(j.exitCode));
+                        ()
+                    };
+                    let _ = bytesPushStr(b, "] " + j.name);
+                    if (j.taskId != "") {
+                        let _ = bytesPushStr(b, " (task " + j.taskId + ")");
+                        ()
+                    };
+                    let _ = bytesPushStr(b, " — log: " + j.logPath + "\n");
+                    cur <- rest
+                },
+            }
+        };
+        strTrim(bytesToString(b))
+    },
+}
+
+/// Filter background jobs by optional `taskId` and whether finished jobs should be included.
+pub def queryBgJobs(dataDir: String, taskIdFilter: String, includeFinished: Bool): List BgJobRecord = {
+    let tid = strTrim(taskIdFilter);
+    listFilter(listBgJobs(dataDir), (j: BgJobRecord) -> {
+        let taskOk = tid == "" || j.taskId == tid;
+        let statusOk = includeFinished || j.status == "running";
+        taskOk && statusOk
+    })
+}
+
+/// Start a persistent background shell job owned by `taskId` (or `""` for Router).
+/// The job runs in its own process group, logs stdout/stderr to `<dataDir>/jobs/<id>.log`,
+/// and notifies `eventChOpt` on completion/failure (unless explicitly stopped).
+pub def startBgJob(
+    dataDir: String,
+    hub: RuntimeHub,
+    taskIdRaw: String,
+    nameRaw: String,
+    cmdStrRaw: String,
+    cwdRaw: String,
+    watch: Bool,
+    eventChOpt: Option (Chan String),
+    tsMs: Int
+): Result BgJobRecord String = {
+    let cmdStr = strTrim(cmdStrRaw);
+    if (cmdStr == "") {
+        Err("command is required")
+    } else {
+        let _ = ensureLayout(dataDir)?;
+        let tid = strTrim(taskIdRaw);
+        let effCwd = {
+            let explicit = strTrim(cwdRaw);
+            if (explicit != "") explicit
+            else if (tid != "") {
+                match loadTask(dataDir, tid) {
+                    Ok(t) -> strTrim(t.workdir),
+                    Err(_) -> "",
+                }
+            } else {
+                ""
+            }
+        };
+        let (jobId, logPath, jobRec) = withIdLock(hub, () -> {
+            let jid = computeNextJobId(dataDir);
+            let lp = bgJobLogPath(dataDir, jid);
+            let jName = if (strTrim(nameRaw) != "") strTrim(nameRaw) else jid;
+            let rec = BgJobRecord {
+                id: jid,
+                name: jName,
+                taskId: tid,
+                command: cmdStr,
+                cwd: effCwd,
+                watch: watch,
+                status: "running",
+                exitCode: -1,
+                logPath: lp,
+                createdAtMs: tsMs,
+                updatedAtMs: tsMs,
+                endedAtMs: 0,
+            };
+            let _ = writeFileAtomic(lp, "");
+            let _ = saveBgJob(dataDir, rec);
+            (jid, lp, rec)
+        });
+
+        let (apiUrl, apiTok) = getServerApiEndpoint(hub);
+        let exe = match exePath() {
+            Some(p) if (strTrim(p) != "") -> strTrim(p),
+            _ -> "loom",
+        };
+        let exeDir = parentDirOfExe(exe);
+        let curPath = match getEnv("PATH") { Some(p) -> p, None -> "/usr/local/bin:/usr/bin:/bin" };
+        let nextPath = if (exeDir != "") exeDir + ":" + curPath else curPath;
+
+        let env0 = [
+            ("PATH", nextPath),
+            ("LOOM_BIN", exe),
+            ("LOOM_JOB_ID", jobId),
+            ("LOOM_DATA_DIR", dataDir),
+            ("LOOM_JOB_LOG", logPath),
+        ];
+        let env1 = if (tid != "") listAppend(env0, [("LOOM_TASK_ID", tid)]) else env0;
+        let env2 = if (apiUrl != "") listAppend(env1, [("LOOM_API_URL", apiUrl)]) else env1;
+        let envAll = if (apiTok != "") listAppend(env2, [("LOOM_API_TOKEN", apiTok)]) else env2;
+
+        // Redirect all stdout/stderr from the shell and every grandchild cleanly into `$LOOM_JOB_LOG`.
+        let wrappedCmd = "exec >>\"$LOOM_JOB_LOG\" 2>&1; " + cmdStr;
+        let baseCmd = cmdStdio(cmdOwnGroup(cmdEnv(command("/bin/sh", ["-c", wrappedCmd]), envAll), true), Null, Null, Null);
+        let finalCmd = if (effCwd != "") cmdCwd(baseCmd, effCwd) else baseCmd;
+
+        match procSpawn(finalCmd) {
+            Err(e) -> {
+                let failedRec = BgJobRecord {
+                    id: jobRec.id,
+                    name: jobRec.name,
+                    taskId: jobRec.taskId,
+                    command: jobRec.command,
+                    cwd: jobRec.cwd,
+                    watch: jobRec.watch,
+                    status: "failed",
+                    exitCode: -1,
+                    logPath: jobRec.logPath,
+                    createdAtMs: jobRec.createdAtMs,
+                    updatedAtMs: nowMs(),
+                    endedAtMs: nowMs(),
+                };
+                let _ = saveBgJob(dataDir, failedRec);
+                Err("failed to spawn background job: " + e)
+            },
+            Ok(child) -> {
+                registerJobChild(hub, jobId, child);
+                let _ = bumpHubVersion(hub);
+                let _ = spawn(() -> {
+                    let waitRes = childWait(child);
+                    unregisterJobChild(hub, jobId);
+                    let wasStopped = consumeJobStoppedIntent(hub, jobId);
+                    let endTs = nowMs();
+                    let (finalStatus, code) = if (wasStopped) {
+                        ("stopped", -1)
+                    } else match waitRes {
+                        Ok(Exited(0)) -> ("exited", 0),
+                        Ok(Exited(c)) -> ("failed", c),
+                        Ok(Signaled(_)) -> ("failed", -1),
+                        Err(_) -> ("failed", -1),
+                    };
+                    let updated = BgJobRecord {
+                        id: jobRec.id,
+                        name: jobRec.name,
+                        taskId: jobRec.taskId,
+                        command: jobRec.command,
+                        cwd: jobRec.cwd,
+                        watch: jobRec.watch,
+                        status: finalStatus,
+                        exitCode: code,
+                        logPath: jobRec.logPath,
+                        createdAtMs: jobRec.createdAtMs,
+                        updatedAtMs: endTs,
+                        endedAtMs: endTs,
+                    };
+                    let _ = saveBgJob(dataDir, updated);
+                    let _ = bumpHubVersion(hub);
+                    if (!wasStopped) {
+                        let tail = match readFile(logPath) {
+                            Ok(raw) -> compactJobTail(raw, 12, 800),
+                            Err(_) -> "",
+                        };
+                        let taskTag = if (tid != "") " [task=" + tid + "]" else "";
+                        let codeTag = if (code >= 0) " (exit=" + intToStr(code) + ")" else "";
+                        let line = "[job] " + jobId + " (" + jobRec.name + ") -> " + finalStatus + codeTag + taskTag
+                            + (if (tail != "") ": " + tail else "");
+                        let _ = appendNotification(dataDir, endTs, "job", line);
+                        if (tid != "") {
+                            let tsess = loadSession(dataDir, "task_" + tid);
+                            let _ = appendSessionEntry(dataDir, tsess, plainEntry(
+                                nextSeq(tsess.entries), endTs, tsess.generation, RoleSystem, line, "job_exit", jobId
+                            ));
+                            ()
+                        };
+                        match eventChOpt {
+                            Some(ch) -> {
+                                let _ = chanSend(ch, line);
+                                ()
+                            },
+                            None -> (),
+                        }
+                    }
+                });
+                Ok(jobRec)
+            },
+        }
+    }
+}
+
+/// Stop a running background job (terminating its entire process group).
+pub def stopBgJob(dataDir: String, hub: RuntimeHub, jobIdRaw: String, tsMs: Int): Result BgJobRecord String = {
+    let jid = strTrim(jobIdRaw);
+    if (jid == "") {
+        Err("job_id is required")
+    } else {
+        let j = loadBgJob(dataDir, jid)?;
+        let _ = stopJobChild(hub, j.id);
+        let updated = BgJobRecord {
+            id: j.id,
+            name: j.name,
+            taskId: j.taskId,
+            command: j.command,
+            cwd: j.cwd,
+            watch: j.watch,
+            status: "stopped",
+            exitCode: j.exitCode,
+            logPath: j.logPath,
+            createdAtMs: j.createdAtMs,
+            updatedAtMs: tsMs,
+            endedAtMs: if (j.endedAtMs > 0) j.endedAtMs else tsMs,
+        };
+        let _ = saveBgJob(dataDir, updated)?;
+        let _ = bumpHubVersion(hub);
+        Ok(updated)
+    }
+}
+
+/// Record a mid-run notification emitted by `loom job notify <msg>` and wake Router proactively.
+pub def notifyBgJob(
+    dataDir: String,
+    hubOpt: Option RuntimeHub,
+    eventChOpt: Option (Chan String),
+    jobIdRaw: String,
+    taskIdRaw: String,
+    messageRaw: String,
+    tsMs: Int
+): Result String String = {
+    let msg = strTrim(messageRaw);
+    if (msg == "") {
+        Err("message is required")
+    } else {
+        let jid = strTrim(jobIdRaw);
+        let effTaskId = {
+            let explicit = strTrim(taskIdRaw);
+            if (explicit != "") explicit
+            else if (jid != "") {
+                match loadBgJob(dataDir, jid) {
+                    Ok(j) -> j.taskId,
+                    Err(_) -> "",
+                }
+            } else {
+                ""
+            }
+        };
+        let jName = if (jid != "") {
+            match loadBgJob(dataDir, jid) {
+                Ok(j) -> j.name,
+                Err(_) -> jid,
+            }
+        } else {
+            "job"
+        };
+        let idTag = if (jid != "") jid + " (" + jName + ")" else "job";
+        let taskTag = if (effTaskId != "") " [task=" + effTaskId + "]" else "";
+        let line = "[job-notify] " + idTag + taskTag + ": " + msg;
+        let _ = appendNotification(dataDir, tsMs, "job_notify", line);
+        if (effTaskId != "") {
+            let tsess = loadSession(dataDir, "task_" + effTaskId);
+            let _ = appendSessionEntry(dataDir, tsess, plainEntry(
+                nextSeq(tsess.entries), tsMs, tsess.generation, RoleSystem, line, "job_notify", jid
+            ));
+            match hubOpt {
+                Some(hub) -> setTaskProgress(hub, effTaskId, "[" + jName + "] " + msg),
+                None -> (),
+            }
+        };
+        match hubOpt {
+            Some(hub) -> {
+                let _ = bumpHubVersion(hub);
+                ()
+            },
+            None -> (),
+        };
+        match eventChOpt {
+            Some(ch) -> {
+                let _ = chanSend(ch, line);
+                ()
+            },
+            None -> (),
+        };
+        Ok(line)
+    }
+}
+
+/// Startup recovery: mark any `"running"` jobs left on disk from a previous Loom process as `"stopped"`.
+pub def recoverOrphanedBgJobs(dataDir: String, hub: RuntimeHub, tsMs: Int): Int = {
+    let all = listBgJobs(dataDir);
+    let count = cell 0;
+    let cur = cell all;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(j, rest) -> {
+                if (j.status == "running" && !hasLiveJobChild(hub, j.id)) {
+                    let stopped = BgJobRecord {
+                        id: j.id,
+                        name: j.name,
+                        taskId: j.taskId,
+                        command: j.command,
+                        cwd: j.cwd,
+                        watch: j.watch,
+                        status: "stopped",
+                        exitCode: j.exitCode,
+                        logPath: j.logPath,
+                        createdAtMs: j.createdAtMs,
+                        updatedAtMs: tsMs,
+                        endedAtMs: tsMs,
+                    };
+                    let _ = saveBgJob(dataDir, stopped);
+                    count <- @count + 1
+                };
+                cur <- rest
+            },
+        }
+    };
+    @count
+}
+
+/// CLI helper invoked by `loom job notify <msg...>` inside a running background job.
+pub def cliJobNotify(dataDir: String, messageRaw: String): Result String String = {
+    let msg = strTrim(messageRaw);
+    if (msg == "") {
+        Err("usage: loom job notify <message>")
+    } else {
+        let jid = match getEnv("LOOM_JOB_ID") { Some(s) -> strTrim(s), None -> "" };
+        let tid = match getEnv("LOOM_TASK_ID") { Some(s) -> strTrim(s), None -> "" };
+        let apiUrl = match getEnv("LOOM_API_URL") { Some(s) -> strTrim(s), None -> "" };
+        let apiTok = match getEnv("LOOM_API_TOKEN") { Some(s) -> strTrim(s), None -> "" };
+        if (apiUrl != "") {
+            let payload = jsonStringify(VObj([
+                ("job_id", VStr(jid)),
+                ("task_id", VStr(tid)),
+                ("message", VStr(msg)),
+            ]));
+            let hdrs = if (apiTok != "") {
+                [("Content-Type", "application/json"), ("X-Loom-Worker", apiTok)]
+            } else {
+                [("Content-Type", "application/json")]
+            };
+            match httpRequestTool("POST", apiUrl + "/api/worker/job-notify", hdrs, payload, 10000) {
+                Ok(resp) -> Ok(resp),
+                Err(_) -> notifyBgJob(dataDir, None, None, jid, tid, msg, nowMs()),
+            }
+        } else {
+            notifyBgJob(dataDir, None, None, jid, tid, msg, nowMs())
+        }
+    }
+}

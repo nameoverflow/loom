@@ -13,8 +13,8 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 
 - `src/main.sdr` — CLI 入口、参数解析、`service`（macOS launchd）管理、WeChat 登录流程
 - `src/types.sdr` — 核心领域 ADT（`TaskStatus`、`TaskKind`/`TriggerSpec`、`WorkerBackend`、`LoomConfig`、`TurnSource`、`ImPlatform` 等）与纯状态转换
-- `src/router.sdr` — Sessionless Router 循环（最多 16 步）、12 个正交工具定义与执行（含 `send_message` 卡片与 Held Post 保护、`task_update`、`skill_upsert`）、Top-8 优先级任务板
-- `src/worker.sdr` / `src/cli_worker.sdr` / `src/mcp.sdr` / `src/worker_mcp.sdr` — 外部 CLI Worker 流式执行引擎、内置 `loom worker-mcp` 控制面桥（`loom_ask_human`/`loom_post`/`loom_search`/`loom_trigger_create`）、会话 `--resume`、MCP 配置透传、文件/目录/Office 读取封装
+- `src/router.sdr` — Sessionless Router 循环（最多 16 步）、13 个正交工具定义与执行（含 `send_message` 卡片与 Held Post 保护、`task_update`、`skill_upsert`、`job_manage`）、Top-8 优先级任务板
+- `src/worker.sdr` / `src/cli_worker.sdr` / `src/mcp.sdr` / `src/worker_mcp.sdr` / `src/jobs.sdr` — 外部 CLI Worker 流式执行引擎、内置 `loom worker-mcp` 控制面桥（`loom_ask_human`/`loom_post`/`loom_search`/`loom_trigger_create`/`loom_job_*`）、持久后台作业托管与 `loom job notify`、会话 `--resume`、MCP 配置透传、文件/目录/Office 读取封装
 - `src/runtime.sdr` — 线程安全 `RuntimeHub`（按 Task 的 `MVar` 互斥锁、Task ID 锁、子进程组注册表、SSE 进度与版本、Router 中断与 coalescing wake、IM sink）
 - `src/store.sdr` — 无数据库本地持久化（`loom.toml` 读写、追加式 JSONL 会话、原子 Task JSON、`WORKSPACE_MEMORY.md`、artifact 溢出、IM 绑定）
 - `src/handover.sdr` — Zero-LLM Context Handover、工具闭合边界计算、`historySearch` / `historyRead`
@@ -35,10 +35,10 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 ### 2.1 Sessionless Router 与 12 个正交工具
 - 全局维护一条连续、可中断的 `router` 会话（`sessions/router.jsonl`），每次调用注入 Shared Workspace Memory、Top-8 优先级开放任务板和热加载的 Skills 索引。
 - **显式出口规则（Explicit Egress）+ Held Post + 一等交互卡片**：纯文本 assistant 输出仅作为内部思考，不对 WebUI 或 IM 用户可见；所有对用户可见的回复、跨渠道推送及结构化决策卡片（`card: {type: "options"|"text", options: [...]}`，含 `recommended` 与零 Token `action: "close"`）必须通过 `send_message` 完成。若思考期间有新用户消息到达，`send_message` 自动返回 `held:` 令 Router 重读后再答；IM 端自动渲染为 `1/2/3` 编号快捷回复。
-- **12 个工具**：
+- **13 个工具**：
   - 交互、记忆与技能：`send_message`、`memory_update`、`skill_upsert`（直接读写 `~/.loom/skills/<id>/SKILL.md`，无需起 Worker）
   - 只读直查：`read_file`（支持 UTF-8 文件、目录列举、图片视觉检查及 `.docx`/`.xlsx`/`.doc`/`.xls`/`.wps`/`.et`/`.rtf` 自动提取）、`http_request`、`web_search`（通过本地 CLI `agy`/`codex --search`/`claude`）、`search`（统一检索 Router 历史、全部 Task 元数据与独立 transcript，或按 `from_seq` 顺序读取）
-  - 委派与调度：`task_create`（记录 IM 来源渠道）、`task_send`、`task_update`（改 Task 元数据/模型/思考强度、暂停/编辑 Trigger、查看/合并/清理 `isolate_branch` worktree）、`task_cancel`、`trigger_create`
+  - 委派、调度与后台作业：`task_create`（记录 IM 来源渠道）、`task_send`、`task_update`（改 Task 元数据/模型/思考强度、暂停/编辑 Trigger、查看/合并/清理 `isolate_branch` worktree）、`task_cancel`、`trigger_create`、`job_manage`（`list`/`log`/`stop`/`start` 持久后台作业）
 - 后台任务完成、进入 `NeedsInput` 或 Trigger 触发时，通过短窗口合并唤醒（Wake Coalescing）主动唤醒 Router 汇报（Writes-First），并自动回流至原 IM 渠道。
 
 ### 2.2 Task 状态机、Worktree 隔离与崩溃恢复
@@ -54,6 +54,7 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
   - `loom_post(text, files?)`：中途推送进度或直接附带本地图表/截图/文档到消息流（含已绑定 IM 线程）。
   - `loom_search(query?, task_id?, from_seq?, count?)`：按需反查 Router 历史与兄弟 Task 记录。
   - `loom_trigger_create(...)`：由 Worker 自主创建后续提醒、Cron 或零 Token 哨兵 Trigger。
+  - `loom_job_start(command, name?, cwd?, watch?)` / `loom_job_list` / `loom_job_log(job_id, lines?)` / `loom_job_stop(job_id)`：启动脱离单轮 CLI Worker 生命周期的持久后台作业（由常驻 `loom serve` 进程组托管，日志落盘 `<dataDir>/jobs/<id>.log`）；作业脚本内调用 `loom job notify "<msg>"` 可实时推送里程碑并唤醒 Router。
 - 各引擎调用方式与会话恢复标识：
   - `agy`：`agy --output-format json --dangerously-skip-permissions [--resume <conversation_id>] -p <prompt>`；MCP 配置自动合并写入 `<geminiDir>/config/mcp_config.json`（保留非 Loom 项）。
   - `claude`：`claude -p --output-format stream-json --verbose --dangerously-skip-permissions [--resume <session_id>] [--mcp-config <json>] <prompt>`。
