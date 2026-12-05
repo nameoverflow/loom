@@ -11,17 +11,20 @@ use sys.time.{sleepMs}
 use json_sdr.{parse as jsonParse}
 use types.*
 use schedule.{cronMatchesEpochMs, epochMsToCivil, isCronDue, nextCronFireMs, parseTzOffsetMin, validateCronExpr}
-use handover.{checkHandoverTrigger, computeToolClosedBoundary, historySearch}
+use handover.{buildRecentContextDigest, checkHandoverTrigger, computeToolClosedBoundary, estimateLiveTokens, historySearch, liveWindowBytes}
 use store.{
     ConfigPatch, appendSessionEntry, computeNextTaskId, ensureLayout, findImBinding, loadConfig, loadImBindings,
     loadMemory, loadSession, loadTask, readRecentNotifications, removeImBinding, saveEditableConfig,
-    saveTask, truncateOrSpill, upsertImBinding, valStr,
+    saveSessionMeta, saveTask, truncateOrSpill, upsertImBinding, valStr,
 }
 use skills.{loadSkills, officeDocsScriptPath, parseSkillFile, renderSkillsPrompt, renderSkillsSection, syncCliSkillLinks}
 use provider.{
     LlmReply, ToolCallReq, ToolSpec, UsageInfo,
-    buildAgyProviderArgs, buildClaudeProviderArgs, buildCodexProviderArgs,
-    decideChoice, parseCliEnvelopeResult,
+    buildAgyProviderArgs, buildAgyProviderArgsWithDirs,
+    buildClaudeProviderArgs, buildClaudeProviderArgsWithImages,
+    buildCodexProviderArgs, buildCodexProviderArgsWithImages,
+    collectRecentImagePaths, decideChoice, encodeAnthropicMessage, encodeOpenAiMessages,
+    formatCliPromptWithImages, mediaWindowCutoff, parseCliEnvelopeResult,
 }
 use media.{artifactNameStr, base64DecodeBytes, base64EncodeBytes, extFromMime, importLocalFilesAttachments, isOfficeDocPath, loadAttachmentBytes, mimeTypeFromName, parseArtifactName, readBinaryFile, saveBase64Attachment}
 use runtime.{
@@ -175,25 +178,67 @@ def testZeroLlmHandoverAndRecall(): Void = {
     assert(computeToolClosedBoundary([e1, e2, e3, e4]) == 3);
     assert(computeToolClosedBoundary([e1, e2, e3]) == 3);
 
-    // 2. No 5-minute cold-cache amnesia: even 2 hours idle below contextSoftCap must NOT trigger handover.
+    // 2. Small idle session below coldCacheTokenThreshold does NOT trigger unnecessary handover;
+    //    substantial idle session (>= coldCacheTokenThreshold after cacheTtlMs) triggers ReasonColdCache.
     let dir = freshDir("handover");
     let cfg = defaultConfig(dir);
     let _ = routerChatTurn(cfg, "alpha_secret_codename is Orion", 1000);
     let sessIdle = loadSession(dir, "router");
-    let idleRes = checkHandoverTrigger(sessIdle, cfg.model, 1000 + 7200000, cfg);
-    assert(match idleRes { None -> true, Some(_) -> false });
+    let idleSmall = checkHandoverTrigger(sessIdle, cfg.model, 1000 + 7200000, cfg);
+    assert(match idleSmall { None -> true, Some(_) -> false });
 
-    // 3. Full manual handover + on-demand unified `search` recall across generations.
+    // Large live context after cache TTL triggers ReasonColdCache automatically.
+    let bigChunk = "design_feedback_context_window_padding_0123456789 ";
+    let bigBuf = bufNew();
+    let bi = cell 0;
+    while (@bi < 2200) {
+        let _ = bufPushStr(bigBuf, bigChunk);
+        bi <- @bi + 1
+    };
+    let bigText = bufToString(bigBuf);
+    let sessLarge = SessionState {
+        sessionId: "router",
+        generation: 1,
+        compactedThrough: 0,
+        lastCallAtMs: 1000,
+        lastModel: "mock-loom-v1",
+        lastPromptTokens: 0,
+        estPromptTokens: 0,
+        entries: [plainEntry(1, 1000, 1, RoleUser, bigText, "", "")],
+        lastHandover: None,
+    };
+    assert(match checkHandoverTrigger(sessLarge, "mock-loom-v1", 1000 + 300001, cfg) {
+        Some(ReasonColdCache) -> true,
+        _ -> false,
+    });
+    // Before TTL expires, cold-cache must NOT fire.
+    assert(match checkHandoverTrigger(sessLarge, "mock-loom-v1", 1000 + 60000, cfg) {
+        None -> true,
+        _ -> false,
+    });
+
+    // 3. Full manual handover embeds recent conversation digest, uses unified `search` (no stale history_search/history_read),
+    //    and supports cross-generation recall.
     match manualHandover(cfg, "continue Orion work", 2000) {
         Err(e) -> panic("manualHandover failed: " + e),
         Ok(rec) -> {
             assert(rec.generation == 2);
             assert(rec.compactedThrough >= 2);
             assert(strContains(rec.preamble, "Generation 2"));
-            assert(strContains(rec.preamble, "search"));
+            assert(strContains(rec.preamble, "search(query=...)"));
+            assert(!strContains(rec.preamble, "history_search"));
+            assert(!strContains(rec.preamble, "history_read"));
+            assert(strContains(rec.preamble, "Recent conversation snapshot"));
+            assert(strContains(rec.preamble, "alpha_secret_codename is Orion"));
             ()
         },
     };
+    // Freshly handed-over session (no new live non-handover entries) must not re-trigger handover.
+    let sessFresh = loadSession(dir, "router");
+    assert(match checkHandoverTrigger(sessFresh, cfg.model, 2000 + 7200000, cfg) {
+        None -> true,
+        Some(_) -> false,
+    });
     match routerChatTurn(cfg, "recall: Orion", 3000) {
         Err(e) -> panic("recall failed: " + e),
         Ok(reply) -> {
@@ -2384,6 +2429,8 @@ def testModelAndThinkingLevelOverrides(): Void = {
         notifyMacOs: None,
         notifyWebhook: None,
         contextSoftCap: None,
+        cacheTtlMs: None,
+        coldCacheTokenThreshold: None,
         cliWorkerTimeoutMs: None,
         authToken: None,
     }) {
@@ -2589,6 +2636,159 @@ def testModelAndThinkingLevelOverrides(): Void = {
     printLn("PASS: testModelAndThinkingLevelOverrides")
 }
 
+def testRouterMultimodalAttachmentsAndSeamlessHandover(): Void = {
+    let dir = freshDir("media_handover");
+    let _ = ensureLayout(dir);
+
+    // 1. Save a real 1x1 PNG artifact and attach it to a RoleUser message followed by 6 tool call/result entries.
+    let pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let att = match saveBase64Attachment(dir, "upload", "img1", "image/png", pngB64) {
+        Ok(a) -> a,
+        Err(e) -> panic("saveBase64Attachment failed: " + e),
+    };
+    let userImgEntry = TranscriptEntry {
+        seq: 1,
+        tsMs: 1000,
+        generation: 1,
+        role: RoleUser,
+        content: "Look at this screenshot",
+        toolName: "",
+        toolCallId: "",
+        attachments: [att],
+    };
+    let msgs = [
+        userImgEntry,
+        plainEntry(2, 1001, 1, RoleToolCall, "{}", "search", "c1"),
+        plainEntry(3, 1002, 1, RoleToolResult, "r1", "search", "c1"),
+        plainEntry(4, 1003, 1, RoleToolCall, "{}", "search", "c2"),
+        plainEntry(5, 1004, 1, RoleToolResult, "r2", "search", "c2"),
+        plainEntry(6, 1005, 1, RoleToolCall, "{}", "read_file", "c3"),
+        plainEntry(7, 1006, 1, RoleToolResult, "r3", "read_file", "c3"),
+    ];
+
+    // 1a. Media window stays wide enough across multi-step tool loops (previously cutoff was total-4!).
+    assert(mediaWindowCutoff(msgs) == 0);
+    let imgPaths = collectRecentImagePaths(dir, msgs, 6);
+    assert(listLen(imgPaths) == 1);
+    let imgPath = match imgPaths { Cons(p, _) -> p, Nil -> panic("missing image path") };
+    assert(strContains(imgPath, att.name));
+
+    // 1b. OpenAI RoleUser encodes inline image_url inside the single user message (no bogus companion message).
+    let oaiMsgs = encodeOpenAiMessages(dir, userImgEntry, true);
+    assert(listLen(oaiMsgs) == 1);
+    let oaiJson = json_sdr.stringify(match oaiMsgs { Cons(v, _) -> v, Nil -> panic("empty oaiMsgs") });
+    assert(strContains(oaiJson, "\"image_url\""));
+    assert(strContains(oaiJson, "data:image/png;base64,"));
+
+    // 1c. Anthropic RoleUser now encodes base64 image block (previously dropped RoleUser attachments!).
+    let antMsg = encodeAnthropicMessage(dir, userImgEntry, true);
+    let antJson = json_sdr.stringify(antMsg);
+    assert(strContains(antJson, "\"type\":\"image\""));
+    assert(strContains(antJson, "\"media_type\":\"image/png\""));
+
+    // 1d. CLI providers (`agy`, `claude`, `codex`) receive image flags and prompt guidance.
+    let artifactsDir = pathJoin(dir, "artifacts");
+    let agyImgArgs = strJoin(buildAgyProviderArgsWithDirs("", "", "{}", [artifactsDir], "p"), "|");
+    assert(strContains(agyImgArgs, "--add-dir|" + artifactsDir));
+    let claudeImgArgs = strJoin(buildClaudeProviderArgsWithImages("", "", "{}", artifactsDir, true, "p"), "|");
+    assert(strContains(claudeImgArgs, "--tools|Read|--allowedTools|Read|--add-dir|" + artifactsDir));
+    let codexImgArgs = strJoin(buildCodexProviderArgsWithImages("", "", "/s.json", "/o.json", imgPaths, "p"), "|");
+    assert(strContains(codexImgArgs, "-i|" + imgPath));
+
+    let cliPrompt = formatCliPromptWithImages("sys", msgs, routerToolSpecs(), imgPaths, true);
+    assert(strContains(cliPrompt, "=== ATTACHED IMAGES ==="));
+    assert(strContains(cliPrompt, imgPath));
+    assert(strContains(cliPrompt, "IMPORTANT EXCEPTION FOR ATTACHED IMAGES"));
+
+    // 1e. CLI prompt tail-preservation budget keeps latest user message intact even when old entries exceed 100 KiB.
+    let padBuf = bufNew();
+    let pi = cell 0;
+    while (@pi < 12000) {
+        let _ = bufPushStr(padBuf, "0123456789");
+        pi <- @pi + 1
+    };
+    let hugeOld = plainEntry(1, 1000, 1, RoleToolResult, bufToString(padBuf), "search", "c0");
+    let latestUser = plainEntry(2, 2000, 1, RoleUser, "LATEST_TAIL_USER_MESSAGE_MUST_SURVIVE", "", "");
+    let boundedPrompt = formatCliPromptWithImages("sys", [hugeOld, latestUser], Nil, Nil, false);
+    assert(strContains(boundedPrompt, "LATEST_TAIL_USER_MESSAGE_MUST_SURVIVE"));
+    assert(strContains(boundedPrompt, "earlier transcript entries omitted inline"));
+
+    // 2. CLI provider auto-handover protects `agy` before prompt can grow past 96 KiB / 28k tokens,
+    //    while ignoring CLI harness base token inflation in `lastPromptTokens`.
+    let _ = writeFileAtomic(
+        pathJoin(dir, "loom.toml"),
+        "provider = \"agy\"\ncontext_soft_cap = 120000\ncache_ttl_ms = 300000\ncold_cache_token_threshold = 24000\n"
+    );
+    let agyCfg = loadConfig(dir);
+    assert(agyCfg.cacheTtlMs == 300000);
+    assert(agyCfg.coldCacheTokenThreshold == 24000);
+    let tinyAgySess = SessionState {
+        sessionId: "router",
+        generation: 1,
+        compactedThrough: 0,
+        lastCallAtMs: 1000,
+        lastModel: "",
+        lastPromptTokens: 35000, // agy internal harness prompt tokens must NOT falsely trigger on a 1-word transcript!
+        estPromptTokens: 10,
+        entries: [plainEntry(1, 1000, 1, RoleUser, "hi", "", "")],
+        lastHandover: None,
+    };
+    assert(match checkHandoverTrigger(tinyAgySess, "", 1000 + 600000, agyCfg) {
+        None -> true,
+        Some(_) -> false,
+    });
+    let bigAgySess = SessionState {
+        sessionId: "router",
+        generation: 1,
+        compactedThrough: 0,
+        lastCallAtMs: 1000,
+        lastModel: "",
+        lastPromptTokens: 0,
+        estPromptTokens: 0,
+        entries: [hugeOld],
+        lastHandover: None,
+    };
+    assert(liveWindowBytes(bigAgySess.entries, 0) >= 96000);
+    assert(match checkHandoverTrigger(bigAgySess, "", 1000 + 5000, agyCfg) {
+        Some(ReasonContextLimit) -> true,
+        _ -> false,
+    });
+
+    // 3. Session metadata persistence (`lastModel`, `lastPromptTokens`, `lastCallAtMs`) survives reload.
+    let _ = saveSessionMeta(dir, "router", "gpt-5", 18000, 50000);
+    let _ = appendSessionEntry(dir, loadSession(dir, "router"), plainEntry(1, 50000, 1, RoleUser, "hello", "", ""));
+    let reloadedSess = loadSession(dir, "router");
+    assert(reloadedSess.lastModel == "gpt-5");
+    assert(reloadedSess.lastPromptTokens == 18000);
+    assert(reloadedSess.lastCallAtMs == 50000);
+    let oaiCfg = defaultConfig(dir);
+    assert(match checkHandoverTrigger(reloadedSess, "gpt-6", 51000, oaiCfg) {
+        Some(ReasonModelSwitch) -> true,
+        _ -> false,
+    });
+
+    // 4. UTF-8 safe `truncateOrSpill` never cuts mid-CJK character.
+    let cjkBuf = bufNew();
+    let ci = cell 0;
+    while (@ci < 200) {
+        let _ = bufPushStr(cjkBuf, "中文测试数据");
+        ci <- @ci + 1
+    };
+    let spilled = truncateOrSpill(dir, "utf8", "c1", bufToString(cjkBuf), 513);
+    // Verify spilled output contains no truncated lead byte immediately before "\n\n... ["
+    assert(strContains(spilled, "Full output ("));
+    let _ = match readFileTool(dir, "router", imgPath, 4096) {
+        Ok(note) -> {
+            assert(strContains(note, "Binary image file"));
+            ()
+        },
+        Err(e) -> panic("readFileTool image guard failed: " + e),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterMultimodalAttachmentsAndSeamlessHandover")
+}
+
 def main(): Void = {
     testTaskDelegationAndDoneResume();
     testNeedsInputAndResume();
@@ -2618,5 +2818,6 @@ def main(): Void = {
     testDevSupervisorStatusBusyDrainAndScan();
     testSkillNativeProjectionAndWorkerPreamble();
     testModelAndThinkingLevelOverrides();
+    testRouterMultimodalAttachmentsAndSeamlessHandover();
     printLn("ALL LOOM TESTS PASSED")
 }

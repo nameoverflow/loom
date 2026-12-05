@@ -1,6 +1,6 @@
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.list.{listRev}
-use std.str.{intToStr, strContains}
+use std.str.{intToStr, strContains, strTrim}
 use types.*
 
 /// Lowercase ASCII string for simple case-insensitive history search.
@@ -22,8 +22,45 @@ def toLowerAscii(s: String): String = {
     bufToString(b)
 }
 
-/// Estimate prompt tokens (~4 bytes per token) for live entries above `compactedThrough`.
+/// UTF-8 aware weighted byte length for token estimation:
+/// ASCII bytes count as 1 unit (~0.25 tok/byte), non-ASCII bytes count as 2 units (~1.5 tok per 3-byte CJK char).
+def utf8WeightedUnits(s: String): Int = {
+    let n = strLen(s);
+    let units = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i);
+        if (ch >= 128) {
+            units <- @units + 2
+        } else {
+            units <- @units + 1
+        };
+        i <- @i + 1
+    };
+    @units
+}
+
+/// Estimate prompt tokens (UTF-8 / CJK aware) for live entries above `compactedThrough`.
 pub def estimateLiveTokens(entries: List TranscriptEntry, compactedThrough: Int): Int = {
+    let totalUnits = cell 0;
+    let cur = cell entries;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                if (e.seq > compactedThrough) {
+                    totalUnits <- @totalUnits + utf8WeightedUnits(e.content) + strLen(e.toolName) + 16
+                };
+                cur <- rest
+            },
+        }
+    };
+    (@totalUnits + 3) / 4
+}
+
+/// Raw byte size of live entries above `compactedThrough` (used to protect CLI `-p` prompts from tail truncation).
+pub def liveWindowBytes(entries: List TranscriptEntry, compactedThrough: Int): Int = {
     let totalBytes = cell 0;
     let cur = cell entries;
     let done = cell false;
@@ -38,7 +75,34 @@ pub def estimateLiveTokens(entries: List TranscriptEntry, compactedThrough: Int)
             },
         }
     };
-    (@totalBytes + 3) / 4
+    @totalBytes
+}
+
+def hasNonHandoverLiveEntries(entries: List TranscriptEntry, compactedThrough: Int): Bool = {
+    let found = cell false;
+    let cur = cell entries;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                if (e.seq > compactedThrough && e.role != RoleHandover) {
+                    found <- true;
+                    done <- true
+                } else {
+                    cur <- rest
+                }
+            },
+        }
+    };
+    @found
+}
+
+def isCliProviderKind(p: ProviderKind): Bool = match p {
+    ProviderAgyCli -> true,
+    ProviderClaudeCli -> true,
+    ProviderCodexCli -> true,
+    _ -> false,
 }
 
 /// Count total user messages in the transcript.
@@ -97,37 +161,185 @@ pub def computeToolClosedBoundary(entries: List TranscriptEntry): Int = {
 }
 
 /// Decide whether an automatic Zero-LLM Context Handover should trigger before the next activation.
-/// Only triggers on real context pressure or model switch (no cold-cache amnesia).
+/// Covers:
+/// 1. Context pressure (`contextSoftCap`, plus a 96 KiB / 28k-token safety ceiling for CLI providers so `-p` never tail-truncates)
+/// 2. Model switch when live context is substantial (>= 12k tokens)
+/// 3. Cold-cache refresh after idle > `cacheTtlMs` when live context >= `coldCacheTokenThreshold`
 pub def checkHandoverTrigger(
     session: SessionState,
     currentModel: String,
-    _nowMs: Int64,
+    nowMs: Int64,
     cfg: LoomConfig
 ): Option HandoverReason = {
-    let liveTokens = if (session.lastPromptTokens > 0) {
-        session.lastPromptTokens
-    } else {
-        estimateLiveTokens(session.entries, session.compactedThrough)
-    };
-    if (liveTokens >= cfg.contextSoftCap) {
-        Some(ReasonContextLimit)
-    } else if (session.lastModel != "" && session.lastModel != currentModel && liveTokens >= 12000) {
-        Some(ReasonModelSwitch)
-    } else {
+    if (!hasNonHandoverLiveEntries(session.entries, session.compactedThrough)) {
         None
+    } else {
+        let estTokens = estimateLiveTokens(session.entries, session.compactedThrough);
+        let isCli = isCliProviderKind(cfg.providerKind);
+        // CLI providers (e.g. `agy`) include ~25k-30k internal harness tokens in `usage`, so rely on
+        // the Router transcript's own token/byte estimate for CLI providers and max(real, est) for HTTP APIs.
+        let liveTokens = if (!isCli && session.lastPromptTokens > estTokens) {
+            session.lastPromptTokens
+        } else {
+            estTokens
+        };
+        let effContextCap = if (isCli && cfg.contextSoftCap > 28000) 28000 else cfg.contextSoftCap;
+        let cliByteCapExceeded = isCli && liveWindowBytes(session.entries, session.compactedThrough) >= 96000;
+        if (liveTokens >= effContextCap || cliByteCapExceeded) {
+            Some(ReasonContextLimit)
+        } else if (
+            session.lastModel != ""
+            && currentModel != ""
+            && session.lastModel != currentModel
+            && liveTokens >= 12000
+        ) {
+            Some(ReasonModelSwitch)
+        } else if (
+            cfg.cacheTtlMs > 0
+            && session.lastCallAtMs > 0i64
+            && (nowMs - session.lastCallAtMs) > cfg.cacheTtlMs
+            && liveTokens >= cfg.coldCacheTokenThreshold
+        ) {
+            Some(ReasonColdCache)
+        } else {
+            None
+        }
     }
 }
 
-/// Pure deterministic preamble builder from frozen metadata.
+/// Collapse whitespace and truncate cleanly on a UTF-8 codepoint boundary for handover digests.
+def handoverPreview(s: String, maxBytes: Int): String = {
+    let trimmed = strTrim(s);
+    let n = strLen(trimmed);
+    let limit = if (n > maxBytes) maxBytes else n;
+    let safeEnd = cell limit;
+    if (limit < n) {
+        while (@safeEnd > 0 && strByteAt(trimmed, @safeEnd) >= 128 && strByteAt(trimmed, @safeEnd) < 192) {
+            safeEnd <- @safeEnd - 1
+        }
+    };
+    let b = bufNew();
+    let i = cell 0;
+    let prevSpace = cell false;
+    while (@i < @safeEnd) {
+        let ch = strByteAt(trimmed, @i);
+        if (ch == 10 || ch == 13 || ch == 9 || ch == 32) {
+            if (!@prevSpace) {
+                let _ = bufPushStr(b, " ");
+                prevSpace <- true
+            }
+        } else {
+            let _ = bufPushStr(b, strSlice(trimmed, @i, @i + 1));
+            prevSpace <- false
+        };
+        i <- @i + 1
+    };
+    if (@safeEnd < n) {
+        let _ = bufPushStr(b, "…");
+        ()
+    };
+    strTrim(bufToString(b))
+}
+
+def formatDigestAttachments(atts: List AttachmentRef): String = match atts {
+    Nil -> "",
+    Cons(_, _) -> {
+        let b = bufNew();
+        let _ = bufPushStr(b, " [files: ");
+        let first = cell true;
+        let cur = cell atts;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons(a, rest) -> {
+                    if (!@first) {
+                        let _ = bufPushStr(b, ", ");
+                        ()
+                    };
+                    let disp = if (a.displayName != "") a.displayName else a.name;
+                    let _ = bufPushStr(b, disp);
+                    first <- false;
+                    cur <- rest
+                },
+            }
+        };
+        let _ = bufPushStr(b, "]");
+        bufToString(b)
+    },
+}
+
+/// Build a deterministic, Zero-LLM recent conversation snapshot from archived entries (`seq <= compactedThrough`)
+/// so the Router seamlessly continues the active topic after handover without amnesia.
+pub def buildRecentContextDigest(
+    entries: List TranscriptEntry,
+    compactedThrough: Int,
+    maxItems: Int,
+    maxTotalBytes: Int
+): String = {
+    let picked = cell Nil;
+    let usedBytes = cell 0;
+    let count = cell 0;
+    let cur = cell listRev(entries);
+    let done = cell false;
+    while (!@done && @count < maxItems) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                if (e.seq <= compactedThrough) {
+                    let roleTag = match e.role {
+                        RoleUser -> "user",
+                        RoleAssistant if (e.toolName == "send_message" || e.toolName == "") -> "assistant",
+                        RoleSystem if (e.toolName == "system_wake") -> "event",
+                        _ -> "",
+                    };
+                    if (roleTag != "") {
+                        let attNote = formatDigestAttachments(e.attachments);
+                        let prev = handoverPreview(e.content, 360);
+                        if (prev != "" || attNote != "") {
+                            let line = "- #" + intToStr(e.seq) + " [" + roleTag + "]: " + prev + attNote + "\n";
+                            let lineBytes = strLen(line);
+                            if (@count == 0 || (@usedBytes + lineBytes) <= maxTotalBytes) {
+                                picked <- Cons(line, @picked);
+                                usedBytes <- @usedBytes + lineBytes;
+                                count <- @count + 1
+                            } else {
+                                done <- true
+                            }
+                        }
+                    }
+                };
+                cur <- rest
+            },
+        }
+    };
+    let b = bufNew();
+    let pc = cell @picked;
+    let pdone = cell false;
+    while (!@pdone) {
+        match @pc {
+            Nil -> pdone <- true,
+            Cons(ln, rest) -> {
+                let _ = bufPushStr(b, ln);
+                pc <- rest
+            },
+        }
+    };
+    strTrim(bufToString(b))
+}
+
+/// Pure deterministic preamble builder from frozen metadata + optional recent conversation digest.
 /// Identical across every request within the same generation so prompt caches stay warm.
-pub def buildHandoverPreamble(
+pub def buildHandoverPreambleWithDigest(
     generation: Int,
     compactedThrough: Int,
     reason: HandoverReason,
     activeTasks: List TaskRecord,
     pendingNote: String,
-    userMsgCount: Int
+    userMsgCount: Int,
+    recentDigest: String
 ): String = {
+    let recentFromSeq = if (compactedThrough > 25) compactedThrough - 24 else 1;
     let b = bufNew();
     let _ = bufPushStr(b, "[Loom Context Handover — Generation ");
     let _ = bufPushStr(b, intToStr(generation));
@@ -136,15 +348,24 @@ pub def buildHandoverPreamble(
     let _ = bufPushStr(b, handoverReasonLabel(reason));
     let _ = bufPushStr(b, " | Archived through seq #");
     let _ = bufPushStr(b, intToStr(compactedThrough));
-    let _ = bufPushStr(b, " (mode: afresh)\n");
-    let _ = bufPushStr(b, "Full transcript is preserved on disk. Use `history_search` or `history_read` if you need earlier details.\n");
+    let _ = bufPushStr(b, "\n");
+    let _ = bufPushStr(b, "Full transcript is preserved on disk. Continue seamlessly without asking the user to repeat themselves or manually trigger handover.\n");
+    let _ = bufPushStr(b, "Use `search(query=...)` or `search(from_seq=");
+    let _ = bufPushStr(b, intToStr(recentFromSeq));
+    let _ = bufPushStr(b, ", count=25)` whenever you need verbatim earlier details.\n");
     if (userMsgCount > 20) {
-        let _ = bufPushStr(b, "Note: over 20 user messages exist in earlier history — verify original goals, decisions, and corrections when relevant.\n");
+        let _ = bufPushStr(b, "Note: over 20 user messages exist in earlier history — verify original goals, decisions, and corrections via `search` when relevant.\n");
         ()
     };
     if (pendingNote != "") {
         let _ = bufPushStr(b, "Pending focus: ");
         let _ = bufPushStr(b, pendingNote);
+        let _ = bufPushStr(b, "\n");
+        ()
+    };
+    if (strTrim(recentDigest) != "") {
+        let _ = bufPushStr(b, "Recent conversation snapshot (archived):\n");
+        let _ = bufPushStr(b, recentDigest);
         let _ = bufPushStr(b, "\n");
         ()
     };
@@ -155,7 +376,7 @@ pub def buildHandoverPreamble(
             let cur = cell activeTasks;
             let count = cell 0;
             let done = cell false;
-            while (!@done && @count < 5) {
+            while (!@done && @count < 8) {
                 match @cur {
                     Nil -> done <- true,
                     Cons(t, rest) -> {
@@ -175,6 +396,18 @@ pub def buildHandoverPreamble(
     };
     bufToString(b)
 }
+
+/// Pure deterministic preamble builder from frozen metadata.
+/// Identical across every request within the same generation so prompt caches stay warm.
+pub def buildHandoverPreamble(
+    generation: Int,
+    compactedThrough: Int,
+    reason: HandoverReason,
+    activeTasks: List TaskRecord,
+    pendingNote: String,
+    userMsgCount: Int
+): String =
+    buildHandoverPreambleWithDigest(generation, compactedThrough, reason, activeTasks, pendingNote, userMsgCount, "")
 
 /// Next sequence number in a session's transcript.
 pub def nextSeq(entries: List TranscriptEntry): Int = {
@@ -206,7 +439,10 @@ pub def performHandover(
     let nextGen = session.generation + 1;
     let boundary = computeToolClosedBoundary(session.entries);
     let userCount = countUserMessages(session.entries);
-    let preamble = buildHandoverPreamble(nextGen, boundary, reason, activeTasks, pendingNote, userCount);
+    let recentDigest = buildRecentContextDigest(session.entries, boundary, 8, 3200);
+    let preamble = buildHandoverPreambleWithDigest(
+        nextGen, boundary, reason, activeTasks, pendingNote, userCount, recentDigest
+    );
     let seq = nextSeq(session.entries);
     let entry = plainEntry(seq, nowMs, nextGen, RoleHandover, preamble, handoverReasonLabel(reason), intToStr(boundary));
     let rec = HandoverRecord {
