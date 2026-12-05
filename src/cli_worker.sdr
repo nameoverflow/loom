@@ -18,25 +18,33 @@ use sys.env.{getEnv}
 use sys.fs.{fileExists, isDir, readDir, readFile}
 use sys.proc.{
     Command, ExitStatus, Exited, Null, Output, Piped, SigKill, SigTerm, Signaled,
-    childSignal, childStderr, childStdout, childWait,
-    cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio, command, pipeClose, pipeRead, runTimeout,
+    childSignal, childStderr, childStdin, childStdout, childWait,
+    cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio, command, pipeClose, pipeRead, pipeWrite, runTimeout,
     spawn as procSpawn,
 }
 use sys.time.{monotonicMs, nowMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use types.*
-use handover.{nextSeq}
-use store.{addSessionUsage, appendSessionEntry, ensureTaskWorkspace, loadMemory, loadSession, loadTask, saveTask, truncateOrSpill, valBool, valField, valInt, valStr}
+use handover.{nextSeq, resolveEffectiveContextLimits}
+use store.{
+    addSessionUsage, appendSessionEntry, ensureTaskWorkspace, loadMemory, loadRouterCliSession,
+    loadSession, loadTask, saveRouterCliSession, saveTask, truncateOrSpill, valBool, valField,
+    valInt, valStr,
+}
 use skills.{loadSkills, renderSkillsSection, syncCliSkillLinks}
-use runtime.{RuntimeHub, bumpHubVersion, clearTaskProgress, getServerApiEndpoint, hubAccountPool, newStandaloneHub, registerTaskChild, setTaskProgress, unregisterTaskChild}
-use mcp.{buildClaudeMcpConfigJson, buildCodexMcpFlags, syncAgyMcpConfig, withBuiltinLoomMcp}
+use runtime.{
+    RuntimeHub, bumpHubVersion, clearTaskProgress, getServerApiEndpoint, hubAccountPool,
+    isRouterAborted, newStandaloneHub, registerTaskChild, setRouterStatus, setTaskProgress,
+    unregisterTaskChild, withRouterSessionLock,
+}
+use mcp.{buildClaudeMcpConfigJson, buildCodexMcpFlags, syncAgyMcpConfig, withBuiltinLoomMcp, withBuiltinLoomRouterMcp}
 use accounts.{
     AccountLease, FailAuth, FailRateLimit,
     acquireAccount, buildAgyEnvCommand, buildClaudeEnvCommand, buildCodexEnvCommand,
     candidateAccountsFor, classifyProviderFailure, configForAccount, effectiveAccounts,
     markAccountAuthFailed, markAccountSpent, parseIsoTimeMs, releaseAccount, resolveAgyDirs,
 }
-use provider.{detectCliNoticeError}
+use provider.{collectRecentImagePaths, detectCliNoticeError, encodeAgyStreamUserInput}
 
 /// Closed sum type for supported external CLI coding engines.
 pub data CliEngine : Eq {
@@ -2400,4 +2408,724 @@ pub def loadNativeCliExecutionTrace(cfg: LoomConfig, task: TaskRecord): Option (
         Some((entries, usage)) -> Some((sanitizeNativeUserEntries(entries, task.content), usage)),
         None -> None,
     }
+}
+
+// ===========================================================================
+// Unified Native CLI + MCP Execution Engine for Router (`agy` / `claude` / `codex`)
+// ===========================================================================
+
+/// Map a CLI `ProviderKind` to its unified `CliEngine`.
+pub def cliEngineForProvider(p: ProviderKind): Option CliEngine = match p {
+    ProviderAgyCli -> Some(EngineAgy),
+    ProviderClaudeCli -> Some(EngineClaude),
+    ProviderCodexCli -> Some(EngineCodex),
+    _ -> None,
+}
+
+/// Pure, unit-testable argv builder for Router CLI turns using native MCP tools + streaming JSON + `--resume` + stdin.
+/// Unlike the legacy JSON-schema wrapper, Router invokes `agy` / `claude` / `codex` with first-class native MCP tools
+/// (the exact same `loom` MCP transport used by Task Workers).
+pub def buildCliRouterArgs(
+    engine: CliEngine,
+    model: String,
+    thinkingLevel: String,
+    resumeSid: String,
+    mcpServers: List McpServerConfig,
+    imagePaths: List String,
+    artifactsDir: String
+): List String = {
+    let cleanModel = strTrim(model);
+    let useModel = if (cleanModel != "" && cleanModel != "mock-loom-v1") cleanModel else "";
+    let mappedEffort = mapThinkingLevelForCli(engine, thinkingLevel);
+    let cleanSid = strTrim(resumeSid);
+    let hasImages = match imagePaths { Nil -> false, Cons(_, _) -> true };
+    match engine {
+        EngineClaude -> {
+            let coreArgs = if (hasImages && strTrim(artifactsDir) != "") {
+                [
+                    "-p",
+                    "--output-format", "stream-json",
+                    "--verbose",
+                    "--dangerously-skip-permissions",
+                    "--tools", "Read",
+                    "--allowedTools", "mcp__loom__*,Read",
+                    "--add-dir", artifactsDir,
+                ]
+            } else {
+                [
+                    "-p",
+                    "--output-format", "stream-json",
+                    "--verbose",
+                    "--dangerously-skip-permissions",
+                    "--tools", "",
+                    "--allowedTools", "mcp__loom__*",
+                ]
+            };
+            let withModel = if (useModel != "") listAppend(coreArgs, ["--model", useModel]) else coreArgs;
+            let withEffort = if (mappedEffort != "") listAppend(withModel, ["--effort", mappedEffort]) else withModel;
+            let withResume = if (cleanSid != "") listAppend(withEffort, ["--resume", cleanSid]) else withEffort;
+            match buildClaudeMcpConfigJson(mcpServers) {
+                Some(mcpJson) -> listAppend(withResume, ["--mcp-config", mcpJson]),
+                None -> withResume,
+            }
+        },
+        EngineCodex -> {
+            let mcpFlags = buildCodexMcpFlags(mcpServers);
+            let baseExec = if (cleanSid != "") {
+                ["exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
+            } else {
+                ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
+            };
+            let withModel = if (useModel != "") listAppend(baseExec, ["--model", useModel]) else baseExec;
+            let withEffort = if (mappedEffort != "") listAppend(withModel, ["-c", "model_reasoning_effort=\"" + mappedEffort + "\""]) else withModel;
+            let imgFlags = cell Nil;
+            let ic = cell imagePaths;
+            while (match @ic { Nil -> false, _ -> true }) {
+                match @ic {
+                    Cons(p, rest) -> {
+                        ic <- rest;
+                        if (strTrim(p) != "") {
+                            imgFlags <- listAppend(@imgFlags, ["-i", p])
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            let withImgs = listAppend(withEffort, @imgFlags);
+            let withMcp = listAppend(withImgs, mcpFlags);
+            if (cleanSid != "") listAppend(withMcp, [cleanSid, "-"]) else listAppend(withMcp, ["-"])
+        },
+        EngineAgy -> {
+            let coreArgs = [
+                "--input-format", "stream-json",
+                "--output-format", "stream-json",
+                "--disable-slash-commands",
+                "--dangerously-skip-permissions",
+            ];
+            let withModel = if (useModel != "") listAppend(coreArgs, ["--model", useModel]) else coreArgs;
+            let withEffort = if (mappedEffort != "") listAppend(withModel, ["--effort", mappedEffort]) else withModel;
+            let withDirs = if (hasImages && strTrim(artifactsDir) != "") {
+                listAppend(withEffort, ["--add-dir", artifactsDir])
+            } else {
+                withEffort
+            };
+            if (cleanSid != "") {
+                listAppend(withDirs, ["--resume", cleanSid, "-p", ""])
+            } else {
+                listAppend(withDirs, ["-p", ""])
+            }
+        },
+        EngineCustom(cmdStr) -> ["-c", cmdStr],
+    }
+}
+
+/// Filter Router transcript entries added after `syncedSeq` that a resumed native-MCP CLI session
+/// needs to see (new user messages, system wakes, handovers — never replaying its own past tool calls/results).
+pub def selectCliRouterDeltaMessages(messages: List TranscriptEntry, syncedSeq: Int): List TranscriptEntry = {
+    let acc: Cell (List TranscriptEntry) = cell Nil;
+    let cur = cell messages;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(e, rest) -> {
+                cur <- rest;
+                if (e.seq > syncedSeq && (e.role == RoleUser || e.role == RoleSystem || e.role == RoleHandover)) {
+                    acc <- Cons(e, @acc)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    listRev(@acc)
+}
+
+/// Build the initial native-MCP Router prompt (first turn of a CLI session; no fake JSON-schema envelope).
+pub def formatCliRouterNativePrompt(
+    systemPrompt: String,
+    messages: List TranscriptEntry,
+    imagePaths: List String,
+    allowLocalImageRead: Bool,
+    maxTranscriptBytes: Int
+): String = {
+    let hasImages = match imagePaths { Nil -> false, Cons(_, _) -> true };
+    let b = bytesNew();
+    let _ = bytesPushStr(b, "=== SYSTEM INSTRUCTIONS ===\n");
+    let _ = bytesPushStr(b, systemPrompt);
+    let _ = bytesPushStr(b, "\n\n=== ROUTER NATIVE MCP TOOLING ===\n");
+    let _ = bytesPushStr(b, "Call your native `loom` MCP tools directly (e.g. `send_message`, `task_create`, `task_send`, `task_cancel`, `task_update`, `trigger_create`, `search`, `read_file`, `http_request`, `web_search`, `memory_update`, `skill_upsert`, `job_manage`).\n");
+    let _ = bytesPushStr(b, "Do NOT run local shell commands or edit repository files directly as Router — delegate coding/build/debug work to isolated Task Workers via `task_create`.\n");
+    let _ = bytesPushStr(b, "Remember: ONLY `send_message` is visible to the user; plain assistant output is internal thought only.\n\n");
+    if (hasImages) {
+        let _ = bytesPushStr(b, "=== ATTACHED IMAGES ===\n");
+        if (allowLocalImageRead) {
+            let _ = bytesPushStr(b, "Inspect these attached image(s) with your built-in file/image reader tool before answering:\n");
+            ()
+        } else {
+            let _ = bytesPushStr(b, "These image(s) are attached natively to this prompt:\n");
+            ()
+        };
+        let ic = cell imagePaths;
+        while (match @ic { Nil -> false, _ -> true }) {
+            match @ic {
+                Cons(p, rest) -> {
+                    ic <- rest;
+                    let _ = bytesPushStr(b, "- ");
+                    let _ = bytesPushStr(b, p);
+                    let _ = bytesPushStr(b, "\n");
+                    ()
+                },
+                Nil -> (),
+            }
+        };
+        let _ = bytesPushStr(b, "\n");
+        ()
+    };
+    let _ = bytesPushStr(b, "=== CONVERSATION TRANSCRIPT ===\n");
+    let effBudget = if (maxTranscriptBytes >= 16000) maxTranscriptBytes else 200000;
+    let kept = cell Nil;
+    let usedBytes = cell 0;
+    let omittedCount = cell 0;
+    let rcur = cell listRev(messages);
+    while (match @rcur { Nil -> false, _ -> true }) {
+        match @rcur {
+            Cons(e, rest) -> {
+                rcur <- rest;
+                let entryBytes = strLen(e.content) + strLen(e.toolName) + 24;
+                if (match @kept { Nil -> true, Cons(_, _) -> (@usedBytes + entryBytes) <= effBudget }) {
+                    kept <- Cons(e, @kept);
+                    usedBytes <- @usedBytes + entryBytes
+                } else {
+                    omittedCount <- @omittedCount + 1
+                }
+            },
+            Nil -> (),
+        }
+    };
+    if (@omittedCount > 0) {
+        let _ = bytesPushStr(b, "[Note: ");
+        let _ = bytesPushStr(b, intToStr(@omittedCount));
+        let _ = bytesPushStr(b, " earlier entries omitted inline; use `search` if needed.]\n");
+        ()
+    };
+    let mc = cell @kept;
+    while (match @mc { Nil -> false, _ -> true }) {
+        match @mc {
+            Cons(e, rest) -> {
+                mc <- rest;
+                let _ = bytesPushStr(b, "[#");
+                let _ = bytesPushStr(b, intToStr(e.seq));
+                let _ = bytesPushStr(b, " ");
+                let _ = bytesPushStr(b, entryRoleLabel(e.role));
+                if (e.toolName != "") {
+                    let _ = bytesPushStr(b, ":");
+                    let _ = bytesPushStr(b, e.toolName);
+                    ()
+                };
+                let _ = bytesPushStr(b, "] ");
+                let _ = bytesPushStr(b, e.content);
+                let _ = bytesPushStr(b, "\n");
+                ()
+            },
+            Nil -> (),
+        }
+    };
+    bytesToString(b)
+}
+
+/// Build an incremental native-MCP prompt for a resumed Router CLI session (`--resume`).
+pub def formatCliRouterNativeDeltaPrompt(
+    deltaMessages: List TranscriptEntry,
+    dynamicStateNote: String,
+    imagePaths: List String,
+    allowLocalImageRead: Bool
+): String = {
+    let hasImages = match imagePaths { Nil -> false, Cons(_, _) -> true };
+    let b = bytesNew();
+    if (strTrim(dynamicStateNote) != "") {
+        let _ = bytesPushStr(b, "=== CURRENT RUNTIME STATE ===\n");
+        let _ = bytesPushStr(b, strTrim(dynamicStateNote));
+        let _ = bytesPushStr(b, "\n\n");
+        ()
+    };
+    if (hasImages) {
+        let _ = bytesPushStr(b, "=== ATTACHED IMAGES ===\n");
+        if (allowLocalImageRead) {
+            let _ = bytesPushStr(b, "Inspect these attached image(s) with your built-in file/image reader tool before answering:\n");
+            ()
+        } else {
+            let _ = bytesPushStr(b, "These image(s) are attached natively to this prompt:\n");
+            ()
+        };
+        let ic = cell imagePaths;
+        while (match @ic { Nil -> false, _ -> true }) {
+            match @ic {
+                Cons(p, rest) -> {
+                    ic <- rest;
+                    let _ = bytesPushStr(b, "- ");
+                    let _ = bytesPushStr(b, p);
+                    let _ = bytesPushStr(b, "\n");
+                    ()
+                },
+                Nil -> (),
+            }
+        };
+        let _ = bytesPushStr(b, "\n");
+        ()
+    };
+    let _ = bytesPushStr(b, "=== NEW EVENTS ===\n");
+    let mc = cell deltaMessages;
+    while (match @mc { Nil -> false, _ -> true }) {
+        match @mc {
+            Cons(e, rest) -> {
+                mc <- rest;
+                let _ = bytesPushStr(b, "[#");
+                let _ = bytesPushStr(b, intToStr(e.seq));
+                let _ = bytesPushStr(b, " ");
+                let _ = bytesPushStr(b, entryRoleLabel(e.role));
+                if (e.toolName != "") {
+                    let _ = bytesPushStr(b, ":");
+                    let _ = bytesPushStr(b, e.toolName);
+                    ()
+                };
+                let _ = bytesPushStr(b, "] ");
+                let _ = bytesPushStr(b, e.content);
+                let _ = bytesPushStr(b, "\n");
+                ()
+            },
+            Nil -> (),
+        }
+    };
+    bytesToString(b)
+}
+
+def drainPipeText(pOpt: Option sys.proc.Pipe): String = match pOpt {
+    None -> "",
+    Some(pipe) -> {
+        let eb = bytesNew();
+        let reading = cell true;
+        while (@reading) {
+            match pipeRead(pipe, 4096) {
+                Ok(chunk) if (strLen(chunk) > 0) -> {
+                    let _ = bytesPushStr(eb, chunk);
+                    ()
+                },
+                _ -> reading <- false,
+            }
+        };
+        pipeClose(pipe);
+        bytesToString(eb)
+    },
+}
+
+def stripMcpLoomPrefix(name: String): String =
+    if (strStartsWith(name, "mcp__loom__")) strSlice(name, 11, strLen(name))
+    else if (strStartsWith(name, "mcp_loom_")) strSlice(name, 9, strLen(name))
+    else name
+
+def runSingleCliRouterAttempt(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    acc: AccountConfig,
+    engine: CliEngine,
+    useModel: String,
+    useThinking: String,
+    sourceJson: String,
+    seenUserSeq: Int,
+    resumeSid: String,
+    prompt: String,
+    imagePaths: List String
+): Result (String, String) String = {
+    let (apiUrl, apiTok) = getServerApiEndpoint(hub);
+    let artifactsDir = pathJoin(cfg.dataDir, "artifacts");
+    let mcpPerProc = withBuiltinLoomRouterMcp(cfg.dataDir, apiUrl, apiTok, sourceJson, seenUserSeq, cfg.mcpServers, true);
+    let mcpSharedAgy = withBuiltinLoomRouterMcp(cfg.dataDir, apiUrl, apiTok, sourceJson, seenUserSeq, cfg.mcpServers, false);
+
+    let env0 = [("LOOM_MCP_ROLE", "router"), ("LOOM_DATA_DIR", cfg.dataDir)];
+    let env1 = if (apiUrl != "") listAppend(env0, [("LOOM_API_URL", apiUrl)]) else env0;
+    let env2 = if (apiTok != "") listAppend(env1, [("LOOM_API_TOKEN", apiTok)]) else env1;
+    let env3 = if (strTrim(sourceJson) != "") listAppend(env2, [("LOOM_ROUTER_SOURCE_JSON", strTrim(sourceJson))]) else env2;
+    let loomEnv = if (seenUserSeq > 0) listAppend(env3, [("LOOM_ROUTER_SEEN_USER_SEQ", intToStr(seenUserSeq))]) else env3;
+
+    let (baseCmd, stdinPayload) = match engine {
+        EngineClaude -> {
+            let args = buildCliRouterArgs(EngineClaude, useModel, useThinking, resumeSid, mcpPerProc, imagePaths, artifactsDir);
+            (cmdEnv(buildClaudeEnvCommand(acc, args), loomEnv), prompt)
+        },
+        EngineCodex -> {
+            let args = buildCliRouterArgs(EngineCodex, useModel, useThinking, resumeSid, mcpPerProc, imagePaths, artifactsDir);
+            (cmdEnv(buildCodexEnvCommand(acc, args), loomEnv), prompt)
+        },
+        EngineAgy -> {
+            let agyGemDir = if (!acc.machine && acc.home != "") {
+                let (_, gd) = resolveAgyDirs(acc.home);
+                gd
+            } else {
+                match getEnv("HOME") {
+                    Some(h) -> pathJoin(h, ".gemini"),
+                    None -> ".gemini",
+                }
+            };
+            let _ = syncAgyMcpConfig(agyGemDir, mcpSharedAgy);
+            let args = buildCliRouterArgs(EngineAgy, useModel, useThinking, resumeSid, mcpSharedAgy, imagePaths, artifactsDir);
+            (cmdEnv(buildAgyEnvCommand(acc, args), loomEnv), encodeAgyStreamUserInput(prompt))
+        },
+        EngineCustom(c) -> (cmdEnv(command("/bin/sh", ["-c", c]), loomEnv), prompt),
+    };
+
+    let cmd = cmdCwd(cmdStdio(cmdOwnGroup(baseCmd, true), Piped, Piped, Piped), cfg.dataDir);
+    match procSpawn(cmd) {
+        Err(e) -> Err("failed to spawn router CLI: " + e),
+        Ok(child) -> {
+            registerTaskChild(hub, "router", child);
+            let doneFlag = atomicNew(0);
+            let timedOut = atomicNew(0);
+            let timeoutMs = if (cfg.cliWorkerTimeoutMs >= 5000) cfg.cliWorkerTimeoutMs else 1800000;
+            let _wdTask = spawn(() -> {
+                let elapsed = cell 0;
+                while (atomicLoad(doneFlag) == 0 && @elapsed < timeoutMs) {
+                    let stepMs = if (timeoutMs - @elapsed < 250) { timeoutMs - @elapsed } else { 250 };
+                    sleepMs(stepMs);
+                    elapsed <- @elapsed + stepMs
+                };
+                if (atomicLoad(doneFlag) == 0) {
+                    atomicStore(timedOut, 1);
+                    let _ = childSignal(child, SigTerm);
+                    sleepMs(500);
+                    let _ = childSignal(child, SigKill);
+                    ()
+                }
+            });
+
+            let inTask = spawn(() -> match childStdin(child) {
+                None -> (),
+                Some(p) -> {
+                    let _ = pipeWrite(p, stdinPayload);
+                    pipeClose(p)
+                },
+            });
+            let errTask = spawn(() -> drainPipeText(childStderr(child)));
+
+            let discoveredSid = cell resumeSid;
+            let finalText = cell "";
+            let finalIsErr = cell false;
+            let rawLines = bufNew();
+            let seenCallIds: Cell (List String) = cell Nil;
+            let callIdToTool: Cell (List (String, String)) = cell Nil;
+            let sawIncrementalUsage = cell false;
+
+            let hasSeenCallId = (cid: String) -> {
+                let cur = cell @seenCallIds;
+                let hit = cell false;
+                while (!@hit && match @cur { Nil -> false, _ -> true }) {
+                    match @cur {
+                        Cons(x, r) -> if (x == cid) { hit <- true } else { cur <- r },
+                        Nil -> (),
+                    }
+                };
+                @hit
+            };
+            let lookupToolName = (cid: String) -> {
+                let cur = cell @callIdToTool;
+                let found = cell "";
+                while (@found == "" && match @cur { Nil -> false, _ -> true }) {
+                    match @cur {
+                        Cons((k, nm), r) -> if (k == cid) { found <- nm } else { cur <- r },
+                        Nil -> (),
+                    }
+                };
+                @found
+            };
+
+            let appendRouterLocked = (makeEntry: (Int, Int) -> TranscriptEntry) -> {
+                let _ = withRouterSessionLock(hub, () -> {
+                    let curSess = loadSession(cfg.dataDir, "router");
+                    let e = makeEntry(nextSeq(curSess.entries), curSess.generation);
+                    appendSessionEntry(cfg.dataDir, curSess, e)
+                });
+                let _ = bumpHubVersion(hub);
+                ()
+            };
+
+            let handleEvent = (ev: CliFrame) -> match ev {
+                FrameIgnore -> (),
+                FrameSessionId(sid) -> if (strTrim(sid) != "") { discoveredSid <- strTrim(sid) },
+                FrameProgress(msg) -> setRouterStatus(hub, msg),
+                FrameToolCall { callId, toolName, inputJson, summary: _ } -> {
+                    let cleanName = stripMcpLoomPrefix(toolName);
+                    let effCid = if (callId != "") callId else "rcall_" + intToStr(nowMs());
+                    if (!hasSeenCallId(effCid)) {
+                        seenCallIds <- Cons(effCid, @seenCallIds);
+                        callIdToTool <- Cons((effCid, cleanName), @callIdToTool);
+                        setRouterStatus(hub, "Running " + cleanName + "…");
+                        appendRouterLocked((sq, gn) -> plainEntry(sq, nowMs(), gn, RoleToolCall, clipTraceText(inputJson, 4000), cleanName, effCid))
+                    }
+                },
+                FrameToolResult { callId, toolName, output, isError, durationMs } -> {
+                    let effName0 = if (toolName != "") stripMcpLoomPrefix(toolName) else {
+                        let resolved = lookupToolName(callId);
+                        if (resolved != "") resolved else "tool"
+                    };
+                    appendRouterLocked((sq, gn) -> toolResultEntry(sq, nowMs(), gn, clipTraceText(output, 4000), effName0, callId, !isError, durationMs))
+                },
+                FrameThought { text } -> {
+                    let cleanTh = strTrim(text);
+                    if (cleanTh != "") {
+                        appendRouterLocked((sq, gn) -> plainEntry(sq, nowMs(), gn, RoleAssistant, clipTraceText(cleanTh, 4000), "thought", ""))
+                    }
+                },
+                FrameUsage { modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, cumulative } -> {
+                    if (!cumulative) {
+                        sawIncrementalUsage <- true;
+                        let _ = addSessionUsage(cfg.dataDir, "router", modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, useModel, nowMs());
+                        let _ = bumpHubVersion(hub);
+                        ()
+                    } else if (!@sawIncrementalUsage) {
+                        let _ = addSessionUsage(cfg.dataDir, "router", modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, useModel, nowMs());
+                        let _ = bumpHubVersion(hub);
+                        ()
+                    }
+                },
+                FrameFinal { text, isError, sessionId } -> {
+                    if (strTrim(sessionId) != "") { discoveredSid <- strTrim(sessionId) };
+                    if (text != "") { finalText <- text };
+                    if (isError) { finalIsErr <- true }
+                },
+                FramePlain(txt) -> {
+                    let _ = bufPushStr(rawLines, txt);
+                    let _ = bufPushStr(rawLines, "\n");
+                    ()
+                },
+            };
+
+            let handleLine = (rawLine: String) -> {
+                let evs = parseCliStreamEvents(engine, rawLine);
+                let ec = cell evs;
+                while (match @ec { Nil -> false, _ -> true }) {
+                    match @ec {
+                        Cons(ev, rest) -> {
+                            ec <- rest;
+                            handleEvent(ev)
+                        },
+                        Nil -> (),
+                    }
+                }
+            };
+
+            match childStdout(child) {
+                Some(outPipe) -> {
+                    let rem = cell "";
+                    let reading = cell true;
+                    while (@reading) {
+                        match pipeRead(outPipe, 8192) {
+                            Ok(chunk) if (strLen(chunk) > 0) -> {
+                                rem <- @rem + chunk;
+                                let draining = cell true;
+                                while (@draining) {
+                                    let cur = @rem;
+                                    match strIndexOfByte(cur, 10, 0) {
+                                        Some(nlIdx) -> {
+                                            let line = strSlice(cur, 0, nlIdx);
+                                            rem <- strSlice(cur, nlIdx + 1, strLen(cur));
+                                            handleLine(line)
+                                        },
+                                        None -> draining <- false,
+                                    }
+                                }
+                            },
+                            _ -> reading <- false,
+                        }
+                    };
+                    if (strTrim(@rem) != "") { handleLine(@rem) };
+                    pipeClose(outPipe)
+                },
+                None -> (),
+            };
+
+            let waitRes = childWait(child);
+            atomicStore(doneFlag, 1);
+            unregisterTaskChild(hub, "router");
+            let _ = std.task.await(inTask);
+            let stderrText = std.task.await(errTask);
+            let wasTimedOut = atomicLoad(timedOut) == 1;
+            let rawSummary = strTrim(if (@finalText != "") @finalText else bufToString(rawLines));
+
+            if (isRouterAborted(hub)) {
+                Err("router aborted by user")
+            } else if (wasTimedOut) {
+                Err("router CLI timed out after " + intToStr(timeoutMs) + "ms")
+            } else match waitRes {
+                Err(e) -> Err("router CLI wait failed: " + e),
+                Ok(status) -> match status {
+                    Exited(0) ->
+                        if (@finalIsErr) {
+                            Err("router CLI error: " + (if (rawSummary != "") rawSummary else strTrim(stderrText)))
+                        } else match detectCliNoticeError(rawSummary) {
+                            Some(notice) -> Err("cli notice error: " + notice),
+                            None -> Ok((@discoveredSid, rawSummary)),
+                        },
+                    Exited(code) -> {
+                        let detail = if (strTrim(stderrText) != "") strTrim(stderrText) else rawSummary;
+                        Err("router CLI exited with code " + intToStr(code) + (if (detail != "") ": " + detail else ""))
+                    },
+                    Signaled(sig) -> Err("router CLI killed by signal " + intToStr(sig)),
+                },
+            }
+        },
+    }
+}
+
+/// Run a complete Router turn natively through `agy` / `claude` / `codex` with first-class MCP tools,
+/// real-time streaming execution traces, persistent `--resume` session reuse, and multi-account failover.
+pub def runCliRouterTurnWithHub(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    systemPrompt: String,
+    resumeDynamicNote: String,
+    messages: List TranscriptEntry,
+    sentMaxSeq: Int,
+    generation: Int,
+    sourceJson: String,
+    seenUserSeq: Int
+): Result String String = match cliEngineForProvider(cfg.providerKind) {
+    None -> Err("not a CLI router provider"),
+    Some(engine) -> {
+        let routerCli = loadRouterCliSession(cfg.dataDir, "router");
+        let stickyPref = if (routerCli.cliSessionId != "" && routerCli.generation == generation && routerCli.accountId != "") {
+            routerCli.accountId
+        } else {
+            ""
+        };
+        let pool = hubAccountPool(hub);
+        let cands0 = candidateAccountsFor(cfg, cfg.providerKind, cfg.model, true, Nil);
+
+        let runWithAccount = (acc: AccountConfig) -> {
+            let effCfg = configForAccount(cfg, acc);
+            let useModel = effCfg.model;
+            let useThinking = effCfg.thinkingLevel;
+            let (_, effCap) = resolveEffectiveContextLimits(effCfg.providerKind, useModel, cfg.contextSoftCap, 0, acc.home);
+            let allowLocalImg = match engine { EngineCodex -> false, _ -> true };
+            let canResume = routerCli.cliSessionId != ""
+                && routerCli.generation == generation
+                && routerCli.provider == providerKindLabel(effCfg.providerKind)
+                && routerCli.accountId == acc.id
+                && routerCli.syncedSeq > 0;
+            let deltaMsgs = if (canResume) selectCliRouterDeltaMessages(messages, routerCli.syncedSeq) else Nil;
+
+            let runFresh = () -> {
+                let imgs = collectRecentImagePaths(cfg.dataDir, messages, 6);
+                let prompt = formatCliRouterNativePrompt(systemPrompt, messages, imgs, allowLocalImg, effCap * 3);
+                runSingleCliRouterAttempt(effCfg, hub, acc, engine, useModel, useThinking, sourceJson, seenUserSeq, "", prompt, imgs)
+            };
+
+            let res = match deltaMsgs {
+                Cons(_, _) -> {
+                    let imgs = collectRecentImagePaths(cfg.dataDir, deltaMsgs, 6);
+                    let prompt = formatCliRouterNativeDeltaPrompt(deltaMsgs, resumeDynamicNote, imgs, allowLocalImg);
+                    match runSingleCliRouterAttempt(effCfg, hub, acc, engine, useModel, useThinking, sourceJson, seenUserSeq, routerCli.cliSessionId, prompt, imgs) {
+                        Ok(okPair) -> Ok(okPair),
+                        Err(errMsg) -> {
+                            let cls = classifyProviderFailure(errMsg);
+                            if (isRouterAborted(hub) || cls == FailRateLimit || cls == FailAuth) {
+                                Err(errMsg)
+                            } else {
+                                // Resumed session expired/invalid: retry once transparently as a fresh session.
+                                runFresh()
+                            }
+                        },
+                    }
+                },
+                Nil -> runFresh(),
+            };
+            match res {
+                Err(e) -> Err(e),
+                Ok((finalSid, finalTxt)) -> {
+                    if (finalSid != "") {
+                        let _ = saveRouterCliSession(cfg.dataDir, "router", RouterCliSession {
+                            cliSessionId: finalSid,
+                            provider: providerKindLabel(effCfg.providerKind),
+                            accountId: acc.id,
+                            generation: generation,
+                            syncedSeq: sentMaxSeq,
+                        });
+                        ()
+                    };
+                    Ok(finalTxt)
+                },
+            }
+        };
+
+        match cands0 {
+            Nil -> {
+                let defAcc = AccountConfig {
+                    id: "default",
+                    name: providerKindLabel(cfg.providerKind),
+                    enabled: true,
+                    providerKind: cfg.providerKind,
+                    home: "",
+                    machine: true,
+                    billedPerUse: defaultBilledPerUse(cfg.providerKind),
+                    fallback: false,
+                    priority: 1000000,
+                    maxConcurrentSessions: 0,
+                    accountKey: "",
+                    host: cfg.host,
+                    port: cfg.port,
+                    useTls: cfg.useTls,
+                    path: cfg.path,
+                    apiKey: cfg.apiKey,
+                    model: cfg.model,
+                    decideModel: cfg.decideModel,
+                    thinkingLevel: cfg.thinkingLevel,
+                    models: Nil,
+                    disabledModels: Nil,
+                    env: Nil,
+                };
+                runWithAccount(defAcc)
+            },
+            Cons(_, _) -> {
+                let maxAttempts = listLen(cands0);
+                let tried = cell Nil;
+                let attempts = cell 0;
+                let lastErr = cell "no eligible accounts";
+                let outcome: Cell (Option (Result String String)) = cell None;
+                while (@attempts < maxAttempts) {
+                    match @outcome {
+                        Some(_) -> attempts <- maxAttempts,
+                        None -> {
+                            match acquireAccount(pool, cfg, "router", stickyPref, cfg.providerKind, cfg.model, true, @tried, nowMs()) {
+                                None -> outcome <- Some(Err(@lastErr)),
+                                Some(AccountLease { account: acc, scope: _, switchedFrom: _ }) -> {
+                                    let effCfg = configForAccount(cfg, acc);
+                                    let res = runWithAccount(acc);
+                                    releaseAccount(pool, acc.id);
+                                    match res {
+                                        Ok(s) -> outcome <- Some(Ok(s)),
+                                        Err(errMsg) -> {
+                                            let cls = classifyProviderFailure(errMsg);
+                                            if (cls == FailRateLimit) {
+                                                markAccountSpent(pool, cfg, acc, effCfg.model, errMsg, nowMs());
+                                                tried <- Cons(acc.id, @tried);
+                                                lastErr <- errMsg;
+                                                attempts <- @attempts + 1
+                                            } else if (cls == FailAuth) {
+                                                markAccountAuthFailed(pool, acc, errMsg, nowMs());
+                                                tried <- Cons(acc.id, @tried);
+                                                lastErr <- errMsg;
+                                                attempts <- @attempts + 1
+                                            } else {
+                                                outcome <- Some(Err(errMsg))
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                };
+                match @outcome {
+                    Some(r) -> r,
+                    None -> Err(@lastErr),
+                }
+            },
+        }
+    },
 }

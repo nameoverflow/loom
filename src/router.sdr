@@ -7,12 +7,12 @@
 
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.codec.{Value, VArr, VObj, VStr}
-use std.list.{listLen, listRev}
+use std.list.{listLen, listMap, listRev}
 use std.str.{intToStr, strContains, strJoin, strStartsWith, strTrim}
 use std.sync.{Chan}
 use sys.fs.{fileExists, fileSize}
 use sys.time.{monotonicMs}
-use json_sdr.{stringify as jsonStringify}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use types.*
 use schedule.{parseTzOffsetMin, validateCronExpr}
 use handover.{checkHandoverTrigger, historyRead, historySearch, liveWindow, nextSeq, performHandover}
@@ -38,7 +38,7 @@ use media.{
     artifactFullPath, artifactNameStr, baseNameOf, importLocalFileAttachment,
     importLocalFilesAttachments, isImagePath, mimeTypeFromName, parseArtifactName,
 }
-use cli_worker.{cliWebSearchWithHub}
+use cli_worker.{cliEngineForProvider, cliWebSearchWithHub, runCliRouterTurnWithHub}
 use worker.{readFileTool, runTaskWorkerEx, runTriggerTickEx}
 use daemon.{spawnAsyncWorkerEx}
 
@@ -1161,6 +1161,483 @@ def buildResumeDynamicStateNote(source: TurnSource, openTasks: List TaskRecord):
     bytesToString(b)
 }
 
+/// Encode the 13 Router tools directly into the MCP `tools/list` JSON array
+/// (single source of truth shared by HTTP native tools and CLI native MCP injection).
+pub def routerMcpToolListValue(): Value =
+    VArr(listMap(routerToolSpecs(), (t: ToolSpec) -> VObj([
+        ("name", VStr(t.name)),
+        ("description", VStr(t.description)),
+        ("inputSchema", t.paramsSchema),
+    ])))
+
+/// Serialize a `TurnSource` into compact JSON for passing through CLI MCP env / HTTP bridge.
+pub def encodeTurnSourceJson(source: TurnSource): String = match source {
+    SourceInternal -> jsonStringify(VObj([("kind", VStr("internal"))])),
+    SourceIm { channelName, platform, chatId, threadId, replyToMessageId, replyToken } ->
+        jsonStringify(VObj([
+            ("kind", VStr("im")),
+            ("channel_name", VStr(channelName)),
+            ("platform", VStr(imPlatformLabel(platform))),
+            ("chat_id", VStr(chatId)),
+            ("thread_id", VStr(threadId)),
+            ("reply_to_message_id", VStr(replyToMessageId)),
+            ("reply_token", VStr(replyToken)),
+        ])),
+}
+
+/// Deserialize a `TurnSource` from JSON (defaults safely to `SourceInternal`).
+pub def decodeTurnSourceJson(raw: String): TurnSource = {
+    let s = strTrim(raw);
+    if (s == "") {
+        SourceInternal
+    } else match jsonParse(s) {
+        Err(_) -> SourceInternal,
+        Ok(v) -> if (valStr(v, "kind", "internal") == "im") {
+            let plat = match parseImPlatform(valStr(v, "platform", "")) {
+                Some(p) -> p,
+                None -> ImPlatformWebhook,
+            };
+            SourceIm {
+                channelName: valStr(v, "channel_name", ""),
+                platform: plat,
+                chatId: valStr(v, "chat_id", ""),
+                threadId: valStr(v, "thread_id", ""),
+                replyToMessageId: valStr(v, "reply_to_message_id", ""),
+                replyToken: valStr(v, "reply_token", ""),
+            }
+        } else {
+            SourceInternal
+        },
+    }
+}
+
+/// Result of executing a single Router tool (shared by HTTP loop, live `/api/router/tool`, and offline CLI MCP).
+pub data RouterToolExecOutcome {
+    output: String,
+    ok: Bool,
+    attachments: List AttachmentRef,
+    visibleReply: Option String,
+    seenUserSeq: Int,
+    updatedSession: Option SessionState,
+    updatedMemory: Option WorkspaceMemory,
+}
+
+/// Execute one of the 13 Router tools against live Loom state.
+/// Shared across HTTP/Mock Router loop, live `POST /api/router/tool` MCP bridge, and offline `loom chat` MCP.
+pub def executeRouterToolDirect(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    source: TurnSource,
+    sessOpt: Option SessionState,
+    memOpt: Option WorkspaceMemory,
+    seenUserSeq: Int,
+    callId: String,
+    toolName: String,
+    args: Value,
+    nowMs: Int,
+    asyncCh: Option (Chan String)
+): RouterToolExecOutcome = {
+    let curSess = match sessOpt {
+        Some(s) -> s,
+        None -> loadSession(cfg.dataDir, "router"),
+    };
+    let curMem = match memOpt {
+        Some(m) -> m,
+        None -> loadMemory(cfg.dataDir),
+    };
+    let effCallId = if (strTrim(callId) != "") strTrim(callId) else "mcp_" + intToStr(nowMs);
+    let nextSess: Cell (Option SessionState) = cell None;
+    let nextMem: Cell (Option WorkspaceMemory) = cell None;
+    let visRep: Cell (Option String) = cell None;
+    let nextSeen = cell seenUserSeq;
+    let toolAtts: Cell (List AttachmentRef) = cell Nil;
+
+    let toolResult = if (toolName == "send_message") {
+        let msgText = strTrim(valStr(args, "text", ""));
+        let filePaths = valStrList(args, "files");
+        let hasFiles = match filePaths { Nil -> false, Cons(_, _) -> true };
+        let reqCh = strTrim(valStr(args, "channel", ""));
+        let reqChat = strTrim(valStr(args, "chat_id", ""));
+        let reqThread = strTrim(valStr(args, "thread_id", ""));
+        let reqReplyTo = strTrim(valStr(args, "reply_to_message_id", ""));
+        let withdrawId = strTrim(valStr(args, "withdraw_card_id", ""));
+        let cardSpec = extractCardSpec(args);
+        let isCurrent = reqCh == "" || reqCh == "current";
+
+        // Held-post check: if a newer human message arrived while Router was working,
+        // hold back replying to the current surface so Router reads it first.
+        let heldByNewUser = if (isCurrent && seenUserSeq > 0 && (msgText != "" || hasFiles)) {
+            let latest = withRouterSessionLock(hub, () -> loadSession(cfg.dataDir, "router"));
+            let latestUser = highestUserSeq(latest.entries);
+            if (latestUser > seenUserSeq) {
+                nextSeen <- latestUser;
+                nextSess <- Some(latest);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if (heldByNewUser) {
+            "held: newer user message(s) arrived while you were working; read them first and call send_message again with an updated reply if still appropriate."
+        } else if (withdrawId != "" && msgText == "" && !hasFiles) {
+            match resolveCardById(cfg.dataDir, withdrawId, "withdrawn", "", nowMs) {
+                Ok(c) -> {
+                    let _ = bumpHubVersion(hub);
+                    "ok: withdrew card " + c.id
+                },
+                Err(e) -> "error withdrawing card: " + e,
+            }
+        } else if (msgText == "" && !hasFiles) {
+            "error: text or files is required"
+        } else {
+            if (withdrawId != "") {
+                let _ = resolveCardById(cfg.dataDir, withdrawId, "withdrawn", "", nowMs);
+                ()
+            };
+            let attsRes = if (hasFiles) {
+                importLocalFilesAttachments(cfg.dataDir, "router", effCallId, filePaths)
+            } else {
+                Ok(Nil)
+            };
+            match attsRes {
+                Err(e) -> "error attaching files: " + e,
+                Ok(atts) -> {
+                    let isInternalSource = match source { SourceInternal -> true, _ -> false };
+                    if (reqCh == "internal" || (isCurrent && isInternalSource)) {
+                        let visContent = if (msgText != "") msgText else "(attached files)";
+                        let postedSeq = cell 0;
+                        match appendRouterEntryLocked(hub, cfg.dataDir, (sq, gn) -> {
+                            postedSeq <- sq;
+                            TranscriptEntry {
+                                seq: sq,
+                                tsMs: nowMs,
+                                generation: gn,
+                                role: RoleAssistant,
+                                content: visContent,
+                                toolName: "send_message",
+                                toolCallId: effCallId,
+                                attachments: atts,
+                                ok: true,
+                                durationMs: 0,
+                            }
+                        }) {
+                            Ok(ns) -> {
+                                nextSess <- Some(ns);
+                                let cardNote = match cardSpec {
+                                    None -> "",
+                                    Some((cType, cPrompt, cPh, cOpts)) -> match createPendingCard(
+                                        cfg.dataDir, cType, cPrompt, cPh, cOpts, "", @postedSeq, nowMs
+                                    ) {
+                                        Ok(card) -> " (attached card " + card.id + ")",
+                                        Err(e) -> " (card error: " + e + ")",
+                                    },
+                                };
+                                let _ = bumpHubVersion(hub);
+                                if (isInternalSource) {
+                                    visRep <- Some(visContent)
+                                };
+                                "ok: sent visible message to internal chat" + cardNote
+                            },
+                            Err(e) -> "error saving message: " + e,
+                        }
+                    } else {
+                        let target = if (isCurrent) {
+                            match source {
+                                SourceIm { channelName, platform: _, chatId, threadId, replyToMessageId, replyToken } ->
+                                    ImReplyTarget {
+                                        channelName: channelName,
+                                        chatId: if (reqChat != "") reqChat else chatId,
+                                        threadId: if (reqThread != "") reqThread else threadId,
+                                        replyToMessageId: if (reqReplyTo != "") reqReplyTo else replyToMessageId,
+                                        replyToken: replyToken,
+                                    },
+                                SourceInternal -> ImReplyTarget {
+                                    channelName: "",
+                                    chatId: reqChat,
+                                    threadId: reqThread,
+                                    replyToMessageId: reqReplyTo,
+                                    replyToken: "",
+                                },
+                            }
+                        } else {
+                            ImReplyTarget {
+                                channelName: reqCh,
+                                chatId: reqChat,
+                                threadId: reqThread,
+                                replyToMessageId: reqReplyTo,
+                                replyToken: "",
+                            }
+                        };
+                        let createdCardOpt: Option AnswerCard = match cardSpec {
+                            None -> None,
+                            Some((cType, cPrompt, cPh, cOpts)) -> match createPendingCard(
+                                cfg.dataDir, cType, cPrompt, cPh, cOpts, "", 0, nowMs
+                            ) {
+                                Ok(card) -> Some(card),
+                                Err(_) -> None,
+                            },
+                        };
+                        let outboundText = match createdCardOpt {
+                            Some(card) -> msgText + formatCardForImText(card),
+                            None -> msgText,
+                        };
+                        match sendImOutboundWithFiles(cfg.dataDir, hub, cfg.imChannels, target, outboundText, filePaths) {
+                            Ok(info) -> {
+                                let visContent = "[" + target.channelName + "] " + (if (msgText != "") msgText else "(sent files)");
+                                match appendRouterEntryLocked(hub, cfg.dataDir, (sq, gn) -> TranscriptEntry {
+                                    seq: sq,
+                                    tsMs: nowMs,
+                                    generation: gn,
+                                    role: RoleAssistant,
+                                    content: visContent,
+                                    toolName: "send_message",
+                                    toolCallId: effCallId,
+                                    attachments: atts,
+                                    ok: true,
+                                    durationMs: 0,
+                                }) {
+                                    Ok(ns) -> {
+                                        nextSess <- Some(ns);
+                                        let _ = bumpHubVersion(hub);
+                                        if (isCurrent) {
+                                            visRep <- Some(if (outboundText != "") outboundText else "(sent files)")
+                                        };
+                                        let cNote = match createdCardOpt {
+                                            Some(card) -> " (card " + card.id + ")",
+                                            None -> "",
+                                        };
+                                        "ok: " + info + cNote
+                                    },
+                                    Err(e) -> "error saving message: " + e,
+                                }
+                            },
+                            Err(e) -> "error: " + e,
+                        }
+                    }
+                },
+            }
+        }
+    } else if (toolName == "task_create") {
+        let title = valStr(args, "title", "Untitled Task");
+        let content = valStr(args, "content", title);
+        let backendStr = strTrim(valStr(args, "backend", ""));
+        let backend = if (backendStr != "") parseBackend(backendStr) else cfg.defaultWorkerBackend;
+        let model = strTrim(valStr(args, "model", ""));
+        let thinkingLevel = normalizeThinkingLevel(valStr(args, "thinking_level", valStr(args, "reasoning_effort", "")));
+        let workdir = valStr(args, "workdir", "");
+        let isolateBranch = valBool(args, "isolate_branch", false);
+        let project = strTrim(valStr(args, "project", ""));
+        let tags = valStrList(args, "tags");
+        match allocateAndSaveTaskFull(cfg, hub, source, "", title, content, backend, model, thinkingLevel, workdir, isolateBranch, project, tags, nowMs) {
+            Err(e) -> "error creating task: " + e,
+            Ok((newTask, isoNote)) -> {
+                let noteStr = match isoNote { Some(n) -> " [" + n + "]", None -> "" };
+                match asyncCh {
+                    Some(ch) -> {
+                        let _ = spawnAsyncWorkerEx(cfg.dataDir, hub, newTask.id, content, nowMs, ch);
+                        "Spawned Task " + newTask.id + " [running] in background: " + title
+                            + (if (newTask.model != "") " [model=" + newTask.model + "]" else "")
+                            + (if (newTask.thinkingLevel != "") " [thinking=" + newTask.thinkingLevel + "]" else "")
+                            + (if (newTask.project != "") " [project=" + newTask.project + "]" else "")
+                            + (if (newTask.worktreeBranch != "") " (branch " + newTask.worktreeBranch + ")" else "")
+                            + noteStr
+                    },
+                    None -> match runTaskWorkerEx(cfg, hub, newTask, content, nowMs) {
+                        Ok(doneTask) ->
+                            "Task " + doneTask.id + " [" + taskStatusLabel(doneTask.status) + "]" + noteStr + ": " + doneTask.lastResult,
+                        Err(e) -> "Task " + newTask.id + " worker error: " + e,
+                    },
+                }
+            },
+        }
+    } else if (toolName == "trigger_create") {
+        let title = valStr(args, "title", "Trigger");
+        let content = strTrim(valStr(args, "content", valStr(args, "message", title)));
+        let cronExpr = strTrim(valStr(args, "cron", ""));
+        let tzOff = resolveTzOffset(hub, valStr(args, "tz", ""));
+        let inMin = valInt(args, "in_minutes", 0);
+        let rawFireAt = valInt(args, "fire_at_ms", 0);
+        let fireAtMs = if (rawFireAt > 0) rawFireAt else if (inMin > 0) nowMs + inMin * 60000 else 0;
+        let intervalMs = valInt(args, "interval_ms", 0);
+        let guardCmd = strTrim(valStr(args, "guard_cmd", valStr(args, "check_cmd", "")));
+        let untilCond = valStr(args, "until", "");
+        let channel = strTrim(valStr(args, "channel", ""));
+        let maxRuns = valInt(args, "max_runs", 0);
+        let workdir = valStr(args, "workdir", "");
+        let backendStr = strTrim(valStr(args, "backend", ""));
+        let backend = if (backendStr != "") parseBackend(backendStr) else cfg.defaultWorkerBackend;
+        let model = strTrim(valStr(args, "model", ""));
+        let thinkingLevel = normalizeThinkingLevel(valStr(args, "thinking_level", valStr(args, "reasoning_effort", "")));
+        let project = strTrim(valStr(args, "project", ""));
+        let tags = valStrList(args, "tags");
+        if (cronExpr == "" && fireAtMs <= 0 && intervalMs <= 0 && guardCmd == "") {
+            "error: provide `in_minutes`, `fire_at_ms`, `interval_ms`, `cron`, or `guard_cmd`"
+        } else {
+            let cronCheck = if (cronExpr != "") validateCronExpr(cronExpr) else Ok(());
+            match cronCheck {
+                Err(e) -> "error: invalid cron expression: " + e,
+                Ok(_) -> {
+                    let trRes: Result TaskRecord String = humanCreateTriggerTaskWithOptions(
+                        cfg, hub, title, content, fireAtMs, intervalMs, cronExpr, tzOff,
+                        guardCmd, untilCond, channel, maxRuns, backend, model, thinkingLevel, workdir, project, tags, nowMs
+                    );
+                    match trRes {
+                        Ok(trTask) -> "Created Trigger " + trTask.id + " [running]"
+                            + (if (cronExpr != "") " (cron `" + cronExpr + "`)" else if (fireAtMs > 0) " (one-shot reminder)" else " (interval)")
+                            + (if (guardCmd != "") " guard=`" + guardCmd + "`" else "")
+                            + (if (trTask.model != "") " [model=" + trTask.model + "]" else "")
+                            + (if (trTask.thinkingLevel != "") " [thinking=" + trTask.thinkingLevel + "]" else ""),
+                        Err(e) -> "error: " + e,
+                    }
+                },
+            }
+        }
+    } else if (toolName == "task_send" || toolName == "task_message" || toolName == "task_reply") {
+        let tid = strTrim(valStr(args, "task_id", ""));
+        let msg = strTrim(valStr(args, "message", valStr(args, "answer", "")));
+        if (tid == "" || msg == "") {
+            "error: task_id and message are required"
+        } else {
+            let msgRes: Result TaskRecord String = humanMessageTaskWithHub(cfg, hub, tid, msg, nowMs, asyncCh);
+            match msgRes {
+                Ok(updated) -> "Delivered message to Task " + updated.id + " [" + taskStatusLabel(updated.status) + "].",
+                Err(e) -> "error: " + e,
+            }
+        }
+    } else if (toolName == "task_cancel") {
+        let tid = strTrim(valStr(args, "task_id", ""));
+        if (tid == "") {
+            "error: task_id is required"
+        } else {
+            let canRes: Result TaskRecord String = humanCancelTaskWithHub(cfg, hub, tid, nowMs);
+            match canRes {
+                Ok(cancelled) -> "Cancelled Task " + cancelled.id + ".",
+                Err(e) -> "error: " + e,
+            }
+        }
+    } else if (toolName == "task_update") {
+        let tid = strTrim(valStr(args, "task_id", ""));
+        if (tid == "") {
+            "error: task_id is required"
+        } else {
+            match executeTaskUpdateTool(cfg, hub, tid, args, nowMs) {
+                Ok(msg) -> truncateOrSpill(cfg.dataDir, "router", effCallId, msg, cfg.maxToolOutputBytes),
+                Err(e) -> "error: " + e,
+            }
+        }
+    } else if (toolName == "search") {
+        let q = valStr(args, "query", "");
+        let tid = valStr(args, "task_id", "");
+        let fromSeq = valInt(args, "from_seq", 0);
+        let cnt = valInt(args, "count", 10);
+        let rawSearch = unifiedSearch(cfg.dataDir, curSess.entries, q, tid, fromSeq, cnt);
+        truncateOrSpill(cfg.dataDir, "router", effCallId, rawSearch, cfg.maxToolOutputBytes)
+    } else if (toolName == "read_file") {
+        let p = strTrim(valStr(args, "path", ""));
+        if (isImagePath(p)) {
+            match resolveImageForReadTool(cfg.dataDir, effCallId, p) {
+                Ok((att, fullPath)) -> {
+                    toolAtts <- [att];
+                    "[Image attached for visual inspection: " + att.displayName
+                        + " (" + att.mimeType + ", " + intToStr(att.sizeBytes)
+                        + " bytes) -> " + fullPath + "]"
+                },
+                Err(e) -> "error: " + e,
+            }
+        } else {
+            match readFileTool(cfg.dataDir, "router", p, cfg.maxToolOutputBytes) {
+                Ok(s) -> s,
+                Err(e) -> "error: " + e,
+            }
+        }
+    } else if (toolName == "http_request") {
+        let m = valStr(args, "method", "GET");
+        let u = valStr(args, "url", "");
+        let hdrs = valStrPairs(args, "headers");
+        let body = valStr(args, "body", "");
+        let tms = valInt(args, "timeout_ms", 15000);
+        let raw = match httpRequestTool(m, u, hdrs, body, tms) {
+            Ok(s) -> s,
+            Err(e) -> "error: " + e,
+        };
+        truncateOrSpill(cfg.dataDir, "router", effCallId, raw, cfg.maxToolOutputBytes)
+    } else if (toolName == "web_search") {
+        let q = valStr(args, "query", "");
+        let maxR = valInt(args, "max_results", 5);
+        let raw = match cliWebSearchWithHub(cfg, hub, q, maxR) {
+            Ok(s) -> s,
+            Err(e) -> "error: " + e,
+        };
+        truncateOrSpill(cfg.dataDir, "router", effCallId, raw, cfg.maxToolOutputBytes)
+    } else if (toolName == "memory_update") {
+        let body = valStr(args, "content", "");
+        let mode = valStr(args, "mode", "append");
+        match applyMemoryUpdate(cfg.dataDir, curMem, mode, body, nowMs) {
+            Ok((m, msg)) -> {
+                nextMem <- Some(m);
+                msg
+            },
+            Err(e) -> "error: " + e,
+        }
+    } else if (toolName == "skill_upsert") {
+        let sid = strTrim(valStr(args, "id", ""));
+        let sName = strTrim(valStr(args, "name", ""));
+        let sDesc = strTrim(valStr(args, "description", ""));
+        let sContent = strTrim(valStr(args, "content", ""));
+        match upsertSkillFile(cfg.dataDir, sid, sName, sDesc, sContent) {
+            Ok(sk) -> "Saved skill `" + sk.id + "` at `" + sk.path + "` (active immediately on next turn).",
+            Err(e) -> "error: " + e,
+        }
+    } else if (toolName == "job_manage") {
+        let act = strTrim(valStr(args, "action", "list"));
+        if (act == "list") {
+            let fTid = strTrim(valStr(args, "task_id", ""));
+            let incFin = valBool(args, "include_finished", true);
+            formatBgJobsList(queryBgJobs(cfg.dataDir, fTid, incFin))
+        } else if (act == "log") {
+            let jid = strTrim(valStr(args, "job_id", ""));
+            let lns = valInt(args, "lines", 50);
+            match readBgJobLog(cfg.dataDir, jid, lns) {
+                Ok(s) -> truncateOrSpill(cfg.dataDir, "router", effCallId, s, cfg.maxToolOutputBytes),
+                Err(e) -> "error: " + e,
+            }
+        } else if (act == "stop") {
+            let jid = strTrim(valStr(args, "job_id", ""));
+            match stopBgJob(cfg.dataDir, hub, jid, nowMs) {
+                Ok(j) -> "Stopped job " + j.id + " (" + j.name + ").",
+                Err(e) -> "error: " + e,
+            }
+        } else if (act == "start") {
+            let cmdStr = strTrim(valStr(args, "command", ""));
+            let jName = strTrim(valStr(args, "name", ""));
+            let cwd = strTrim(valStr(args, "cwd", ""));
+            let watch = valBool(args, "watch", false);
+            let ownerTid = strTrim(valStr(args, "task_id", ""));
+            match startBgJob(cfg.dataDir, hub, ownerTid, jName, cmdStr, cwd, watch, asyncCh, nowMs) {
+                Ok(j) -> "Started background job " + j.id + " (" + j.name + ", log: " + j.logPath + ").",
+                Err(e) -> "error: " + e,
+            }
+        } else {
+            "error: unknown job_manage action `" + act + "` (use list|log|stop|start)"
+        }
+    } else {
+        "error: unknown router tool " + toolName
+    };
+    let toolOk = !strStartsWith(toolResult, "error:") && !strStartsWith(toolResult, "error ");
+    RouterToolExecOutcome {
+        output: toolResult,
+        ok: toolOk,
+        attachments: @toolAtts,
+        visibleReply: @visRep,
+        seenUserSeq: @nextSeen,
+        updatedSession: @nextSess,
+        updatedMemory: @nextMem,
+    }
+}
+
 /// Execute the Router reasoning/tool loop over the current persisted Router session.
 def runRouterPendingTurnCore(
     cfg: LoomConfig,
@@ -1195,7 +1672,46 @@ def runRouterPendingTurnCore(
     let memCell = cell memory;
     let turnErr: Cell (Option String) = cell None;
 
-    while (@step < 16 && !@doneTurn) {
+    match cliEngineForProvider(cfg.providerKind) {
+        Some(_) -> {
+            // Unified native CLI + MCP path (`agy` / `claude` / `codex`):
+            // First-class MCP tools, real-time streaming traces, persistent `--resume`, zero JSON-schema emulation.
+            let win = liveWindow(@sess);
+            let sentMaxSeq = highestEntrySeq(win);
+            let dynNote = buildResumeDynamicStateNote(source, openTasks);
+            let srcJson = encodeTurnSourceJson(source);
+            match runCliRouterTurnWithHub(
+                cfg, hub, sysPrompt, dynNote, win, sentMaxSeq, (@sess).generation, srcJson, @seenUserSeq
+            ) {
+                Err(e) -> {
+                    if (isRouterAborted(hub)) {
+                        let _ = appendRouterEntryLocked(hub, cfg.dataDir, (sq, gn) -> plainEntry(
+                            sq, nowMs, gn, RoleSystem, "Turn stopped by user.", "aborted", ""
+                        ));
+                        ()
+                    } else {
+                        turnErr <- Some(e)
+                    }
+                },
+                Ok(_) -> {
+                    let afterSess = loadSession(cfg.dataDir, "router");
+                    let cur = cell afterSess.entries;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(e, rest) -> {
+                                cur <- rest;
+                                if (e.seq > sentMaxSeq && e.role == RoleAssistant && e.toolName == "send_message") {
+                                    visibleReplies <- Cons(e.content, @visibleReplies)
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+            }
+        },
+        None -> {
+            while (@step < 16 && !@doneTurn) {
         if (isRouterAborted(hub)) {
             let _ = appendRouterEntryLocked(hub, cfg.dataDir, (sq, gn) -> plainEntry(
                 sq, nowMs, gn, RoleSystem, "Turn stopped by user.", "aborted", ""
@@ -1274,385 +1790,18 @@ def runRouterPendingTurnCore(
                                         };
                                         if (!@tcDone) {
                                             let toolStartedMs = monotonicMs();
-                                            let toolAtts: Cell (List AttachmentRef) = cell Nil;
-                                            let toolResult = if (tc.name == "send_message") {
-                                                let msgText = strTrim(valStr(tc.args, "text", ""));
-                                                let filePaths = valStrList(tc.args, "files");
-                                                let hasFiles = match filePaths { Nil -> false, Cons(_, _) -> true };
-                                                let reqCh = strTrim(valStr(tc.args, "channel", ""));
-                                                let reqChat = strTrim(valStr(tc.args, "chat_id", ""));
-                                                let reqThread = strTrim(valStr(tc.args, "thread_id", ""));
-                                                let reqReplyTo = strTrim(valStr(tc.args, "reply_to_message_id", ""));
-                                                let withdrawId = strTrim(valStr(tc.args, "withdraw_card_id", ""));
-                                                let cardSpec = extractCardSpec(tc.args);
-                                                let isCurrent = reqCh == "" || reqCh == "current";
-
-                                                // Held-post check: if a newer human message arrived while Router was working,
-                                                // hold back replying to the current surface so Router reads it first.
-                                                let heldByNewUser = if (isCurrent && (msgText != "" || hasFiles)) {
-                                                    let latest = withRouterSessionLock(hub, () -> loadSession(cfg.dataDir, "router"));
-                                                    let latestUser = highestUserSeq(latest.entries);
-                                                    if (latestUser > @seenUserSeq) {
-                                                        seenUserSeq <- latestUser;
-                                                        sess <- latest;
-                                                        true
-                                                    } else {
-                                                        false
-                                                    }
-                                                } else {
-                                                    false
-                                                };
-
-                                                if (heldByNewUser) {
-                                                    "held: newer user message(s) arrived while you were working; read them first and call send_message again with an updated reply if still appropriate."
-                                                } else if (withdrawId != "" && msgText == "" && !hasFiles) {
-                                                    match resolveCardById(cfg.dataDir, withdrawId, "withdrawn", "", nowMs) {
-                                                        Ok(c) -> {
-                                                            let _ = bumpHubVersion(hub);
-                                                            "ok: withdrew card " + c.id
-                                                        },
-                                                        Err(e) -> "error withdrawing card: " + e,
-                                                    }
-                                                } else if (msgText == "" && !hasFiles) {
-                                                    "error: text or files is required"
-                                                } else {
-                                                    if (withdrawId != "") {
-                                                        let _ = resolveCardById(cfg.dataDir, withdrawId, "withdrawn", "", nowMs);
-                                                        ()
-                                                    };
-                                                    let attsRes = if (hasFiles) {
-                                                        importLocalFilesAttachments(cfg.dataDir, "router", tc.id, filePaths)
-                                                    } else {
-                                                        Ok(Nil)
-                                                    };
-                                                    match attsRes {
-                                                        Err(e) -> "error attaching files: " + e,
-                                                        Ok(atts) -> {
-                                                            let isInternalSource = match source { SourceInternal -> true, _ -> false };
-                                                            if (reqCh == "internal" || (isCurrent && isInternalSource)) {
-                                                                let visContent = if (msgText != "") msgText else "(attached files)";
-                                                                let postedSeq = cell 0;
-                                                                match appendRouterEntryLocked(hub, cfg.dataDir, (sq, gn) -> {
-                                                                    postedSeq <- sq;
-                                                                    TranscriptEntry {
-                                                                        seq: sq,
-                                                                        tsMs: nowMs,
-                                                                        generation: gn,
-                                                                        role: RoleAssistant,
-                                                                        content: visContent,
-                                                                        toolName: "send_message",
-                                                                        toolCallId: tc.id,
-                                                                        attachments: atts,
-                                                                        ok: true,
-                                                                        durationMs: 0,
-                                                                    }
-                                                                }) {
-                                                                    Ok(ns) -> {
-                                                                        sess <- ns;
-                                                                        let cardNote = match cardSpec {
-                                                                            None -> "",
-                                                                            Some((cType, cPrompt, cPh, cOpts)) -> match createPendingCard(
-                                                                                cfg.dataDir, cType, cPrompt, cPh, cOpts, "", @postedSeq, nowMs
-                                                                            ) {
-                                                                                Ok(card) -> " (attached card " + card.id + ")",
-                                                                                Err(e) -> " (card error: " + e + ")",
-                                                                            },
-                                                                        };
-                                                                        let _ = bumpHubVersion(hub);
-                                                                        if (isInternalSource) {
-                                                                            visibleReplies <- Cons(visContent, @visibleReplies)
-                                                                        };
-                                                                        "ok: sent visible message to internal chat" + cardNote
-                                                                    },
-                                                                    Err(e) -> "error saving message: " + e,
-                                                                }
-                                                            } else {
-                                                                let target = if (isCurrent) {
-                                                                    match source {
-                                                                        SourceIm { channelName, platform: _, chatId, threadId, replyToMessageId, replyToken } ->
-                                                                            ImReplyTarget {
-                                                                                channelName: channelName,
-                                                                                chatId: if (reqChat != "") reqChat else chatId,
-                                                                                threadId: if (reqThread != "") reqThread else threadId,
-                                                                                replyToMessageId: if (reqReplyTo != "") reqReplyTo else replyToMessageId,
-                                                                                replyToken: replyToken,
-                                                                            },
-                                                                        SourceInternal -> ImReplyTarget {
-                                                                            channelName: "",
-                                                                            chatId: reqChat,
-                                                                            threadId: reqThread,
-                                                                            replyToMessageId: reqReplyTo,
-                                                                            replyToken: "",
-                                                                        },
-                                                                    }
-                                                                } else {
-                                                                    ImReplyTarget {
-                                                                        channelName: reqCh,
-                                                                        chatId: reqChat,
-                                                                        threadId: reqThread,
-                                                                        replyToMessageId: reqReplyTo,
-                                                                        replyToken: "",
-                                                                    }
-                                                                };
-                                                                let createdCardOpt: Option AnswerCard = match cardSpec {
-                                                                    None -> None,
-                                                                    Some((cType, cPrompt, cPh, cOpts)) -> match createPendingCard(
-                                                                        cfg.dataDir, cType, cPrompt, cPh, cOpts, "", 0, nowMs
-                                                                    ) {
-                                                                        Ok(card) -> Some(card),
-                                                                        Err(_) -> None,
-                                                                    },
-                                                                };
-                                                                let outboundText = match createdCardOpt {
-                                                                    Some(card) -> msgText + formatCardForImText(card),
-                                                                    None -> msgText,
-                                                                };
-                                                                match sendImOutboundWithFiles(cfg.dataDir, hub, cfg.imChannels, target, outboundText, filePaths) {
-                                                                    Ok(info) -> {
-                                                                        let visContent = "[" + target.channelName + "] " + (if (msgText != "") msgText else "(sent files)");
-                                                                        match appendRouterEntryLocked(hub, cfg.dataDir, (sq, gn) -> TranscriptEntry {
-                                                                            seq: sq,
-                                                                            tsMs: nowMs,
-                                                                            generation: gn,
-                                                                            role: RoleAssistant,
-                                                                            content: visContent,
-                                                                            toolName: "send_message",
-                                                                            toolCallId: tc.id,
-                                                                            attachments: atts,
-                                                                            ok: true,
-                                                                            durationMs: 0,
-                                                                        }) {
-                                                                            Ok(ns) -> {
-                                                                                sess <- ns;
-                                                                                let _ = bumpHubVersion(hub);
-                                                                                if (isCurrent) {
-                                                                                    visibleReplies <- Cons(if (outboundText != "") outboundText else "(sent files)", @visibleReplies)
-                                                                                };
-                                                                                let cNote = match createdCardOpt {
-                                                                                    Some(card) -> " (card " + card.id + ")",
-                                                                                    None -> "",
-                                                                                };
-                                                                                "ok: " + info + cNote
-                                                                            },
-                                                                            Err(e) -> "error saving message: " + e,
-                                                                        }
-                                                                    },
-                                                                    Err(e) -> "error: " + e,
-                                                                }
-                                                            }
-                                                        },
-                                                    }
-                                                }
-                                            } else if (tc.name == "task_create") {
-                                                let title = valStr(tc.args, "title", "Untitled Task");
-                                                let content = valStr(tc.args, "content", title);
-                                                let backendStr = strTrim(valStr(tc.args, "backend", ""));
-                                                let backend = if (backendStr != "") parseBackend(backendStr) else cfg.defaultWorkerBackend;
-                                                let model = strTrim(valStr(tc.args, "model", ""));
-                                                let thinkingLevel = normalizeThinkingLevel(valStr(tc.args, "thinking_level", valStr(tc.args, "reasoning_effort", "")));
-                                                let workdir = valStr(tc.args, "workdir", "");
-                                                let isolateBranch = valBool(tc.args, "isolate_branch", false);
-                                                let project = strTrim(valStr(tc.args, "project", ""));
-                                                let tags = valStrList(tc.args, "tags");
-                                                match allocateAndSaveTaskFull(cfg, hub, source, "", title, content, backend, model, thinkingLevel, workdir, isolateBranch, project, tags, nowMs) {
-                                                    Err(e) -> "error creating task: " + e,
-                                                    Ok((newTask, isoNote)) -> {
-                                                        let noteStr = match isoNote { Some(n) -> " [" + n + "]", None -> "" };
-                                                        match asyncCh {
-                                                            Some(ch) -> {
-                                                                let _ = spawnAsyncWorkerEx(cfg.dataDir, hub, newTask.id, content, nowMs, ch);
-                                                                "Spawned Task " + newTask.id + " [running] in background: " + title
-                                                                    + (if (newTask.model != "") " [model=" + newTask.model + "]" else "")
-                                                                    + (if (newTask.thinkingLevel != "") " [thinking=" + newTask.thinkingLevel + "]" else "")
-                                                                    + (if (newTask.project != "") " [project=" + newTask.project + "]" else "")
-                                                                    + (if (newTask.worktreeBranch != "") " (branch " + newTask.worktreeBranch + ")" else "")
-                                                                    + noteStr
-                                                            },
-                                                            None -> match runTaskWorkerEx(cfg, hub, newTask, content, nowMs) {
-                                                                Ok(doneTask) ->
-                                                                    "Task " + doneTask.id + " [" + taskStatusLabel(doneTask.status) + "]" + noteStr + ": " + doneTask.lastResult,
-                                                                Err(e) -> "Task " + newTask.id + " worker error: " + e,
-                                                            },
-                                                        }
-                                                    },
-                                                }
-                                            } else if (tc.name == "trigger_create") {
-                                                let title = valStr(tc.args, "title", "Trigger");
-                                                let content = strTrim(valStr(tc.args, "content", valStr(tc.args, "message", title)));
-                                                let cronExpr = strTrim(valStr(tc.args, "cron", ""));
-                                                let tzOff = resolveTzOffset(hub, valStr(tc.args, "tz", ""));
-                                                let inMin = valInt(tc.args, "in_minutes", 0);
-                                                let rawFireAt = valInt(tc.args, "fire_at_ms", 0);
-                                                let fireAtMs = if (rawFireAt > 0) rawFireAt else if (inMin > 0) nowMs + inMin * 60000 else 0;
-                                                let intervalMs = valInt(tc.args, "interval_ms", 0);
-                                                let guardCmd = strTrim(valStr(tc.args, "guard_cmd", valStr(tc.args, "check_cmd", "")));
-                                                let untilCond = valStr(tc.args, "until", "");
-                                                let channel = strTrim(valStr(tc.args, "channel", ""));
-                                                let maxRuns = valInt(tc.args, "max_runs", 0);
-                                                let workdir = valStr(tc.args, "workdir", "");
-                                                let backendStr = strTrim(valStr(tc.args, "backend", ""));
-                                                let backend = if (backendStr != "") parseBackend(backendStr) else cfg.defaultWorkerBackend;
-                                                let model = strTrim(valStr(tc.args, "model", ""));
-                                                let thinkingLevel = normalizeThinkingLevel(valStr(tc.args, "thinking_level", valStr(tc.args, "reasoning_effort", "")));
-                                                let project = strTrim(valStr(tc.args, "project", ""));
-                                                let tags = valStrList(tc.args, "tags");
-                                                if (cronExpr == "" && fireAtMs <= 0 && intervalMs <= 0 && guardCmd == "") {
-                                                    "error: provide `in_minutes`, `fire_at_ms`, `interval_ms`, `cron`, or `guard_cmd`"
-                                                } else {
-                                                    let cronCheck = if (cronExpr != "") validateCronExpr(cronExpr) else Ok(());
-                                                    match cronCheck {
-                                                        Err(e) -> "error: invalid cron expression: " + e,
-                                                        Ok(_) -> {
-                                                            let trRes: Result TaskRecord String = humanCreateTriggerTaskWithOptions(
-                                                                cfg, hub, title, content, fireAtMs, intervalMs, cronExpr, tzOff,
-                                                                guardCmd, untilCond, channel, maxRuns, backend, model, thinkingLevel, workdir, project, tags, nowMs
-                                                            );
-                                                            match trRes {
-                                                                Ok(trTask) -> "Created Trigger " + trTask.id + " [running]"
-                                                                    + (if (cronExpr != "") " (cron `" + cronExpr + "`)" else if (fireAtMs > 0) " (one-shot reminder)" else " (interval)")
-                                                                    + (if (guardCmd != "") " guard=`" + guardCmd + "`" else "")
-                                                                    + (if (trTask.model != "") " [model=" + trTask.model + "]" else "")
-                                                                    + (if (trTask.thinkingLevel != "") " [thinking=" + trTask.thinkingLevel + "]" else ""),
-                                                                Err(e) -> "error: " + e,
-                                                            }
-                                                        },
-                                                    }
-                                                }
-                                            } else if (tc.name == "task_send" || tc.name == "task_message" || tc.name == "task_reply") {
-                                                let tid = strTrim(valStr(tc.args, "task_id", ""));
-                                                let msg = strTrim(valStr(tc.args, "message", valStr(tc.args, "answer", "")));
-                                                if (tid == "" || msg == "") {
-                                                    "error: task_id and message are required"
-                                                } else {
-                                                    let msgRes: Result TaskRecord String = humanMessageTaskWithHub(cfg, hub, tid, msg, nowMs, asyncCh);
-                                                    match msgRes {
-                                                        Ok(updated) -> "Delivered message to Task " + updated.id + " [" + taskStatusLabel(updated.status) + "].",
-                                                        Err(e) -> "error: " + e,
-                                                    }
-                                                }
-                                            } else if (tc.name == "task_cancel") {
-                                                let tid = strTrim(valStr(tc.args, "task_id", ""));
-                                                if (tid == "") {
-                                                    "error: task_id is required"
-                                                } else {
-                                                    let canRes: Result TaskRecord String = humanCancelTaskWithHub(cfg, hub, tid, nowMs);
-                                                    match canRes {
-                                                        Ok(cancelled) -> "Cancelled Task " + cancelled.id + ".",
-                                                        Err(e) -> "error: " + e,
-                                                    }
-                                                }
-                                            } else if (tc.name == "task_update") {
-                                                let tid = strTrim(valStr(tc.args, "task_id", ""));
-                                                if (tid == "") {
-                                                    "error: task_id is required"
-                                                } else {
-                                                    match executeTaskUpdateTool(cfg, hub, tid, tc.args, nowMs) {
-                                                        Ok(msg) -> truncateOrSpill(cfg.dataDir, "router", tc.id, msg, cfg.maxToolOutputBytes),
-                                                        Err(e) -> "error: " + e,
-                                                    }
-                                                }
-                                            } else if (tc.name == "search") {
-                                                let q = valStr(tc.args, "query", "");
-                                                let tid = valStr(tc.args, "task_id", "");
-                                                let fromSeq = valInt(tc.args, "from_seq", 0);
-                                                let cnt = valInt(tc.args, "count", 10);
-                                                let rawSearch = unifiedSearch(cfg.dataDir, (@sess).entries, q, tid, fromSeq, cnt);
-                                                truncateOrSpill(cfg.dataDir, "router", tc.id, rawSearch, cfg.maxToolOutputBytes)
-                                            } else if (tc.name == "read_file") {
-                                                let p = strTrim(valStr(tc.args, "path", ""));
-                                                if (isImagePath(p)) {
-                                                    match resolveImageForReadTool(cfg.dataDir, tc.id, p) {
-                                                        Ok((att, fullPath)) -> {
-                                                            toolAtts <- [att];
-                                                            "[Image attached for visual inspection: " + att.displayName
-                                                                + " (" + att.mimeType + ", " + intToStr(att.sizeBytes)
-                                                                + " bytes) -> " + fullPath + "]"
-                                                        },
-                                                        Err(e) -> "error: " + e,
-                                                    }
-                                                } else {
-                                                    match readFileTool(cfg.dataDir, "router", p, cfg.maxToolOutputBytes) {
-                                                        Ok(s) -> s,
-                                                        Err(e) -> "error: " + e,
-                                                    }
-                                                }
-                                            } else if (tc.name == "http_request") {
-                                                let m = valStr(tc.args, "method", "GET");
-                                                let u = valStr(tc.args, "url", "");
-                                                let hdrs = valStrPairs(tc.args, "headers");
-                                                let body = valStr(tc.args, "body", "");
-                                                let tms = valInt(tc.args, "timeout_ms", 15000);
-                                                let raw = match httpRequestTool(m, u, hdrs, body, tms) {
-                                                    Ok(s) -> s,
-                                                    Err(e) -> "error: " + e,
-                                                };
-                                                truncateOrSpill(cfg.dataDir, "router", tc.id, raw, cfg.maxToolOutputBytes)
-                                            } else if (tc.name == "web_search") {
-                                                let q = valStr(tc.args, "query", "");
-                                                let maxR = valInt(tc.args, "max_results", 5);
-                                                let raw = match cliWebSearchWithHub(cfg, hub, q, maxR) {
-                                                    Ok(s) -> s,
-                                                    Err(e) -> "error: " + e,
-                                                };
-                                                truncateOrSpill(cfg.dataDir, "router", tc.id, raw, cfg.maxToolOutputBytes)
-                                            } else if (tc.name == "memory_update") {
-                                                let body = valStr(tc.args, "content", "");
-                                                let mode = valStr(tc.args, "mode", "append");
-                                                match applyMemoryUpdate(cfg.dataDir, @memCell, mode, body, nowMs) {
-                                                    Ok((m, msg)) -> {
-                                                        memCell <- m;
-                                                        msg
-                                                    },
-                                                    Err(e) -> "error: " + e,
-                                                }
-                                            } else if (tc.name == "skill_upsert") {
-                                                let sid = strTrim(valStr(tc.args, "id", ""));
-                                                let sName = strTrim(valStr(tc.args, "name", ""));
-                                                let sDesc = strTrim(valStr(tc.args, "description", ""));
-                                                let sContent = strTrim(valStr(tc.args, "content", ""));
-                                                match upsertSkillFile(cfg.dataDir, sid, sName, sDesc, sContent) {
-                                                    Ok(sk) -> "Saved skill `" + sk.id + "` at `" + sk.path + "` (active immediately on next turn).",
-                                                    Err(e) -> "error: " + e,
-                                                }
-                                            } else if (tc.name == "job_manage") {
-                                                let act = strTrim(valStr(tc.args, "action", "list"));
-                                                if (act == "list") {
-                                                    let fTid = strTrim(valStr(tc.args, "task_id", ""));
-                                                    let incFin = valBool(tc.args, "include_finished", true);
-                                                    formatBgJobsList(queryBgJobs(cfg.dataDir, fTid, incFin))
-                                                } else if (act == "log") {
-                                                    let jid = strTrim(valStr(tc.args, "job_id", ""));
-                                                    let lns = valInt(tc.args, "lines", 50);
-                                                    match readBgJobLog(cfg.dataDir, jid, lns) {
-                                                        Ok(s) -> truncateOrSpill(cfg.dataDir, "router", tc.id, s, cfg.maxToolOutputBytes),
-                                                        Err(e) -> "error: " + e,
-                                                    }
-                                                } else if (act == "stop") {
-                                                    let jid = strTrim(valStr(tc.args, "job_id", ""));
-                                                    match stopBgJob(cfg.dataDir, hub, jid, nowMs) {
-                                                        Ok(j) -> "Stopped job " + j.id + " (" + j.name + ").",
-                                                        Err(e) -> "error: " + e,
-                                                    }
-                                                } else if (act == "start") {
-                                                    let cmdStr = strTrim(valStr(tc.args, "command", ""));
-                                                    let jName = strTrim(valStr(tc.args, "name", ""));
-                                                    let cwd = strTrim(valStr(tc.args, "cwd", ""));
-                                                    let watch = valBool(tc.args, "watch", false);
-                                                    let ownerTid = strTrim(valStr(tc.args, "task_id", ""));
-                                                    match startBgJob(cfg.dataDir, hub, ownerTid, jName, cmdStr, cwd, watch, asyncCh, nowMs) {
-                                                        Ok(j) -> "Started background job " + j.id + " (" + j.name + ", log: " + j.logPath + ").",
-                                                        Err(e) -> "error: " + e,
-                                                    }
-                                                } else {
-                                                    "error: unknown job_manage action `" + act + "` (use list|log|stop|start)"
-                                                }
-                                            } else {
-                                                "error: unknown router tool " + tc.name
-                                            };
-
+                                            let execOut = executeRouterToolDirect(
+                                                cfg, hub, source, Some(@sess), Some(@memCell),
+                                                @seenUserSeq, tc.id, tc.name, tc.args, nowMs, asyncCh
+                                            );
+                                            seenUserSeq <- execOut.seenUserSeq;
+                                            match execOut.updatedSession { Some(ns) -> sess <- ns, None -> () };
+                                            match execOut.updatedMemory { Some(nm) -> memCell <- nm, None -> () };
+                                            match execOut.visibleReply { Some(vr) -> visibleReplies <- Cons(vr, @visibleReplies), None -> () };
+                                            let toolResult = execOut.output;
+                                            let toolOk = execOut.ok;
+                                            let attsForRes = execOut.attachments;
                                             let toolElapsedMs = monotonicMs() - toolStartedMs;
-                                            let toolOk = !strStartsWith(toolResult, "error:") && !strStartsWith(toolResult, "error ");
-                                            let attsForRes = @toolAtts;
                                             match appendRouterEntryLocked(hub, cfg.dataDir, (sq, gn) -> TranscriptEntry {
                                                 seq: sq,
                                                 tsMs: nowMs,
@@ -1687,6 +1836,8 @@ def runRouterPendingTurnCore(
             }
         };
         step <- @step + 1
+    }
+        },
     };
 
     if (!managedByAsyncActor) {
