@@ -63,12 +63,16 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
 # Start built-in WebUI + background Trigger/Watchdog daemon
 ./build/loom serve --host 127.0.0.1 --port 7420
 
+# Start persistent full-stack live-reload supervisor (UI HMR ~70ms + backend auto-build, drain-before-swap & auto-rollback)
+./build/loom dev --source ~/code/loom --host 127.0.0.1 --port 7420
+
 # Install / check / remove macOS LaunchAgent (~/Library/LaunchAgents/com.loom.agent.plist)
-./build/loom service install --host 127.0.0.1 --port 7420
+# Pass `--dev --source ~/code/loom` for always-on dogfooding & safe self-improvement (optional `--test-gate`)
+./build/loom service install --dev --source ~/code/loom --host 127.0.0.1 --port 7420
 ./build/loom service status
 ./build/loom service uninstall
 
-# Start pure-Sidra WebUI HMR dev mode (watches ui/src + ui/web, stateful hot-swap via /__hmr)
+# Start pure-Sidra WebUI HMR dev mode only (watches ui/src + ui/web, stateful hot-swap via /__hmr)
 ./build/loom serve --host 127.0.0.1 --port 7420 --hmr --ui-dir ui
 
 # CLI commands

@@ -1,0 +1,869 @@
+/// Persistent full-stack live-reload Supervisor (`dev_supervisor`):
+/// - Runs `loom serve --hmr --ui-dir <source>/ui` as a managed child process
+/// - Watches `<source>/src/*.sdr` (excluding `ui_assets.sdr`) + `sidra.toml` / `sidra.lock`
+/// - Staging build (`build/loom.next`, ~2.4s dev build) while the old server keeps serving
+/// - Optional `--test-gate` (`sidra test`) before swapping
+/// - Drain-before-swap: waits for active Router turns and live Task Workers to finish
+///   (safe for Loom self-improvement; supports manual force-reload from WebUI)
+/// - Startup health check + automatic rollback to `build/loom.good` on boot failure
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{Value, VBool, VInt, VObj, VStr}
+use std.list.{listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strEndsWith, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{
+    chmod, fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, readDir, readFile,
+    readFileBytes, removeFile, renameFile, writeFileAtomic, writeFileBytes,
+}
+use sys.proc.{
+    Child, ExitStatus, Exited, Inherit, Null, Output, SigKill, SigTerm, Signaled,
+    childSignal, childWaitTimeout, cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio, command,
+    runTimeout, spawn as procSpawn,
+}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use net_sdr.http.{HttpHeader, MkHttpResponse, httpRequest}
+use web_sdr.core.{FromJson, ToJson}
+use store.{appendNotification, ensureLayout, valBool, valInt, valStr}
+
+// ---------------------------------------------------------------------------
+// Shared Dev Reload Status (written atomically to `<dataDir>/dev_reload.json`)
+// ---------------------------------------------------------------------------
+
+pub data DevReloadStatus : Eq, FromJson, ToJson {
+    active: Bool,
+    phase: String,
+    message: String,
+    buildMs: Int,
+    generation: Int,
+    pendingWorkers: Int,
+    updatedAtMs: Int,
+}
+
+pub def inactiveDevReloadStatus(): DevReloadStatus = DevReloadStatus {
+    active: false,
+    phase: "off",
+    message: "",
+    buildMs: 0,
+    generation: 0,
+    pendingWorkers: 0,
+    updatedAtMs: 0,
+}
+
+pub def devReloadStatusPath(dataDir: String): String =
+    pathJoin(dataDir, "dev_reload.json")
+
+pub def devForceReloadPath(dataDir: String): String =
+    pathJoin(dataDir, "dev_force_reload")
+
+pub def encodeDevReloadStatus(st: DevReloadStatus): String =
+    jsonStringify(VObj([
+        ("active", VBool(st.active)),
+        ("phase", VStr(st.phase)),
+        ("message", VStr(st.message)),
+        ("build_ms", VInt(st.buildMs)),
+        ("generation", VInt(st.generation)),
+        ("pending_workers", VInt(st.pendingWorkers)),
+        ("updated_at_ms", VInt(st.updatedAtMs)),
+    ]))
+
+pub def parseDevReloadStatus(raw: String): Option DevReloadStatus =
+    match jsonParse(raw) {
+        Err(_) -> None,
+        Ok(v) -> Some(DevReloadStatus {
+            active: valBool(v, "active", false),
+            phase: valStr(v, "phase", "off"),
+            message: valStr(v, "message", ""),
+            buildMs: valInt(v, "build_ms", 0),
+            generation: valInt(v, "generation", 0),
+            pendingWorkers: valInt(v, "pending_workers", 0),
+            updatedAtMs: valInt(v, "updated_at_ms", 0),
+        }),
+    }
+
+pub def writeDevReloadStatus(dataDir: String, st: DevReloadStatus): Void = {
+    let _ = ensureLayout(dataDir);
+    let _ = writeFileAtomic(devReloadStatusPath(dataDir), encodeDevReloadStatus(st));
+    ()
+}
+
+pub def readDevReloadStatus(dataDir: String): Option DevReloadStatus = {
+    let p = devReloadStatusPath(dataDir);
+    if (!fileExists(p)) {
+        None
+    } else {
+        match readFile(p) {
+            Ok(raw) -> parseDevReloadStatus(raw),
+            Err(_) -> None,
+        }
+    }
+}
+
+pub def requestForceReload(dataDir: String): Result Void String = {
+    let _ = ensureLayout(dataDir)?;
+    writeFileAtomic(devForceReloadPath(dataDir), intToStr(nowMs()))
+}
+
+pub def consumeForceReload(dataDir: String): Bool = {
+    let p = devForceReloadPath(dataDir);
+    if (fileExists(p)) {
+        let _ = removeFile(p);
+        true
+    } else {
+        false
+    }
+}
+
+pub def clearDevReloadStatus(dataDir: String): Void = {
+    let p = devReloadStatusPath(dataDir);
+    if (fileExists(p)) {
+        let _ = removeFile(p);
+        ()
+    };
+    let fp = devForceReloadPath(dataDir);
+    if (fileExists(fp)) {
+        let _ = removeFile(fp);
+        ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Source Fingerprinting & UI Freshness Check
+// ---------------------------------------------------------------------------
+
+def strLt(a: String, b: String): Bool = {
+    let la = strLen(a);
+    let lb = strLen(b);
+    let minL = if (la < lb) la else lb;
+    let i = cell 0;
+    let res = cell (la < lb);
+    let done = cell false;
+    while (!@done && @i < minL) {
+        let ca = strByteAt(a, @i);
+        let cb = strByteAt(b, @i);
+        if (ca != cb) {
+            res <- ca < cb;
+            done <- true
+        } else {
+            i <- @i + 1
+        }
+    };
+    @res
+}
+
+def insertSorted(x: String, xs: List String): List String = match xs {
+    Nil -> Cons(x, Nil),
+    Cons(h, t) -> if (strLt(x, h)) Cons(x, xs) else Cons(h, insertSorted(x, t)),
+}
+
+def sortStrings(xs: List String): List String = {
+    let acc: Cell (List String) = cell Nil;
+    let cur = cell xs;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(h, rest) -> {
+                acc <- insertSorted(h, @acc);
+                cur <- rest
+            },
+        }
+    };
+    @acc
+}
+
+def isTempOrHidden(name: String): Bool =
+    strLen(name) == 0
+    || strStartsWith(name, ".")
+    || strEndsWith(name, ".tmp")
+    || strEndsWith(name, ".swp")
+    || strEndsWith(name, ".bak")
+    || strEndsWith(name, "~")
+
+def isTrackedBackendFile(name: String): Bool =
+    !isTempOrHidden(name)
+    && name != "ui_assets.sdr"
+    && (strEndsWith(name, ".sdr") || strEndsWith(name, ".toml") || strEndsWith(name, ".lock"))
+
+def collectFilesRec(dir: String, relPrefix: String, onlyBackend: Bool, acc: Cell (List String)): Void = {
+    if (!isDir(dir)) {
+        ()
+    } else {
+        match readDir(dir) {
+            Err(_) -> (),
+            Ok(entries) -> {
+                let sorted = sortStrings(entries);
+                let cur = cell sorted;
+                let done = cell false;
+                while (!@done) {
+                    match @cur {
+                        Nil -> done <- true,
+                        Cons(name, rest) -> {
+                            if (!isTempOrHidden(name) && name != "build" && name != ".git") {
+                                let full = pathJoin(dir, name);
+                                let rel = if (relPrefix == "") name else relPrefix + "/" + name;
+                                if (isDir(full)) {
+                                    collectFilesRec(full, rel, onlyBackend, acc)
+                                } else if (!onlyBackend || isTrackedBackendFile(name)) {
+                                    acc <- Cons(rel, @acc)
+                                }
+                            };
+                            cur <- rest
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Deterministic fingerprint of all backend source files (`src/*.sdr` excluding `ui_assets.sdr`,
+/// plus `sidra.toml` and `sidra.lock`).
+pub def scanBackendSources(sourceDir: String): String = {
+    let rels: Cell (List String) = cell Nil;
+    collectFilesRec(pathJoin(sourceDir, "src"), "src", true, rels);
+    let ordered = sortStrings(@rels);
+    let b = bytesNew();
+    let cur = cell ordered;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(rel, rest) -> {
+                let full = pathJoin(sourceDir, rel);
+                let mtime = match fileMtimeMs(full) {
+                    Ok(m) -> m,
+                    Err(_) -> 0,
+                };
+                let sz = match fileSize(full) {
+                    Some(n) -> n,
+                    None -> 0,
+                };
+                let _ = bytesPushStr(b, rel);
+                let _ = bytesPushStr(b, ":");
+                let _ = bytesPushStr(b, intToStr(mtime));
+                let _ = bytesPushStr(b, ":");
+                let _ = bytesPushStr(b, intToStr(sz));
+                let _ = bytesPushStr(b, "\n");
+                cur <- rest
+            },
+        }
+    };
+    let manifestFiles = ["sidra.toml", "sidra.lock"];
+    let mc = cell manifestFiles;
+    let mdone = cell false;
+    while (!@mdone) {
+        match @mc {
+            Nil -> mdone <- true,
+            Cons(mf, rest) -> {
+                let full = pathJoin(sourceDir, mf);
+                if (fileExists(full)) {
+                    let mtime = match fileMtimeMs(full) {
+                        Ok(m) -> m,
+                        Err(_) -> 0,
+                    };
+                    let sz = match fileSize(full) {
+                        Some(n) -> n,
+                        None -> 0,
+                    };
+                    let _ = bytesPushStr(b, mf);
+                    let _ = bytesPushStr(b, ":");
+                    let _ = bytesPushStr(b, intToStr(mtime));
+                    let _ = bytesPushStr(b, ":");
+                    let _ = bytesPushStr(b, intToStr(sz));
+                    let _ = bytesPushStr(b, "\n");
+                    ()
+                };
+                mc <- rest
+            },
+        }
+    };
+    bytesToString(b)
+}
+
+def maxMtimeUnder(dir: String): Int = {
+    let rels: Cell (List String) = cell Nil;
+    collectFilesRec(dir, "", false, rels);
+    let maxM = cell 0;
+    let cur = cell @rels;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(rel, rest) -> {
+                let full = pathJoin(dir, rel);
+                match fileMtimeMs(full) {
+                    Ok(m) if (m > @maxM) -> maxM <- m,
+                    _ -> (),
+                };
+                cur <- rest
+            },
+        }
+    };
+    @maxM
+}
+
+/// Return `true` iff `uiDir/build/web/` already contains a fresh WasmGC build newer than
+/// all files in `uiDir/src`, `uiDir/web`, and `uiDir/sidra.toml`. Allows backend hot-restarts
+/// to skip redundant 2.4s UI rebuilds and come back online in ~150ms.
+pub def isUiBuildFresh(uiDir: String): Bool = {
+    let staticDir = pathJoin(uiDir, "build/web");
+    let wasmPath = pathJoin(staticDir, "loom_ui.wasm");
+    let mjsPath = pathJoin(staticDir, "loom_ui.mjs");
+    let idxPath = pathJoin(staticDir, "index.html");
+    let hostPath = pathJoin(staticDir, "host.js");
+    if (!fileExists(wasmPath) || !fileExists(mjsPath) || !fileExists(idxPath) || !fileExists(hostPath)) {
+        false
+    } else {
+        let wasmMtime = match fileMtimeMs(wasmPath) { Ok(m) -> m, Err(_) -> 0 };
+        let idxMtime = match fileMtimeMs(idxPath) { Ok(m) -> m, Err(_) -> 0 };
+        let hostMtime = match fileMtimeMs(hostPath) { Ok(m) -> m, Err(_) -> 0 };
+        let outMtime = if (wasmMtime < idxMtime) wasmMtime else idxMtime;
+        let outMtime2 = if (outMtime < hostMtime) outMtime else hostMtime;
+        if (outMtime2 <= 0) {
+            false
+        } else {
+            let srcMax = maxMtimeUnder(pathJoin(uiDir, "src"));
+            let webMax = maxMtimeUnder(pathJoin(uiDir, "web"));
+            let tomlMax = match fileMtimeMs(pathJoin(uiDir, "sidra.toml")) { Ok(m) -> m, Err(_) -> 0 };
+            let inMax1 = if (srcMax > webMax) srcMax else webMax;
+            let inMax = if (inMax1 > tomlMax) inMax1 else tomlMax;
+            outMtime2 >= inMax
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor Helpers (Atomic Binary Copy, Build, Probe, Drain, Rollback)
+// ---------------------------------------------------------------------------
+
+pub data DevSupervisorOpts {
+    sourceDir: String,
+    dataDir: String,
+    host: String,
+    port: Int,
+    daemonMs: Int,
+    authToken: String,
+    testGate: Bool,
+    pollMs: Int,
+    debounceMs: Int,
+}
+
+pub def defaultSourceDirForBin(binPath: String): String = {
+    if (fileExists("sidra.toml") && fileExists("src/main.sdr")) {
+        match runTimeout(cmdOwnGroup(command("pwd", []), true), 2000) {
+            Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) if (strTrim(stdout) != "") -> strTrim(stdout),
+            _ -> ".",
+        }
+    } else {
+        // Resolve symlinked binary (e.g. ~/.local/bin/loom -> ~/code/loom/build/loom)
+        let resolved = match runTimeout(cmdOwnGroup(command("python3", ["-c", "import os,sys; print(os.path.realpath(sys.argv[1]))", binPath]), true), 3000) {
+            Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) if (strTrim(stdout) != "") -> strTrim(stdout),
+            _ -> binPath,
+        };
+        let candidate = match runTimeout(cmdOwnGroup(command("python3", ["-c", "import os,sys; p=os.path.dirname(os.path.dirname(sys.argv[1])); print(p)", resolved]), true), 3000) {
+            Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) if (strTrim(stdout) != "") -> strTrim(stdout),
+            _ -> "",
+        };
+        if (candidate != "" && fileExists(pathJoin(candidate, "sidra.toml")) && fileExists(pathJoin(candidate, "src/main.sdr"))) {
+            candidate
+        } else {
+            match getEnv("HOME") {
+                Some(h) -> {
+                    let fallback = pathJoin(pathJoin(h, "code"), "loom");
+                    if (fileExists(pathJoin(fallback, "sidra.toml"))) fallback else "."
+                },
+                None -> ".",
+            }
+        }
+    }
+}
+
+pub def copyExecutableAtomic(srcPath: String, dstPath: String): Result Void String = {
+    let raw = readFileBytes(srcPath)?;
+    let tmpPath = dstPath + ".tmp." + intToStr(nowMs());
+    let _ = writeFileBytes(tmpPath, raw)?;
+    let _ = chmod(tmpPath, 493)?;
+    renameFile(tmpPath, dstPath)
+}
+
+def enrichedPathEnv(): String = {
+    let home = match getEnv("HOME") { Some(h) -> h, None -> "" };
+    let cur = match getEnv("PATH") {
+        Some(p) if (p != "") -> p,
+        _ -> "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    };
+    let prefix = if (home != "") {
+        pathJoin(home, ".sidra/bin") + ":" + pathJoin(home, ".local/bin") + ":"
+    } else {
+        ""
+    };
+    if (prefix != "" && !strContains(cur, pathJoin(home, ".sidra/bin"))) {
+        prefix + cur
+    } else {
+        cur
+    }
+}
+
+def sidraBinPath(): String = match getEnv("SIDRA_BIN") {
+    Some(p) if (strTrim(p) != "") -> strTrim(p),
+    _ -> match getEnv("HOME") {
+        Some(h) -> {
+            let p = pathJoin(h, ".sidra/bin/sidra");
+            if (fileExists(p)) p else "sidra"
+        },
+        None -> "sidra",
+    },
+}
+
+def findSubstrIdx(hay: String, needle: String): Int = {
+    let hl = strLen(hay);
+    let nl = strLen(needle);
+    if (nl == 0 || nl > hl) {
+        -1
+    } else {
+        let i = cell 0;
+        let found = cell (-1);
+        while (@found < 0 && @i + nl <= hl) {
+            if (strSlice(hay, @i, @i + nl) == needle) {
+                found <- @i
+            } else {
+                i <- @i + 1
+            }
+        };
+        @found
+    }
+}
+
+def compactBuildError(stdout: String, stderr: String): String = {
+    let raw = if (strTrim(stderr) != "") strTrim(stderr) else strTrim(stdout);
+    let clean = if (raw == "") "build failed with no output" else raw;
+    // Skip leading deprecation warnings and jump straight to the first error diagnostic line.
+    let focused = {
+        let errIdx = findSubstrIdx(clean, ": error[");
+        if (errIdx > 0) {
+            let lineStart = cell errIdx;
+            while (@lineStart > 0 && strByteAt(clean, @lineStart - 1) != 10) {
+                lineStart <- @lineStart - 1
+            };
+            strSlice(clean, @lineStart, strLen(clean))
+        } else {
+            clean
+        }
+    };
+    if (strLen(focused) > 1200) strSlice(focused, 0, 1200) + "\n..." else focused
+}
+
+def buildStagingBinary(sourceDir: String, outPath: String, testGate: Bool): Result Int String = {
+    let t0 = monotonicMs();
+    let _ = mkdirAll(pathJoin(sourceDir, "build"))?;
+    let sidra = sidraBinPath();
+    let envVars = [
+        ("MACOSX_DEPLOYMENT_TARGET", "14.0"),
+        ("PATH", enrichedPathEnv()),
+    ];
+    let buildCmd = cmdEnv(cmdCwd(cmdOwnGroup(command(sidra, ["build", "-o", outPath]), true), sourceDir), envVars);
+    match runTimeout(buildCmd, 120000) {
+        Err(e) -> Err("failed to invoke sidra build: " + e),
+        Ok(None) -> Err("sidra build timed out after 120s"),
+        Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> {
+            if (!testGate) {
+                Ok(monotonicMs() - t0)
+            } else {
+                let testCmd = cmdEnv(cmdCwd(cmdOwnGroup(command(sidra, ["test"]), true), sourceDir), envVars);
+                match runTimeout(testCmd, 180000) {
+                    Err(e) -> Err("failed to invoke sidra test: " + e),
+                    Ok(None) -> Err("sidra test timed out after 180s"),
+                    Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> Ok(monotonicMs() - t0),
+                    Ok(Some(Output { status: _, stdout, stderr })) ->
+                        Err("test gate failed:\n" + compactBuildError(stdout, stderr)),
+                }
+            }
+        },
+        Ok(Some(Output { status: _, stdout, stderr })) ->
+            Err(compactBuildError(stdout, stderr)),
+    }
+}
+
+def probeHost(host: String): String =
+    if (host == "" || host == "0.0.0.0" || host == "::" || host == "localhost") "127.0.0.1" else host
+
+def supervisorHeaders(supToken: String): List HttpHeader = [
+    HttpHeader("X-Loom-Supervisor", supToken),
+    HttpHeader("Connection", "close"),
+]
+
+def probeHealthOk(host: String, port: Int): Bool =
+    match httpRequest("GET", probeHost(host), port, "/api/health", [HttpHeader("Connection", "close")], "") {
+        Ok(MkHttpResponse { status, headers: _, body: _ }) -> status >= 200 && status < 300,
+        Err(_) -> false,
+    }
+
+data BusyState {
+    routerRunning: Bool,
+    liveWorkers: Int,
+    busy: Bool,
+}
+
+def queryBusyState(host: String, port: Int, supToken: String): Option BusyState =
+    match httpRequest("GET", probeHost(host), port, "/api/dev/busy", supervisorHeaders(supToken), "") {
+        Ok(MkHttpResponse { status, headers: _, body }) if (status >= 200 && status < 300) ->
+            match jsonParse(body) {
+                Ok(v) -> Some(BusyState {
+                    routerRunning: valBool(v, "router_running", false),
+                    liveWorkers: valInt(v, "live_workers", 0),
+                    busy: valBool(v, "busy", false),
+                }),
+                Err(_) -> None,
+            },
+        _ -> None,
+    }
+
+def notifyChildVersionBump(host: String, port: Int, supToken: String): Void = {
+    let _ = httpRequest("POST", probeHost(host), port, "/api/dev/notify", supervisorHeaders(supToken), "{}");
+    ()
+}
+
+def requestChildDrain(host: String, port: Int, supToken: String): Bool =
+    match httpRequest("POST", probeHost(host), port, "/api/dev/drain", supervisorHeaders(supToken), "{}") {
+        Ok(MkHttpResponse { status, headers: _, body: _ }) -> status >= 200 && status < 300,
+        Err(_) -> false,
+    }
+
+def spawnServeChild(opts: DevSupervisorOpts, binPath: String, supToken: String): Result Child String = {
+    let uiDir = pathJoin(opts.sourceDir, "ui");
+    let baseArgs = [
+        "--data", opts.dataDir,
+        "serve",
+        "--host", opts.host,
+        "--port", intToStr(opts.port),
+        "--hmr",
+        "--ui-dir", uiDir,
+    ];
+    let withDaemon = if (opts.daemonMs <= 0) {
+        std.list.listAppend(baseArgs, ["--no-daemon"])
+    } else {
+        std.list.listAppend(baseArgs, ["--daemon-interval", intToStr(opts.daemonMs)])
+    };
+    let finalArgs = if (strTrim(opts.authToken) != "") {
+        std.list.listAppend(withDaemon, ["--auth-token", strTrim(opts.authToken)])
+    } else {
+        withDaemon
+    };
+    let envVars = [
+        ("LOOM_SUPERVISOR_TOKEN", supToken),
+        ("LOOM_DEV_MODE", "1"),
+        ("MACOSX_DEPLOYMENT_TARGET", "14.0"),
+        ("PATH", enrichedPathEnv()),
+    ];
+    let cmd = cmdStdio(
+        cmdEnv(cmdCwd(cmdOwnGroup(command(binPath, finalArgs), true), opts.sourceDir), envVars),
+        Null,
+        Inherit,
+        Inherit,
+    );
+    procSpawn(cmd)
+}
+
+def exitStatusSummary(st: ExitStatus): String = match st {
+    Exited(code) -> "exit code " + intToStr(code),
+    Signaled(sig) -> "signal " + intToStr(sig),
+}
+
+def waitChildHealthy(child: Child, host: String, port: Int, timeoutMs: Int): Result Void String = {
+    let deadline = monotonicMs() + timeoutMs;
+    let ok = cell false;
+    let errMsg = cell "";
+    let done = cell false;
+    while (!@done) {
+        match childWaitTimeout(child, 80) {
+            Ok(Some(st)) -> {
+                errMsg <- "new build exited prematurely (" + exitStatusSummary(st) + ")";
+                done <- true
+            },
+            Err(e) -> {
+                errMsg <- "child wait failed: " + e;
+                done <- true
+            },
+            Ok(None) -> {
+                if (probeHealthOk(host, port)) {
+                    ok <- true;
+                    done <- true
+                } else if (monotonicMs() >= deadline) {
+                    errMsg <- "health check timed out after " + intToStr(timeoutMs) + "ms";
+                    done <- true
+                }
+            },
+        }
+    };
+    if (@ok) Ok(()) else Err(@errMsg)
+}
+
+def stopChildCleanly(child: Child, host: String, port: Int, supToken: String): Void = {
+    let drained = requestChildDrain(host, port, supToken);
+    let waited = if (drained) {
+        match childWaitTimeout(child, 6000) {
+            Ok(Some(_)) -> true,
+            _ -> false,
+        }
+    } else {
+        false
+    };
+    if (!waited) {
+        let _ = childSignal(child, SigTerm);
+        match childWaitTimeout(child, 2500) {
+            Ok(Some(_)) -> (),
+            _ -> {
+                let _ = childSignal(child, SigKill);
+                let _ = childWaitTimeout(child, 1500);
+                ()
+            },
+        }
+    }
+}
+
+def publishStatus(
+    dataDir: String,
+    host: String,
+    port: Int,
+    supToken: String,
+    phase: String,
+    message: String,
+    buildMs: Int,
+    generation: Int,
+    pendingWorkers: Int,
+    pingChild: Bool
+): Void = {
+    writeDevReloadStatus(dataDir, DevReloadStatus {
+        active: true,
+        phase: phase,
+        message: message,
+        buildMs: buildMs,
+        generation: generation,
+        pendingWorkers: pendingWorkers,
+        updatedAtMs: nowMs(),
+    });
+    if (pingChild) {
+        notifyChildVersionBump(host, port, supToken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Supervisor Entrypoint (`loom dev`)
+// ---------------------------------------------------------------------------
+
+pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
+    if (!isDir(opts.sourceDir) || !fileExists(pathJoin(opts.sourceDir, "sidra.toml"))) {
+        Err("dev supervisor requires a Loom source directory containing sidra.toml (pass --source <path>): " + opts.sourceDir)
+    } else {
+        let _ = ensureLayout(opts.dataDir)?;
+        let _ = consumeForceReload(opts.dataDir);
+        let buildDir = pathJoin(opts.sourceDir, "build");
+        let _ = mkdirAll(buildDir)?;
+        let liveBin = pathJoin(buildDir, "loom");
+        let nextBin = pathJoin(buildDir, "loom.next");
+        let goodBin = pathJoin(buildDir, "loom.good");
+        let supToken = "sup_" + intToStr(nowMs()) + "_" + intToStr(opts.port);
+
+        if (!fileExists(liveBin)) {
+            printLn("[loom-dev] building initial Loom binary...");
+            let ms = buildStagingBinary(opts.sourceDir, nextBin, false)?;
+            let _ = renameFile(nextBin, liveBin)?;
+            let _ = chmod(liveBin, 493);
+            printLn("[loom-dev] initial binary built in " + intToStr(ms) + "ms")
+        };
+        if (!fileExists(goodBin)) {
+            let _ = copyExecutableAtomic(liveBin, goodBin);
+            ()
+        };
+
+        printLn("[loom-dev] starting managed Loom server (source=" + opts.sourceDir + ", url=http://" + opts.host + ":" + intToStr(opts.port) + ", test_gate=" + (if (opts.testGate) "on" else "off") + ")...");
+        let firstChild = spawnServeChild(opts, liveBin, supToken)?;
+        match waitChildHealthy(firstChild, opts.host, opts.port, 20000) {
+            Err(e) -> {
+                stopChildCleanly(firstChild, opts.host, opts.port, supToken);
+                Err("initial Loom startup failed: " + e)
+            },
+            Ok(_) -> {
+                let _ = copyExecutableAtomic(liveBin, goodBin);
+                let childCell = cell firstChild;
+                let genCell = cell 1;
+                let lastGoodBuildMs = cell 0;
+                let lastFp = cell scanBackendSources(opts.sourceDir);
+                let dirtySince = cell 0;
+                let needsBuild = cell false;
+                let stagedReady = cell false;
+                let stagedBuildMs = cell 0;
+                let lastPendingSig = cell "";
+                let lastCrashMs = cell 0;
+                let crashStreak = cell 0;
+
+                publishStatus(opts.dataDir, opts.host, opts.port, supToken, "ready", "", 0, 1, 0, true);
+                printLn("[loom-dev] ready (gen #1) — watching src/*.sdr (backend auto-swap) + ui/ (Carafe HMR)");
+
+                let pollStep = if (opts.pollMs >= 100) opts.pollMs else 400;
+                let debounce = if (opts.debounceMs >= 100) opts.debounceMs else 450;
+
+                while (true) {
+                    // 1. Check whether managed child exited unexpectedly
+                    match childWaitTimeout(@childCell, pollStep) {
+                        Ok(Some(st)) -> {
+                            let nowM = monotonicMs();
+                            if (@lastCrashMs > 0 && nowM - @lastCrashMs < 15000) {
+                                crashStreak <- @crashStreak + 1
+                            } else {
+                                crashStreak <- 1
+                            };
+                            lastCrashMs <- nowM;
+                            let msg = "Loom server exited unexpectedly (" + exitStatusSummary(st) + ")";
+                            printLn("[loom-dev] " + msg);
+                            if (@crashStreak >= 2 && fileExists(goodBin)) {
+                                printLn("[loom-dev] repeated crash detected — restoring last known-good binary");
+                                let _ = copyExecutableAtomic(goodBin, liveBin);
+                                let _ = appendNotification(opts.dataDir, nowMs(), "error", "[loom-dev] " + msg + "; restored last known-good binary");
+                                publishStatus(opts.dataDir, opts.host, opts.port, supToken, "rolled_back", msg + "; restored last known-good binary", @lastGoodBuildMs, @genCell, 0, false);
+                                crashStreak <- 0
+                            };
+                            sleepMs(1000);
+                            match spawnServeChild(opts, liveBin, supToken) {
+                                Ok(newChild) -> {
+                                    childCell <- newChild;
+                                    match waitChildHealthy(newChild, opts.host, opts.port, 15000) {
+                                        Ok(_) -> printLn("[loom-dev] respawned Loom server cleanly"),
+                                        Err(he) -> printLn("[loom-dev] respawn health warning: " + he),
+                                    }
+                                },
+                                Err(se) -> {
+                                    printLn("[loom-dev] respawn failed: " + se);
+                                    sleepMs(2000)
+                                },
+                            }
+                        },
+                        Err(_) -> sleepMs(pollStep),
+                        Ok(None) -> {
+                            // 2. Scan backend sources for changes (debounced)
+                            let curFp = scanBackendSources(opts.sourceDir);
+                            if (curFp != @lastFp) {
+                                lastFp <- curFp;
+                                dirtySince <- monotonicMs();
+                                needsBuild <- true;
+                                lastPendingSig <- ""
+                            };
+
+                            if (@needsBuild && monotonicMs() - @dirtySince >= debounce) {
+                                needsBuild <- false;
+                                stagedReady <- false;
+                                lastPendingSig <- "";
+                                printLn("[loom-dev] backend source changed — building staging binary...");
+                                publishStatus(opts.dataDir, opts.host, opts.port, supToken, "building", "Compiling backend changes…", @lastGoodBuildMs, @genCell, 0, true);
+                                match buildStagingBinary(opts.sourceDir, nextBin, opts.testGate) {
+                                    Err(buildErr) -> {
+                                        printLn("[loom-dev] staging build failed (keeping live server running):\n" + buildErr);
+                                        publishStatus(opts.dataDir, opts.host, opts.port, supToken, "error", buildErr, @lastGoodBuildMs, @genCell, 0, true)
+                                    },
+                                    Ok(elapsed) -> {
+                                        printLn("[loom-dev] staging binary ready in " + intToStr(elapsed) + "ms");
+                                        stagedReady <- true;
+                                        stagedBuildMs <- elapsed
+                                    },
+                                }
+                            };
+
+                            // 3. If a staging binary is ready, swap when idle (or on explicit force reload)
+                            if (@stagedReady && !@needsBuild) {
+                                let forceNow = consumeForceReload(opts.dataDir);
+                                let busyOpt = queryBusyState(opts.host, opts.port, supToken);
+                                let isBusy = match busyOpt {
+                                    Some(b) -> b.busy,
+                                    None -> false,
+                                };
+                                let pendingCount = match busyOpt {
+                                    Some(b) -> b.liveWorkers + (if (b.routerRunning) 1 else 0),
+                                    None -> 0,
+                                };
+                                if (isBusy && !forceNow) {
+                                    let sig = intToStr(pendingCount) + ":" + intToStr(@stagedBuildMs);
+                                    if (sig != @lastPendingSig) {
+                                        lastPendingSig <- sig;
+                                        let waitMsg = "Compiled in " + intToStr(@stagedBuildMs) + "ms — waiting for " + intToStr(pendingCount) + " active task(s) to finish before swapping";
+                                        printLn("[loom-dev] " + waitMsg);
+                                        publishStatus(opts.dataDir, opts.host, opts.port, supToken, "pending_reload", waitMsg, @stagedBuildMs, @genCell, pendingCount, true)
+                                    }
+                                } else {
+                                    printLn("[loom-dev] draining server and swapping to new binary" + (if (forceNow) " (forced)" else " (idle)") + "...");
+                                    publishStatus(opts.dataDir, opts.host, opts.port, supToken, "reloading", "Draining and swapping to new build…", @stagedBuildMs, @genCell, 0, true);
+                                    stopChildCleanly(@childCell, opts.host, opts.port, supToken);
+                                    let _ = copyExecutableAtomic(liveBin, goodBin);
+                                    match renameFile(nextBin, liveBin) {
+                                        Err(re) -> {
+                                            printLn("[loom-dev] binary swap failed: " + re);
+                                            stagedReady <- false;
+                                            match spawnServeChild(opts, liveBin, supToken) {
+                                                Ok(nc) -> childCell <- nc,
+                                                Err(_) -> (),
+                                            }
+                                        },
+                                        Ok(_) -> {
+                                            let _ = chmod(liveBin, 493);
+                                            match spawnServeChild(opts, liveBin, supToken) {
+                                                Err(se) -> {
+                                                    let errMsg = "spawn of new build failed (" + se + "); rolled back";
+                                                    printLn("[loom-dev] " + errMsg);
+                                                    let _ = copyExecutableAtomic(goodBin, liveBin);
+                                                    match spawnServeChild(opts, liveBin, supToken) {
+                                                        Ok(rbChild) -> {
+                                                            childCell <- rbChild;
+                                                            let _ = waitChildHealthy(rbChild, opts.host, opts.port, 15000);
+                                                            ()
+                                                        },
+                                                        Err(_) -> (),
+                                                    };
+                                                    stagedReady <- false;
+                                                    let _ = appendNotification(opts.dataDir, nowMs(), "error", "[loom-dev] " + errMsg);
+                                                    publishStatus(opts.dataDir, opts.host, opts.port, supToken, "rolled_back", errMsg, @lastGoodBuildMs, @genCell, 0, true)
+                                                },
+                                                Ok(newChild) -> match waitChildHealthy(newChild, opts.host, opts.port, 15000) {
+                                                    Ok(_) -> {
+                                                        childCell <- newChild;
+                                                        genCell <- @genCell + 1;
+                                                        lastGoodBuildMs <- @stagedBuildMs;
+                                                        stagedReady <- false;
+                                                        lastPendingSig <- "";
+                                                        let _ = copyExecutableAtomic(liveBin, goodBin);
+                                                        printLn("[loom-dev] swapped live to gen #" + intToStr(@genCell) + " (build " + intToStr(@lastGoodBuildMs) + "ms)");
+                                                        publishStatus(opts.dataDir, opts.host, opts.port, supToken, "ready", "", @lastGoodBuildMs, @genCell, 0, true)
+                                                    },
+                                                    Err(he) -> {
+                                                        let rbMsg = "New build failed health check (" + he + "); rolled back to last known-good binary";
+                                                        printLn("[loom-dev] " + rbMsg);
+                                                        stopChildCleanly(newChild, opts.host, opts.port, supToken);
+                                                        let _ = copyExecutableAtomic(goodBin, liveBin);
+                                                        match spawnServeChild(opts, liveBin, supToken) {
+                                                            Ok(rbChild) -> {
+                                                                childCell <- rbChild;
+                                                                let _ = waitChildHealthy(rbChild, opts.host, opts.port, 15000);
+                                                                ()
+                                                            },
+                                                            Err(rbe) -> printLn("[loom-dev] rollback respawn error: " + rbe),
+                                                        };
+                                                        stagedReady <- false;
+                                                        lastPendingSig <- "";
+                                                        let _ = appendNotification(opts.dataDir, nowMs(), "error", "[loom-dev] " + rbMsg);
+                                                        publishStatus(opts.dataDir, opts.host, opts.port, supToken, "rolled_back", rbMsg, @lastGoodBuildMs, @genCell, 0, true)
+                                                    },
+                                                },
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                    }
+                };
+                Ok(())
+            },
+        }
+    }
+}
