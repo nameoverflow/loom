@@ -11,10 +11,11 @@ use std.buf.{bufNew, bufPushStr, bufToString}
 use std.codec.{Value, VArr, VBool, VFloat, VInt, VObj, VStr}
 use std.list.{listAppend, listLen, listRev}
 use std.path.{pathJoin}
-use std.str.{intToStr, strIndexOfByte, strStartsWith, strTrim}
+use std.str.{intToStr, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use std.sync.{AtomicInt, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake}
 use std.task.{spawn}
 use sys.env.{getEnv}
+use sys.fs.{fileExists, isDir, readDir, readFile}
 use sys.proc.{
     Command, ExitStatus, Exited, Null, Output, Piped, SigKill, SigTerm, Signaled,
     childSignal, childStderr, childStdout, childWait,
@@ -32,8 +33,8 @@ use mcp.{buildClaudeMcpConfigJson, buildCodexMcpFlags, syncAgyMcpConfig, withBui
 use accounts.{
     AccountLease, FailAuth, FailRateLimit,
     acquireAccount, buildAgyEnvCommand, buildClaudeEnvCommand, buildCodexEnvCommand,
-    candidateAccountsFor, classifyProviderFailure, configForAccount,
-    markAccountAuthFailed, markAccountSpent, releaseAccount, resolveAgyDirs,
+    candidateAccountsFor, classifyProviderFailure, configForAccount, effectiveAccounts,
+    markAccountAuthFailed, markAccountSpent, parseIsoTimeMs, releaseAccount, resolveAgyDirs,
 }
 use provider.{detectCliNoticeError}
 
@@ -1644,3 +1645,697 @@ pub def cliWebSearchWithHub(cfg: LoomConfig, hub: RuntimeHub, query: String, max
 
 pub def cliWebSearch(cfg: LoomConfig, query: String, maxResults: Int): Result String String =
     cliWebSearchWithHub(cfg, newStandaloneHub(), query, maxResults)
+
+// ---------------------------------------------------------------------------
+// Native On-Disk CLI Transcript Backfill (`agy` / `claude` / `codex`)
+// Reads historical or live runtime transcripts when `sessions/task_<tid>.jsonl`
+// has no captured tool steps yet, matching still.fail's transcript reader.
+// ---------------------------------------------------------------------------
+
+def findSubstrIdx(hay: String, needle: String): Int = {
+    let hn = strLen(hay);
+    let nn = strLen(needle);
+    if (nn == 0 || nn > hn) {
+        -1
+    } else {
+        let i = cell 0;
+        let found = cell (-1);
+        while (@i + nn <= hn && @found < 0) {
+            if (strSlice(hay, @i, @i + nn) == needle) {
+                found <- @i
+            } else {
+                i <- @i + 1
+            }
+        };
+        @found
+    }
+}
+
+/// Strip `<USER_REQUEST>` wrappers and `[Loom Shared Context]...[Task Instruction]` preambles
+/// so the Execution History timeline displays the clean user prompt.
+def cleanNativeUserPrompt(raw: String): String = {
+    let s0 = strTrim(raw);
+    let s1 = if (strStartsWith(s0, "<USER_REQUEST>")) {
+        let rest = strTrim(strSlice(s0, 14, strLen(s0)));
+        let endIdx = findSubstrIdx(rest, "</USER_REQUEST>");
+        if (endIdx >= 0) strTrim(strSlice(rest, 0, endIdx)) else rest
+    } else {
+        s0
+    };
+    let marker = "[Task Instruction]\n";
+    let mIdx = findSubstrIdx(s1, marker);
+    if (mIdx >= 0) {
+        strTrim(strSlice(s1, mIdx + strLen(marker), strLen(s1)))
+    } else {
+        s1
+    }
+}
+
+/// Strip `Created At: ...\nCompleted At: ...\n` metadata lines emitted by `agy` tool results.
+def stripAgyTimestampsHeader(raw: String): String = {
+    let s = cell raw;
+    let stripping = cell true;
+    while (@stripping) {
+        let cur = @s;
+        if (strStartsWith(cur, "Created At:") || strStartsWith(cur, "Completed At:")) {
+            match strIndexOfByte(cur, 10, 0) {
+                Some(nl) -> s <- strSlice(cur, nl + 1, strLen(cur)),
+                None -> { s <- ""; stripping <- false },
+            }
+        } else {
+            stripping <- false
+        }
+    };
+    strTrim(@s)
+}
+
+/// Normalize `agy` `transcript.jsonl` `args` where string values are sometimes double-JSON-quoted.
+def normalizeAgyArgsValue(v: Value): Value = match v {
+    VObj(fs) -> {
+        let outRev: Cell (List (String, Value)) = cell Nil;
+        let cur = cell fs;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons((k, fv), rest) -> {
+                    cur <- rest;
+                    let nv = match fv {
+                        VStr(rawStr) -> {
+                            let tr = strTrim(rawStr);
+                            if (strLen(tr) >= 2 && strStartsWith(tr, "\"") && strEndsWith(tr, "\"")) {
+                                match jsonParse(tr) {
+                                    Ok(VStr(unq)) -> VStr(unq),
+                                    _ -> fv,
+                                }
+                            } else {
+                                fv
+                            }
+                        },
+                        _ -> fv,
+                    };
+                    outRev <- Cons((k, nv), @outRev)
+                },
+                Nil -> (),
+            }
+        };
+        VObj(listRev(@outRev))
+    },
+    _ -> v,
+}
+
+/// Parse an `agy` `brain/<conversation_id>/.system_generated/logs/transcript.jsonl` file.
+pub def parseAgyTranscriptJsonl(raw: String): (List TranscriptEntry, SessionUsage) = {
+    let lines = strSplitChar(raw, '\n');
+    let entriesRev: Cell (List TranscriptEntry) = cell Nil;
+    let seq = cell 0;
+    let pendingCalls: Cell (List (String, String)) = cell Nil;
+
+    let modelCalls = cell 0;
+    let inputToks = cell 0;
+    let cachedToks = cell 0;
+    let outputToks = cell 0;
+    let lastModel = cell "";
+
+    let pushEntry = (e: TranscriptEntry) -> {
+        entriesRev <- Cons(e, @entriesRev)
+    };
+
+    let lc = cell lines;
+    while (match @lc { Nil -> false, _ -> true }) {
+        match @lc {
+            Cons(rawLn, rest) -> {
+                lc <- rest;
+                let line = strTrim(rawLn);
+                if (line != "" && strStartsWith(line, "{")) {
+                    match jsonParse(line) {
+                        Err(_) -> (),
+                        Ok(v) -> {
+                            let kind = valStr(v, "type", "");
+                            let ts = parseIsoTimeMs(valStr(v, "created_at", ""));
+                            let stepIdx = valInt(v, "step_index", 0);
+                            if (kind == "USER_INPUT") {
+                                let txt = cleanNativeUserPrompt(valStr(v, "content", ""));
+                                if (txt != "") {
+                                    seq <- @seq + 1;
+                                    pushEntry(plainEntry(@seq, ts, 1, RoleUser, clipTraceText(txt, 4000), "", ""))
+                                }
+                            } else if (kind == "PLANNER_RESPONSE") {
+                                let m = strTrim(valStr(v, "model", ""));
+                                if (m != "") { lastModel <- m };
+                                let inT = valInt(v, "input_tokens", 0);
+                                let caT = valInt(v, "cache_read_tokens", 0);
+                                let outT = valInt(v, "output_tokens", 0);
+                                if (inT > 0 || caT > 0 || outT > 0) {
+                                    modelCalls <- @modelCalls + 1;
+                                    inputToks <- @inputToks + inT;
+                                    cachedToks <- @cachedToks + caT;
+                                    outputToks <- @outputToks + outT
+                                };
+                                let th = strTrim(valStr(v, "thinking", ""));
+                                if (th != "") {
+                                    seq <- @seq + 1;
+                                    pushEntry(plainEntry(@seq, ts, 1, RoleAssistant, clipTraceText(th, 4000), "thought", ""))
+                                };
+                                match valField(v, "tool_calls") {
+                                    Some(VArr(tcs)) -> {
+                                        let qRev: Cell (List (String, String)) = cell Nil;
+                                        let tcIdx = cell 0;
+                                        let tcCur = cell tcs;
+                                        while (match @tcCur { Nil -> false, _ -> true }) {
+                                            match @tcCur {
+                                                Cons(tc, tcRest) -> {
+                                                    tcCur <- tcRest;
+                                                    let tName = valStr(tc, "name", "tool");
+                                                    let cid = "ag_" + intToStr(stepIdx) + "_" + intToStr(@tcIdx);
+                                                    tcIdx <- @tcIdx + 1;
+                                                    let argsStr = match valField(tc, "args") {
+                                                        Some(av) -> jsonStringify(normalizeAgyArgsValue(av)),
+                                                        None -> "{}",
+                                                    };
+                                                    seq <- @seq + 1;
+                                                    pushEntry(plainEntry(@seq, ts, 1, RoleToolCall, clipTraceText(argsStr, 4000), tName, cid));
+                                                    qRev <- Cons((cid, tName), @qRev)
+                                                },
+                                                Nil -> (),
+                                            }
+                                        };
+                                        pendingCalls <- listAppend(@pendingCalls, listRev(@qRev))
+                                    },
+                                    _ -> (),
+                                };
+                                let body = strTrim(valStr(v, "content", ""));
+                                if (body != "") {
+                                    seq <- @seq + 1;
+                                    pushEntry(plainEntry(@seq, ts, 1, RoleAssistant, clipTraceText(body, 6000), "cli:agy", ""))
+                                }
+                            } else if (kind == "GENERIC") {
+                                let (cid, tName) = match @pendingCalls {
+                                    Cons((id0, nm0), qRest) -> {
+                                        pendingCalls <- qRest;
+                                        (id0, nm0)
+                                    },
+                                    Nil -> ("ag_res_" + intToStr(stepIdx), "tool"),
+                                };
+                                let errStr = strTrim(valStr(v, "error", ""));
+                                let stStr = valStr(v, "status", "");
+                                let rawOut = stripAgyTimestampsHeader(valStr(v, "content", ""));
+                                let isErr = errStr != "" || stStr == "ERROR" || stStr == "FAILED";
+                                let outBody = if (errStr != "" && rawOut != "") rawOut + "\n" + errStr
+                                    else if (errStr != "") errStr
+                                    else rawOut;
+                                seq <- @seq + 1;
+                                pushEntry(toolResultEntry(@seq, ts, 1, clipTraceText(outBody, 4000), tName, cid, !isErr, 0))
+                            }
+                        },
+                    }
+                }
+            },
+            Nil -> (),
+        }
+    };
+
+    let usage = SessionUsage {
+        modelCalls: @modelCalls,
+        inputTokens: @inputToks,
+        cachedTokens: @cachedToks,
+        outputTokens: @outputToks,
+        thinkingTokens: 0,
+        durationMs: 0,
+        lastModel: @lastModel,
+    };
+    (listRev(@entriesRev), usage)
+}
+
+/// Parse a Claude Code `<home>/projects/<dir>/<session_id>.jsonl` transcript.
+pub def parseClaudeTranscriptJsonl(raw: String): (List TranscriptEntry, SessionUsage) = {
+    let lines = strSplitChar(raw, '\n');
+    let entriesRev: Cell (List TranscriptEntry) = cell Nil;
+    let seq = cell 0;
+    let idToName: Cell (List (String, String)) = cell Nil;
+    let modelCalls = cell 0;
+    let inputToks = cell 0;
+    let cachedToks = cell 0;
+    let outputToks = cell 0;
+    let lastModel = cell "";
+
+    let lookupName = (cid: String) -> {
+        let cur = cell @idToName;
+        let found = cell "";
+        while (@found == "" && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons((k, nm), r) -> if (k == cid) { found <- nm } else { cur <- r },
+                Nil -> (),
+            }
+        };
+        if (@found != "") @found else "tool"
+    };
+
+    let lc = cell lines;
+    while (match @lc { Nil -> false, _ -> true }) {
+        match @lc {
+            Cons(rawLn, rest) -> {
+                lc <- rest;
+                let line = strTrim(rawLn);
+                if (line != "" && strStartsWith(line, "{")) {
+                    match jsonParse(line) {
+                        Err(_) -> (),
+                        Ok(v) -> {
+                            let kind = valStr(v, "type", "");
+                            let isMeta = valBool(v, "isMeta", false);
+                            let ts = parseIsoTimeMs(valStr(v, "timestamp", ""));
+                            if (!isMeta && (kind == "user" || kind == "assistant")) {
+                                match valField(v, "message") {
+                                    None -> (),
+                                    Some(msg) -> {
+                                        if (kind == "assistant") {
+                                            let m = strTrim(valStr(msg, "model", ""));
+                                            if (m != "") { lastModel <- m };
+                                            match valField(msg, "usage") {
+                                                Some(u) -> {
+                                                    let inT = valInt(u, "input_tokens", 0);
+                                                    let caT = valInt(u, "cache_read_input_tokens", 0);
+                                                    let outT = valInt(u, "output_tokens", 0);
+                                                    if (inT > 0 || caT > 0 || outT > 0) {
+                                                        modelCalls <- @modelCalls + 1;
+                                                        inputToks <- @inputToks + inT;
+                                                        cachedToks <- @cachedToks + caT;
+                                                        outputToks <- @outputToks + outT
+                                                    }
+                                                },
+                                                None -> (),
+                                            }
+                                        };
+                                        match valField(msg, "content") {
+                                            Some(VStr(txt)) -> {
+                                                let clean = if (kind == "user") cleanNativeUserPrompt(txt) else strTrim(txt);
+                                                if (clean != "") {
+                                                    seq <- @seq + 1;
+                                                    let r = if (kind == "user") RoleUser else RoleAssistant;
+                                                    let tn = if (kind == "user") "" else "cli:claude";
+                                                    entriesRev <- Cons(plainEntry(@seq, ts, 1, r, clipTraceText(clean, 4000), tn, ""), @entriesRev)
+                                                }
+                                            },
+                                            Some(VArr(blocks)) -> {
+                                                let bc = cell blocks;
+                                                while (match @bc { Nil -> false, _ -> true }) {
+                                                    match @bc {
+                                                        Cons(blk, br) -> {
+                                                            bc <- br;
+                                                            let bType = valStr(blk, "type", "");
+                                                            if (bType == "thinking") {
+                                                                let th = strTrim(valStr(blk, "thinking", ""));
+                                                                if (th != "") {
+                                                                    seq <- @seq + 1;
+                                                                    entriesRev <- Cons(plainEntry(@seq, ts, 1, RoleAssistant, clipTraceText(th, 4000), "thought", ""), @entriesRev)
+                                                                }
+                                                            } else if (bType == "tool_use") {
+                                                                let nm = valStr(blk, "name", "tool");
+                                                                let cid = valStr(blk, "id", "");
+                                                                let inp = match valField(blk, "input") {
+                                                                    Some(iv) -> jsonStringify(iv),
+                                                                    None -> "{}",
+                                                                };
+                                                                if (cid != "") { idToName <- Cons((cid, nm), @idToName) };
+                                                                seq <- @seq + 1;
+                                                                entriesRev <- Cons(plainEntry(@seq, ts, 1, RoleToolCall, clipTraceText(inp, 4000), nm, cid), @entriesRev)
+                                                            } else if (bType == "tool_result") {
+                                                                let cid = valStr(blk, "tool_use_id", "");
+                                                                let isErr = valBool(blk, "is_error", false);
+                                                                let out = match valField(blk, "content") {
+                                                                    Some(cv) -> extractContentAsText(cv),
+                                                                    None -> "",
+                                                                };
+                                                                seq <- @seq + 1;
+                                                                entriesRev <- Cons(toolResultEntry(@seq, ts, 1, clipTraceText(out, 4000), lookupName(cid), cid, !isErr, 0), @entriesRev)
+                                                            } else if (bType == "text") {
+                                                                let txt = strTrim(valStr(blk, "text", ""));
+                                                                let clean = if (kind == "user") cleanNativeUserPrompt(txt) else txt;
+                                                                if (clean != "") {
+                                                                    seq <- @seq + 1;
+                                                                    let r = if (kind == "user") RoleUser else RoleAssistant;
+                                                                    let tn = if (kind == "user") "" else "cli:claude";
+                                                                    entriesRev <- Cons(plainEntry(@seq, ts, 1, r, clipTraceText(clean, 4000), tn, ""), @entriesRev)
+                                                                }
+                                                            }
+                                                        },
+                                                        Nil -> (),
+                                                    }
+                                                }
+                                            },
+                                            _ -> (),
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+            Nil -> (),
+        }
+    };
+
+    (listRev(@entriesRev), SessionUsage {
+        modelCalls: @modelCalls,
+        inputTokens: @inputToks,
+        cachedTokens: @cachedToks,
+        outputTokens: @outputToks,
+        thinkingTokens: 0,
+        durationMs: 0,
+        lastModel: @lastModel,
+    })
+}
+
+/// Parse a Codex `<home>/sessions/**/rollout-*<thread_id>.jsonl` transcript.
+pub def parseCodexTranscriptJsonl(raw: String): (List TranscriptEntry, SessionUsage) = {
+    let lines = strSplitChar(raw, '\n');
+    let entriesRev: Cell (List TranscriptEntry) = cell Nil;
+    let seq = cell 0;
+    let idToName: Cell (List (String, String)) = cell Nil;
+    let modelCalls = cell 0;
+    let inputToks = cell 0;
+    let cachedToks = cell 0;
+    let outputToks = cell 0;
+    let lastModel = cell "";
+
+    let lookupName = (cid: String) -> {
+        let cur = cell @idToName;
+        let found = cell "";
+        while (@found == "" && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons((k, nm), r) -> if (k == cid) { found <- nm } else { cur <- r },
+                Nil -> (),
+            }
+        };
+        if (@found != "") @found else "tool"
+    };
+
+    let lc = cell lines;
+    while (match @lc { Nil -> false, _ -> true }) {
+        match @lc {
+            Cons(rawLn, rest) -> {
+                lc <- rest;
+                let line = strTrim(rawLn);
+                if (line != "" && strStartsWith(line, "{")) {
+                    match jsonParse(line) {
+                        Err(_) -> (),
+                        Ok(v) -> {
+                            let kind = valStr(v, "type", "");
+                            let ts = parseIsoTimeMs(valStr(v, "timestamp", ""));
+                            if (kind == "turn_context") {
+                                match valField(v, "payload") {
+                                    Some(pl) -> {
+                                        let m = strTrim(valStr(pl, "model", ""));
+                                        if (m != "") { lastModel <- m }
+                                    },
+                                    None -> (),
+                                }
+                            } else if (kind == "event_msg") {
+                                match valField(v, "payload") {
+                                    Some(pl) if (valStr(pl, "type", "") == "token_count") -> {
+                                        match valField(pl, "info") {
+                                            Some(info) -> match valField(info, "last_token_usage") {
+                                                Some(u) -> {
+                                                    let inT = valInt(u, "input_tokens", 0);
+                                                    let caT = valInt(u, "cached_input_tokens", 0);
+                                                    let outT = valInt(u, "output_tokens", 0);
+                                                    if (inT > 0 || outT > 0) {
+                                                        modelCalls <- @modelCalls + 1;
+                                                        inputToks <- @inputToks + inT;
+                                                        cachedToks <- @cachedToks + caT;
+                                                        outputToks <- @outputToks + outT
+                                                    }
+                                                },
+                                                None -> (),
+                                            },
+                                            None -> (),
+                                        }
+                                    },
+                                    _ -> (),
+                                }
+                            } else if (kind == "response_item") {
+                                match valField(v, "payload") {
+                                    None -> (),
+                                    Some(pl) -> {
+                                        let pType = valStr(pl, "type", "");
+                                        if (pType == "message") {
+                                            let role = valStr(pl, "role", "");
+                                            if (role == "user" || role == "assistant") {
+                                                let txt = match valField(pl, "content") {
+                                                    Some(cv) -> extractContentAsText(cv),
+                                                    None -> "",
+                                                };
+                                                let clean = if (role == "user") cleanNativeUserPrompt(txt) else strTrim(txt);
+                                                if (clean != "") {
+                                                    seq <- @seq + 1;
+                                                    let r = if (role == "user") RoleUser else RoleAssistant;
+                                                    let tn = if (role == "user") "" else "cli:codex";
+                                                    entriesRev <- Cons(plainEntry(@seq, ts, 1, r, clipTraceText(clean, 4000), tn, ""), @entriesRev)
+                                                }
+                                            }
+                                        } else if (pType == "reasoning") {
+                                            let th = match valField(pl, "summary") {
+                                                Some(sv) -> strTrim(extractContentAsText(sv)),
+                                                None -> "",
+                                            };
+                                            if (th != "") {
+                                                seq <- @seq + 1;
+                                                entriesRev <- Cons(plainEntry(@seq, ts, 1, RoleAssistant, clipTraceText(th, 4000), "thought", ""), @entriesRev)
+                                            }
+                                        } else if (pType == "function_call" || pType == "custom_tool_call") {
+                                            let nm = valStr(pl, "name", "tool");
+                                            let cid = valStr(pl, "call_id", "");
+                                            let argsStr = valStr(pl, "arguments", valStr(pl, "input", "{}"));
+                                            if (cid != "") { idToName <- Cons((cid, nm), @idToName) };
+                                            seq <- @seq + 1;
+                                            entriesRev <- Cons(plainEntry(@seq, ts, 1, RoleToolCall, clipTraceText(argsStr, 4000), nm, cid), @entriesRev)
+                                        } else if (pType == "function_call_output" || pType == "custom_tool_call_output") {
+                                            let cid = valStr(pl, "call_id", "");
+                                            let out = valStr(pl, "output", "");
+                                            seq <- @seq + 1;
+                                            entriesRev <- Cons(toolResultEntry(@seq, ts, 1, clipTraceText(out, 4000), lookupName(cid), cid, true, 0), @entriesRev)
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+            Nil -> (),
+        }
+    };
+
+    (listRev(@entriesRev), SessionUsage {
+        modelCalls: @modelCalls,
+        inputTokens: @inputToks,
+        cachedTokens: @cachedToks,
+        outputTokens: @outputToks,
+        thinkingTokens: 0,
+        durationMs: 0,
+        lastModel: @lastModel,
+    })
+}
+
+def findClaudeTranscriptFile(claudeHome: String, sid: String): Option String = {
+    let projDir = pathJoin(claudeHome, "projects");
+    if (!isDir(projDir)) {
+        None
+    } else match readDir(projDir) {
+        Err(_) -> None,
+        Ok(subs) -> {
+            let cur = cell subs;
+            let found: Cell (Option String) = cell None;
+            while (match @found { Some(_) -> false, None -> match @cur { Nil -> false, _ -> true } }) {
+                match @cur {
+                    Cons(sub, rest) -> {
+                        cur <- rest;
+                        let cand = pathJoin(pathJoin(projDir, sub), sid + ".jsonl");
+                        if (fileExists(cand)) { found <- Some(cand) }
+                    },
+                    Nil -> (),
+                }
+            };
+            @found
+        },
+    }
+}
+
+def findCodexTranscriptInDir(dir: String, sid: String, depth: Int): Option String = {
+    if (depth > 4 || !isDir(dir)) {
+        None
+    } else match readDir(dir) {
+        Err(_) -> None,
+        Ok(names) -> {
+            let cur = cell names;
+            let found: Cell (Option String) = cell None;
+            while (match @found { Some(_) -> false, None -> match @cur { Nil -> false, _ -> true } }) {
+                match @cur {
+                    Cons(nm, rest) -> {
+                        cur <- rest;
+                        let full = pathJoin(dir, nm);
+                        if (strStartsWith(nm, "rollout-") && strEndsWith(nm, sid + ".jsonl") && fileExists(full)) {
+                            found <- Some(full)
+                        } else if (isDir(full)) {
+                            match findCodexTranscriptInDir(full, sid, depth + 1) {
+                                Some(p) -> found <- Some(p),
+                                None -> (),
+                            }
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            @found
+        },
+    }
+}
+
+def collectCandidateCliHomes(cfg: LoomConfig, task: TaskRecord, pKind: ProviderKind): List String = {
+    let accs = effectiveAccounts(cfg);
+    let homesRev: Cell (List String) = cell Nil;
+    let addUnique = (h: String) -> {
+        let clean = strTrim(h);
+        if (clean != "") {
+            let dup = cell false;
+            let cur = cell @homesRev;
+            while (!@dup && match @cur { Nil -> false, _ -> true }) {
+                match @cur {
+                    Cons(x, r) -> if (x == clean) { dup <- true } else { cur <- r },
+                    Nil -> (),
+                }
+            };
+            if (!@dup) { homesRev <- Cons(clean, @homesRev) }
+        }
+    };
+    // 1. Task's pinned account home first
+    if (strTrim(task.accountId) != "") {
+        let cur = cell accs;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(a, r) -> {
+                    cur <- r;
+                    if (a.id == task.accountId && a.home != "") { addUnique(a.home) }
+                },
+                Nil -> (),
+            }
+        }
+    };
+    // 2. All matching-provider isolated account homes
+    let cur2 = cell accs;
+    while (match @cur2 { Nil -> false, _ -> true }) {
+        match @cur2 {
+            Cons(a, r) -> {
+                cur2 <- r;
+                if (a.providerKind == pKind && a.home != "") { addUnique(a.home) }
+            },
+            Nil -> (),
+        }
+    };
+    // 3. Default machine home sentinel `""`
+    listAppend(listRev(@homesRev), [""])
+}
+
+/// Locate and parse a Task's native on-disk CLI transcript (`agy` / `claude` / `codex`) by `cliSessionId`.
+pub def loadNativeCliExecutionTrace(cfg: LoomConfig, task: TaskRecord): Option (List TranscriptEntry, SessionUsage) = {
+    let sid = strTrim(task.cliSessionId);
+    if (sid == "" || strContains(sid, "/") || strContains(sid, "..")) {
+        None
+    } else match task.backend {
+        CliWorker(cliName) -> {
+            let engine = parseCliEngine(cliName);
+            let machineHome = match getEnv("HOME") { Some(h) -> h, None -> "" };
+            match engine {
+                EngineAgy -> {
+                    let homes = collectCandidateCliHomes(cfg, task, ProviderAgyCli);
+                    let cur = cell homes;
+                    let foundPath: Cell (Option String) = cell None;
+                    while (match @foundPath { Some(_) -> false, None -> match @cur { Nil -> false, _ -> true } }) {
+                        match @cur {
+                            Cons(h, r) -> {
+                                cur <- r;
+                                let gemDir = if (h != "") {
+                                    let (_, gd) = resolveAgyDirs(h);
+                                    gd
+                                } else if (machineHome != "") {
+                                    pathJoin(machineHome, ".gemini")
+                                } else {
+                                    ""
+                                };
+                                if (gemDir != "") {
+                                    let cand = pathJoin(
+                                        pathJoin(pathJoin(pathJoin(pathJoin(gemDir, "antigravity-cli"), "brain"), sid), ".system_generated"),
+                                        pathJoin("logs", "transcript.jsonl")
+                                    );
+                                    if (fileExists(cand)) { foundPath <- Some(cand) }
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    match @foundPath {
+                        None -> None,
+                        Some(p) -> match readFile(p) {
+                            Ok(raw) -> Some(parseAgyTranscriptJsonl(raw)),
+                            Err(_) -> None,
+                        },
+                    }
+                },
+                EngineClaude -> {
+                    let homes = collectCandidateCliHomes(cfg, task, ProviderClaudeCli);
+                    let cur = cell homes;
+                    let foundPath: Cell (Option String) = cell None;
+                    while (match @foundPath { Some(_) -> false, None -> match @cur { Nil -> false, _ -> true } }) {
+                        match @cur {
+                            Cons(h, r) -> {
+                                cur <- r;
+                                let clHome = if (h != "") h else if (machineHome != "") pathJoin(machineHome, ".claude") else "";
+                                if (clHome != "") {
+                                    match findClaudeTranscriptFile(clHome, sid) {
+                                        Some(p) -> foundPath <- Some(p),
+                                        None -> (),
+                                    }
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    match @foundPath {
+                        None -> None,
+                        Some(p) -> match readFile(p) {
+                            Ok(raw) -> Some(parseClaudeTranscriptJsonl(raw)),
+                            Err(_) -> None,
+                        },
+                    }
+                },
+                EngineCodex -> {
+                    let homes = collectCandidateCliHomes(cfg, task, ProviderCodexCli);
+                    let cur = cell homes;
+                    let foundPath: Cell (Option String) = cell None;
+                    while (match @foundPath { Some(_) -> false, None -> match @cur { Nil -> false, _ -> true } }) {
+                        match @cur {
+                            Cons(h, r) -> {
+                                cur <- r;
+                                let cxHome = if (h != "") h else if (machineHome != "") pathJoin(machineHome, ".codex") else "";
+                                if (cxHome != "") {
+                                    match findCodexTranscriptInDir(pathJoin(cxHome, "sessions"), sid, 0) {
+                                        Some(p) -> foundPath <- Some(p),
+                                        None -> (),
+                                    }
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    match @foundPath {
+                        None -> None,
+                        Some(p) -> match readFile(p) {
+                            Ok(raw) -> Some(parseCodexTranscriptJsonl(raw)),
+                            Err(_) -> None,
+                        },
+                    }
+                },
+                EngineCustom(_) -> None,
+            }
+        },
+    }
+}
