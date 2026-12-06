@@ -11,7 +11,7 @@ use sys.time.{sleepMs}
 use json_sdr.{parse as jsonParse}
 use types.*
 use schedule.{cronMatchesEpochMs, epochMsToCivil, isCronDue, nextCronFireMs, parseTzOffsetMin, validateCronExpr}
-use handover.{buildRecentContextDigest, checkHandoverTrigger, computeToolClosedBoundary, estimateLiveTokens, historySearch, inferModelContextWindow, liveWindowBytes, resolveEffectiveContextLimits}
+use handover.{buildRecentContextDigest, checkHandoverTrigger, computeToolClosedBoundary, estimateLiveTokens, historySearch, inferModelContextWindow, liveWindowBytes, nextSeq, resolveEffectiveContextLimits}
 use store.{
     ConfigPatch, appendSessionEntry, clearRouterCliSession, computeNextTaskId, createPendingCard, ensureLayout,
     findCardById, findImBinding, findPendingCardForScope, formatCardForImText, listBgJobs,
@@ -65,7 +65,7 @@ use cli_worker.{
 }
 use mcp.{buildAgyMcpSettingsJson, buildClaudeMcpConfigJson, buildCodexMcpFlags, syncAgyMcpConfig, withBuiltinLoomMcp, withBuiltinLoomRouterMcp}
 use jobs.{formatBgJobsList, notifyBgJob, queryBgJobs, readBgJobLog, recoverOrphanedBgJobs, startBgJob, stopBgJob}
-use worker_mcp.{handleMcpJsonLineWithRouter, handleWorkerMcpJsonLine, workerAskHumanCore, workerPostUpdateCore, workerSearchCore, workerTaskCancelOfflineCore, workerTaskCreateOfflineCore, workerTriggerCreateCore}
+use worker_mcp.{extractApiResultWithSeenSeq, handleMcpJsonLineWithRouter, handleMcpJsonLineWithRouterState, handleWorkerMcpJsonLine, workerAskHumanCore, workerPostUpdateCore, workerSearchCore, workerTaskCancelOfflineCore, workerTaskCreateOfflineCore, workerTriggerCreateCore}
 use im_send.{WeChatCreds, loadWeChatCreds, mergeSavedWeChatChannels, saveWeChatCreds, sendImOutboundWithFiles, splitImMessage, validateWeChatOrigin}
 use im.{
     FeishuChallenge, FeishuIgnore, FeishuMessage, FeishuUnauthorized, ImDispatched, ImInboundMsg,
@@ -73,7 +73,7 @@ use im.{
     parseWeChatMessage, parseWeComFrame, recordImReceiptIfNew, tryHandleImCommand,
 }
 use worker.{readFileTool, runTaskWorkerEx, runTriggerTickEx}
-use daemon.{checkStaleActiveTasks, gcStaleWorkspaces, recoverInterruptedTasks, runDaemonTickEx}
+use daemon.{autoRecoveryWindowMs, buildAutoRecoveryPrompt, checkStaleActiveTasks, countRecentAutoRecoveries, gcStaleWorkspaces, maxAutoRecoveriesInWindow, recoverInterruptedTasks, recoverInterruptedTasksEx, runDaemonTickEx}
 use router.{
     answerCardWithHub, applyMemoryUpdate, buildRouterDynamicStatePrompt, buildRouterStaticSystemPrompt,
     buildRouterSystemPrompt, decodeTurnSourceJson, encodeTurnSourceJson,
@@ -4109,6 +4109,218 @@ def testExecutionDetailStreamEventsUsageAndApi(): Void = {
     printLn("PASS: testExecutionDetailStreamEventsUsageAndApi")
 }
 
+def testAutoRecoveryAndCrashLoopGuard(): Void = {
+    let dir = freshDir("auto_recovery");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+    let hub = newStandaloneHub();
+    let evCh: Chan String = chanUnbounded();
+
+    // 1. Prompt builder: resumed CLI session omits full task instructions; fresh session includes them
+    let tWithSid0 = newJobTask("t_res", "Resume task", "Finish API migration", CliWorker("printf 'resumed-ok: %s' \"$LOOM_TASK_PROMPT\""), "", 1000);
+    let tWithSid = withTaskCliSession(tWithSid0, "cli-sess-42", 1000);
+    let pResumed = buildAutoRecoveryPrompt(tWithSid);
+    assert(strContains(pResumed, "Loom Auto-Recovery") && strContains(pResumed, "git status") && !strContains(pResumed, "[Original Task]"));
+    let tFresh = newJobTask("t_fresh", "Fresh task", "Unique original directive XYZ", CliWorker("printf 'fresh-ok: %s' \"$LOOM_TASK_PROMPT\""), "", 1000);
+    let pFresh = buildAutoRecoveryPrompt(tFresh);
+    assert(strContains(pFresh, "[Original Task]") && strContains(pFresh, "Unique original directive XYZ"));
+
+    // 2. Non-target tasks must NOT be touched by recoverInterruptedTasksEx:
+    //    TaskNeedsInput, TaskDone, TaskCancelled, TaskFailed, TriggerTask, and live TaskRunning.
+    let tNeeds = match escalateTask(newJobTask("t_needs", "Needs input", "wait", CliWorker("printf nope"), "", 1000), "Choose A or B", 1000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let tDone = match completeWorkerRun(newJobTask("t_done", "Done", "done", CliWorker("printf nope"), "", 1000), "finished", 1000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let tCancelled = match cancelTask(newJobTask("t_can", "Cancelled", "can", CliWorker("printf nope"), "", 1000), 1000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let tFailed = failTask(newJobTask("t_fail", "Failed", "fail", CliWorker("printf nope"), "", 1000), "boom", 1000);
+    let tTrig = newTriggerTask("t_trig", "Cron watch", "check", 0, 60000, "", 0, "true", "", "", 0, CliWorker("printf nope"), "", 1000);
+    let tLive = newJobTask("t_live", "Live worker", "still running", CliWorker("printf nope"), "", 1000);
+
+    let _ = saveTask(dir, tWithSid);
+    let _ = saveTask(dir, tNeeds);
+    let _ = saveTask(dir, tDone);
+    let _ = saveTask(dir, tCancelled);
+    let _ = saveTask(dir, tFailed);
+    let _ = saveTask(dir, tTrig);
+    let _ = saveTask(dir, tLive);
+    markTaskWorkerLive(hub, "t_live");
+
+    // 3. First restart auto-resumes ONLY `t_res` asynchronously, preserving `cliSessionId` and emitting `[bg] Task t_res -> done`
+    let evs1 = recoverInterruptedTasksEx(cfg, hub, 10000, Some(evCh));
+    assert(listLen(evs1) == 1);
+    match evs1 {
+        Cons(EvtTaskAutoResumed { taskId, title: _, attempt }, Nil) -> assert(taskId == "t_res" && attempt == 1),
+        _ -> panic("expected EvtTaskAutoResumed(t_res, attempt=1)"),
+    };
+    // Wait for async background worker completion event on `evCh`
+    let bgLine1 = match chanRecv(evCh) {
+        Some(line) -> line,
+        None -> panic("expected [bg] completion event on evCh"),
+    };
+    assert(strContains(bgLine1, "[bg] Task t_res -> done:") && strContains(bgLine1, "resumed-ok:"));
+    match loadTask(dir, "t_res") {
+        Ok(t) -> {
+            assert(t.status == TaskDone);
+            assert(t.cliSessionId == "cli-sess-42")
+        },
+        Err(e) -> panic("load t_res failed: " + e),
+    };
+    // Verify non-targets were untouched
+    match loadTask(dir, "t_needs") {
+        Ok(t) -> match t.status { TaskNeedsInput(q) -> assert(q == "Choose A or B"), _ -> panic("t_needs altered") },
+        Err(e) -> panic(e),
+    };
+    match loadTask(dir, "t_done") { Ok(t) -> assert(t.status == TaskDone), Err(e) -> panic(e) };
+    match loadTask(dir, "t_can") { Ok(t) -> assert(t.status == TaskCancelled), Err(e) -> panic(e) };
+    match loadTask(dir, "t_fail") { Ok(t) -> match t.status { TaskFailed(m) -> assert(m == "boom"), _ -> panic("t_fail altered") }, Err(e) -> panic(e) };
+    match loadTask(dir, "t_trig") { Ok(t) -> assert(t.status == TaskRunning), Err(e) -> panic(e) };
+    match loadTask(dir, "t_live") { Ok(t) -> assert(t.status == TaskRunning), Err(e) -> panic(e) };
+    clearTaskWorkerLive(hub, "t_live");
+    // Remove t_live so subsequent restart tests isolate t_res
+    let _ = saveTask(dir, match cancelTask(tLive, 11000) { Ok(c) -> c, Err(_) -> tLive });
+
+    // 4. Second restart within 10 minutes -> attempt 2 auto-resumes again
+    let tRes2 = match acceptTaskFollowup(match loadTask(dir, "t_res") { Ok(x) -> x, Err(e) -> panic(e) }, 70000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let _ = saveTask(dir, tRes2);
+    let evs2 = recoverInterruptedTasksEx(cfg, hub, 70000, Some(evCh));
+    assert(listLen(evs2) == 1);
+    match evs2 {
+        Cons(EvtTaskAutoResumed { taskId, title: _, attempt }, Nil) -> assert(taskId == "t_res" && attempt == 2),
+        _ -> panic("expected EvtTaskAutoResumed(t_res, attempt=2)"),
+    };
+    let bgLine2 = match chanRecv(evCh) {
+        Some(line) -> line,
+        None -> panic("expected second [bg] completion event on evCh"),
+    };
+    assert(strContains(bgLine2, "[bg] Task t_res -> done:"));
+
+    // 5. Third restart within 10 minutes hits crash-loop limit (2) -> safely downgrades to TaskNeedsInput
+    let tRes3 = match acceptTaskFollowup(match loadTask(dir, "t_res") { Ok(x) -> x, Err(e) -> panic(e) }, 130000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let _ = saveTask(dir, tRes3);
+    let evs3 = recoverInterruptedTasksEx(cfg, hub, 130000, Some(evCh));
+    assert(listLen(evs3) == 1);
+    match evs3 {
+        Cons(EvtTaskRecovered { taskId, title: _ }, Nil) -> assert(taskId == "t_res"),
+        _ -> panic("expected crash-loop downgrade EvtTaskRecovered(t_res)"),
+    };
+    match loadTask(dir, "t_res") {
+        Ok(t) -> match t.status {
+            TaskNeedsInput(msg) -> assert(strContains(msg, "Interrupted repeatedly by Loom restart")),
+            _ -> panic("expected t_res downgraded to TaskNeedsInput after repeated restarts"),
+        },
+        Err(e) -> panic(e),
+    };
+
+    // 6. Sliding window expiry: after > 10 minutes (`autoRecoveryWindowMs()`), old auto_recovery entries expire
+    let sessRec = loadSession(dir, "task_t_res");
+    assert(countRecentAutoRecoveries(sessRec.entries, 130000, autoRecoveryWindowMs()) == maxAutoRecoveriesInWindow());
+    assert(countRecentAutoRecoveries(sessRec.entries, 130000 + autoRecoveryWindowMs() + 1, autoRecoveryWindowMs()) == 0);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testAutoRecoveryAndCrashLoopGuard")
+}
+
+def testRouterMcpSeenUserSeqProgressionAfterHeld(): Void = {
+    let dir = freshDir("router_mcp_held_seq");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+    let hub = newStandaloneHub();
+
+    // Seed router session with user msg #1 and a newer user msg #2 that arrived mid-turn
+    let s0 = loadSession(dir, "router");
+    let s1 = match appendSessionEntry(dir, s0, plainEntry(1, 1000, 1, RoleUser, "First message", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic(e),
+    };
+    let _ = match appendSessionEntry(dir, s1, plainEntry(2, 2000, 1, RoleUser, "Wait, actually also check B", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic(e),
+    };
+
+    // 1. Live HTTP `/api/router/tool` returns updated `seen_user_seq` when `send_message` is `held:`
+    let st = newWebState(dir, false);
+    let r = match buildWebRouter(st) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(r);
+    let heldResp = testPostJson(
+        cli,
+        "/api/router/tool",
+        "{\"tool\":\"send_message\",\"args\":{\"text\":\"Old draft\"},\"source_json\":\"{\\\"kind\\\":\\\"internal\\\"}\",\"seen_user_seq\":1}"
+    );
+    assert(heldResp.status == 200);
+    assert(strContains(heldResp.bodyText, "held:"));
+    assert(strContains(heldResp.bodyText, "\"seen_user_seq\":2"));
+
+    // Verify `extractApiResultWithSeenSeq` parses the bumped `seen_user_seq` from raw HTTP response
+    let rawHttp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + heldResp.bodyText;
+    let (parsedMsg, parsedErr, parsedSeen) = extractApiResultWithSeenSeq(rawHttp, 1);
+    assert(!parsedErr && strContains(parsedMsg, "held:") && parsedSeen == 2);
+
+    // 2. Stateful MCP loop (`handleMcpJsonLineWithRouterState`) advances `seenUserSeqCell` across calls:
+    //    call 1 (`send_message`, seen=1) -> `held:` and cell bumps to 2
+    //    call 2 (`search`, from_seq=2)   -> reads new user message
+    //    call 3 (`send_message`, seen=2) -> succeeds instead of infinite `held:`!
+    let seenCell = cell 1;
+    let runExec = (toolName: String, args: Value, sourceJson: String, seenSeq: Int) -> {
+        let c = loadConfig(dir);
+        let src = decodeTurnSourceJson(sourceJson);
+        let out = executeRouterToolDirect(c, hub, src, None, None, seenSeq, "", toolName, args, 3000, None);
+        (out.output, !out.ok, out.seenUserSeq)
+    };
+    let req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"text\":\"Initial reply\"}}}";
+    match handleMcpJsonLineWithRouterState(dir, req1, true, seenCell, routerMcpToolListValue, runExec) {
+        Some(resp1) -> assert(strContains(resp1, "held:")),
+        None -> panic("expected response to req1"),
+    };
+    assert(@seenCell == 2);
+
+    let req2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"from_seq\":2,\"count\":5}}}";
+    match handleMcpJsonLineWithRouterState(dir, req2, true, seenCell, routerMcpToolListValue, runExec) {
+        Some(resp2) -> assert(strContains(resp2, "Wait, actually also check B")),
+        None -> panic("expected response to req2"),
+    };
+    assert(@seenCell == 2);
+
+    let req3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"text\":\"Updated reply covering B\"}}}";
+    match handleMcpJsonLineWithRouterState(dir, req3, true, seenCell, routerMcpToolListValue, runExec) {
+        Some(resp3) -> assert(strContains(resp3, "sent visible message") && !strContains(resp3, "held:")),
+        None -> panic("expected response to req3"),
+    };
+
+    // 3. If yet another user message (#3) arrives, `search` alone also advances `seenCell` from 2 -> 3
+    let s2 = loadSession(dir, "router");
+    let expectedSeq3 = nextSeq(s2.entries);
+    let _ = match appendSessionEntry(dir, s2, plainEntry(expectedSeq3, 4000, 1, RoleUser, "One more thing C", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic(e),
+    };
+    assert(expectedSeq3 > 2);
+    let req4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"from_seq\":3,\"count\":5}}}";
+    match handleMcpJsonLineWithRouterState(dir, req4, true, seenCell, routerMcpToolListValue, runExec) {
+        Some(resp4) -> assert(strContains(resp4, "One more thing C")),
+        None -> panic("expected response to req4"),
+    };
+    assert(@seenCell == expectedSeq3);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterMcpSeenUserSeqProgressionAfterHeld")
+}
+
 def main(): Void = {
     testTaskDelegationAndDoneResume();
     testNeedsInputAndResume();
@@ -4145,5 +4357,7 @@ def main(): Void = {
     testTaskCollabParentWakeReuseAndWorkspaceGc();
     testAsyncRouterRunningStateAndErrorVisibility();
     testExecutionDetailStreamEventsUsageAndApi();
+    testAutoRecoveryAndCrashLoopGuard();
+    testRouterMcpSeenUserSeqProgressionAfterHeld();
     printLn("ALL LOOM TESTS PASSED")
 }

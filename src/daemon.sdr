@@ -11,7 +11,7 @@ use sys.time.{nowMs, sleepMs}
 use types.*
 use store.{appendNotification, appendSessionEntry, listOpenTasks, listTasks, loadConfig, loadSession, saveTask}
 use handover.{nextSeq}
-use runtime.{RuntimeHub, hasLiveTaskWorker, newStandaloneHub}
+use runtime.{RuntimeHub, bumpHubVersion, hasLiveTaskWorker, newStandaloneHub, setTaskProgress}
 use dev_tools.{cleanupGitWorktree, isGitWorktreeClean, sendWebhookNotification}
 use worker.{runTaskByIdEx, runTriggerTickEx}
 
@@ -27,6 +27,8 @@ pub def formatDaemonEvent(ev: DaemonEvent): String = match ev {
             + ": " + summary,
     EvtTaskRecovered { taskId, title } ->
         "[recovery] Task " + taskId + " (" + title + ") was interrupted by restart and marked needs_input",
+    EvtTaskAutoResumed { taskId, title, attempt } ->
+        "[recovery] Task " + taskId + " (" + title + ") was interrupted by restart; auto-resuming (attempt " + intToStr(attempt) + ")",
     EvtWatchdogNudge { taskId, title } ->
         "[watchdog] Task " + taskId + " (" + title + ") has been running without updates",
 }
@@ -128,9 +130,62 @@ pub def checkStaleActiveTasks(cfg: LoomConfig, currentMs: Int, staleThresholdMs:
     listRev(@acc)
 }
 
-/// Startup crash recovery: safely mark orphaned `running` JobTasks (with no live worker)
-/// as `TaskNeedsInput` so they never silently hang and never blindly re-execute side effects.
-pub def recoverInterruptedTasks(cfg: LoomConfig, hub: RuntimeHub, currentMs: Int): List DaemonEvent = {
+/// Sliding window for auto-recovery crash-loop protection (10 minutes).
+pub def autoRecoveryWindowMs(): Int = 600000
+
+/// Maximum automatic restart recoveries permitted per task within `autoRecoveryWindowMs()`
+/// before safely downgrading to `TaskNeedsInput` for manual intervention.
+pub def maxAutoRecoveriesInWindow(): Int = 2
+
+/// Count recent automatic recovery entries (`RoleSystem` with `toolName == "auto_recovery"`)
+/// recorded within `[currentMs - windowMs, currentMs]`.
+pub def countRecentAutoRecoveries(entries: List TranscriptEntry, currentMs: Int, windowMs: Int): Int = {
+    let cur = cell entries;
+    let cnt = cell 0;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(e, rest) -> {
+                let isAutoRec = match e.role {
+                    RoleSystem -> e.toolName == "auto_recovery",
+                    _ -> false,
+                };
+                if (isAutoRec && e.tsMs > 0 && currentMs >= e.tsMs && (currentMs - e.tsMs) <= windowMs) {
+                    cnt <- @cnt + 1
+                };
+                cur <- rest
+            },
+        }
+    };
+    @cnt
+}
+
+/// Build the system recovery prompt sent to an interrupted `running` JobTask on restart/hot-reload.
+pub def buildAutoRecoveryPrompt(t: TaskRecord): String =
+    if (strTrim(t.cliSessionId) != "") {
+        "[Loom Auto-Recovery] Loom just restarted or hot-reloaded while this task was running, and your previous CLI session has been resumed. Before making any new changes, inspect the current workspace and git status/log to verify what was already completed before the interruption. Avoid repeating already-completed file edits, commits, pushes, or external write operations, then continue and finish the remaining work."
+    } else {
+        "[Loom Auto-Recovery] Loom just restarted or hot-reloaded before this task's CLI session ID was persisted, so this is a fresh session. First inspect the current workspace and git status/log to verify any partial progress already made before the interruption and avoid repeating already-completed file edits, commits, pushes, or external write operations, then finish the remaining work for the original task below.\n\n[Original Task]\nTitle: "
+            + t.title
+            + "\nInstructions:\n"
+            + t.content
+    }
+
+/// Startup crash recovery:
+/// - In async server mode (`asyncCh = Some(ch)`), automatically resumes orphaned `running` JobTasks
+///   (preserving `cliSessionId` for `--resume`) with a safe workspace-check recovery prompt.
+/// - Crash-loop protection: if a task already reached `maxAutoRecoveriesInWindow()` automatic recoveries
+///   within `autoRecoveryWindowMs()` (10 min), safely downgrades it to `TaskNeedsInput` for manual resume.
+/// - In non-async/offline mode (`asyncCh = None`), safely marks orphaned `running` JobTasks as `TaskNeedsInput`.
+/// - Strictly limited to `(JobTask, TaskRunning)` with no live worker; never touches `TaskNeedsInput`,
+///   `TaskDone`, `TaskCancelled`, `TaskFailed`, or `TriggerTask`.
+pub def recoverInterruptedTasksEx(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    currentMs: Int,
+    asyncCh: Option (Chan String)
+): List DaemonEvent = {
     let openTasks = listOpenTasks(cfg.dataDir);
     let acc = cell Nil;
     let cur = cell openTasks;
@@ -140,21 +195,78 @@ pub def recoverInterruptedTasks(cfg: LoomConfig, hub: RuntimeHub, currentMs: Int
             Nil -> done <- true,
             Cons(t, rest) -> {
                 if (!hasLiveTaskWorker(hub, t.id)) {
-                    match recoverInterruptedTask(t, currentMs) {
-                        Some(rec) -> {
-                            let _ = saveTask(cfg.dataDir, rec);
-                            let sess = loadSession(cfg.dataDir, "task_" + t.id);
-                            let note = plainEntry(
-                                nextSeq(sess.entries), currentMs, sess.generation,
-                                RoleSystem, "Task was running when Loom stopped/restarted; marked needs_input so you can safely resume it.",
-                                "recovery", ""
-                            );
-                            let _ = appendSessionEntry(cfg.dataDir, sess, note);
-                            let ev = EvtTaskRecovered { taskId: t.id, title: t.title };
-                            let _ = appendNotification(cfg.dataDir, currentMs, "recovery", formatDaemonEvent(ev));
-                            acc <- Cons(ev, @acc)
+                    match (t.kind, t.status) {
+                        (JobTask, TaskRunning) -> match asyncCh {
+                            Some(ch) -> {
+                                let sess = loadSession(cfg.dataDir, "task_" + t.id);
+                                let recent = countRecentAutoRecoveries(sess.entries, currentMs, autoRecoveryWindowMs());
+                                let maxAttempts = maxAutoRecoveriesInWindow();
+                                if (recent < maxAttempts) {
+                                    match touchRunningTaskForRecovery(t, currentMs) {
+                                        Some(refreshed) -> {
+                                            let attempt = recent + 1;
+                                            let _ = saveTask(cfg.dataDir, refreshed);
+                                            let note = plainEntry(
+                                                nextSeq(sess.entries), currentMs, sess.generation,
+                                                RoleSystem,
+                                                "Task was running when Loom restarted/hot-reloaded; automatically resuming (attempt "
+                                                    + intToStr(attempt) + "/" + intToStr(maxAttempts) + ").",
+                                                "auto_recovery", ""
+                                            );
+                                            let _ = appendSessionEntry(cfg.dataDir, sess, note);
+                                            setTaskProgress(hub, t.id, "auto-resuming after restart");
+                                            let _ = bumpHubVersion(hub);
+                                            let ev = EvtTaskAutoResumed { taskId: t.id, title: t.title, attempt: attempt };
+                                            let _ = appendNotification(cfg.dataDir, currentMs, "recovery", formatDaemonEvent(ev));
+                                            let prompt = buildAutoRecoveryPrompt(refreshed);
+                                            let _ = spawnAsyncWorkerEx(cfg.dataDir, hub, t.id, prompt, currentMs, ch);
+                                            acc <- Cons(ev, @acc)
+                                        },
+                                        None -> (),
+                                    }
+                                } else {
+                                    match recoverInterruptedTaskWithReason(
+                                        t,
+                                        "Interrupted repeatedly by Loom restart — send a message to resume manually.",
+                                        currentMs
+                                    ) {
+                                        Some(rec) -> {
+                                            let _ = saveTask(cfg.dataDir, rec);
+                                            let note = plainEntry(
+                                                nextSeq(sess.entries), currentMs, sess.generation,
+                                                RoleSystem,
+                                                "Task was interrupted repeatedly by Loom restart ("
+                                                    + intToStr(recent) + " auto-recoveries within 10m); marked needs_input for manual resume.",
+                                                "recovery", ""
+                                            );
+                                            let _ = appendSessionEntry(cfg.dataDir, sess, note);
+                                            let _ = bumpHubVersion(hub);
+                                            let ev = EvtTaskRecovered { taskId: t.id, title: t.title };
+                                            let _ = appendNotification(cfg.dataDir, currentMs, "recovery", formatDaemonEvent(ev));
+                                            acc <- Cons(ev, @acc)
+                                        },
+                                        None -> (),
+                                    }
+                                }
+                            },
+                            None -> match recoverInterruptedTask(t, currentMs) {
+                                Some(rec) -> {
+                                    let _ = saveTask(cfg.dataDir, rec);
+                                    let sess = loadSession(cfg.dataDir, "task_" + t.id);
+                                    let note = plainEntry(
+                                        nextSeq(sess.entries), currentMs, sess.generation,
+                                        RoleSystem, "Task was running when Loom stopped/restarted; marked needs_input so you can safely resume it.",
+                                        "recovery", ""
+                                    );
+                                    let _ = appendSessionEntry(cfg.dataDir, sess, note);
+                                    let ev = EvtTaskRecovered { taskId: t.id, title: t.title };
+                                    let _ = appendNotification(cfg.dataDir, currentMs, "recovery", formatDaemonEvent(ev));
+                                    acc <- Cons(ev, @acc)
+                                },
+                                None -> (),
+                            },
                         },
-                        None -> (),
+                        _ -> (),
                     }
                 };
                 cur <- rest
@@ -163,6 +275,11 @@ pub def recoverInterruptedTasks(cfg: LoomConfig, hub: RuntimeHub, currentMs: Int
     };
     listRev(@acc)
 }
+
+/// Offline/sync startup crash recovery: safely mark orphaned `running` JobTasks (with no live worker)
+/// as `TaskNeedsInput` so they never silently hang and never blindly re-execute side effects.
+pub def recoverInterruptedTasks(cfg: LoomConfig, hub: RuntimeHub, currentMs: Int): List DaemonEvent =
+    recoverInterruptedTasksEx(cfg, hub, currentMs, None)
 
 /// Lazy garbage collection of scratch workspaces (`<dataDir>/workspaces/<tid>`) and clean git worktrees
 /// for archived Tasks or finished/cancelled Tasks older than `maxAgeMs` (e.g. 14 days).
