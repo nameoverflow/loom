@@ -75,9 +75,11 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 ### 2.5 Anti-Amnesia（Handover & Memory）
 - **Zero-LLM Context Handover**：不调用 LLM 生成摘要，仅在达到 `context_soft_cap`（默认 120000 tokens）、切换模型（且当前 live tokens >= 12000）或手动执行 handover 时触发。推进 `generation` 并在工具闭合边界记录 `compactedThrough`，完整历史永久保留于 `sessions/router.jsonl` 供 `search` 回查。
 - **Workspace Memory**：保存在 `<dataDir>/WORKSPACE_MEMORY.md`（带 `<!-- loom-memory:v=N:ts=... -->` 版本头），软上限 4 KB，支持 `append` / `replace` 模式。
+- **外部只读记忆挂载（`[[external_memories]]`）**：可在 `loom.toml` 声明只读外部记忆文件（如 still.fail 的 `~/.stillfail/agent/MEMORY.md`、`people/<email>.md`，或 Hermes 的 `format = "hermes"` `§` 分隔记忆文件），支持 `~/` 展开、`exclude_contains` 条目过滤与 UTF-8 安全 `max_bytes` 截断，每轮热读并入 Router 与 Worker 上下文，不回写源文件。
 
 ### 2.6 Flat Markdown Skills 与预置/投影机制
-- **文件即 Skill**：纯 Markdown 文件置于 `<dataDir>/skills/<id>/SKILL.md`，YAML frontmatter 支持 `name:` 与 `description:`（支持单行及 `>`/`>-`/`|`/`|-` 折叠多行），每轮自动热加载，无需重启。
+- **文件即 Skill**：纯 Markdown 文件置于 `<dataDir>/skills/<id>/SKILL.md`，YAML frontmatter 支持 `name:` 与 `description:`（支持单行、引号去壳及 `>`/`>-`/`|`/`|-` 折叠多行），每轮自动热加载，无需重启。
+- **外部只读 Skill 目录挂载（`[[external_skills]]`）**：可在 `loom.toml` 挂载外部目录（如 still.fail 与 Hermes），支持 `max_depth`（默认 4，可设为 1 防止误扫旧嵌套目录）、默认跳过 `.` 开头隐藏目录（如 `.archive`）、`*` 通配 `exclude` 过滤，以及按 `Loom 本地 > 先声明外部源 > 后声明外部源` 的优先级去重与确定性排序；仅 Loom 本地技能通过 `syncCliSkillLinks` 软链投影到外部 CLI 目录，避免污染全局 CLI 技能目录。
 - **外部 CLI 软链投影**：启动 CLI Worker 时，`syncCliSkillLinks` 自动将 `<dataDir>/skills/<id>` 软链投影到对应 CLI 的原生技能目录（默认机器账号：`~/.gemini/config/skills`、`~/.claude/skills`、`~/.codex/skills`；隔离账号为其 `home` 下对应目录），严格不覆盖已有目录或手工 skill。
 - **仓库预置机制**：
   - 源码模板目录：仓库内 `skills/<id>/SKILL.md`（可附带 `scripts/` 等脚本，`.py`/`.sh` 自动标记可执行）。
