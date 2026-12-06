@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Generate `src/ui_assets.sdr` by embedding `ui/build/web/{index.html,host.js,loom_ui.mjs,loom_ui.wasm}`."""
+"""Generate `src/ui_assets.sdr` by embedding `ui/build/web/*` and PWA assets."""
 import base64
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "ui" / "build" / "web"
+WEB_DIR = ROOT / "ui" / "web"
 OUT_FILE = ROOT / "src" / "ui_assets.sdr"
 
 
@@ -36,10 +37,19 @@ def emit_str_fn(name: str, text: str, chunk_size: int = 2048) -> str:
     return "\n".join(lines)
 
 
+def read_web_asset(name: str) -> Path:
+    built = BUILD_DIR / name
+    return built if built.exists() else (WEB_DIR / name)
+
+
 def main() -> None:
     html = (BUILD_DIR / "index.html").read_text(encoding="utf-8")
     host_js = (BUILD_DIR / "host.js").read_text(encoding="utf-8")
     glue_mjs = (BUILD_DIR / "loom_ui.mjs").read_text(encoding="utf-8")
+    manifest_json = read_web_asset("manifest.json").read_text(encoding="utf-8")
+    apple_icon_b64 = base64.b64encode(read_web_asset("apple-touch-icon.png").read_bytes()).decode("ascii")
+    icon_192_b64 = base64.b64encode(read_web_asset("icon-192.png").read_bytes()).decode("ascii")
+    icon_512_b64 = base64.b64encode(read_web_asset("icon-512.png").read_bytes()).decode("ascii")
     wasm_bytes = (BUILD_DIR / "loom_ui.wasm").read_bytes()
     if wasm_bytes[:4] != b"\x00asm":
         raise SystemExit("Invalid WebAssembly magic header in loom_ui.wasm")
@@ -56,6 +66,14 @@ def main() -> None:
         emit_str_fn("uiHostJs", host_js, chunk_size=2048),
         "",
         emit_str_fn("uiGlueMjs", glue_mjs, chunk_size=2048),
+        "",
+        emit_str_fn("uiManifestJson", manifest_json, chunk_size=1024),
+        "",
+        emit_str_fn("uiAppleTouchIconBase64", apple_icon_b64, chunk_size=2048),
+        "",
+        emit_str_fn("uiIcon192Base64", icon_192_b64, chunk_size=2048),
+        "",
+        emit_str_fn("uiIcon512Base64", icon_512_b64, chunk_size=2048),
         "",
         emit_str_fn("uiWasmBase64", wasm_b64, chunk_size=4096),
         "",
