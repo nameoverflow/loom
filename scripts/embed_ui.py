@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate `src/ui_assets.sdr` by embedding `ui/build/web/*` and PWA assets."""
 import base64
+import gzip
 import hashlib
 from pathlib import Path
 
@@ -55,6 +56,14 @@ def main() -> None:
     if wasm_bytes[:4] != b"\x00asm":
         raise SystemExit("Invalid WebAssembly magic header in loom_ui.wasm")
     wasm_b64 = base64.b64encode(wasm_bytes).decode("ascii")
+    html_gz = gzip.compress(html.encode("utf-8"), compresslevel=9, mtime=0)
+    host_js_gz = gzip.compress(host_js.encode("utf-8"), compresslevel=9, mtime=0)
+    glue_mjs_gz = gzip.compress(glue_mjs.encode("utf-8"), compresslevel=9, mtime=0)
+    wasm_gz = gzip.compress(wasm_bytes, compresslevel=9, mtime=0)
+    html_gz_b64 = base64.b64encode(html_gz).decode("ascii")
+    host_js_gz_b64 = base64.b64encode(host_js_gz).decode("ascii")
+    glue_mjs_gz_b64 = base64.b64encode(glue_mjs_gz).decode("ascii")
+    wasm_gz_b64 = base64.b64encode(wasm_gz).decode("ascii")
     etag_hash = hashlib.sha256()
     etag_hash.update(host_js.encode("utf-8"))
     etag_hash.update(glue_mjs.encode("utf-8"))
@@ -71,9 +80,15 @@ def main() -> None:
         "",
         emit_str_fn("uiIndexHtml", html, chunk_size=1024),
         "",
+        emit_str_fn("uiIndexHtmlGzipBase64", html_gz_b64, chunk_size=2048),
+        "",
         emit_str_fn("uiHostJs", host_js, chunk_size=2048),
         "",
+        emit_str_fn("uiHostJsGzipBase64", host_js_gz_b64, chunk_size=2048),
+        "",
         emit_str_fn("uiGlueMjs", glue_mjs, chunk_size=2048),
+        "",
+        emit_str_fn("uiGlueMjsGzipBase64", glue_mjs_gz_b64, chunk_size=2048),
         "",
         emit_str_fn("uiManifestJson", manifest_json, chunk_size=1024),
         "",
@@ -85,10 +100,16 @@ def main() -> None:
         "",
         emit_str_fn("uiWasmBase64", wasm_b64, chunk_size=4096),
         "",
+        emit_str_fn("uiWasmGzipBase64", wasm_gz_b64, chunk_size=4096),
+        "",
     ]
     out_text = "\n".join(parts)
     OUT_FILE.write_text(out_text, encoding="utf-8")
-    print(f"Generated {OUT_FILE} ({len(out_text)} bytes; wasm={len(wasm_bytes)} bytes, b64={len(wasm_b64)} chars)")
+    print(
+        f"Generated {OUT_FILE} ({len(out_text)} bytes; "
+        f"wasm={len(wasm_bytes)} -> gz={len(wasm_gz)} bytes, "
+        f"host.js={len(host_js.encode('utf-8'))} -> gz={len(host_js_gz)} bytes)"
+    )
 
 
 if __name__ == "__main__":
