@@ -6,10 +6,11 @@
 /// - Router actor lifecycle, live step status, abort & coalescing wake queue
 /// - Outbound IM sinks & shared `AccountPool`
 
-use std.list.{listAppend, listFilter, listRev}
+use std.list.{listAppend, listFilter, listLen, listRev}
 use std.sync.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarTake}
+use std.task.{spawn}
 use sys.proc.{Child, SigKill, SigTerm, childSignal, childWaitTimeout}
-use sys.time.{nowMs}
+use sys.time.{monotonicMs, nowMs, sleepMs}
 use accounts.{AccountPool, newAccountPool}
 use types.{normalizeSpaceId, routerSessionIdForSpace}
 
@@ -31,13 +32,33 @@ pub data WakeNotice {
     originReplyTo: String,
 }
 
+/// Queued follow-up input waiting on an already-active Task actor (0 extra threads while queued).
+pub data QueuedTaskInput {
+    message: String,
+    tsMs: Int,
+}
+
+/// Subprocess timeout deadline monitored by the single shared timeout reaper (0 per-child timer threads).
+pub data ChildDeadline {
+    key: String,
+    child: Child,
+    deadlineMonoMs: Int,
+    sigTermSentAtMs: Int,
+    timedOutFlag: AtomicInt,
+}
+
 /// `Send`-safe supervision hub shared across WebUI, CLI, Workers, and Daemon.
 pub opaque data RuntimeHub {
     taskLocks: MVar(List(String, MVar Void)),
+    taskActorActive: MVar(List(String, Bool)),
+    taskPendingInputs: MVar(List(String, List QueuedTaskInput)),
     idLock: MVar Void,
     spaceSessionLocks: MVar(List(String, MVar Void)),
     spaceChatLocks: MVar(List(String, MVar Void)),
     activeChildren: MVar(List(String, Child)),
+    childDeadlines: MVar(List ChildDeadline),
+    externalReaper: AtomicInt,
+    lazyReaperLock: MVar Bool,
     jobChildren: MVar(List(String, Child)),
     stoppedJobs: MVar(List String),
     liveWorkers: MVar(List String),
@@ -71,10 +92,15 @@ pub def newRuntimeHub(stateVersion: AtomicInt): RuntimeHub = newRuntimeHubWithTz
 /// Create a `RuntimeHub` initialized with an explicit local timezone offset (minutes east of UTC).
 pub def newRuntimeHubWithTz(stateVersion: AtomicInt, tzOffsetMin: Int): RuntimeHub = RuntimeHub {
     taskLocks: mvarNew(Nil),
+    taskActorActive: mvarNew(Nil),
+    taskPendingInputs: mvarNew(Nil),
     idLock: mvarNew(()),
     spaceSessionLocks: mvarNew(Nil),
     spaceChatLocks: mvarNew(Nil),
     activeChildren: mvarNew(Nil),
+    childDeadlines: mvarNew(Nil),
+    externalReaper: atomicNew(0),
+    lazyReaperLock: mvarNew(false),
     jobChildren: mvarNew(Nil),
     stoppedJobs: mvarNew(Nil),
     liveWorkers: mvarNew(Nil),
@@ -268,6 +294,206 @@ pub def withTaskLock(hub: RuntimeHub, taskId: String, f: () -> a): a = {
 }
 
 // ---------------------------------------------------------------------------
+// Zero-Thread Task Follow-Up Actor Queue (1 thread per running Task, 0 per queued message)
+// ---------------------------------------------------------------------------
+
+/// Atomically claim the single active actor slot for `taskId`, or enqueue `(message, tsMs)`
+/// onto its in-memory follow-up queue with zero extra threads if an actor is already running.
+/// Returns `true` when the caller owns the actor slot and must spawn the single worker loop;
+/// returns `false` when the message was queued for the existing actor to drain.
+pub def enqueueOrClaimTaskActor(hub: RuntimeHub, taskId: String, message: String, tsMs: Int): Bool = {
+    let actCur = mvarTake(hub.taskActorActive);
+    let isActive = match assocFind(actCur, taskId) { Some(b) -> b, None -> false };
+    if (isActive) {
+        let qCur = mvarTake(hub.taskPendingInputs);
+        let existing = match assocFind(qCur, taskId) { Some(xs) -> xs, None -> Nil };
+        mvarPut(hub.taskPendingInputs, assocPut(qCur, taskId, listAppend(existing, [QueuedTaskInput { message: message, tsMs: tsMs }])));
+        mvarPut(hub.taskActorActive, actCur);
+        false
+    } else {
+        mvarPut(hub.taskActorActive, assocPut(actCur, taskId, true));
+        true
+    }
+}
+
+/// Atomically pop the next queued follow-up input for `taskId`, or release its actor slot if empty.
+pub def popNextTaskInputOrRelease(hub: RuntimeHub, taskId: String): Option QueuedTaskInput = {
+    let actCur = mvarTake(hub.taskActorActive);
+    let qCur = mvarTake(hub.taskPendingInputs);
+    let pending = match assocFind(qCur, taskId) { Some(xs) -> xs, None -> Nil };
+    match pending {
+        Cons(next, rest) -> {
+            let nextQ = match rest {
+                Nil -> assocRemove(qCur, taskId),
+                Cons(_, _) -> assocPut(qCur, taskId, rest),
+            };
+            mvarPut(hub.taskPendingInputs, nextQ);
+            mvarPut(hub.taskActorActive, actCur);
+            Some(next)
+        },
+        Nil -> {
+            mvarPut(hub.taskPendingInputs, qCur);
+            mvarPut(hub.taskActorActive, assocRemove(actCur, taskId));
+            None
+        },
+    }
+}
+
+/// Discard any queued follow-up inputs for `taskId` (e.g. when the Task is cancelled).
+pub def clearTaskPendingInputs(hub: RuntimeHub, taskId: String): Void = {
+    let qCur = mvarTake(hub.taskPendingInputs);
+    mvarPut(hub.taskPendingInputs, assocRemove(qCur, taskId))
+}
+
+/// Count how many follow-up messages are currently queued for `taskId`.
+pub def queuedTaskInputCount(hub: RuntimeHub, taskId: String): Int = {
+    let qCur = mvarTake(hub.taskPendingInputs);
+    let n = match assocFind(qCur, taskId) {
+        Some(xs) -> listLen(xs),
+        None -> 0,
+    };
+    mvarPut(hub.taskPendingInputs, qCur);
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Shared Subprocess Timeout Reaper (0 per-subprocess watchdog threads)
+// ---------------------------------------------------------------------------
+
+/// Inform `RuntimeHub` that an external unified background scheduler (e.g. WebUI server loop)
+/// will call `reapExpiredChildDeadlines` periodically, so no standalone lazy reaper thread is needed.
+pub def markHubExternalReaper(hub: RuntimeHub): Void = {
+    atomicStore(hub.externalReaper, 1)
+}
+
+/// Non-blocking sweep of registered subprocess deadlines.
+/// Sends `SigTerm` once `currentMonoMs >= deadlineMonoMs`, then escalates to `SigKill` 1s later
+/// if the child has not yet been unregistered. Returns the number of entries signaled.
+pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
+    let cur = mvarTake(hub.childDeadlines);
+    let keepRev: Cell (List ChildDeadline) = cell Nil;
+    let toTermRev: Cell (List (Child, AtomicInt)) = cell Nil;
+    let toKillRev: Cell (List Child) = cell Nil;
+    let it = cell cur;
+    while (match @it { Nil -> false, _ -> true }) {
+        match @it {
+            Cons(d, rest) -> {
+                it <- rest;
+                if (d.sigTermSentAtMs == 0) {
+                    if (currentMonoMs >= d.deadlineMonoMs) {
+                        toTermRev <- Cons((d.child, d.timedOutFlag), @toTermRev);
+                        keepRev <- Cons(ChildDeadline {
+                            key: d.key,
+                            child: d.child,
+                            deadlineMonoMs: d.deadlineMonoMs,
+                            sigTermSentAtMs: currentMonoMs,
+                            timedOutFlag: d.timedOutFlag,
+                        }, @keepRev)
+                    } else {
+                        keepRev <- Cons(d, @keepRev)
+                    }
+                } else if (currentMonoMs - d.sigTermSentAtMs >= 1000) {
+                    toKillRev <- Cons(d.child, @toKillRev)
+                } else {
+                    keepRev <- Cons(d, @keepRev)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    mvarPut(hub.childDeadlines, listRev(@keepRev));
+
+    let signaled = cell 0;
+    let tc = cell listRev(@toTermRev);
+    while (match @tc { Nil -> false, _ -> true }) {
+        match @tc {
+            Cons((ch, flag), rest) -> {
+                tc <- rest;
+                atomicStore(flag, 1);
+                let _ = childSignal(ch, SigTerm);
+                signaled <- @signaled + 1
+            },
+            Nil -> (),
+        }
+    };
+    let kc = cell listRev(@toKillRev);
+    while (match @kc { Nil -> false, _ -> true }) {
+        match @kc {
+            Cons(ch, rest) -> {
+                kc <- rest;
+                let _ = childSignal(ch, SigKill);
+                signaled <- @signaled + 1
+            },
+            Nil -> (),
+        }
+    };
+    @signaled
+}
+
+/// Count currently registered subprocess deadlines (for tests and diagnostics).
+pub def activeChildDeadlineCount(hub: RuntimeHub): Int = {
+    let cur = mvarTake(hub.childDeadlines);
+    let n = listLen(cur);
+    mvarPut(hub.childDeadlines, cur);
+    n
+}
+
+def ensureStandaloneReaperRunning(hub: RuntimeHub): Void = {
+    if (atomicLoad(hub.externalReaper) == 0) {
+        let already = mvarTake(hub.lazyReaperLock);
+        if (already) {
+            mvarPut(hub.lazyReaperLock, true)
+        } else {
+            mvarPut(hub.lazyReaperLock, true);
+            let _ = spawn(() -> {
+                let done = cell false;
+                while (!@done) {
+                    sleepMs(250);
+                    let _ = reapExpiredChildDeadlines(hub, monotonicMs());
+                    if (activeChildDeadlineCount(hub) == 0) {
+                        let _ = mvarTake(hub.lazyReaperLock);
+                        if (activeChildDeadlineCount(hub) == 0) {
+                            mvarPut(hub.lazyReaperLock, false);
+                            done <- true
+                        } else {
+                            mvarPut(hub.lazyReaperLock, true)
+                        }
+                    }
+                }
+            });
+            ()
+        }
+    }
+}
+
+/// Register a subprocess timeout deadline under `key` with zero per-subprocess watchdog threads.
+pub def registerChildDeadline(
+    hub: RuntimeHub,
+    key: String,
+    child: Child,
+    deadlineMonoMs: Int,
+    timedOutFlag: AtomicInt
+): Void = {
+    let cur = mvarTake(hub.childDeadlines);
+    let filtered = listFilter(cur, (d: ChildDeadline) -> d.key != key);
+    let next = Cons(ChildDeadline {
+        key: key,
+        child: child,
+        deadlineMonoMs: deadlineMonoMs,
+        sigTermSentAtMs: 0,
+        timedOutFlag: timedOutFlag,
+    }, filtered);
+    mvarPut(hub.childDeadlines, next);
+    ensureStandaloneReaperRunning(hub)
+}
+
+/// Remove the subprocess timeout deadline for `key` once the process exits.
+pub def unregisterChildDeadline(hub: RuntimeHub, key: String): Void = {
+    let cur = mvarTake(hub.childDeadlines);
+    mvarPut(hub.childDeadlines, listFilter(cur, (d: ChildDeadline) -> d.key != key))
+}
+
+// ---------------------------------------------------------------------------
 // Active Child Process Registry (enables real process-group cancellation)
 // ---------------------------------------------------------------------------
 
@@ -286,6 +512,8 @@ pub def unregisterTaskChild(hub: RuntimeHub, taskId: String): Void = {
 /// Terminate a running task's process group (`SigTerm`, grace wait, then `SigKill`).
 /// Returns `true` if a live child was signaled.
 pub def cancelTaskChild(hub: RuntimeHub, taskId: String): Bool = {
+    clearTaskPendingInputs(hub, taskId);
+    unregisterChildDeadline(hub, taskId);
     let cur = mvarTake(hub.activeChildren);
     match assocFind(cur, taskId) {
         None -> {
@@ -906,6 +1134,10 @@ pub def stopJobChild(hub: RuntimeHub, jobId: String): Bool = {
 
 /// Kill all active task children and background job children cleanly on shutdown.
 pub def shutdownHub(hub: RuntimeHub): Void = {
+    let _ = mvarTake(hub.childDeadlines);
+    mvarPut(hub.childDeadlines, Nil);
+    let _ = mvarTake(hub.taskPendingInputs);
+    mvarPut(hub.taskPendingInputs, Nil);
     let children = mvarTake(hub.activeChildren);
     mvarPut(hub.activeChildren, Nil);
     let c1 = cell children;

@@ -4,16 +4,17 @@ use std.list.{listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strTrim}
 use std.sync.{Chan, chanSend, chanTryRecv}
-use std.task.{Task, spawn}
+use std.task.{spawn}
 use sys.fs.{fileExists, isDir, readFile, removeDirAll, writeFileAtomic}
 use sys.proc.{cmdOwnGroup, command, runTimeout}
 use sys.time.{nowMs, sleepMs}
 use types.*
-use store.{appendNotification, appendSessionEntry, listOpenTasks, listTasks, loadConfig, loadSession, saveTask}
+use store.{appendNotification, appendSessionEntry, listOpenTasks, listTasks, loadConfig, loadSession, loadTask, saveTask}
 use handover.{nextSeq}
 use runtime.{
-    RuntimeHub, bumpHubVersion, getSpaceRouterLastActivityMs, getTaskLastActivityMs,
-    hasLiveTaskWorker, newStandaloneHub, runningSpaceIds, setTaskProgress, shouldEmitWatchdogNudge,
+    QueuedTaskInput, RuntimeHub, bumpHubVersion, clearTaskPendingInputs, enqueueOrClaimTaskActor,
+    getSpaceRouterLastActivityMs, getTaskLastActivityMs, hasLiveTaskWorker, newStandaloneHub,
+    popNextTaskInputOrRelease, runningSpaceIds, setTaskProgress, shouldEmitWatchdogNudge,
 }
 use dev_tools.{cleanupGitWorktree, isGitWorktreeClean, sendWebhookNotification}
 use worker.{runTaskByIdEx, runTriggerTickEx}
@@ -50,7 +51,10 @@ def maybeNotifyAll(cfg: LoomConfig, title: String, kind: String, body: String): 
     sendWebhookNotification(cfg.notifyWebhook, title, kind, body)
 }
 
-/// Spawn a Task Worker asynchronously on a background thread (`std.task.spawn`) with shared `RuntimeHub`.
+/// Dispatch a Task Worker turn asynchronously using a 1-thread-per-Task actor loop (`enqueueOrClaimTaskActor`).
+/// If the Task already has an active actor thread, `(inputMessage, tsMs)` is queued in memory with ZERO extra
+/// threads and drained in FIFO order on the existing actor thread once the current turn finishes.
+/// Returns `true` if a new actor thread was spawned, or `false` if queued onto the running actor.
 pub def spawnAsyncWorkerEx(
     dataDir: String,
     hub: RuntimeHub,
@@ -58,27 +62,87 @@ pub def spawnAsyncWorkerEx(
     inputMessage: String,
     tsMs: Int,
     eventCh: Chan String
-): Task Void = spawn(() -> {
-    match runTaskByIdEx(dataDir, hub, taskId, inputMessage, tsMs) {
-        Ok(doneTask) -> {
-            let stLabel = taskStatusLabel(doneTask.status);
-            let line = "[bg] Task " + doneTask.id + " -> " + stLabel + ": " + doneTask.lastResult;
-            let _ = appendNotification(dataDir, nowMs(), "task", line);
-            let cfg = loadConfig(dataDir);
-            maybeNotifyAll(cfg, "Loom Task " + doneTask.id + " (" + stLabel + ")", "task", doneTask.lastResult);
-            let _ = chanSend(eventCh, line);
-            ()
-        },
-        Err(err) -> {
-            let line = "[bg] Task " + taskId + " failed: " + err;
-            let _ = appendNotification(dataDir, nowMs(), "error", line);
-            let cfg = loadConfig(dataDir);
-            maybeNotifyAll(cfg, "Loom Task " + taskId + " failed", "error", err);
-            let _ = chanSend(eventCh, line);
-            ()
-        },
+): Bool = {
+    if (!enqueueOrClaimTaskActor(hub, taskId, inputMessage, tsMs)) {
+        false
+    } else {
+        let _ = spawn(() -> {
+            let curMsg = cell inputMessage;
+            let curTs = cell tsMs;
+            let running = cell true;
+            while (@running) {
+                let turnRes = runTaskByIdEx(dataDir, hub, taskId, @curMsg, @curTs);
+                match popNextTaskInputOrRelease(hub, taskId) {
+                    Some(QueuedTaskInput { message: nextMsg, tsMs: nextTs }) -> {
+                        // Record any intermediate error without dropping visibility, then prepare the
+                        // task cleanly for the queued follow-up on this same actor thread.
+                        match turnRes {
+                            Err(err) -> {
+                                let errLine = "[bg] Task " + taskId + " failed: " + err;
+                                let _ = appendNotification(dataDir, nowMs(), "error", errLine);
+                                ()
+                            },
+                            Ok(_) -> (),
+                        };
+                        match loadTask(dataDir, taskId) {
+                            Ok(latestTask) -> match acceptTaskFollowup(latestTask, nextTs) {
+                                Ok(resumed) -> {
+                                    let _ = saveTask(dataDir, resumed);
+                                    curMsg <- nextMsg;
+                                    curTs <- nextTs
+                                },
+                                Err(_) -> {
+                                    // Task was cancelled while queued follow-up waited; release actor slot and emit final state.
+                                    clearTaskPendingInputs(hub, taskId);
+                                    let _ = popNextTaskInputOrRelease(hub, taskId);
+                                    match turnRes {
+                                        Ok(doneTask) -> {
+                                            let stLabel = taskStatusLabel(doneTask.status);
+                                            let line = "[bg] Task " + doneTask.id + " -> " + stLabel + ": " + doneTask.lastResult;
+                                            let _ = appendNotification(dataDir, nowMs(), "task", line);
+                                            let _ = chanSend(eventCh, line);
+                                            ()
+                                        },
+                                        Err(_) -> (),
+                                    };
+                                    running <- false
+                                },
+                            },
+                            Err(_) -> {
+                                clearTaskPendingInputs(hub, taskId);
+                                let _ = popNextTaskInputOrRelease(hub, taskId);
+                                running <- false
+                            },
+                        }
+                    },
+                    None -> {
+                        match turnRes {
+                            Ok(doneTask) -> {
+                                let stLabel = taskStatusLabel(doneTask.status);
+                                let line = "[bg] Task " + doneTask.id + " -> " + stLabel + ": " + doneTask.lastResult;
+                                let _ = appendNotification(dataDir, nowMs(), "task", line);
+                                let cfg = loadConfig(dataDir);
+                                maybeNotifyAll(cfg, "Loom Task " + doneTask.id + " (" + stLabel + ")", "task", doneTask.lastResult);
+                                let _ = chanSend(eventCh, line);
+                                ()
+                            },
+                            Err(err) -> {
+                                let line = "[bg] Task " + taskId + " failed: " + err;
+                                let _ = appendNotification(dataDir, nowMs(), "error", line);
+                                let cfg = loadConfig(dataDir);
+                                maybeNotifyAll(cfg, "Loom Task " + taskId + " failed", "error", err);
+                                let _ = chanSend(eventCh, line);
+                                ()
+                            },
+                        };
+                        running <- false
+                    },
+                }
+            }
+        });
+        true
     }
-})
+}
 
 /// Backwards-compatible async worker launcher using a standalone RuntimeHub.
 pub def spawnAsyncWorker(
@@ -87,7 +151,7 @@ pub def spawnAsyncWorker(
     inputMessage: String,
     tsMs: Int,
     eventCh: Chan String
-): Task Void =
+): Bool =
     spawnAsyncWorkerEx(dataDir, newStandaloneHub(), taskId, inputMessage, tsMs, eventCh)
 
 /// Non-blocking drain of all pending notice lines from `eventCh`.
