@@ -32,14 +32,15 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 
 ## 2. 核心架构与运行机制
 
-### 2.1 Sessionless Router 与 13 个正交工具
-- 全局维护一条连续、可中断的 `router` 会话（`sessions/router.jsonl`），每次调用注入 Shared Workspace Memory、Top-8 优先级开放任务板、最近 5 条已完成任务（`Recently Done Tasks`，便于引导优先 `task_send` 复用同仓库/同主题任务而非无脑新建）和热加载的 Skills 索引。
+### 2.1 Sessionless Router、Persistent Spaces 与 13 个正交工具
+- **克制的多域并发（Persistent Spaces — 隔离注意力，共享能力）**：默认保留 `"main"` Space（`sessions/router.jsonl`，100% 兼容既有单对话），支持按低关联长期领域创建 3–6 个持久 Space（持久化在 `<dataDir>/spaces.json`）。每个 Space 独享独立 Router 对话流（`sessions/router_<id>.jsonl`）、独立并发 Router Actor 与锁、归属 Task/Trigger 与唤醒路由（`space_id`）、独立 Space 记忆（`spaces/<id>/MEMORY.md`）及可选默认 `workdir` / `model` / `thinking_level` / `instructions`；账号配额池、MCP、Skills、浏览器、IM 渠道、文件系统与只读跨 Space `search` 全局共享。
+- 每次调用注入全局 Shared Workspace Memory + 当前 Space Memory（非 `main` 时）、所有 Spaces 索引、当前 Space 的 Top-8 优先级开放任务板、最近 5 条已完成任务（`Recently Done Tasks`）和热加载的共享 Skills 索引。
 - **显式出口规则（Explicit Egress）+ Held Post + 一等交互卡片**：纯文本 assistant 输出仅作为内部思考，不对 WebUI 或 IM 用户可见；所有对用户可见的回复、跨渠道推送及结构化决策卡片（`card: {type: "options"|"text", options: [...]}`，含 `recommended` 与零 Token `action: "close"`）必须通过 `send_message` 完成。若思考期间有新用户消息到达，`send_message` 自动返回 `held:` 令 Router 重读后再答；IM 端自动渲染为 `1/2/3` 编号快捷回复。
 - **13 个工具**：
-  - 交互、记忆与技能：`send_message`、`memory_update`、`skill_upsert`（直接读写 `~/.loom/skills/<id>/SKILL.md`，无需起 Worker）
-  - 只读直查：`read_file`（支持 UTF-8 文件、目录列举、图片视觉检查及 `.docx`/`.xlsx`/`.doc`/`.xls`/`.wps`/`.et`/`.rtf` 自动提取）、`http_request`、`web_search`（通过本地 CLI `agy`/`codex --search`/`claude`）、`search`（统一检索 Router 历史、全部 Task 元数据与独立 transcript，或按 `from_seq` 顺序读取）
-  - 委派、调度与后台作业：`task_create`（记录 IM 来源渠道、自动分配专属 workspace 与并发同仓库保护）、`task_send`、`task_update`（改 Task 元数据/模型/思考强度/`archived` 归档状态、暂停/编辑 Trigger、查看/合并/清理 `isolate_branch` worktree）、`task_cancel`、`trigger_create`、`job_manage`（`list`/`log`/`stop`/`start` 持久后台作业）
-- 后台任务完成、进入 `NeedsInput` 或 Trigger 触发时，通过短窗口合并唤醒（Wake Coalescing）主动唤醒 Router 汇报（Writes-First），并自动回流至原 IM 渠道；若为父任务领导的子任务（`parent_task_id` 非空），则拦截并直接唤醒父任务汇报，不刷屏 Router/IM。
+  - 交互、记忆与技能：`send_message`、`memory_update`（支持 `scope: "space" | "global"`，在非 `main` Space 默认写入当前 Space 记忆）、`skill_upsert`（直接读写 `~/.loom/skills/<id>/SKILL.md`，无需起 Worker）
+  - 只读直查：`read_file`（支持 UTF-8 文件、目录列举、图片视觉检查及 `.docx`/`.xlsx`/`.doc`/`.xls`/`.wps`/`.et`/`.rtf` 自动提取）、`http_request`、`web_search`（通过本地 CLI `agy`/`codex --search`/`claude`）、`search`（默认检索当前 Space 历史与 Task；支持 `space: "all"` 或指定 `space: "<id>"` 跨 Space 只读检索，或按 `from_seq` 顺序读取）
+  - 委派、调度与后台作业：`task_create`（自动打上 `space_id` 并继承 Space 默认 `workdir`、记录 IM 来源渠道、自动分配专属 workspace 与并发同仓库保护）、`task_send`、`task_update`（改 Task 元数据/模型/思考强度/`archived` 归档状态、暂停/编辑 Trigger、查看/合并/清理 `isolate_branch` worktree）、`task_cancel`、`trigger_create`（继承 Space `space_id` 与默认 `workdir`）、`job_manage`（`list`/`log`/`stop`/`start` 持久后台作业）
+- 后台任务完成、进入 `NeedsInput` 或 Trigger 触发时，通过短窗口合并唤醒（Wake Coalescing）主动唤醒所属 Space 的 Router 汇报（Writes-First），并自动回流至原 IM 渠道；若为父任务领导的子任务（`parent_task_id` 非空），则拦截并直接唤醒父任务汇报，不刷屏 Router/IM。
 
 ### 2.2 Task 状态机、协作层级与目录资源生命周期
 - **4+1 状态 + 归档位**：`Running` | `NeedsInput(question)` | `Done` | `Failed(err)` | `Cancelled`，外加 `archived` 归档标志（`task_update(archived=true)` 或 `POST /api/tasks/:tid/archive`，归档后从默认任务板与侧栏隐藏，并自动清理干净的 git worktree）。
@@ -90,14 +91,15 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 ### 2.8 6 平台 IM 网关（`[[im_channels]]`）
 - 支持平台：`wechat`（个人微信 iLink Bot，扫码登录，凭证存 `<dataDir>/wechat_<name>.json`，启动时自动加载，无需公网 IP，仅允许 `https://*.weixin.qq.com`）、`telegram`（长轮询）、`slack`（Socket Mode）、`wecom`（企微 AI Bot WebSocket）、`feishu`（Webhook `/api/im/feishu/:name`）、`webhook`（`/api/im/webhook/:name`）。
 - 支持 `allowed_chat_ids` 白名单或 `allow_all = true`，具备消息去重回执与附件下载。
-- **零 Token 斜杠命令**：`/help`、`/status`、`/accounts`、`/tasks`、`/cancel <task_id>`、`/bind <task_id>`（将当前聊天/话题直连到指定 Task，持久化于 `im_bindings.json`）、`/unbind`、`/handover [note]`。
+- **零 Token 斜杠命令**：`/help`、`/status`、`/accounts`、`/tasks`、`/spaces`、`/space <id>`（切换/绑定当前聊天到指定 Space）、`/cancel <task_id>`、`/bind <task_id>` 或 `/bind space:<id>`（持久化于 `im_bindings.json`）、`/unbind`、`/handover [note]`。
 
 ## 3. 目录结构、配置与环境变量
 
 ### 3.1 `<dataDir>`（默认 `~/.loom`）布局
 - `loom.toml` — 主配置文件（WebUI 修改顶层配置时保留注释与 `[[...]]` 段落）
 - `WORKSPACE_MEMORY.md` — 版本化全局共享记忆（<= 4 KB）
-- `sessions/router.jsonl`、`sessions/task_<tid>.jsonl` — 追加式会话日志
+- `spaces.json`、`spaces/<id>/MEMORY.md` — 持久领域 Space 配置与按 Space 隔离的领域记忆
+- `sessions/router.jsonl`、`sessions/router_<id>.jsonl`、`sessions/task_<tid>.jsonl` — 追加式会话日志
 - `tasks/<tid>.json` — Task/Trigger 持久化记录
 - `skills/<id>/SKILL.md` — 平铺热加载 Skills
 - `artifacts/` — 上传附件与大输出溢出文件
@@ -147,7 +149,7 @@ loom accounts [--refresh] | account-login <id> | wechat-login [name]
 - **5 个视图**：`Router`（主对话、Handover、Needs Input 卡片）、`Task`（独立会话、Git Diff、续跑输入）、`Accounts`、`IM`、`Settings`（含 Workspace Memory 与 Trigger 手动 tick）。
 - **富文本渲染**：数学公式仅支持 `$$...$$`（单 `$` 保留给货币），支持 `mermaid`/`svg` 及轻量交互 `viz` JSON 块。
 - **鉴权**：配置 `auth_token` 后，除静态资源、`/__hmr`、`/api/health`、`/api/auth/*`、`/api/im/webhook/*`、`/api/im/feishu/*` 外均需 `Authorization: Bearer <tok>` 或 `loom_token` Cookie。
-- **主要端点**：`/api/state`、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop`、`/api/tasks`、`/api/tasks/:tid`、`/api/tasks/:tid/diff`、`/api/tasks/:tid/message`、`/api/tasks/:tid/cancel`、`/api/accounts/*`、`/api/im/*`、`/api/config`、`/api/memory`、`/api/handover`、`/api/triggers/tick`、`/api/dev/status`、`/api/dev/reload`。
+- **主要端点**：`/api/spaces`（GET/POST/DELETE）、`/api/state?space=<id>`、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop?space=<id>`、`/api/tasks`、`/api/tasks/:tid`、`/api/tasks/:tid/diff`、`/api/tasks/:tid/message`、`/api/tasks/:tid/cancel`、`/api/accounts/*`、`/api/im/*`、`/api/config`、`/api/memory`（支持可选 `space_id`）、`/api/handover`、`/api/history/search?q=...&space=<id|all>`、`/api/triggers/tick`、`/api/dev/status`、`/api/dev/reload`。
 
 ### 4.3 构建、测试与资源嵌入
 ```sh

@@ -4,8 +4,9 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Si
 
 ## Core Design
 
-1. **Sessionless Async Router (10 Orthogonal Tools) + Isolated CLI Tasks**:
-   - One continuous, interruptible `router` conversation handles quick lookups (`read_file`, `http_request`, `web_search`, `search`, `memory_update`) and delegates real coding, shell, browser, or multi-step work to isolated external CLI Workers (`task_create`, `task_send`, `task_cancel`, `trigger_create`).
+1. **Sessionless Async Router + Restrained Persistent Spaces ("Isolate Attention, Share Capabilities") + Isolated CLI Tasks**:
+   - Supports the default `"main"` Space (`sessions/router.jsonl`, 100% backward-compatible) plus long-lived domain Spaces (`spaces.json`, `sessions/router_<id>.jsonl`, `spaces/<id>/MEMORY.md`) with independent concurrent Router actors/locks, Space-scoped Tasks & wake routing, optional default `workdir`/`model`/`thinking_level`/`instructions`, and shared accounts, MCP, Skills, IM channels, and cross-space read-only `search(space="all")`.
+   - Each Space's continuous, interruptible Router handles quick lookups (`read_file`, `http_request`, `web_search`, `search`, `memory_update`) and delegates real coding, shell, browser, or multi-step work to isolated external CLI Workers (`task_create`, `task_send`, `task_cancel`, `trigger_create`).
    - **Explicit Egress (`send_message`)**: Plain assistant text stays silent internal thought; every user-visible reply or proactive cross-channel IM delivery goes explicitly through `send_message(text, files?, channel?)`.
    - **Writes-First Proactive Wake**: When a background Task finishes, needs input, or a Trigger fires, Router wakes automatically and posts a concise update.
 2. **Clean 4+1 Task State Machine & Crash Recovery**:
