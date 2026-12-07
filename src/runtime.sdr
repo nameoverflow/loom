@@ -1,16 +1,24 @@
 /// Runtime supervision hub (`runtime`):
-/// - Per-task exclusive `MVar` locks (serializes follow-ups so JSONL/JSON never race)
-/// - Task ID allocation lock
+/// - Single-threaded `std.conc.Actor` owning O(1) `std.map.Map` tables for Space/Task state,
+///   per-key mutexes, active child processes, persistent CLI handles, IM sinks, and watchdogs
+///   (zero nested MVar lock inversion; all blocking I/O & locks run strictly outside the actor)
+/// - Task ID & drafts allocation locks
 /// - Active `sys.proc.Child` process-group registry (enables real `cancel` kill)
 /// - Live progress status line per active Task (pushed to WebUI SSE)
 /// - Router actor lifecycle, live step status, abort & coalescing wake queue
 /// - Outbound IM sinks & shared `AccountPool`
 
 use std.codec.{VArr, VInt, VObj, VStr}
-use std.control.{contains, findMap, forEach}
-use std.list.{listAny, listAppend, listFilter, listFold, listLen, listRev}
+use std.conc.{
+    Actor, AtomicInt, Chan, MVar, actorAsk, actorSpawn, actorStop,
+    atomicAdd, atomicLoad, atomicNew, atomicStore,
+    chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn,
+}
+use std.control.{forEach}
+use std.hash.{Hash}
+use std.list.{listAppend, listFold, listLen, listRev}
+use std.map.{Map, mapClear, mapContains, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove}
 use std.str.{intToStr, strContains, strStartsWith, strTrim}
-use std.conc.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
 use sys.fs.{removeDirAll, removeFile}
 use sys.proc.{Child, Pipe, SigKill, SigTerm, childSignal, childWaitTimeout, pipeClose, pipeWrite}
 use sys.time.{monotonicMs, nowMs, sleepMs}
@@ -110,50 +118,132 @@ pub data PersistentHandle {
     pendingSteers: MVar (List SteerRecord),
 }
 
+// ---------------------------------------------------------------------------
+// Private Actor-Owned O(1) State Tables (thread-pinned inside `stateActor`)
+// ---------------------------------------------------------------------------
+
+data SpaceRuntimeState {
+    sessionLock: MVar Void,
+    chatLock: MVar Void,
+    running: Cell Bool,
+    aborted: Cell Bool,
+    wakePending: Cell Bool,
+    actorActive: Cell Bool,
+    status: Cell String,
+    phaseKind: Cell String,
+    phaseSinceMs: Cell Int,
+    turnStartedAtMs: Cell Int,
+    lastActivityMs: Cell Int,
+    wakeQueue: Cell (List WakeNotice),
+    wakeRunnerActive: Cell Bool,
+    turnCtx: Cell (Option (String, Int)),
+}
+
+data TaskRuntimeState {
+    execLock: MVar Void,
+    sessionLock: MVar Void,
+    actorActive: Cell Bool,
+    pendingInputs: Cell (List QueuedTaskInput),
+    steerSeqs: Cell (List (String, Int)),
+    liveWorker: Cell Bool,
+    progress: Cell String,
+    phaseKind: Cell String,
+    phaseSinceMs: Cell Int,
+    startedAtMs: Cell Int,
+    lastActivityMs: Cell Int,
+}
+
+data HubState {
+    spaces: Map String SpaceRuntimeState,
+    tasks: Map String TaskRuntimeState,
+    activeChildren: Map String Child,
+    childDeadlines: Map String ChildDeadline,
+    jobChildren: Map String Child,
+    stoppedJobs: Map String Bool,
+    imSinks: Map String (Chan ImSinkReq),
+    imTxCounts: Map String Int,
+    watchdogNotified: Map String Int,
+    persistentSessions: Map String PersistentHandle,
+    serverApiUrl: Cell String,
+    workerApiToken: Cell String,
+}
+
+def newSpaceRuntimeState(): SpaceRuntimeState = SpaceRuntimeState {
+    sessionLock: mvarNew(()),
+    chatLock: mvarNew(()),
+    running: cell false,
+    aborted: cell false,
+    wakePending: cell false,
+    actorActive: cell false,
+    status: cell "",
+    phaseKind: cell "",
+    phaseSinceMs: cell 0,
+    turnStartedAtMs: cell 0,
+    lastActivityMs: cell 0,
+    wakeQueue: cell Nil,
+    wakeRunnerActive: cell false,
+    turnCtx: cell None,
+}
+
+def newTaskRuntimeState(): TaskRuntimeState = TaskRuntimeState {
+    execLock: mvarNew(()),
+    sessionLock: mvarNew(()),
+    actorActive: cell false,
+    pendingInputs: cell Nil,
+    steerSeqs: cell Nil,
+    liveWorker: cell false,
+    progress: cell "",
+    phaseKind: cell "",
+    phaseSinceMs: cell 0,
+    startedAtMs: cell 0,
+    lastActivityMs: cell 0,
+}
+
+def newHubState(): HubState = HubState {
+    spaces: mapNew(),
+    tasks: mapNew(),
+    activeChildren: mapNew(),
+    childDeadlines: mapNew(),
+    jobChildren: mapNew(),
+    stoppedJobs: mapNew(),
+    imSinks: mapNew(),
+    imTxCounts: mapNew(),
+    watchdogNotified: mapNew(),
+    persistentSessions: mapNew(),
+    serverApiUrl: cell "",
+    workerApiToken: cell "",
+}
+
+def getOrCreateSpace(st: HubState, sid: String): SpaceRuntimeState =
+    match mapGet(st.spaces, sid) {
+        Some(sp) -> sp,
+        None -> {
+            let sp = newSpaceRuntimeState();
+            mapInsert(st.spaces, sid, sp);
+            sp
+        },
+    }
+
+def getOrCreateTask(st: HubState, tid: String): TaskRuntimeState =
+    match mapGet(st.tasks, tid) {
+        Some(ts) -> ts,
+        None -> {
+            let ts = newTaskRuntimeState();
+            mapInsert(st.tasks, tid, ts);
+            ts
+        },
+    }
+
 /// `Send`-safe supervision hub shared across WebUI, CLI, Workers, and Daemon.
 pub opaque data RuntimeHub {
-    taskLocks: MVar(List(String, MVar Void)),
-    taskSessionLocks: MVar(List(String, MVar Void)),
-    taskActorActive: MVar(List(String, Bool)),
-    taskPendingInputs: MVar(List(String, List QueuedTaskInput)),
-    taskSteerSeqs: MVar(List(String, List (String, Int))),
+    stateActor: Actor HubState,
     idLock: MVar Void,
     draftsLock: MVar Void,
-    spaceSessionLocks: MVar(List(String, MVar Void)),
-    spaceChatLocks: MVar(List(String, MVar Void)),
-    activeChildren: MVar(List(String, Child)),
-    childDeadlines: MVar(List ChildDeadline),
     externalReaper: AtomicInt,
     lazyReaperLock: MVar Bool,
-    jobChildren: MVar(List(String, Child)),
-    stoppedJobs: MVar(List String),
-    liveWorkers: MVar(List String),
-    progressMap: MVar(List(String, String)),
-    taskPhaseKindMap: MVar(List(String, String)),
-    taskPhaseSinceMap: MVar(List(String, Int)),
-    taskStartedAtMap: MVar(List(String, Int)),
-    taskLastActivityMap: MVar(List(String, Int)),
-    imSinks: MVar(List(String, Chan ImSinkReq)),
-    imTxCounts: MVar(List(String, Int)),
     accountPool: AccountPool,
     stateVersion: AtomicInt,
-    spaceRunning: MVar(List(String, Bool)),
-    spaceAbortFlags: MVar(List(String, Bool)),
-    spacePendingWakes: MVar(List(String, Bool)),
-    spaceActorActive: MVar(List(String, Bool)),
-    spaceStatus: MVar(List(String, String)),
-    spacePhaseKind: MVar(List(String, String)),
-    spacePhaseSince: MVar(List(String, Int)),
-    spaceTurnStartedAt: MVar(List(String, Int)),
-    spaceLastActivity: MVar(List(String, Int)),
-    watchdogNotifiedMap: MVar(List(String, Int)),
     localTzOffsetMin: Int,
-    spaceWakeQueues: MVar(List(String, List WakeNotice)),
-    spaceWakeRunners: MVar(List(String, Bool)),
-    serverApiUrl: MVar String,
-    workerApiToken: MVar String,
-    persistentSessions: MVar(List(String, PersistentHandle)),
-    spaceRouterTurnCtx: MVar(List(String, (String, Int))),
 }
 
 /// Create a `RuntimeHub` bound to a shared `stateVersion` atomic (used by WebUI SSE).
@@ -161,48 +251,14 @@ pub def newRuntimeHub(stateVersion: AtomicInt): RuntimeHub = newRuntimeHubWithTz
 
 /// Create a `RuntimeHub` initialized with an explicit local timezone offset (minutes east of UTC).
 pub def newRuntimeHubWithTz(stateVersion: AtomicInt, tzOffsetMin: Int): RuntimeHub = RuntimeHub {
-    taskLocks: mvarNew(Nil),
-    taskSessionLocks: mvarNew(Nil),
-    taskActorActive: mvarNew(Nil),
-    taskPendingInputs: mvarNew(Nil),
-    taskSteerSeqs: mvarNew(Nil),
+    stateActor: actorSpawn(() -> newHubState()),
     idLock: mvarNew(()),
     draftsLock: mvarNew(()),
-    spaceSessionLocks: mvarNew(Nil),
-    spaceChatLocks: mvarNew(Nil),
-    activeChildren: mvarNew(Nil),
-    childDeadlines: mvarNew(Nil),
     externalReaper: atomicNew(0),
     lazyReaperLock: mvarNew(false),
-    jobChildren: mvarNew(Nil),
-    stoppedJobs: mvarNew(Nil),
-    liveWorkers: mvarNew(Nil),
-    progressMap: mvarNew(Nil),
-    taskPhaseKindMap: mvarNew(Nil),
-    taskPhaseSinceMap: mvarNew(Nil),
-    taskStartedAtMap: mvarNew(Nil),
-    taskLastActivityMap: mvarNew(Nil),
-    imSinks: mvarNew(Nil),
-    imTxCounts: mvarNew(Nil),
     accountPool: newAccountPool(),
     stateVersion: stateVersion,
-    spaceRunning: mvarNew(Nil),
-    spaceAbortFlags: mvarNew(Nil),
-    spacePendingWakes: mvarNew(Nil),
-    spaceActorActive: mvarNew(Nil),
-    spaceStatus: mvarNew(Nil),
-    spacePhaseKind: mvarNew(Nil),
-    spacePhaseSince: mvarNew(Nil),
-    spaceTurnStartedAt: mvarNew(Nil),
-    spaceLastActivity: mvarNew(Nil),
-    watchdogNotifiedMap: mvarNew(Nil),
     localTzOffsetMin: tzOffsetMin,
-    spaceWakeQueues: mvarNew(Nil),
-    spaceWakeRunners: mvarNew(Nil),
-    serverApiUrl: mvarNew(""),
-    workerApiToken: mvarNew(""),
-    persistentSessions: mvarNew(Nil),
-    spaceRouterTurnCtx: mvarNew(Nil),
 }
 
 /// Read the cached local UTC offset in minutes for Cron/Trigger evaluation.
@@ -223,39 +279,30 @@ pub def bumpHubVersion(hub: RuntimeHub): Int = {
 /// Read the current state version.
 pub def hubVersion(hub: RuntimeHub): Int = atomicLoad(hub.stateVersion)
 
+def withMVarLock(mu: MVar Void, f: () -> a): a = {
+    let _ = mvarTake(mu);
+    let res = f();
+    mvarPut(mu, ());
+    res
+}
+
 // ---------------------------------------------------------------------------
-// Keyed association list helpers (pure, O(N) for small active maps)
+// Outbound IM Sinks & Counters
 // ---------------------------------------------------------------------------
-
-def assocFind(xs: List (String, a), key: String): Option a =
-    findMap(xs, (pair: (String, a)) -> match pair {
-        (k, v) if (k == key) -> Some(v),
-        _ -> None,
-    })
-
-def assocPut(xs: List (String, a), key: String, val: a): List (String, a) =
-    Cons((key, val), listFilter(xs, (pair) -> match pair { (k, _) -> k != key }))
-
-def assocRemove(xs: List (String, a), key: String): List (String, a) =
-    listFilter(xs, (pair) -> match pair { (k, _) -> k != key })
 
 /// Register an active `Send`-safe outbound IM sink channel (e.g. live WeCom WebSocket or test spy).
-pub def registerImSink(hub: RuntimeHub, channelName: String, sinkCh: Chan ImSinkReq): Void = {
-    let cur = mvarTake(hub.imSinks);
-    mvarPut(hub.imSinks, assocPut(cur, channelName, sinkCh))
-}
+pub def registerImSink(hub: RuntimeHub, channelName: String, sinkCh: Chan ImSinkReq): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.imSinks, channelName, sinkCh))
 
 /// Remove a previously registered IM sink when its socket closes.
 pub def unregisterImSink(hub: RuntimeHub, channelName: String): Void = {
-    let cur = mvarTake(hub.imSinks);
-    mvarPut(hub.imSinks, assocRemove(cur, channelName))
+    let _ = actorAsk(hub.stateActor, (st: HubState) -> mapRemove(st.imSinks, channelName));
+    ()
 }
 
 /// Send one text payload through a registered live IM sink if present.
 pub def trySendViaImSink(hub: RuntimeHub, channelName: String, replyToken: String, text: String): Option (Result Void String) = {
-    let cur = mvarTake(hub.imSinks);
-    let found = assocFind(cur, channelName);
-    mvarPut(hub.imSinks, cur);
+    let found = actorAsk(hub.stateActor, (st: HubState) -> mapGet(st.imSinks, channelName));
     match found {
         None -> None,
         Some(ch) -> {
@@ -273,102 +320,55 @@ pub def trySendViaImSink(hub: RuntimeHub, channelName: String, replyToken: Strin
 }
 
 /// Increment outbound `send_message` counter for an IM channel.
-pub def bumpImTxCount(hub: RuntimeHub, channelName: String): Void = {
-    let cur = mvarTake(hub.imTxCounts);
-    let prev = match assocFind(cur, channelName) {
-        Some(n) -> n,
-        None -> 0,
-    };
-    mvarPut(hub.imTxCounts, assocPut(cur, channelName, prev + 1))
-}
+pub def bumpImTxCount(hub: RuntimeHub, channelName: String): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let prev = match mapGet(st.imTxCounts, channelName) { Some(n) -> n, None -> 0 };
+        mapInsert(st.imTxCounts, channelName, prev + 1)
+    })
 
 /// Read outbound `send_message` counter for an IM channel.
-pub def getImTxCount(hub: RuntimeHub, channelName: String): Int = {
-    let cur = mvarTake(hub.imTxCounts);
-    let n = match assocFind(cur, channelName) {
-        Some(v) -> v,
-        None -> 0,
-    };
-    mvarPut(hub.imTxCounts, cur);
-    n
-}
+pub def getImTxCount(hub: RuntimeHub, channelName: String): Int =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.imTxCounts, channelName) { Some(n) -> n, None -> 0 })
 
 // ---------------------------------------------------------------------------
-// Task ID lock & Per-Task execution mutex
+// Task ID lock & Per-Space / Per-Task Execution Mutexes
 // ---------------------------------------------------------------------------
 
 /// Serialize task ID allocation to eliminate duplicate IDs under concurrent creation.
-pub def withIdLock(hub: RuntimeHub, f: () -> a): a = {
-    let _ = mvarTake(hub.idLock);
-    let res = f();
-    mvarPut(hub.idLock, ());
-    res
-}
+pub def withIdLock(hub: RuntimeHub, f: () -> a): a = withMVarLock(hub.idLock, f)
 
 /// Serialize read-modify-write operations on `<dataDir>/drafts.json`.
-pub def withDraftsLock(hub: RuntimeHub, f: () -> a): a = {
-    let _ = mvarTake(hub.draftsLock);
-    let res = f();
-    mvarPut(hub.draftsLock, ());
-    res
-}
-
-def getOrCreateNamedLock(locksVar: MVar(List(String, MVar Void)), key: String): MVar Void = {
-    let locks = mvarTake(locksVar);
-    match assocFind(locks, key) {
-        Some(mu) -> {
-            mvarPut(locksVar, locks);
-            mu
-        },
-        None -> {
-            let mu = mvarNew(());
-            mvarPut(locksVar, Cons((key, mu), locks));
-            mu
-        },
-    }
-}
+pub def withDraftsLock(hub: RuntimeHub, f: () -> a): a = withMVarLock(hub.draftsLock, f)
 
 /// Short-lived mutex serializing a Space's `sessions/router*.jsonl` read-modify-append operations
 /// so concurrent user messages and in-flight Router steps in the same Space never race or duplicate `seq`.
 pub def withSpaceSessionLock(hub: RuntimeHub, spaceId: String, f: () -> a): a = {
     let sid = normalizeSpaceId(spaceId);
-    let mu = getOrCreateNamedLock(hub.spaceSessionLocks, sid);
-    let _ = mvarTake(mu);
-    let res = f();
-    mvarPut(mu, ());
-    res
+    let mu = actorAsk(hub.stateActor, (st: HubState) -> getOrCreateSpace(st, sid).sessionLock);
+    withMVarLock(mu, f)
 }
 
 /// Expose the per-Space turn serialization lock (used by `WebState.chatLock` for `"main"`).
-pub def spaceChatLockFor(hub: RuntimeHub, spaceId: String): MVar Void =
-    getOrCreateNamedLock(hub.spaceChatLocks, normalizeSpaceId(spaceId))
+pub def spaceChatLockFor(hub: RuntimeHub, spaceId: String): MVar Void = {
+    let sid = normalizeSpaceId(spaceId);
+    actorAsk(hub.stateActor, (st: HubState) -> getOrCreateSpace(st, sid).chatLock)
+}
 
 /// Per-Space turn serialization lock so different Spaces run concurrently while one Space stays ordered.
-pub def withSpaceChatLock(hub: RuntimeHub, spaceId: String, f: () -> a): a = {
-    let mu = spaceChatLockFor(hub, spaceId);
-    let _ = mvarTake(mu);
-    let res = f();
-    mvarPut(mu, ());
-    res
-}
+pub def withSpaceChatLock(hub: RuntimeHub, spaceId: String, f: () -> a): a =
+    withMVarLock(spaceChatLockFor(hub, spaceId), f)
 
 /// Execute `f` while holding the exclusive execution lock for `taskId`.
 pub def withTaskLock(hub: RuntimeHub, taskId: String, f: () -> a): a = {
-    let mu = getOrCreateNamedLock(hub.taskLocks, taskId);
-    let _ = mvarTake(mu);
-    let res = f();
-    mvarPut(mu, ());
-    res
+    let mu = actorAsk(hub.stateActor, (st: HubState) -> getOrCreateTask(st, taskId).execLock);
+    withMVarLock(mu, f)
 }
 
 /// Serialize `sessions/task_<tid>.jsonl` reads + appends for `taskId` so concurrent tool streaming
 /// and follow-up/agent-collab persistence never produce duplicate sequence numbers.
 pub def withTaskSessionLock(hub: RuntimeHub, taskId: String, f: () -> a): a = {
-    let mu = getOrCreateNamedLock(hub.taskSessionLocks, taskId);
-    let _ = mvarTake(mu);
-    let res = f();
-    mvarPut(mu, ());
-    res
+    let mu = actorAsk(hub.stateActor, (st: HubState) -> getOrCreateTask(st, taskId).sessionLock);
+    withMVarLock(mu, f)
 }
 
 // ---------------------------------------------------------------------------
@@ -377,8 +377,6 @@ pub def withTaskSessionLock(hub: RuntimeHub, taskId: String, f: () -> a): a = {
 
 /// Atomically claim the single active actor slot for `taskId`, or enqueue `(message, tsMs, entrySeq)`
 /// onto its in-memory follow-up queue with zero extra threads if an actor is already running.
-/// Returns `true` when the caller owns the actor slot and must spawn the single worker loop;
-/// returns `false` when the message was queued for the existing actor to drain.
 pub def enqueueOrClaimTaskActorWithSeq(
     hub: RuntimeHub,
     taskId: String,
@@ -386,79 +384,69 @@ pub def enqueueOrClaimTaskActorWithSeq(
     tsMs: Int,
     entrySeq: Int
 ): Bool = {
-    let actCur = mvarTake(hub.taskActorActive);
-    let isActive = match assocFind(actCur, taskId) { Some(b) -> b, None -> false };
-    if (isActive) {
-        let qCur = mvarTake(hub.taskPendingInputs);
-        let existing = match assocFind(qCur, taskId) { Some(xs) -> xs, None -> Nil };
-        mvarPut(
-            hub.taskPendingInputs,
-            assocPut(qCur, taskId, listAppend(existing, [QueuedTaskInput { message: message, tsMs: tsMs, entrySeq: entrySeq }]))
-        );
-        mvarPut(hub.taskActorActive, actCur);
+    let claimed = actorAsk(hub.stateActor, (st: HubState) -> {
+        let ts = getOrCreateTask(st, taskId);
+        if (@(ts.actorActive)) {
+            ts.pendingInputs <- listAppend(@(ts.pendingInputs), [QueuedTaskInput { message: message, tsMs: tsMs, entrySeq: entrySeq }]);
+            false
+        } else {
+            ts.actorActive <- true;
+            true
+        }
+    });
+    if (!claimed) {
         let _ = bumpHubVersion(hub);
-        false
-    } else {
-        mvarPut(hub.taskActorActive, assocPut(actCur, taskId, true));
-        true
-    }
+        ()
+    };
+    claimed
 }
 
 /// Atomically pop the next queued follow-up input for `taskId`, or release its actor slot if empty.
 pub def popNextTaskInputOrRelease(hub: RuntimeHub, taskId: String): Option QueuedTaskInput = {
-    let actCur = mvarTake(hub.taskActorActive);
-    let qCur = mvarTake(hub.taskPendingInputs);
-    let pending = match assocFind(qCur, taskId) { Some(xs) -> xs, None -> Nil };
-    match pending {
-        Cons(next, rest) -> {
-            let nextQ = match rest {
-                Nil -> assocRemove(qCur, taskId),
-                Cons(_, _) -> assocPut(qCur, taskId, rest),
-            };
-            mvarPut(hub.taskPendingInputs, nextQ);
-            mvarPut(hub.taskActorActive, actCur);
-            let _ = bumpHubVersion(hub);
-            Some(next)
+    let popped = actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
+        None -> None,
+        Some(ts) -> match @(ts.pendingInputs) {
+            Cons(next, rest) -> {
+                ts.pendingInputs <- rest;
+                Some(next)
+            },
+            Nil -> {
+                ts.actorActive <- false;
+                None
+            },
         },
-        Nil -> {
-            mvarPut(hub.taskPendingInputs, qCur);
-            mvarPut(hub.taskActorActive, assocRemove(actCur, taskId));
-            None
-        },
+    });
+    match popped {
+        Some(_) -> { let _ = bumpHubVersion(hub); popped },
+        None -> None,
     }
 }
 
 /// Discard any queued follow-up inputs for `taskId` (e.g. when the Task is cancelled).
 pub def clearTaskPendingInputs(hub: RuntimeHub, taskId: String): Void = {
-    let qCur = mvarTake(hub.taskPendingInputs);
-    mvarPut(hub.taskPendingInputs, assocRemove(qCur, taskId));
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
+        Some(ts) -> ts.pendingInputs <- Nil,
+        None -> (),
+    });
     let _ = bumpHubVersion(hub);
     ()
 }
 
 /// Count how many follow-up messages are currently queued for `taskId`.
-pub def queuedTaskInputCount(hub: RuntimeHub, taskId: String): Int = {
-    let qCur = mvarTake(hub.taskPendingInputs);
-    let n = match assocFind(qCur, taskId) {
-        Some(xs) -> listLen(xs),
+pub def queuedTaskInputCount(hub: RuntimeHub, taskId: String): Int =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
+        Some(ts) -> listLen(@(ts.pendingInputs)),
         None -> 0,
-    };
-    mvarPut(hub.taskPendingInputs, qCur);
-    n
-}
+    })
 
 /// Return persisted session `seq` numbers of follow-up messages currently queued behind an active turn for `taskId`.
-pub def queuedTaskInputSeqs(hub: RuntimeHub, taskId: String): List Int = {
-    let qCur = mvarTake(hub.taskPendingInputs);
-    let xs = match assocFind(qCur, taskId) {
-        Some(items) -> items,
+pub def queuedTaskInputSeqs(hub: RuntimeHub, taskId: String): List Int =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
         None -> Nil,
-    };
-    mvarPut(hub.taskPendingInputs, qCur);
-    listRev(listFold(xs, Nil, (acc: List Int, it: QueuedTaskInput) ->
-        if (it.entrySeq > 0) Cons(it.entrySeq, acc) else acc
-    ))
-}
+        Some(ts) -> listRev(listFold(@(ts.pendingInputs), Nil, (acc: List Int, it: QueuedTaskInput) ->
+            if (it.entrySeq > 0) Cons(it.entrySeq, acc) else acc
+        )),
+    })
 
 /// Return persisted session `seq` numbers of in-flight steering messages currently injected into `taskId`'s live turn.
 pub def activeSteerSeqs(hub: RuntimeHub, taskId: String): List Int =
@@ -478,42 +466,67 @@ pub def activeSteerSeqs(hub: RuntimeHub, taskId: String): List Int =
     }
 
 /// Clear any recorded steer `entrySeq` hints for `taskId` after a turn settles.
-pub def clearTaskSteerSeqs(hub: RuntimeHub, taskId: String): Void = {
-    let cur = mvarTake(hub.taskSteerSeqs);
-    mvarPut(hub.taskSteerSeqs, assocRemove(cur, taskId))
-}
+pub def clearTaskSteerSeqs(hub: RuntimeHub, taskId: String): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
+        Some(ts) -> ts.steerSeqs <- Nil,
+        None -> (),
+    })
 
 def recordTaskSteerSeq(hub: RuntimeHub, key: String, text: String, entrySeq: Int): Void = {
     if (entrySeq > 0 && strStartsWith(key, "task:")) {
         let tid = strSlice(key, 5, strLen(key));
         if (tid != "") {
-            let cur = mvarTake(hub.taskSteerSeqs);
-            let existing = match assocFind(cur, tid) { Some(xs) -> xs, None -> Nil };
-            mvarPut(hub.taskSteerSeqs, assocPut(cur, tid, listAppend(existing, [(text, entrySeq)])))
+            actorAsk(hub.stateActor, (st: HubState) -> {
+                let ts = getOrCreateTask(st, tid);
+                ts.steerSeqs <- listAppend(@(ts.steerSeqs), [(text, entrySeq)])
+            })
         }
     }
 }
 
-def popTaskSteerSeq(hub: RuntimeHub, taskId: String, text: String): Int = {
-    let cur = mvarTake(hub.taskSteerSeqs);
-    let existing = match assocFind(cur, taskId) { Some(xs) -> xs, None -> Nil };
-    let found = cell 0;
-    let keptRev: Cell (List (String, Int)) = cell Nil;
-    forEach(existing, (pair: (String, Int)) -> match pair {
-        (t, s) ->
-            if (@found == 0 && t == text) {
-                found <- s
-            } else {
-                keptRev <- Cons((t, s), @keptRev)
-            },
-    });
-    let nextList = listRev(@keptRev);
-    let nextMap = match nextList {
-        Nil -> assocRemove(cur, taskId),
-        Cons(_, _) -> assocPut(cur, taskId, nextList),
-    };
-    mvarPut(hub.taskSteerSeqs, nextMap);
-    @found
+/// Check whether `taskId` currently has an active Task actor running.
+pub def isTaskActorActive(hub: RuntimeHub, taskId: String): Bool =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
+        Some(ts) -> @(ts.actorActive),
+        None -> false,
+    })
+
+/// Push unconsumed in-flight steer messages onto `taskId`'s pending FIFO queue so the Task actor
+/// drains them on the very next pass (guarantees zero dropped steers on turn-boundary races).
+pub def requeueTaskPendingInputs(hub: RuntimeHub, taskId: String, msgs: List String, tsMs: Int): Void = match msgs {
+    Nil -> (),
+    Cons(_, _) -> {
+        let added = actorAsk(hub.stateActor, (st: HubState) -> {
+            let ts = getOrCreateTask(st, taskId);
+            let toAdd = listRev(listFold(msgs, Nil, (acc: List QueuedTaskInput, m: String) -> {
+                let trimmed = strTrim(m);
+                if (trimmed != "") {
+                    let found = cell 0;
+                    let keptRev: Cell (List (String, Int)) = cell Nil;
+                    forEach(@(ts.steerSeqs), (pair: (String, Int)) -> match pair {
+                        (t, s) ->
+                            if (@found == 0 && t == trimmed) { found <- s }
+                            else { keptRev <- Cons((t, s), @keptRev) },
+                    });
+                    ts.steerSeqs <- listRev(@keptRev);
+                    Cons(QueuedTaskInput { message: m, tsMs: tsMs, entrySeq: @found }, acc)
+                } else {
+                    acc
+                }
+            }));
+            match toAdd {
+                Nil -> false,
+                Cons(_, _) -> {
+                    ts.pendingInputs <- listAppend(toAdd, @(ts.pendingInputs));
+                    true
+                },
+            }
+        });
+        if (added) {
+            let _ = bumpHubVersion(hub);
+            ()
+        }
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -522,62 +535,54 @@ def popTaskSteerSeq(hub: RuntimeHub, taskId: String, text: String): Int = {
 
 /// Inform `RuntimeHub` that an external unified background scheduler (e.g. WebUI server loop)
 /// will call `reapExpiredChildDeadlines` periodically, so no standalone lazy reaper thread is needed.
-pub def markHubExternalReaper(hub: RuntimeHub): Void = {
+pub def markHubExternalReaper(hub: RuntimeHub): Void =
     atomicStore(hub.externalReaper, 1)
-}
 
 /// Non-blocking sweep of registered subprocess deadlines.
-/// For fixed deadlines, fires once `currentMonoMs >= deadlineMonoMs`.
-/// For sliding inactivity deadlines (`activityMonoMs = Some(atom)` and `inactivityTimeoutMs > 0`),
-/// the effective deadline automatically slides forward to `max(deadlineMonoMs, atom + inactivityTimeoutMs)`.
-/// Sends `SigTerm` once expired, then escalates to `SigKill` 1s later if the child has not yet been
-/// unregistered. Returns the number of entries signaled.
 pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
-    let cur = mvarTake(hub.childDeadlines);
-    let keepRev: Cell (List ChildDeadline) = cell Nil;
-    let toTermRev: Cell (List (Child, AtomicInt)) = cell Nil;
-    let toKillRev: Cell (List Child) = cell Nil;
-    forEach(cur, (d: ChildDeadline) -> {
-        if (d.sigTermSentAtMs == 0) {
-            let effDeadline = match d.activityMonoMs {
-                Some(actAtom) if (d.inactivityTimeoutMs > 0) -> {
-                    let base = atomicLoad(d.deadlineMonoMs);
-                    let slid = atomicLoad(actAtom) + d.inactivityTimeoutMs;
-                    if (slid > base) slid else base
+    let (toTerm, toKill) = actorAsk(hub.stateActor, (st: HubState) -> {
+        let termRev: Cell (List (Child, AtomicInt)) = cell Nil;
+        let killRev: Cell (List Child) = cell Nil;
+        forEach(mapEntries(st.childDeadlines), (pair: (String, ChildDeadline)) -> match pair {
+            (k, d) ->
+                if (d.sigTermSentAtMs == 0) {
+                    let effDeadline = match d.activityMonoMs {
+                        Some(actAtom) if (d.inactivityTimeoutMs > 0) -> {
+                            let base = atomicLoad(d.deadlineMonoMs);
+                            let slid = atomicLoad(actAtom) + d.inactivityTimeoutMs;
+                            if (slid > base) slid else base
+                        },
+                        _ -> atomicLoad(d.deadlineMonoMs),
+                    };
+                    if (currentMonoMs >= effDeadline) {
+                        termRev <- Cons((d.child, d.timedOutFlag), @termRev);
+                        mapInsert(st.childDeadlines, k, ChildDeadline {
+                            key: d.key,
+                            child: d.child,
+                            deadlineMonoMs: d.deadlineMonoMs,
+                            activityMonoMs: d.activityMonoMs,
+                            inactivityTimeoutMs: d.inactivityTimeoutMs,
+                            sigTermSentAtMs: currentMonoMs,
+                            timedOutFlag: d.timedOutFlag,
+                        })
+                    }
+                } else if (currentMonoMs - d.sigTermSentAtMs >= 1000) {
+                    killRev <- Cons(d.child, @killRev);
+                    let _ = mapRemove(st.childDeadlines, k);
+                    ()
                 },
-                _ -> atomicLoad(d.deadlineMonoMs),
-            };
-            if (currentMonoMs >= effDeadline) {
-                toTermRev <- Cons((d.child, d.timedOutFlag), @toTermRev);
-                keepRev <- Cons(ChildDeadline {
-                    key: d.key,
-                    child: d.child,
-                    deadlineMonoMs: d.deadlineMonoMs,
-                    activityMonoMs: d.activityMonoMs,
-                    inactivityTimeoutMs: d.inactivityTimeoutMs,
-                    sigTermSentAtMs: currentMonoMs,
-                    timedOutFlag: d.timedOutFlag,
-                }, @keepRev)
-            } else {
-                keepRev <- Cons(d, @keepRev)
-            }
-        } else if (currentMonoMs - d.sigTermSentAtMs >= 1000) {
-            toKillRev <- Cons(d.child, @toKillRev)
-        } else {
-            keepRev <- Cons(d, @keepRev)
-        }
+        });
+        (listRev(@termRev), listRev(@killRev))
     });
-    mvarPut(hub.childDeadlines, listRev(@keepRev));
-
     let signaled = cell 0;
-    forEach(listRev(@toTermRev), (pair: (Child, AtomicInt)) -> match pair {
+    forEach(toTerm, (pair: (Child, AtomicInt)) -> match pair {
         (ch, flag) -> {
             atomicStore(flag, 1);
             let _ = childSignal(ch, SigTerm);
             signaled <- @signaled + 1
         },
     });
-    forEach(listRev(@toKillRev), (ch: Child) -> {
+    forEach(toKill, (ch: Child) -> {
         let _ = childSignal(ch, SigKill);
         signaled <- @signaled + 1
     });
@@ -585,12 +590,8 @@ pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
 }
 
 /// Count currently registered subprocess deadlines (for tests and diagnostics).
-pub def activeChildDeadlineCount(hub: RuntimeHub): Int = {
-    let cur = mvarTake(hub.childDeadlines);
-    let n = listLen(cur);
-    mvarPut(hub.childDeadlines, cur);
-    n
-}
+pub def activeChildDeadlineCount(hub: RuntimeHub): Int =
+    actorAsk(hub.stateActor, (st: HubState) -> mapLen(st.childDeadlines))
 
 def ensureStandaloneReaperRunning(hub: RuntimeHub): Void = {
     if (atomicLoad(hub.externalReaper) == 0) {
@@ -628,9 +629,7 @@ pub def registerChildDeadline(
     deadlineMonoMs: Int,
     timedOutFlag: AtomicInt
 ): Void = {
-    let cur = mvarTake(hub.childDeadlines);
-    let filtered = listFilter(cur, (d: ChildDeadline) -> d.key != key);
-    let next = Cons(ChildDeadline {
+    actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.childDeadlines, key, ChildDeadline {
         key: key,
         child: child,
         deadlineMonoMs: atomicNew(deadlineMonoMs),
@@ -638,14 +637,11 @@ pub def registerChildDeadline(
         inactivityTimeoutMs: 0,
         sigTermSentAtMs: 0,
         timedOutFlag: timedOutFlag,
-    }, filtered);
-    mvarPut(hub.childDeadlines, next);
+    }));
     ensureStandaloneReaperRunning(hub)
 }
 
 /// Register a sliding inactivity timeout deadline under `key` backed by `activityMonoMs`.
-/// Whenever the subprocess updates `activityMonoMs`, the effective deadline automatically extends
-/// lock-free to `activityMonoMs + inactivityTimeoutMs`. Does nothing when `inactivityTimeoutMs <= 0`.
 pub def registerSlidingChildDeadline(
     hub: RuntimeHub,
     key: String,
@@ -658,9 +654,7 @@ pub def registerSlidingChildDeadline(
         let now = monotonicMs();
         let act = atomicLoad(activityMonoMs);
         let initBase = if (act > 0) act + inactivityTimeoutMs else now + inactivityTimeoutMs;
-        let cur = mvarTake(hub.childDeadlines);
-        let filtered = listFilter(cur, (d: ChildDeadline) -> d.key != key);
-        let next = Cons(ChildDeadline {
+        actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.childDeadlines, key, ChildDeadline {
             key: key,
             child: child,
             deadlineMonoMs: atomicNew(initBase),
@@ -668,76 +662,71 @@ pub def registerSlidingChildDeadline(
             inactivityTimeoutMs: inactivityTimeoutMs,
             sigTermSentAtMs: 0,
             timedOutFlag: timedOutFlag,
-        }, filtered);
-        mvarPut(hub.childDeadlines, next);
+        }));
         ensureStandaloneReaperRunning(hub)
     }
 }
 
 /// Slide an existing registered deadline forward to `newDeadlineMonoMs` (no-op if already past `SigTerm`).
-pub def refreshChildDeadline(hub: RuntimeHub, key: String, newDeadlineMonoMs: Int): Bool = {
-    let cur = mvarTake(hub.childDeadlines);
-    let updated = listFold(cur, false, (acc: Bool, d: ChildDeadline) ->
-        if (d.key == key && d.sigTermSentAtMs == 0) {
+pub def refreshChildDeadline(hub: RuntimeHub, key: String, newDeadlineMonoMs: Int): Bool =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.childDeadlines, key) {
+        Some(d) if (d.sigTermSentAtMs == 0) -> {
             let prev = atomicLoad(d.deadlineMonoMs);
             if (newDeadlineMonoMs > prev) {
                 atomicStore(d.deadlineMonoMs, newDeadlineMonoMs)
             };
             true
-        } else {
-            acc
-        }
-    );
-    mvarPut(hub.childDeadlines, cur);
-    updated
-}
+        },
+        _ -> false,
+    })
 
 /// Remove the subprocess timeout deadline for `key` once the process exits.
 pub def unregisterChildDeadline(hub: RuntimeHub, key: String): Void = {
-    let cur = mvarTake(hub.childDeadlines);
-    mvarPut(hub.childDeadlines, listFilter(cur, (d: ChildDeadline) -> d.key != key))
+    let _ = actorAsk(hub.stateActor, (st: HubState) -> mapRemove(st.childDeadlines, key));
+    ()
 }
 
 // ---------------------------------------------------------------------------
 // Active Child Process Registry (enables real process-group cancellation)
 // ---------------------------------------------------------------------------
 
-/// Register the currently running subprocess for `taskId`.
-pub def registerTaskChild(hub: RuntimeHub, taskId: String, child: Child): Void = {
-    let cur = mvarTake(hub.activeChildren);
-    mvarPut(hub.activeChildren, assocPut(cur, taskId, child))
+def terminateChildGracefully(child: Child): Void = {
+    let _ = childSignal(child, SigTerm);
+    match childWaitTimeout(child, 1500) {
+        Ok(Some(_)) -> (),
+        _ -> {
+            let _ = childSignal(child, SigKill);
+            ()
+        },
+    }
 }
+
+/// Register the currently running subprocess for `taskId`.
+pub def registerTaskChild(hub: RuntimeHub, taskId: String, child: Child): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.activeChildren, taskId, child))
 
 /// Remove the subprocess entry for `taskId` once it has exited.
 pub def unregisterTaskChild(hub: RuntimeHub, taskId: String): Void = {
-    let cur = mvarTake(hub.activeChildren);
-    mvarPut(hub.activeChildren, assocRemove(cur, taskId))
+    let _ = actorAsk(hub.stateActor, (st: HubState) -> mapRemove(st.activeChildren, taskId));
+    ()
 }
 
 /// Terminate a running task's process group (`SigTerm`, grace wait, then `SigKill`).
-/// Returns `true` if a live child was signaled.
 pub def cancelTaskChild(hub: RuntimeHub, taskId: String): Bool = {
     clearTaskPendingInputs(hub, taskId);
-    unregisterChildDeadline(hub, taskId);
-    unregisterChildDeadline(hub, "turn:" + taskId);
-    unregisterChildDeadline(hub, "turn:task:" + taskId);
+    let childOpt = actorAsk(hub.stateActor, (st: HubState) -> {
+        let _ = mapRemove(st.childDeadlines, taskId);
+        let _ = mapRemove(st.childDeadlines, "turn:" + taskId);
+        let _ = mapRemove(st.childDeadlines, "turn:task:" + taskId);
+        let ch = mapGet(st.activeChildren, taskId);
+        let _ = mapRemove(st.activeChildren, taskId);
+        ch
+    });
     let stoppedPers = disposePersistentSession(hub, taskId) || disposePersistentSession(hub, "task:" + taskId);
-    let cur = mvarTake(hub.activeChildren);
-    match assocFind(cur, taskId) {
-        None -> {
-            mvarPut(hub.activeChildren, cur);
-            stoppedPers
-        },
+    match childOpt {
+        None -> stoppedPers,
         Some(child) -> {
-            mvarPut(hub.activeChildren, assocRemove(cur, taskId));
-            let _ = childSignal(child, SigTerm);
-            match childWaitTimeout(child, 1500) {
-                Ok(Some(_)) -> (),
-                _ -> {
-                    let _ = childSignal(child, SigKill);
-                    ()
-                },
-            };
+            terminateChildGracefully(child);
             let _ = bumpHubVersion(hub);
             true
         },
@@ -745,7 +734,7 @@ pub def cancelTaskChild(hub: RuntimeHub, taskId: String): Bool = {
 }
 
 // ---------------------------------------------------------------------------
-// Live Progress Status per Task (surfaced via SSE & TaskDto)
+// Live Progress Status & Liveness per Task (O(1) Map lookup)
 // ---------------------------------------------------------------------------
 
 /// Infer a canonical `phaseKind` tag from a human-readable progress string when no explicit kind was given.
@@ -771,26 +760,17 @@ pub def inferPhaseKindFromText(lineRaw: String): String = {
 
 /// Update the live progress line and canonical `phaseKind` for `taskId` and notify SSE listeners.
 pub def setTaskProgressWithKind(hub: RuntimeHub, taskId: String, kindRaw: String, line: String): Void = {
-    let ts = nowMs();
+    let tsNow = nowMs();
     let effKind = if (strTrim(kindRaw) != "") strTrim(kindRaw) else inferPhaseKindFromText(line);
-    let cur = mvarTake(hub.progressMap);
-    let prev = match assocFind(cur, taskId) {
-        Some(s) -> s,
-        None -> "",
-    };
-    mvarPut(hub.progressMap, assocPut(cur, taskId, line));
-    let km = mvarTake(hub.taskPhaseKindMap);
-    let prevKind = match assocFind(km, taskId) {
-        Some(k) -> k,
-        None -> "",
-    };
-    mvarPut(hub.taskPhaseKindMap, if (effKind != "") assocPut(km, taskId, effKind) else assocRemove(km, taskId));
-    if (prev != line || prevKind != effKind) {
-        let sm = mvarTake(hub.taskPhaseSinceMap);
-        mvarPut(hub.taskPhaseSinceMap, assocPut(sm, taskId, ts))
-    };
-    let am = mvarTake(hub.taskLastActivityMap);
-    mvarPut(hub.taskLastActivityMap, assocPut(am, taskId, ts));
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let ts = getOrCreateTask(st, taskId);
+        if (@(ts.progress) != line || @(ts.phaseKind) != effKind) {
+            ts.phaseSinceMs <- tsNow
+        };
+        ts.progress <- line;
+        ts.phaseKind <- effKind;
+        ts.lastActivityMs <- tsNow
+    });
     let _ = bumpHubVersion(hub);
     ()
 }
@@ -802,146 +782,88 @@ pub def setTaskProgress(hub: RuntimeHub, taskId: String, line: String): Void =
 /// Record a live streaming heartbeat timestamp for `taskId` (called on every streaming frame).
 pub def touchTaskActivity(hub: RuntimeHub, taskId: String, tsMs: Int): Void = {
     let effTs = if (tsMs > 0) tsMs else nowMs();
-    let am = mvarTake(hub.taskLastActivityMap);
-    let prev = match assocFind(am, taskId) { Some(v) -> v, None -> 0 };
-    let nextTs = if (effTs > prev) effTs else prev;
-    mvarPut(hub.taskLastActivityMap, assocPut(am, taskId, nextTs))
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let ts = getOrCreateTask(st, taskId);
+        if (effTs > @(ts.lastActivityMs)) {
+            ts.lastActivityMs <- effTs
+        }
+    })
 }
 
 /// Clear the live progress line once `taskId` finishes.
 pub def clearTaskProgress(hub: RuntimeHub, taskId: String): Void = {
-    let cur = mvarTake(hub.progressMap);
-    mvarPut(hub.progressMap, assocRemove(cur, taskId));
-    let km = mvarTake(hub.taskPhaseKindMap);
-    mvarPut(hub.taskPhaseKindMap, assocRemove(km, taskId));
-    let sm = mvarTake(hub.taskPhaseSinceMap);
-    mvarPut(hub.taskPhaseSinceMap, assocRemove(sm, taskId));
-    let am = mvarTake(hub.taskLastActivityMap);
-    mvarPut(hub.taskLastActivityMap, assocRemove(am, taskId));
-    let wn = mvarTake(hub.watchdogNotifiedMap);
-    mvarPut(hub.watchdogNotifiedMap, assocRemove(wn, "task:" + taskId));
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        match mapGet(st.tasks, taskId) {
+            Some(ts) -> {
+                ts.progress <- "";
+                ts.phaseKind <- "";
+                ts.phaseSinceMs <- 0;
+                ts.lastActivityMs <- 0
+            },
+            None -> (),
+        };
+        let _ = mapRemove(st.watchdogNotified, "task:" + taskId);
+        ()
+    });
     let _ = bumpHubVersion(hub);
     ()
 }
 
 /// Read the current live progress line for `taskId` (empty string if idle).
-pub def getTaskProgress(hub: RuntimeHub, taskId: String): String = {
-    let cur = mvarTake(hub.progressMap);
-    let res = match assocFind(cur, taskId) {
-        Some(s) -> s,
-        None -> "",
-    };
-    mvarPut(hub.progressMap, cur);
-    res
-}
+pub def getTaskProgress(hub: RuntimeHub, taskId: String): String =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) { Some(ts) -> @(ts.progress), None -> "" })
 
 /// Read the current live phase kind for `taskId` (empty string if idle).
-pub def getTaskPhaseKind(hub: RuntimeHub, taskId: String): String = {
-    let km = mvarTake(hub.taskPhaseKindMap);
-    let res = match assocFind(km, taskId) {
-        Some(k) -> k,
-        None -> "",
-    };
-    mvarPut(hub.taskPhaseKindMap, km);
-    res
-}
+pub def getTaskPhaseKind(hub: RuntimeHub, taskId: String): String =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) { Some(ts) -> @(ts.phaseKind), None -> "" })
 
 /// Read the epoch-ms timestamp when `taskId` entered its current live phase (`0` if idle).
-pub def getTaskPhaseSinceMs(hub: RuntimeHub, taskId: String): Int = {
-    let sm = mvarTake(hub.taskPhaseSinceMap);
-    let res = match assocFind(sm, taskId) {
-        Some(ts) -> ts,
-        None -> 0,
-    };
-    mvarPut(hub.taskPhaseSinceMap, sm);
-    res
-}
+pub def getTaskPhaseSinceMs(hub: RuntimeHub, taskId: String): Int =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) { Some(ts) -> @(ts.phaseSinceMs), None -> 0 })
 
 /// Read the epoch-ms timestamp when `taskId`'s current live worker run started (`0` if idle).
-pub def getTaskStartedAtMs(hub: RuntimeHub, taskId: String): Int = {
-    let stm = mvarTake(hub.taskStartedAtMap);
-    let res = match assocFind(stm, taskId) { Some(ts) -> ts, None -> 0 };
-    mvarPut(hub.taskStartedAtMap, stm);
-    res
-}
+pub def getTaskStartedAtMs(hub: RuntimeHub, taskId: String): Int =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) { Some(ts) -> @(ts.startedAtMs), None -> 0 })
 
 /// Read the epoch-ms timestamp of `taskId`'s most recent streaming activity (`0` if none recorded).
-pub def getTaskLastActivityMs(hub: RuntimeHub, taskId: String): Int = {
-    let am = mvarTake(hub.taskLastActivityMap);
-    let res = match assocFind(am, taskId) { Some(ts) -> ts, None -> 0 };
-    mvarPut(hub.taskLastActivityMap, am);
-    res
-}
+pub def getTaskLastActivityMs(hub: RuntimeHub, taskId: String): Int =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) { Some(ts) -> @(ts.lastActivityMs), None -> 0 })
 
 // ---------------------------------------------------------------------------
 // Per-Space Router Actor Lifecycle, Live Step Status, Abort & Coalescing Wake Queue
 // ---------------------------------------------------------------------------
 
-def mapBoolGet(mv: MVar(List(String, Bool)), key: String): Bool = {
-    let cur = mvarTake(mv);
-    let res = match assocFind(cur, key) { Some(b) -> b, None -> false };
-    mvarPut(mv, cur);
-    res
-}
-
-def mapBoolSet(mv: MVar(List(String, Bool)), key: String, val: Bool): Void = {
-    let cur = mvarTake(mv);
-    let next = if (val) assocPut(cur, key, true) else assocRemove(cur, key);
-    mvarPut(mv, next)
+def applySpaceRunningInActor(st: HubState, sid: String, running: Bool, status: String, ts: Int): Void = {
+    let sp = getOrCreateSpace(st, sid);
+    let wasRunning = @(sp.running);
+    let prevStatus = @(sp.status);
+    sp.running <- running;
+    sp.status <- status;
+    if (running) {
+        let inferred = inferPhaseKindFromText(status);
+        sp.phaseKind <- if (inferred != "") inferred else "working";
+        if (!wasRunning || prevStatus != status) {
+            sp.phaseSinceMs <- ts;
+            sp.lastActivityMs <- ts
+        };
+        if (!wasRunning) {
+            sp.turnStartedAtMs <- ts
+        }
+    } else {
+        sp.phaseKind <- "";
+        sp.phaseSinceMs <- 0;
+        sp.turnStartedAtMs <- 0;
+        sp.lastActivityMs <- 0;
+        let _ = mapRemove(st.watchdogNotified, "router:" + sid);
+        ()
+    }
 }
 
 /// Mark a Space's Router busy/idle with a short human-readable status label and bump SSE version.
 pub def setSpaceRouterRunning(hub: RuntimeHub, spaceId: String, running: Bool, status: String): Void = {
     let sid = normalizeSpaceId(spaceId);
     let ts = nowMs();
-    let rCur = mvarTake(hub.spaceRunning);
-    let wasRunning = match assocFind(rCur, sid) { Some(b) -> b, None -> false };
-    let rNext = if (running) assocPut(rCur, sid, true) else assocRemove(rCur, sid);
-    mvarPut(hub.spaceRunning, rNext);
-
-    let sCur = mvarTake(hub.spaceStatus);
-    let prev = match assocFind(sCur, sid) { Some(s) -> s, None -> "" };
-    let sNext = if (status != "") assocPut(sCur, sid, status) else assocRemove(sCur, sid);
-    mvarPut(hub.spaceStatus, sNext);
-
-    let kCur = mvarTake(hub.spacePhaseKind);
-    let kNext = if (running) {
-        let inferred = inferPhaseKindFromText(status);
-        if (inferred != "") assocPut(kCur, sid, inferred) else assocPut(kCur, sid, "working")
-    } else {
-        assocRemove(kCur, sid)
-    };
-    mvarPut(hub.spacePhaseKind, kNext);
-
-    let pCur = mvarTake(hub.spacePhaseSince);
-    let pNext = if (running) {
-        if (!wasRunning || prev != status) assocPut(pCur, sid, ts) else pCur
-    } else {
-        assocRemove(pCur, sid)
-    };
-    mvarPut(hub.spacePhaseSince, pNext);
-
-    let stCur = mvarTake(hub.spaceTurnStartedAt);
-    let stNext = if (running) {
-        if (!wasRunning) assocPut(stCur, sid, ts) else stCur
-    } else {
-        assocRemove(stCur, sid)
-    };
-    mvarPut(hub.spaceTurnStartedAt, stNext);
-
-    let laCur = mvarTake(hub.spaceLastActivity);
-    let laNext = if (running) {
-        if (!wasRunning || prev != status) assocPut(laCur, sid, ts) else laCur
-    } else {
-        assocRemove(laCur, sid)
-    };
-    mvarPut(hub.spaceLastActivity, laNext);
-
-    if (!running) {
-        let wn = mvarTake(hub.watchdogNotifiedMap);
-        mvarPut(hub.watchdogNotifiedMap, assocRemove(wn, "router:" + sid))
-    };
-
+    actorAsk(hub.stateActor, (st: HubState) -> applySpaceRunningInActor(st, sid, running, status, ts));
     let _ = bumpHubVersion(hub);
     ()
 }
@@ -951,20 +873,15 @@ pub def setSpaceRouterStatusWithKind(hub: RuntimeHub, spaceId: String, kindRaw: 
     let sid = normalizeSpaceId(spaceId);
     let ts = nowMs();
     let effKind = if (strTrim(kindRaw) != "") strTrim(kindRaw) else inferPhaseKindFromText(status);
-    let sCur = mvarTake(hub.spaceStatus);
-    let prev = match assocFind(sCur, sid) { Some(s) -> s, None -> "" };
-    let sNext = if (status != "") assocPut(sCur, sid, status) else assocRemove(sCur, sid);
-    mvarPut(hub.spaceStatus, sNext);
-    let kCur = mvarTake(hub.spacePhaseKind);
-    let prevKind = match assocFind(kCur, sid) { Some(k) -> k, None -> "" };
-    let kNext = if (effKind != "") assocPut(kCur, sid, effKind) else assocRemove(kCur, sid);
-    mvarPut(hub.spacePhaseKind, kNext);
-    if (prev != status || prevKind != effKind) {
-        let pCur = mvarTake(hub.spacePhaseSince);
-        mvarPut(hub.spacePhaseSince, assocPut(pCur, sid, ts))
-    };
-    let laCur = mvarTake(hub.spaceLastActivity);
-    mvarPut(hub.spaceLastActivity, assocPut(laCur, sid, ts));
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        if (@(sp.status) != status || @(sp.phaseKind) != effKind) {
+            sp.phaseSinceMs <- ts
+        };
+        sp.status <- status;
+        sp.phaseKind <- effKind;
+        sp.lastActivityMs <- ts
+    });
     let _ = bumpHubVersion(hub);
     ()
 }
@@ -976,106 +893,107 @@ pub def setSpaceRouterStatus(hub: RuntimeHub, spaceId: String, status: String): 
 /// Read the current live `phaseKind` for `spaceId`'s Router (`""` if idle).
 pub def getSpaceRouterPhaseKind(hub: RuntimeHub, spaceId: String): String = {
     let sid = normalizeSpaceId(spaceId);
-    let kCur = mvarTake(hub.spacePhaseKind);
-    let res = match assocFind(kCur, sid) { Some(k) -> k, None -> "" };
-    mvarPut(hub.spacePhaseKind, kCur);
-    res
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.phaseKind), None -> "" })
 }
 
 /// Record a live streaming heartbeat timestamp for `spaceId`'s Router turn.
 pub def touchSpaceRouterActivity(hub: RuntimeHub, spaceId: String, tsMs: Int): Void = {
     let sid = normalizeSpaceId(spaceId);
     let effTs = if (tsMs > 0) tsMs else nowMs();
-    let laCur = mvarTake(hub.spaceLastActivity);
-    let prev = match assocFind(laCur, sid) { Some(v) -> v, None -> 0 };
-    let nextTs = if (effTs > prev) effTs else prev;
-    mvarPut(hub.spaceLastActivity, assocPut(laCur, sid, nextTs))
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        if (effTs > @(sp.lastActivityMs)) {
+            sp.lastActivityMs <- effTs
+        }
+    })
 }
 
 /// Read epoch-ms timestamp when `spaceId`'s Router turn started (`0` if idle).
 pub def getSpaceRouterTurnStartedAtMs(hub: RuntimeHub, spaceId: String): Int = {
     let sid = normalizeSpaceId(spaceId);
-    let stCur = mvarTake(hub.spaceTurnStartedAt);
-    let res = match assocFind(stCur, sid) { Some(ts) -> ts, None -> 0 };
-    mvarPut(hub.spaceTurnStartedAt, stCur);
-    res
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.turnStartedAtMs), None -> 0 })
 }
 
 /// Read epoch-ms timestamp of `spaceId`'s most recent Router streaming activity (`0` if idle).
 pub def getSpaceRouterLastActivityMs(hub: RuntimeHub, spaceId: String): Int = {
     let sid = normalizeSpaceId(spaceId);
-    let laCur = mvarTake(hub.spaceLastActivity);
-    let res = match assocFind(laCur, sid) { Some(ts) -> ts, None -> 0 };
-    mvarPut(hub.spaceLastActivity, laCur);
-    res
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.lastActivityMs), None -> 0 })
 }
 
 /// List all Space IDs whose Router is currently marked running.
-pub def runningSpaceIds(hub: RuntimeHub): List String = {
-    let cur = mvarTake(hub.spaceRunning);
-    let ids = listRev(listFold(cur, Nil, (acc: List String, pair: (String, Bool)) -> match pair {
-        (sid, b) -> if (b) Cons(sid, acc) else acc,
-    }));
-    mvarPut(hub.spaceRunning, cur);
-    ids
-}
+pub def runningSpaceIds(hub: RuntimeHub): List String =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let acc: Cell (List String) = cell Nil;
+        forEach(mapEntries(st.spaces), (pair: (String, SpaceRuntimeState)) -> match pair {
+            (sid, sp) -> if (@(sp.running)) { acc <- Cons(sid, @acc) },
+        });
+        listRev(@acc)
+    })
 
 /// Rate-limit repeated watchdog alerts for `key` to at most once per `cooldownMs`.
-pub def shouldEmitWatchdogNudge(hub: RuntimeHub, key: String, currentMs: Int, cooldownMs: Int): Bool = {
-    let wn = mvarTake(hub.watchdogNotifiedMap);
-    let last = match assocFind(wn, key) { Some(ts) -> ts, None -> 0 };
-    if (last > 0 && currentMs >= last && (currentMs - last) < cooldownMs) {
-        mvarPut(hub.watchdogNotifiedMap, wn);
-        false
-    } else {
-        mvarPut(hub.watchdogNotifiedMap, assocPut(wn, key, currentMs));
-        true
-    }
-}
+pub def shouldEmitWatchdogNudge(hub: RuntimeHub, key: String, currentMs: Int, cooldownMs: Int): Bool =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let last = match mapGet(st.watchdogNotified, key) { Some(ts) -> ts, None -> 0 };
+        if (last > 0 && currentMs >= last && (currentMs - last) < cooldownMs) {
+            false
+        } else {
+            mapInsert(st.watchdogNotified, key, currentMs);
+            true
+        }
+    })
 
 /// Read epoch-ms timestamp when `spaceId`'s Router entered its current live phase (`0` if idle).
 pub def getSpaceRouterPhaseSinceMs(hub: RuntimeHub, spaceId: String): Int = {
     let sid = normalizeSpaceId(spaceId);
-    let pCur = mvarTake(hub.spacePhaseSince);
-    let res = match assocFind(pCur, sid) { Some(ts) -> ts, None -> 0 };
-    mvarPut(hub.spacePhaseSince, pCur);
-    res
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.phaseSinceMs), None -> 0 })
 }
 
 /// Return `true` while `spaceId`'s Router actor is executing a turn.
-pub def isSpaceRouterRunning(hub: RuntimeHub, spaceId: String): Bool =
-    mapBoolGet(hub.spaceRunning, normalizeSpaceId(spaceId))
+pub def isSpaceRouterRunning(hub: RuntimeHub, spaceId: String): Bool = {
+    let sid = normalizeSpaceId(spaceId);
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.running), None -> false })
+}
 
 /// Return `true` if ANY Space's Router actor is currently executing a turn (used by `dev/busy` drain).
-pub def isAnyRouterRunning(hub: RuntimeHub): Bool = {
-    let cur = mvarTake(hub.spaceRunning);
-    let anyRunning = listAny(cur, (pair: (String, Bool)) -> match pair { (_, b) -> b });
-    mvarPut(hub.spaceRunning, cur);
-    anyRunning
-}
+pub def isAnyRouterRunning(hub: RuntimeHub): Bool =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let found = cell false;
+        forEach(mapEntries(st.spaces), (pair: (String, SpaceRuntimeState)) -> match pair {
+            (_, sp) -> if (@(sp.running)) { found <- true },
+        });
+        @found
+    })
 
 /// Read the current live step status string for `spaceId` (`""` when idle).
 pub def getSpaceRouterStatus(hub: RuntimeHub, spaceId: String): String = {
     let sid = normalizeSpaceId(spaceId);
-    let sCur = mvarTake(hub.spaceStatus);
-    let res = match assocFind(sCur, sid) { Some(s) -> s, None -> "" };
-    mvarPut(hub.spaceStatus, sCur);
-    res
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.status), None -> "" })
 }
 
 /// Clear any prior abort signal for `spaceId`.
-pub def clearSpaceRouterAbort(hub: RuntimeHub, spaceId: String): Void =
-    mapBoolSet(hub.spaceAbortFlags, normalizeSpaceId(spaceId), false)
+pub def clearSpaceRouterAbort(hub: RuntimeHub, spaceId: String): Void = {
+    let sid = normalizeSpaceId(spaceId);
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> sp.aborted <- false,
+        None -> (),
+    })
+}
 
 /// Check whether the user requested stopping `spaceId`'s in-flight Router turn.
-pub def isSpaceRouterAborted(hub: RuntimeHub, spaceId: String): Bool =
-    mapBoolGet(hub.spaceAbortFlags, normalizeSpaceId(spaceId))
+pub def isSpaceRouterAborted(hub: RuntimeHub, spaceId: String): Bool = {
+    let sid = normalizeSpaceId(spaceId);
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.aborted), None -> false })
+}
 
 /// Request aborting `spaceId`'s current Router turn and immediately cancel/terminate its running CLI subprocess.
 pub def requestSpaceRouterAbort(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
-    let wasRunning = isSpaceRouterRunning(hub, sid);
-    mapBoolSet(hub.spaceAbortFlags, sid, true);
+    let wasRunning = actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        let r = @(sp.running);
+        sp.aborted <- true;
+        r
+    });
     let rKey = routerSessionIdForSpace(sid);
     let abortedPers = abortPersistentSession(hub, rKey);
     let killed = cancelTaskChild(hub, rKey);
@@ -1088,66 +1006,93 @@ pub def requestSpaceRouterAbort(hub: RuntimeHub, spaceId: String): Bool = {
 }
 
 /// Coalescing wake flag for `spaceId`: marks that new input arrived while busy so the actor runs another pass.
-pub def markSpaceRouterWakePending(hub: RuntimeHub, spaceId: String): Void =
-    mapBoolSet(hub.spacePendingWakes, normalizeSpaceId(spaceId), true)
+pub def markSpaceRouterWakePending(hub: RuntimeHub, spaceId: String): Void = {
+    let sid = normalizeSpaceId(spaceId);
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        sp.wakePending <- true
+    })
+}
 
 /// Atomically check & clear the coalescing wake flag for `spaceId`.
 pub def consumeSpaceRouterWakePending(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
-    let cur = mvarTake(hub.spacePendingWakes);
-    let was = match assocFind(cur, sid) { Some(b) -> b, None -> false };
-    mvarPut(hub.spacePendingWakes, assocRemove(cur, sid));
-    was
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> {
+            let was = @(sp.wakePending);
+            sp.wakePending <- false;
+            was
+        },
+        None -> false,
+    })
 }
 
 /// Atomically claim the async Router actor lifecycle slot for `spaceId` before spawning.
 pub def claimSpaceRouterActor(hub: RuntimeHub, spaceId: String, initialStatus: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
-    let cur = mvarTake(hub.spaceActorActive);
-    let active = match assocFind(cur, sid) { Some(b) -> b, None -> false };
-    if (active) {
-        markSpaceRouterWakePending(hub, sid);
-        mvarPut(hub.spaceActorActive, cur);
-        false
-    } else {
-        clearSpaceRouterAbort(hub, sid);
-        setSpaceRouterRunning(hub, sid, true, initialStatus);
-        mvarPut(hub.spaceActorActive, assocPut(cur, sid, true));
-        true
-    }
+    let ts = nowMs();
+    let claimed = actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        if (@(sp.actorActive)) {
+            sp.wakePending <- true;
+            false
+        } else {
+            sp.aborted <- false;
+            sp.actorActive <- true;
+            applySpaceRunningInActor(st, sid, true, initialStatus, ts);
+            true
+        }
+    });
+    if (claimed) {
+        let _ = bumpHubVersion(hub);
+        ()
+    };
+    claimed
 }
 
 /// Atomically decide whether the claimed async Router actor for `spaceId` should run another coalesced pass
 /// or transition cleanly back to idle.
 pub def finishOrContinueSpaceRouterActor(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
-    let cur = mvarTake(hub.spaceActorActive);
-    if (isSpaceRouterAborted(hub, sid)) {
-        let _ = consumeSpaceRouterWakePending(hub, sid);
-        setSpaceRouterRunning(hub, sid, false, "");
-        mvarPut(hub.spaceActorActive, assocRemove(cur, sid));
-        false
-    } else if (consumeSpaceRouterWakePending(hub, sid)) {
-        clearSpaceRouterAbort(hub, sid);
-        setSpaceRouterRunning(hub, sid, true, "Thinking…");
-        mvarPut(hub.spaceActorActive, assocPut(cur, sid, true));
-        true
-    } else {
-        setSpaceRouterRunning(hub, sid, false, "");
-        mvarPut(hub.spaceActorActive, assocRemove(cur, sid));
-        false
-    }
+    let ts = nowMs();
+    let cont = actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        if (@(sp.aborted)) {
+            sp.wakePending <- false;
+            sp.actorActive <- false;
+            applySpaceRunningInActor(st, sid, false, "", ts);
+            false
+        } else if (@(sp.wakePending)) {
+            sp.wakePending <- false;
+            sp.aborted <- false;
+            sp.actorActive <- true;
+            applySpaceRunningInActor(st, sid, true, "Thinking…", ts);
+            true
+        } else {
+            sp.actorActive <- false;
+            applySpaceRunningInActor(st, sid, false, "", ts);
+            false
+        }
+    });
+    let _ = bumpHubVersion(hub);
+    cont
 }
 
 /// Clear `routerRunning` for `spaceId` only when no async Router actor currently owns its slot.
 pub def clearSpaceRouterRunningIfUnclaimed(hub: RuntimeHub, spaceId: String): Void = {
     let sid = normalizeSpaceId(spaceId);
-    let cur = mvarTake(hub.spaceActorActive);
-    let claimed = match assocFind(cur, sid) { Some(b) -> b, None -> false };
-    if (!claimed) {
-        setSpaceRouterRunning(hub, sid, false, "")
-    };
-    mvarPut(hub.spaceActorActive, cur)
+    let ts = nowMs();
+    let cleared = actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) if (!@(sp.actorActive)) -> {
+            applySpaceRunningInActor(st, sid, false, "", ts);
+            true
+        },
+        _ -> false,
+    });
+    if (cleared) {
+        let _ = bumpHubVersion(hub);
+        ()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,164 +1103,138 @@ pub def clearSpaceRouterRunningIfUnclaimed(hub: RuntimeHub, spaceId: String): Vo
 /// if the caller should spawn a coalescing runner for that Space.
 pub def enqueueWakeNotice(hub: RuntimeHub, item: WakeNotice): Bool = {
     let sid = normalizeSpaceId(item.spaceId);
-    let qCur = mvarTake(hub.spaceWakeQueues);
-    let existing = match assocFind(qCur, sid) { Some(xs) -> xs, None -> Nil };
-    mvarPut(hub.spaceWakeQueues, assocPut(qCur, sid, listAppend(existing, [item])));
-    let rCur = mvarTake(hub.spaceWakeRunners);
-    let active = match assocFind(rCur, sid) { Some(b) -> b, None -> false };
-    if (!active) {
-        mvarPut(hub.spaceWakeRunners, assocPut(rCur, sid, true));
-        true
-    } else {
-        mvarPut(hub.spaceWakeRunners, rCur);
-        false
-    }
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        sp.wakeQueue <- listAppend(@(sp.wakeQueue), [item]);
+        if (!@(sp.wakeRunnerActive)) {
+            sp.wakeRunnerActive <- true;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Drain all currently queued wake notices for `spaceId` in FIFO order.
 pub def drainWakeNoticesForSpace(hub: RuntimeHub, spaceId: String): List WakeNotice = {
     let sid = normalizeSpaceId(spaceId);
-    let qCur = mvarTake(hub.spaceWakeQueues);
-    let res = match assocFind(qCur, sid) { Some(xs) -> xs, None -> Nil };
-    mvarPut(hub.spaceWakeQueues, assocRemove(qCur, sid));
-    res
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> {
+            let res = @(sp.wakeQueue);
+            sp.wakeQueue <- Nil;
+            res
+        },
+        None -> Nil,
+    })
 }
 
 /// Release the coalescing wake runner lock for `spaceId`; returns `true` if more notices arrived.
 pub def finishWakeRunnerForSpace(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
-    let qCur = mvarTake(hub.spaceWakeQueues);
-    let remaining = match assocFind(qCur, sid) { Some(xs) -> xs, None -> Nil };
-    let hasMore = match remaining {
-        Nil -> false,
-        Cons(_, _) -> true,
-    };
-    if (!hasMore) {
-        let rCur = mvarTake(hub.spaceWakeRunners);
-        mvarPut(hub.spaceWakeRunners, assocRemove(rCur, sid))
-    };
-    mvarPut(hub.spaceWakeQueues, qCur);
-    hasMore
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        None -> false,
+        Some(sp) -> match @(sp.wakeQueue) {
+            Cons(_, _) -> true,
+            Nil -> {
+                sp.wakeRunnerActive <- false;
+                false
+            },
+        },
+    })
 }
 
 /// Register the live Loom WebUI loopback API URL and internal worker MCP token.
-pub def setServerApiEndpoint(hub: RuntimeHub, apiUrl: String, workerToken: String): Void = {
-    let _ = mvarTake(hub.serverApiUrl);
-    mvarPut(hub.serverApiUrl, apiUrl);
-    let _ = mvarTake(hub.workerApiToken);
-    mvarPut(hub.workerApiToken, workerToken)
-}
+pub def setServerApiEndpoint(hub: RuntimeHub, apiUrl: String, workerToken: String): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        st.serverApiUrl <- apiUrl;
+        st.workerApiToken <- workerToken
+    })
 
 /// Read the live Loom WebUI loopback API URL and internal worker MCP token (`("", "")` if standalone).
-pub def getServerApiEndpoint(hub: RuntimeHub): (String, String) = {
-    let u = mvarTake(hub.serverApiUrl);
-    mvarPut(hub.serverApiUrl, u);
-    let tok = mvarTake(hub.workerApiToken);
-    mvarPut(hub.workerApiToken, tok);
-    (u, tok)
-}
+pub def getServerApiEndpoint(hub: RuntimeHub): (String, String) =
+    actorAsk(hub.stateActor, (st: HubState) -> (@(st.serverApiUrl), @(st.workerApiToken)))
 
 // ---------------------------------------------------------------------------
-// Live Task Worker Registry (for crash recovery & accurate watchdog liveness)
+// Live Task Worker Registry & Background Job Subprocesses
 // ---------------------------------------------------------------------------
 
 /// Mark `taskId` as having a live worker executing in this process.
 pub def markTaskWorkerLive(hub: RuntimeHub, taskId: String): Void = {
-    let ts = nowMs();
-    let cur = mvarTake(hub.liveWorkers);
-    let next = if (contains(cur, taskId)) cur else Cons(taskId, cur);
-    mvarPut(hub.liveWorkers, next);
-    let stm = mvarTake(hub.taskStartedAtMap);
-    mvarPut(hub.taskStartedAtMap, assocPut(stm, taskId, ts));
-    let am = mvarTake(hub.taskLastActivityMap);
-    mvarPut(hub.taskLastActivityMap, assocPut(am, taskId, ts))
+    let tsNow = nowMs();
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let ts = getOrCreateTask(st, taskId);
+        ts.liveWorker <- true;
+        ts.startedAtMs <- tsNow;
+        ts.lastActivityMs <- tsNow
+    })
 }
 
 /// Remove `taskId` from the live worker registry once its execution returns.
-pub def clearTaskWorkerLive(hub: RuntimeHub, taskId: String): Void = {
-    let cur = mvarTake(hub.liveWorkers);
-    mvarPut(hub.liveWorkers, listFilter(cur, (id: String) -> id != taskId));
-    let stm = mvarTake(hub.taskStartedAtMap);
-    mvarPut(hub.taskStartedAtMap, assocRemove(stm, taskId));
-    let am = mvarTake(hub.taskLastActivityMap);
-    mvarPut(hub.taskLastActivityMap, assocRemove(am, taskId));
-    let wn = mvarTake(hub.watchdogNotifiedMap);
-    mvarPut(hub.watchdogNotifiedMap, assocRemove(wn, "task:" + taskId))
-}
+pub def clearTaskWorkerLive(hub: RuntimeHub, taskId: String): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        match mapGet(st.tasks, taskId) {
+            Some(ts) -> {
+                ts.liveWorker <- false;
+                ts.startedAtMs <- 0;
+                ts.lastActivityMs <- 0
+            },
+            None -> (),
+        };
+        let _ = mapRemove(st.watchdogNotified, "task:" + taskId);
+        ()
+    })
 
 /// Return `true` iff `taskId` currently has an active in-process worker thread.
-pub def hasLiveTaskWorker(hub: RuntimeHub, taskId: String): Bool = {
-    let cur = mvarTake(hub.liveWorkers);
-    let res = contains(cur, taskId);
-    mvarPut(hub.liveWorkers, cur);
-    res
-}
+pub def hasLiveTaskWorker(hub: RuntimeHub, taskId: String): Bool =
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) { Some(ts) -> @(ts.liveWorker), None -> false })
 
 /// Snapshot all task IDs currently executing in-process worker threads.
-pub def liveTaskWorkers(hub: RuntimeHub): List String = {
-    let cur = mvarTake(hub.liveWorkers);
-    mvarPut(hub.liveWorkers, cur);
-    cur
-}
+pub def liveTaskWorkers(hub: RuntimeHub): List String =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let acc: Cell (List String) = cell Nil;
+        forEach(mapEntries(st.tasks), (pair: (String, TaskRuntimeState)) -> match pair {
+            (tid, ts) -> if (@(ts.liveWorker)) { acc <- Cons(tid, @acc) },
+        });
+        listRev(@acc)
+    })
 
 /// Return the number of active in-process task worker threads.
-pub def liveTaskWorkerCount(hub: RuntimeHub): Int =
-    listLen(liveTaskWorkers(hub))
+pub def liveTaskWorkerCount(hub: RuntimeHub): Int = listLen(liveTaskWorkers(hub))
 
 /// Register the currently running subprocess for background job `jobId`.
-pub def registerJobChild(hub: RuntimeHub, jobId: String, child: Child): Void = {
-    let cur = mvarTake(hub.jobChildren);
-    mvarPut(hub.jobChildren, assocPut(cur, jobId, child))
-}
+pub def registerJobChild(hub: RuntimeHub, jobId: String, child: Child): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.jobChildren, jobId, child))
 
 /// Remove the subprocess entry for background job `jobId` once it exits.
 pub def unregisterJobChild(hub: RuntimeHub, jobId: String): Void = {
-    let cur = mvarTake(hub.jobChildren);
-    mvarPut(hub.jobChildren, assocRemove(cur, jobId))
+    let _ = actorAsk(hub.stateActor, (st: HubState) -> mapRemove(st.jobChildren, jobId));
+    ()
 }
 
 /// Return `true` iff `jobId` currently has a live subprocess handle in this Loom instance.
-pub def hasLiveJobChild(hub: RuntimeHub, jobId: String): Bool = {
-    let cur = mvarTake(hub.jobChildren);
-    let found = match assocFind(cur, jobId) { Some(_) -> true, None -> false };
-    mvarPut(hub.jobChildren, cur);
-    found
-}
+pub def hasLiveJobChild(hub: RuntimeHub, jobId: String): Bool =
+    actorAsk(hub.stateActor, (st: HubState) -> mapContains(st.jobChildren, jobId))
 
 /// Record that `jobId` was intentionally stopped via `job_stop` (so exit waiter marks `"stopped"` quietly).
-pub def markJobStoppedIntent(hub: RuntimeHub, jobId: String): Void = {
-    let cur = mvarTake(hub.stoppedJobs);
-    let next = if (contains(cur, jobId)) cur else Cons(jobId, cur);
-    mvarPut(hub.stoppedJobs, next)
-}
+pub def markJobStoppedIntent(hub: RuntimeHub, jobId: String): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.stoppedJobs, jobId, true))
 
 /// Check and clear intentional stop flag for `jobId`.
-pub def consumeJobStoppedIntent(hub: RuntimeHub, jobId: String): Bool = {
-    let cur = mvarTake(hub.stoppedJobs);
-    let was = contains(cur, jobId);
-    mvarPut(hub.stoppedJobs, listFilter(cur, (id: String) -> id != jobId));
-    was
-}
+pub def consumeJobStoppedIntent(hub: RuntimeHub, jobId: String): Bool =
+    actorAsk(hub.stateActor, (st: HubState) -> mapRemove(st.stoppedJobs, jobId))
 
 /// Terminate a running background job's process group (`SigTerm`, grace wait, then `SigKill`).
 pub def stopJobChild(hub: RuntimeHub, jobId: String): Bool = {
-    markJobStoppedIntent(hub, jobId);
-    let cur = mvarTake(hub.jobChildren);
-    match assocFind(cur, jobId) {
-        None -> {
-            mvarPut(hub.jobChildren, cur);
-            false
-        },
+    let childOpt = actorAsk(hub.stateActor, (st: HubState) -> {
+        mapInsert(st.stoppedJobs, jobId, true);
+        let ch = mapGet(st.jobChildren, jobId);
+        let _ = mapRemove(st.jobChildren, jobId);
+        ch
+    });
+    match childOpt {
+        None -> false,
         Some(child) -> {
-            mvarPut(hub.jobChildren, assocRemove(cur, jobId));
-            let _ = childSignal(child, SigTerm);
-            match childWaitTimeout(child, 1500) {
-                Ok(Some(_)) -> (),
-                _ -> {
-                    let _ = childSignal(child, SigKill);
-                    ()
-                },
-            };
+            terminateChildGracefully(child);
             let _ = bumpHubVersion(hub);
             true
         },
@@ -1324,66 +1243,72 @@ pub def stopJobChild(hub: RuntimeHub, jobId: String): Bool = {
 
 /// Kill all active task children, persistent CLI sessions, and background job children cleanly on shutdown.
 pub def shutdownHub(hub: RuntimeHub): Void = {
-    let _ = mvarTake(hub.childDeadlines);
-    mvarPut(hub.childDeadlines, Nil);
-    let _ = mvarTake(hub.taskPendingInputs);
-    mvarPut(hub.taskPendingInputs, Nil);
-    closeAllPersistentSessions(hub);
-    let children = mvarTake(hub.activeChildren);
-    mvarPut(hub.activeChildren, Nil);
-    forEach(children, (pair: (String, Child)) -> match pair {
-        (_, ch) -> {
-            let _ = childSignal(ch, SigTerm);
-            ()
-        },
+    let (persList, taskChildren, jobChildren) = actorAsk(hub.stateActor, (st: HubState) -> {
+        mapClear(st.childDeadlines);
+        forEach(mapEntries(st.tasks), (pair: (String, TaskRuntimeState)) -> match pair {
+            (_, ts) -> ts.pendingInputs <- Nil,
+        });
+        let ps: Cell (List PersistentHandle) = cell Nil;
+        forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
+            (_, h) -> ps <- Cons(h, @ps),
+        });
+        mapClear(st.persistentSessions);
+        let tc: Cell (List Child) = cell Nil;
+        forEach(mapEntries(st.activeChildren), (pair: (String, Child)) -> match pair {
+            (_, ch) -> tc <- Cons(ch, @tc),
+        });
+        mapClear(st.activeChildren);
+        let jc: Cell (List Child) = cell Nil;
+        forEach(mapEntries(st.jobChildren), (pair: (String, Child)) -> match pair {
+            (_, ch) -> jc <- Cons(ch, @jc),
+        });
+        mapClear(st.jobChildren);
+        (listRev(@ps), listRev(@tc), listRev(@jc))
     });
-    let jChildren = mvarTake(hub.jobChildren);
-    mvarPut(hub.jobChildren, Nil);
-    forEach(jChildren, (pair: (String, Child)) -> match pair {
-        (_, ch) -> {
-            let _ = childSignal(ch, SigTerm);
-            ()
-        },
-    })
+    forEach(persList, disposePersistentHandle);
+    forEach(taskChildren, (ch: Child) -> { let _ = childSignal(ch, SigTerm); () });
+    forEach(jobChildren, (ch: Child) -> { let _ = childSignal(ch, SigTerm); () });
+    actorStop(hub.stateActor)
 }
 
 // ---------------------------------------------------------------------------
 // Live Per-Space Router Turn Context (keeps persistent MCP server turn-accurate)
 // ---------------------------------------------------------------------------
 
-/// Record the active turn's `(sourceJson, seenUserSeq)` for `spaceId` so a long-lived
-/// `loom worker-mcp` subprocess always routes replies to the current WebUI/IM surface.
+/// Record the active turn's `(sourceJson, seenUserSeq)` for `spaceId`.
 pub def setSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String, sourceJson: String, seenUserSeq: Int): Void = {
     let sid = normalizeSpaceId(spaceId);
-    let cur = mvarTake(hub.spaceRouterTurnCtx);
-    mvarPut(hub.spaceRouterTurnCtx, assocPut(cur, sid, (sourceJson, seenUserSeq)))
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        sp.turnCtx <- Some((sourceJson, seenUserSeq))
+    })
 }
 
 /// Read the active turn's `(sourceJson, seenUserSeq)` for `spaceId`, if any.
 pub def getSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String): Option (String, Int) = {
     let sid = normalizeSpaceId(spaceId);
-    let cur = mvarTake(hub.spaceRouterTurnCtx);
-    let res = assocFind(cur, sid);
-    mvarPut(hub.spaceRouterTurnCtx, cur);
-    res
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.turnCtx), None -> None })
 }
 
 /// Advance the active turn's `seenUserSeq` for `spaceId` (e.g. after `search` or `held:`).
 pub def advanceSpaceRouterSeenUserSeq(hub: RuntimeHub, spaceId: String, nextSeq: Int): Void = {
     let sid = normalizeSpaceId(spaceId);
-    let cur = mvarTake(hub.spaceRouterTurnCtx);
-    let updated = match assocFind(cur, sid) {
-        Some((src, prevSeq)) -> if (nextSeq > prevSeq) assocPut(cur, sid, (src, nextSeq)) else cur,
-        None -> cur,
-    };
-    mvarPut(hub.spaceRouterTurnCtx, updated)
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> match @(sp.turnCtx) {
+            Some((src, prevSeq)) if (nextSeq > prevSeq) -> sp.turnCtx <- Some((src, nextSeq)),
+            _ -> (),
+        },
+        None -> (),
+    })
 }
 
 /// Clear the active turn context for `spaceId` once the turn completes.
 pub def clearSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String): Void = {
     let sid = normalizeSpaceId(spaceId);
-    let cur = mvarTake(hub.spaceRouterTurnCtx);
-    mvarPut(hub.spaceRouterTurnCtx, assocRemove(cur, sid))
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> sp.turnCtx <- None,
+        None -> (),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,18 +1338,16 @@ pub def persistentWriteLine(h: PersistentHandle, jsonLine: String): Result Void 
 }
 
 /// Look up an active persistent CLI session handle by key (`router*` or `task:<id>`).
-pub def getPersistentSession(hub: RuntimeHub, key: String): Option PersistentHandle = {
-    let cur = mvarTake(hub.persistentSessions);
-    let found = assocFind(cur, key);
-    mvarPut(hub.persistentSessions, cur);
-    found
-}
+pub def getPersistentSession(hub: RuntimeHub, key: String): Option PersistentHandle =
+    actorAsk(hub.stateActor, (st: HubState) -> mapGet(st.persistentSessions, key))
 
 /// Register (or replace) a persistent CLI session handle under `key`.
 pub def putPersistentSession(hub: RuntimeHub, key: String, h: PersistentHandle): Void = {
-    let cur = mvarTake(hub.persistentSessions);
-    let prev = assocFind(cur, key);
-    mvarPut(hub.persistentSessions, assocPut(cur, key, h));
+    let prev = actorAsk(hub.stateActor, (st: HubState) -> {
+        let old = mapGet(st.persistentSessions, key);
+        mapInsert(st.persistentSessions, key, h);
+        old
+    });
     match prev {
         Some(oldH) -> disposePersistentHandle(oldH),
         None -> (),
@@ -1432,20 +1355,16 @@ pub def putPersistentSession(hub: RuntimeHub, key: String, h: PersistentHandle):
 }
 
 /// Remove a persistent CLI session handle from the pool without disposing it (caller takes ownership).
-pub def takePersistentSession(hub: RuntimeHub, key: String): Option PersistentHandle = {
-    let cur = mvarTake(hub.persistentSessions);
-    let found = assocFind(cur, key);
-    mvarPut(hub.persistentSessions, assocRemove(cur, key));
-    found
-}
+pub def takePersistentSession(hub: RuntimeHub, key: String): Option PersistentHandle =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let found = mapGet(st.persistentSessions, key);
+        let _ = mapRemove(st.persistentSessions, key);
+        found
+    })
 
 /// Return the number of currently registered persistent CLI sessions.
-pub def persistentSessionCount(hub: RuntimeHub): Int = {
-    let cur = mvarTake(hub.persistentSessions);
-    let n = listLen(cur);
-    mvarPut(hub.persistentSessions, cur);
-    n
-}
+pub def persistentSessionCount(hub: RuntimeHub): Int =
+    actorAsk(hub.stateActor, (st: HubState) -> mapLen(st.persistentSessions))
 
 /// Terminate a persistent CLI subprocess cleanly, close stdin, reap process group, and remove temp files.
 pub def disposePersistentHandle(h: PersistentHandle): Void = {
@@ -1488,11 +1407,15 @@ pub def disposePersistentSession(hub: RuntimeHub, key: String): Bool =
 
 /// Gracefully dispose all live persistent CLI sessions (called on shutdown / hot-reload).
 pub def closeAllPersistentSessions(hub: RuntimeHub): Void = {
-    let all = mvarTake(hub.persistentSessions);
-    mvarPut(hub.persistentSessions, Nil);
-    forEach(all, (pair: (String, PersistentHandle)) -> match pair {
-        (_, h) -> disposePersistentHandle(h),
-    })
+    let all = actorAsk(hub.stateActor, (st: HubState) -> {
+        let acc: Cell (List PersistentHandle) = cell Nil;
+        forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
+            (_, h) -> acc <- Cons(h, @acc),
+        });
+        mapClear(st.persistentSessions);
+        listRev(@acc)
+    });
+    forEach(all, disposePersistentHandle)
 }
 
 /// Mark the start of an active turn on `h`, arming the stall watchdog and clearing prior steer/abort state.
@@ -1524,9 +1447,8 @@ pub def markPersistentTurnEnd(h: PersistentHandle): Void = {
 }
 
 /// Record streaming activity on `h` to reset the silent-hang stall watchdog.
-pub def touchPersistentActivity(h: PersistentHandle): Void = {
+pub def touchPersistentActivity(h: PersistentHandle): Void =
     atomicStore(h.lastActivityMonoMs, monotonicMs())
-}
 
 /// Increment active foreground tool call count on `h` (disarms stall watchdog while a tool runs).
 pub def incPersistentOpenCalls(h: PersistentHandle): Void = {
@@ -1536,8 +1458,7 @@ pub def incPersistentOpenCalls(h: PersistentHandle): Void = {
 
 /// Decrement active foreground tool call count on `h` (clamped at 0).
 pub def decPersistentOpenCalls(h: PersistentHandle): Void = {
-    let prev = atomicLoad(h.openToolCalls);
-    if (prev > 0) {
+    if (atomicLoad(h.openToolCalls) > 0) {
         let _ = atomicAdd(h.openToolCalls, -1);
         ()
     };
@@ -1570,28 +1491,46 @@ pub def removePendingSteerByReqId(h: PersistentHandle, reqId: String): Option St
     @found
 }
 
+def commitSteerWrite(
+    hub: RuntimeHub,
+    key: String,
+    h: PersistentHandle,
+    reqId: String,
+    text: String,
+    entrySeq: Int,
+    payload: String
+): Bool = {
+    let prevSteers = mvarTake(h.pendingSteers);
+    mvarPut(h.pendingSteers, listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text, entrySeq: entrySeq }]));
+    match persistentWriteLine(h, payload) {
+        Ok(()) -> {
+            recordTaskSteerSeq(hub, key, text, entrySeq);
+            touchPersistentActivity(h);
+            true
+        },
+        Err(_) -> {
+            let _ = removePendingSteerByReqId(h, reqId);
+            false
+        },
+    }
+}
+
 /// Attempt real-time in-flight steering into an actively running bidirectional CLI session.
-/// Returns `true` if the message was written live into the active turn's protocol stream:
-/// - `ProtoAgyAcp`: `session/prompt` takeover (`promptTakeover`, takes over turn ownership)
-/// - `ProtoClaudeStream`: `{"type":"user", ...}` injected directly onto open stdin
-/// - `ProtoCodexAppServer`: `turn/steer` with `expectedTurnId`
 pub def trySteerPersistentSessionWithSeq(hub: RuntimeHub, key: String, textRaw: String, entrySeq: Int): Bool = {
     let text = strTrim(textRaw);
     if (text == "") {
         false
     } else match getPersistentSession(hub, key) {
         None -> false,
-        Some(h) -> {
+        Some(h) ->
             if (atomicLoad(h.closed) != 0 || atomicLoad(h.busy) == 0 || atomicLoad(h.aborting) != 0) {
                 false
             } else match h.protocol {
                 ProtoAgyAcp -> {
                     let sid = strTrim(mvarRead(h.remoteSessionId));
-                    if (sid == "") {
-                        false
-                    } else {
-                        let reqNum = atomicAdd(h.nextReqId, 1) + 1;
-                        let reqId = "steer:" + intToStr(reqNum);
+                    if (sid == "") false
+                    else {
+                        let reqId = "steer:" + intToStr(atomicAdd(h.nextReqId, 1) + 1);
                         let payload = jsonStringify(VObj([
                             ("jsonrpc", VStr("2.0")),
                             ("id", VStr(reqId)),
@@ -1601,25 +1540,11 @@ pub def trySteerPersistentSessionWithSeq(hub: RuntimeHub, key: String, textRaw: 
                                 ("prompt", VArr([VObj([("type", VStr("text")), ("text", VStr(text))])])),
                             ])),
                         ]));
-                        // Record before writing so the reader loop immediately recognizes takeover ownership.
-                        let prevSteers = mvarTake(h.pendingSteers);
-                        mvarPut(h.pendingSteers, listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text, entrySeq: entrySeq }]));
-                        match persistentWriteLine(h, payload) {
-                            Ok(()) -> {
-                                recordTaskSteerSeq(hub, key, text, entrySeq);
-                                touchPersistentActivity(h);
-                                true
-                            },
-                            Err(_) -> {
-                                let _ = removePendingSteerByReqId(h, reqId);
-                                false
-                            },
-                        }
+                        commitSteerWrite(hub, key, h, reqId, text, entrySeq, payload)
                     }
                 },
                 ProtoClaudeStream -> {
-                    let reqNum = atomicAdd(h.nextReqId, 1) + 1;
-                    let reqId = "claude_steer:" + intToStr(reqNum);
+                    let reqId = "claude_steer:" + intToStr(atomicAdd(h.nextReqId, 1) + 1);
                     let payload = jsonStringify(VObj([
                         ("type", VStr("user")),
                         ("message", VObj([
@@ -1627,28 +1552,14 @@ pub def trySteerPersistentSessionWithSeq(hub: RuntimeHub, key: String, textRaw: 
                             ("content", VArr([VObj([("type", VStr("text")), ("text", VStr(text))])])),
                         ])),
                     ]));
-                    let prevSteers = mvarTake(h.pendingSteers);
-                    mvarPut(h.pendingSteers, listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text, entrySeq: entrySeq }]));
-                    match persistentWriteLine(h, payload) {
-                        Ok(()) -> {
-                            recordTaskSteerSeq(hub, key, text, entrySeq);
-                            touchPersistentActivity(h);
-                            true
-                        },
-                        Err(_) -> {
-                            let _ = removePendingSteerByReqId(h, reqId);
-                            false
-                        },
-                    }
+                    commitSteerWrite(hub, key, h, reqId, text, entrySeq, payload)
                 },
                 ProtoCodexAppServer -> {
                     let tid = strTrim(mvarRead(h.remoteSessionId));
                     let turnId = strTrim(mvarRead(h.activeTurnId));
-                    if (tid == "" || turnId == "") {
-                        false
-                    } else {
+                    if (tid == "" || turnId == "") false
+                    else {
                         let reqNum = atomicAdd(h.nextReqId, 1) + 1;
-                        let reqId = intToStr(reqNum);
                         let payload = jsonStringify(VObj([
                             ("id", VInt(reqNum)),
                             ("method", VStr("turn/steer")),
@@ -1658,23 +1569,10 @@ pub def trySteerPersistentSessionWithSeq(hub: RuntimeHub, key: String, textRaw: 
                                 ("expectedTurnId", VStr(turnId)),
                             ])),
                         ]));
-                        let prevSteers = mvarTake(h.pendingSteers);
-                        mvarPut(h.pendingSteers, listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text, entrySeq: entrySeq }]));
-                        match persistentWriteLine(h, payload) {
-                            Ok(()) -> {
-                                recordTaskSteerSeq(hub, key, text, entrySeq);
-                                touchPersistentActivity(h);
-                                true
-                            },
-                            Err(_) -> {
-                                let _ = removePendingSteerByReqId(h, reqId);
-                                false
-                            },
-                        }
+                        commitSteerWrite(hub, key, h, intToStr(reqNum), text, entrySeq, payload)
                     }
                 },
-            }
-        },
+            },
     }
 }
 
@@ -1682,7 +1580,6 @@ pub def trySteerPersistentSession(hub: RuntimeHub, key: String, textRaw: String)
     trySteerPersistentSessionWithSeq(hub, key, textRaw, 0)
 
 /// Request a graceful protocol-level cancel/interrupt on an active persistent CLI turn.
-/// Sends `session/cancel` (ACP), `control_request(interrupt)` (Claude), or `turn/interrupt` (Codex).
 pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
     match getPersistentSession(hub, key) {
         None -> false,
@@ -1740,72 +1637,31 @@ pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
         },
     }
 
-/// Sweep persistent CLI sessions for:
-/// 1. Dead/closed handles (cleanup from pool + temp files),
-/// 2. Idle handles past `idleTtlMs` (graceful eviction to reclaim memory),
-/// 3. Hung busy turns with zero open tool calls silent past `stallTimeoutMs` (stall watchdog kill).
-/// Returns the number of handles reaped or killed.
+/// Sweep persistent CLI sessions for closed handles, idle TTL expiration, or hung silent turns.
 pub def reapPersistentSessions(hub: RuntimeHub, currentMonoMs: Int): Int = {
-    let cur = mvarTake(hub.persistentSessions);
-    let keepRev: Cell (List (String, PersistentHandle)) = cell Nil;
-    let disposeRev: Cell (List PersistentHandle) = cell Nil;
-    forEach(cur, (pair: (String, PersistentHandle)) -> match pair {
-        (k, h) -> {
-            let isClosed = atomicLoad(h.closed) != 0;
-            let isBusy = atomicLoad(h.busy) != 0;
-            let openCalls = atomicLoad(h.openToolCalls);
-            let activeSub = atomicLoad(h.activeSubagents);
-            let lastUsed = atomicLoad(h.lastUsedMonoMs);
-            let lastAct = atomicLoad(h.lastActivityMonoMs);
-            let idleExpired = !isBusy && h.idleTtlMs > 0 && lastUsed > 0 && (currentMonoMs - lastUsed) >= h.idleTtlMs;
-            let stalled = isBusy && openCalls <= 0 && activeSub <= 0 && h.stallTimeoutMs > 0 && lastAct > 0 && (currentMonoMs - lastAct) >= h.stallTimeoutMs;
-            if (isClosed || idleExpired || stalled) {
-                if (stalled) {
-                    atomicStore(h.stalledFlag, 1)
-                };
-                disposeRev <- Cons(h, @disposeRev)
-            } else {
-                keepRev <- Cons((k, h), @keepRev)
-            }
-        },
+    let toDispose = actorAsk(hub.stateActor, (st: HubState) -> {
+        let disposeRev: Cell (List PersistentHandle) = cell Nil;
+        forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
+            (k, h) -> {
+                let isClosed = atomicLoad(h.closed) != 0;
+                let isBusy = atomicLoad(h.busy) != 0;
+                let openCalls = atomicLoad(h.openToolCalls);
+                let activeSub = atomicLoad(h.activeSubagents);
+                let lastUsed = atomicLoad(h.lastUsedMonoMs);
+                let lastAct = atomicLoad(h.lastActivityMonoMs);
+                let idleExpired = !isBusy && h.idleTtlMs > 0 && lastUsed > 0 && (currentMonoMs - lastUsed) >= h.idleTtlMs;
+                let stalled = isBusy && openCalls <= 0 && activeSub <= 0 && h.stallTimeoutMs > 0 && lastAct > 0 && (currentMonoMs - lastAct) >= h.stallTimeoutMs;
+                if (isClosed || idleExpired || stalled) {
+                    if (stalled) { atomicStore(h.stalledFlag, 1) };
+                    let _ = mapRemove(st.persistentSessions, k);
+                    disposeRev <- Cons(h, @disposeRev)
+                }
+            },
+        });
+        listRev(@disposeRev)
     });
-    mvarPut(hub.persistentSessions, listRev(@keepRev));
-    listFold(listRev(@disposeRev), 0, (count: Int, h: PersistentHandle) -> {
+    listFold(toDispose, 0, (count: Int, h: PersistentHandle) -> {
         disposePersistentHandle(h);
         count + 1
     })
-}
-
-/// Check whether `taskId` currently has an active Task actor running.
-pub def isTaskActorActive(hub: RuntimeHub, taskId: String): Bool = {
-    let cur = mvarTake(hub.taskActorActive);
-    let active = match assocFind(cur, taskId) { Some(b) -> b, None -> false };
-    mvarPut(hub.taskActorActive, cur);
-    active
-}
-
-/// Push unconsumed in-flight steer messages onto `taskId`'s pending FIFO queue so the Task actor
-/// drains them on the very next pass (guarantees zero dropped steers on turn-boundary races).
-pub def requeueTaskPendingInputs(hub: RuntimeHub, taskId: String, msgs: List String, tsMs: Int): Void = match msgs {
-    Nil -> (),
-    Cons(_, _) -> {
-        let toAdd = listRev(listFold(msgs, Nil, (acc: List QueuedTaskInput, m: String) ->
-            if (strTrim(m) != "") {
-                let loggedSeq = popTaskSteerSeq(hub, taskId, strTrim(m));
-                Cons(QueuedTaskInput { message: m, tsMs: tsMs, entrySeq: loggedSeq }, acc)
-            } else {
-                acc
-            }
-        ));
-        match toAdd {
-            Nil -> (),
-            Cons(_, _) -> {
-                let qCur = mvarTake(hub.taskPendingInputs);
-                let existing = match assocFind(qCur, taskId) { Some(xs) -> xs, None -> Nil };
-                mvarPut(hub.taskPendingInputs, assocPut(qCur, taskId, listAppend(toAdd, existing)));
-                let _ = bumpHubVersion(hub);
-                ()
-            },
-        }
-    },
 }
