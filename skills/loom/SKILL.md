@@ -17,7 +17,7 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 - `src/router.sdr` — Sessionless Router 循环（最多 16 步）、13 个正交工具定义与执行（含 `send_message` 卡片与 Held Post 保护、`task_update`、`skill_upsert`、`job_manage`）、Top-8 优先级任务板
 - `src/worker.sdr` / `src/cli_worker.sdr` / `src/persistent_cli.sdr` / `src/mcp.sdr` / `src/worker_mcp.sdr` / `src/jobs.sdr` — 外部 CLI Worker 流式与持久双向执行引擎、内置 `loom worker-mcp` 控制面桥（11 个 `loom_*` 工具）、持久后台作业托管与 `loom job notify`、会话 `--resume`、MCP 配置透传、文件/目录/Office 读取封装
 - `src/runtime.sdr` — 线程安全 `RuntimeHub`（按 Space/Task 的锁与队列、子进程组注册表、SSE 进度与版本、Router 中断与 coalescing wake、IM sink）
-- `src/store.sdr` — 无数据库平铺持久化（`loom.toml` 读写、追加式 JSONL 会话、原子 Task JSON、全局/Space Memory 与外部只读记忆、artifact 溢出、IM 绑定）
+- `src/store.sdr` — 无数据库平铺持久化（`loom.toml` 读写、追加式 JSONL 会话、原子 Task JSON、全局/Space Memory 与外部只读记忆、输入框草稿 `drafts.json`、artifact 溢出、IM 绑定）
 - `src/handover.sdr` — Zero-LLM Context Handover、工具闭合边界计算、`historySearch` / `historyRead`
 - `src/skills.sdr` / `src/builtin_skill_assets.sdr` — Flat Markdown Skill 热加载、外部只读 Skill 目录挂载、内置 Starter Skill 释放、外部 CLI 软链投影
 - `src/schedule.sdr` / `src/daemon.sdr` — 纯 Sidra 5 字段 Cron 与时区计算、后台 Trigger 调度、重启恢复、stale watchdog 与工作区惰性 GC
@@ -100,8 +100,8 @@ loom accounts [--refresh] | account-login <id> | wechat-login [name] [--space <s
 ### 3.3 WebUI 特性与主要 HTTP API
 - **6 视图扁平界面**：`Router`、`All Tasks`（任务管理：状态筛选、空间切换、关键词搜索、批量归档已完成/失败任务与单条重试/归档/删除）、`Task`、`Accounts`、`IM`、`Settings`；侧边栏聚焦置顶活跃/失败项 + 最多 5 条最近已完成项 + 底部「查看全部任务」入口（纯扁平实色与 `1px` 边框，零渐变零阴影，非代码正文使用清爽无衬线排版）。
 - **富文本与内联协议**：数学公式仅用 `$$...$$`（单 `$` 为货币）；支持 `mermaid`/`svg`/轻量 `viz`；Task/Trigger 引用统一用显式 Markdown 链接 `[Task Title](loom://task/<id>)` 渲染为可换行内联状态小卡片（缺失任务静默降级，IM 端自动降级为纯文本 `Title (tid)`）。
-- **跨端交互**：支持粘贴/拖拽图片与文件、桌面端双击选词/三击选整段及按词按段拖拽、移动端统一导航层级 + 120Hz 零上传 GPU Overlay Slide（侧边栏抽屉与右滑返回）+ 软键盘收起零延迟回底。
-- **主要端点**：`/api/health`、`/api/p2p/status`、`/api/p2p/signal`（WebRTC DataChannel P2P 信令，搭配 `/p2p.js` 实现 `/api/*` 与 `/api/events` SSE 透明直连、断连自动回落）、`/api/state?space=<id>`、`/api/spaces`（GET/POST/DELETE）、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop`、`/api/uploads`、`/api/artifacts/:name`、`/api/tasks`（GET 查询支持 `space`/`archived`/`status` 过滤、POST 新建）、`/api/tasks/archive-batch`（POST 批量归档终结态任务）、`/api/tasks/:tid`（GET 详情、DELETE 永久删除非运行态任务，及 `/diff` `/meta` `/archive` `/message` `/cancel`）、`/api/cards/:cid/answer|withdraw`、`/api/jobs`（及 `/:jid/log` `/:jid/stop`）、`/api/accounts`（及 `/refresh` `/:aid/reset`）、`/api/im`（及 `/channels/:name/space` `/bindings` `/wechat/login/*` `/webhook/:name` `/feishu/:name`）、`/api/config`、`/api/memory`、`/api/handover`、`/api/history/search`、`/api/triggers/tick`、`/api/dev/*`。
+- **跨端交互**：支持粘贴/拖拽图片与文件、按 Space（`router:<spaceId>`）与 Task（`task:<taskId>`）隔离持久化的输入框草稿（含文本、已上传附件与引用条，存于 `<dataDir>/drafts.json`，经 `/api/state` 自动水合与防抖/即时 `PUT /api/drafts` 保存、发送/删除时原子清空）、桌面端双击选词/三击选整段及按词按段拖拽、移动端统一导航层级 + 120Hz 零上传 GPU Overlay Slide（侧边栏抽屉与右滑返回）+ 软键盘收起零延迟回底。
+- **主要端点**：`/api/health`、`/api/p2p/status`、`/api/p2p/signal`（WebRTC DataChannel P2P 信令，搭配 `/p2p.js` 实现 `/api/*` 与 `/api/events` SSE 透明直连、断连自动回落）、`/api/state?space=<id>`（含 `drafts` 快照）、`/api/drafts`（GET/PUT/POST）、`/api/spaces`（GET/POST/DELETE）、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop`、`/api/uploads`、`/api/artifacts/:name`、`/api/tasks`（GET 查询支持 `space`/`archived`/`status` 过滤、POST 新建）、`/api/tasks/archive-batch`（POST 批量归档终结态任务）、`/api/tasks/:tid`（GET 详情、DELETE 永久删除非运行态任务，及 `/diff` `/meta` `/archive` `/message` `/cancel`）、`/api/cards/:cid/answer|withdraw`、`/api/jobs`（及 `/:jid/log` `/:jid/stop`）、`/api/accounts`（及 `/refresh` `/:aid/reset`）、`/api/im`（及 `/channels/:name/space` `/bindings` `/wechat/login/*` `/webhook/:name` `/feishu/:name`）、`/api/config`、`/api/memory`、`/api/handover`、`/api/history/search`、`/api/triggers/tick`、`/api/dev/*`。
 
 ## 4. 构建测试与运维排障
 
