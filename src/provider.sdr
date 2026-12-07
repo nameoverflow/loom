@@ -21,8 +21,10 @@ use media.{artifactFullPath, isImagePath, loadAttachmentBase64, parseArtifactNam
 use accounts.{
     AccountLease, FailAuth, FailOther, FailRateLimit,
     acquireAccount, buildAgyEnvCommand, buildClaudeEnvCommand, buildCodexEnvCommand,
-    candidateAccountsFor, classifyProviderFailure, configForAccount,
-    markAccountAuthFailed, markAccountSpent, releaseAccount,
+    candidateAccountsFor, classifyProviderFailure, clearModelOverridesForAccount,
+    clearModelOverridesForConfig, configForAccount, isModelUnavailableError,
+    isTransientNetworkFailure, markAccountAuthFailed, markAccountSpent, releaseAccount,
+    transientRetryBackoffMs, transientRetryMaxRetries,
 }
 use runtime.{RuntimeHub, hubAccountPool, newStandaloneHub, registerTaskChild, unregisterTaskChild}
 
@@ -96,6 +98,7 @@ pub def detectCliNoticeError(text: String): Option String = {
             || strStartsWith(lower, "⚠ unauthenticated")
             || strStartsWith(lower, "⚠ verification required")
             || strStartsWith(lower, "⚠ agent executor error:")
+            || strStartsWith(lower, "⚠ failed to construct executor")
             || lower == "⚠ agent execution terminated due to error."
             || (strStartsWith(lower, "⚠") && strContains(lower, "user location is not supported"));
         if (hit) Some(lastLine) else None
@@ -1779,6 +1782,38 @@ def runCliCommandWithHubStdin(
     }
 }
 
+def runCliCommandWithHubStdinRetry(
+    hub: RuntimeHub,
+    ownerKey: String,
+    baseCmd: Command,
+    stdinPayload: String,
+    label: String,
+    timeoutMs: Int
+): Result String String = {
+    let maxRetries = transientRetryMaxRetries();
+    let retries = cell 0;
+    let done = cell false;
+    let out: Cell (Result String String) = cell Err(label + " retry uninitialized");
+    while (!@done) {
+        match runCliCommandWithHubStdin(hub, ownerKey, baseCmd, stdinPayload, label, timeoutMs) {
+            Ok(s) -> {
+                out <- Ok(s);
+                done <- true
+            },
+            Err(e) -> {
+                if (@retries < maxRetries && isTransientNetworkFailure(e)) {
+                    retries <- @retries + 1;
+                    sleepMs(transientRetryBackoffMs(@retries))
+                } else {
+                    out <- Err(e);
+                    done <- true
+                }
+            },
+        }
+    };
+    @out
+}
+
 def runCliCommandWithHub(
     hub: RuntimeHub,
     ownerKey: String,
@@ -2201,7 +2236,7 @@ def callAgyCliSession(
         };
         let prompt = formatCliPromptWithBudget(systemPrompt, messages, tools, imgPaths, true, effCap * 3);
         let agyArgs = buildAgyStdinProviderArgsWithResume(useModel, cfg.thinkingLevel, schema, addDirs, "");
-        let stdout = runCliCommandWithHubStdin(hub, ownerKey, buildAgyEnvCommand(acc, agyArgs), encodeAgyStreamUserInput(prompt), "agy", 180000)?;
+        let stdout = runCliCommandWithHubStdinRetry(hub, ownerKey, buildAgyEnvCommand(acc, agyArgs), encodeAgyStreamUserInput(prompt), "agy", 180000)?;
         let rep = parseCliEnvelopeResult(stdout)?;
         let sid = extractCliSessionIdFromStdout(stdout);
         Ok((rep, sid))
@@ -2218,7 +2253,7 @@ def callAgyCliSession(
             };
             let prompt = formatCliDeltaPromptWithImages(deltaMsgs, resumeDynamicNote, imgPaths, true);
             let agyArgs = buildAgyStdinProviderArgsWithResume(useModel, cfg.thinkingLevel, schema, addDirs, cleanSid);
-            let res = match runCliCommandWithHubStdin(hub, ownerKey, buildAgyEnvCommand(acc, agyArgs), encodeAgyStreamUserInput(prompt), "agy", 180000) {
+            let res = match runCliCommandWithHubStdinRetry(hub, ownerKey, buildAgyEnvCommand(acc, agyArgs), encodeAgyStreamUserInput(prompt), "agy", 180000) {
                 Err(e) -> Err(e),
                 Ok(stdout) -> match parseCliEnvelopeResult(stdout) {
                     Err(e) -> Err(e),
@@ -2232,7 +2267,7 @@ def callAgyCliSession(
                 Ok(okVal) -> Ok(okVal),
                 Err(errMsg) -> {
                     let cls = classifyProviderFailure(errMsg);
-                    if (cls == FailRateLimit || cls == FailAuth) {
+                    if (cls == FailRateLimit || cls == FailAuth || isTransientNetworkFailure(errMsg)) {
                         Err(errMsg)
                     } else {
                         runFresh()
@@ -2517,35 +2552,55 @@ pub def callModelWithHubSession(
                 && cliSession.provider == providerKindLabel(cfg.providerKind)
                 && cliSession.accountId == defAcc.id
                 && cliSession.syncedSeq > 0;
-            let (rep, sid) = dispatchAccountCallSession(
+            let firstRes = dispatchAccountCallSession(
                 cfg, hub, targetKey, defAcc, "", systemPrompt, resumeDynamicNote, messages, tools,
                 if (canResume) cliSession.cliSessionId else "",
                 if (canResume) cliSession.syncedSeq else 0
-            )?;
-            Ok(ModelCallOutcome { reply: rep, accountId: defAcc.id, model: cfg.model, cliSessionId: sid })
+            );
+            match firstRes {
+                Ok((rep, sid)) -> Ok(ModelCallOutcome { reply: rep, accountId: defAcc.id, model: cfg.model, cliSessionId: sid }),
+                Err(errMsg) -> {
+                    let cleanM = strTrim(cfg.model);
+                    if (isModelUnavailableError(errMsg) && cleanM != "" && cleanM != "mock-loom-v1") {
+                        let fbCfg = clearModelOverridesForConfig(cfg);
+                        let fbAcc = clearModelOverridesForAccount(defAcc);
+                        let (rep2, sid2) = dispatchAccountCallSession(
+                            fbCfg, hub, targetKey, fbAcc, "", systemPrompt, resumeDynamicNote, messages, tools, "", 0
+                        )?;
+                        Ok(ModelCallOutcome { reply: rep2, accountId: defAcc.id, model: "", cliSessionId: sid2 })
+                    } else {
+                        Err(errMsg)
+                    }
+                },
+            }
         },
         Cons(_, _) -> {
-            let maxAttempts = listLen(cands0);
+            let activeCfg = cell cfg;
+            let curModel = cell cfg.model;
+            let modelDowngraded = cell false;
+            let maxAttempts = cell listLen(cands0);
             let tried = cell Nil;
             let attempts = cell 0;
             let lastErr = cell "no eligible accounts";
             let outcome: Cell (Option (Result ModelCallOutcome String)) = cell None;
-            while (@attempts < maxAttempts) {
+            while (@attempts < @maxAttempts) {
                 match @outcome {
-                    Some(_) -> attempts <- maxAttempts,
+                    Some(_) -> attempts <- @maxAttempts,
                     None -> {
                         let tsNow = nowMs();
-                        match acquireAccount(pool, cfg, targetKey, stickyPref, cfg.providerKind, cfg.model, true, @tried, tsNow) {
+                        match acquireAccount(pool, @activeCfg, targetKey, stickyPref, cfg.providerKind, @curModel, true, @tried, tsNow) {
                             None -> outcome <- Some(Err(@lastErr)),
-                            Some(AccountLease { account: acc, scope: _, switchedFrom: _ }) -> {
-                                let effCfg = configForAccount(cfg, acc);
-                                let canResume = cliSession.cliSessionId != ""
+                            Some(AccountLease { account: acc0, scope: _, switchedFrom: _ }) -> {
+                                let acc = if (@modelDowngraded) clearModelOverridesForAccount(acc0) else acc0;
+                                let effCfg = configForAccount(@activeCfg, acc);
+                                let canResume = !@modelDowngraded
+                                    && cliSession.cliSessionId != ""
                                     && cliSession.generation == generation
                                     && cliSession.provider == providerKindLabel(effCfg.providerKind)
                                     && cliSession.accountId == acc.id
                                     && cliSession.syncedSeq > 0;
                                 let res = dispatchAccountCallSession(
-                                    cfg, hub, targetKey, acc, "", systemPrompt, resumeDynamicNote, messages, tools,
+                                    @activeCfg, hub, targetKey, acc, "", systemPrompt, resumeDynamicNote, messages, tools,
                                     if (canResume) cliSession.cliSessionId else "",
                                     if (canResume) cliSession.syncedSeq else 0
                                 );
@@ -2560,7 +2615,7 @@ pub def callModelWithHubSession(
                                     Err(errMsg) -> {
                                         let cls = classifyProviderFailure(errMsg);
                                         if (cls == FailRateLimit) {
-                                            markAccountSpent(pool, cfg, acc, effCfg.model, errMsg, nowMs());
+                                            markAccountSpent(pool, @activeCfg, acc, effCfg.model, errMsg, nowMs());
                                             tried <- Cons(acc.id, @tried);
                                             lastErr <- errMsg;
                                             attempts <- @attempts + 1
@@ -2569,6 +2624,31 @@ pub def callModelWithHubSession(
                                             tried <- Cons(acc.id, @tried);
                                             lastErr <- errMsg;
                                             attempts <- @attempts + 1
+                                        } else if (isModelUnavailableError(errMsg)) {
+                                            let nextTried = Cons(acc.id, @tried);
+                                            let moreCands = candidateAccountsFor(@activeCfg, cfg.providerKind, @curModel, true, nextTried);
+                                            match moreCands {
+                                                Cons(_, _) -> {
+                                                    tried <- nextTried;
+                                                    lastErr <- errMsg;
+                                                    attempts <- @attempts + 1
+                                                },
+                                                Nil -> {
+                                                    let effM = strTrim(effCfg.model);
+                                                    if (!@modelDowngraded && effM != "" && effM != "mock-loom-v1") {
+                                                        modelDowngraded <- true;
+                                                        activeCfg <- clearModelOverridesForConfig(cfg);
+                                                        curModel <- "";
+                                                        let fbCands = candidateAccountsFor(@activeCfg, cfg.providerKind, "", true, Nil);
+                                                        tried <- Nil;
+                                                        lastErr <- errMsg;
+                                                        attempts <- 0;
+                                                        maxAttempts <- match fbCands { Nil -> 0, Cons(_, _) -> listLen(fbCands) }
+                                                    } else {
+                                                        outcome <- Some(Err(errMsg))
+                                                    }
+                                                },
+                                            }
                                         } else {
                                             outcome <- Some(Err(errMsg))
                                         }
@@ -2660,29 +2740,46 @@ pub def decideChoiceWithHub(
         let pool = hubAccountPool(hub);
         let cands0 = candidateAccountsFor(cfg, cfg.providerKind, cfg.decideModel, true, Nil);
         let reply = match cands0 {
-            Nil -> dispatchAccountCall(cfg, hub, "", defaultAccForCfg(cfg), cfg.decideModel, sys, [entry], Nil)?,
+            Nil -> {
+                let defAcc = defaultAccForCfg(cfg);
+                match dispatchAccountCall(cfg, hub, "", defAcc, cfg.decideModel, sys, [entry], Nil) {
+                    Ok(r) -> r,
+                    Err(errMsg) -> {
+                        let effM = strTrim(if (cfg.decideModel != "") cfg.decideModel else cfg.model);
+                        if (isModelUnavailableError(errMsg) && effM != "" && effM != "mock-loom-v1") {
+                            dispatchAccountCall(clearModelOverridesForConfig(cfg), hub, "", clearModelOverridesForAccount(defAcc), "", sys, [entry], Nil)?
+                        } else {
+                            Err(errMsg)?
+                        }
+                    },
+                }
+            },
             Cons(_, _) -> {
-                let maxAttempts = listLen(cands0);
+                let activeCfg = cell cfg;
+                let curModel = cell cfg.decideModel;
+                let modelDowngraded = cell false;
+                let maxAttempts = cell listLen(cands0);
                 let tried = cell Nil;
                 let attempts = cell 0;
                 let lastErr = cell "no eligible accounts";
                 let outcome: Cell (Option (Result LlmReply String)) = cell None;
-                while (@attempts < maxAttempts) {
+                while (@attempts < @maxAttempts) {
                     match @outcome {
-                        Some(_) -> attempts <- maxAttempts,
-                        None -> match acquireAccount(pool, cfg, "decide", "", cfg.providerKind, cfg.decideModel, true, @tried, nowMs()) {
+                        Some(_) -> attempts <- @maxAttempts,
+                        None -> match acquireAccount(pool, @activeCfg, "decide", "", cfg.providerKind, @curModel, true, @tried, nowMs()) {
                             None -> outcome <- Some(Err(@lastErr)),
-                            Some(AccountLease { account: acc, scope: _, switchedFrom: _ }) -> {
-                                let effCfg = configForAccount(cfg, acc);
+                            Some(AccountLease { account: acc0, scope: _, switchedFrom: _ }) -> {
+                                let acc = if (@modelDowngraded) clearModelOverridesForAccount(acc0) else acc0;
+                                let effCfg = configForAccount(@activeCfg, acc);
                                 let useModel = if (effCfg.decideModel != "") effCfg.decideModel else effCfg.model;
-                                let res = dispatchAccountCall(cfg, hub, "", acc, effCfg.decideModel, sys, [entry], Nil);
+                                let res = dispatchAccountCall(@activeCfg, hub, "", acc, effCfg.decideModel, sys, [entry], Nil);
                                 releaseAccount(pool, acc.id);
                                 match res {
                                     Ok(rep) -> outcome <- Some(Ok(rep)),
                                     Err(errMsg) -> {
                                         let cls = classifyProviderFailure(errMsg);
                                         if (cls == FailRateLimit) {
-                                            markAccountSpent(pool, cfg, acc, useModel, errMsg, nowMs());
+                                            markAccountSpent(pool, @activeCfg, acc, useModel, errMsg, nowMs());
                                             tried <- Cons(acc.id, @tried);
                                             lastErr <- errMsg;
                                             attempts <- @attempts + 1
@@ -2691,6 +2788,31 @@ pub def decideChoiceWithHub(
                                             tried <- Cons(acc.id, @tried);
                                             lastErr <- errMsg;
                                             attempts <- @attempts + 1
+                                        } else if (isModelUnavailableError(errMsg)) {
+                                            let nextTried = Cons(acc.id, @tried);
+                                            let moreCands = candidateAccountsFor(@activeCfg, cfg.providerKind, @curModel, true, nextTried);
+                                            match moreCands {
+                                                Cons(_, _) -> {
+                                                    tried <- nextTried;
+                                                    lastErr <- errMsg;
+                                                    attempts <- @attempts + 1
+                                                },
+                                                Nil -> {
+                                                    let effM = strTrim(useModel);
+                                                    if (!@modelDowngraded && effM != "" && effM != "mock-loom-v1") {
+                                                        modelDowngraded <- true;
+                                                        activeCfg <- clearModelOverridesForConfig(cfg);
+                                                        curModel <- "";
+                                                        let fbCands = candidateAccountsFor(@activeCfg, cfg.providerKind, "", true, Nil);
+                                                        tried <- Nil;
+                                                        lastErr <- errMsg;
+                                                        attempts <- 0;
+                                                        maxAttempts <- match fbCands { Nil -> 0, Cons(_, _) -> listLen(fbCands) }
+                                                    } else {
+                                                        outcome <- Some(Err(errMsg))
+                                                    }
+                                                },
+                                            }
                                         } else {
                                             outcome <- Some(Err(errMsg))
                                         }
@@ -2766,29 +2888,46 @@ pub def consultReadOnlyWithHub(
         let pool = hubAccountPool(hub);
         let cands0 = candidateAccountsFor(cfg, cfg.providerKind, cfg.decideModel, true, Nil);
         let reply = match cands0 {
-            Nil -> dispatchAccountCall(cfg, hub, "", defaultAccForCfg(cfg), cfg.decideModel, sys, [entry], Nil)?,
+            Nil -> {
+                let defAcc = defaultAccForCfg(cfg);
+                match dispatchAccountCall(cfg, hub, "", defAcc, cfg.decideModel, sys, [entry], Nil) {
+                    Ok(r) -> r,
+                    Err(errMsg) -> {
+                        let effM = strTrim(if (cfg.decideModel != "") cfg.decideModel else cfg.model);
+                        if (isModelUnavailableError(errMsg) && effM != "" && effM != "mock-loom-v1") {
+                            dispatchAccountCall(clearModelOverridesForConfig(cfg), hub, "", clearModelOverridesForAccount(defAcc), "", sys, [entry], Nil)?
+                        } else {
+                            Err(errMsg)?
+                        }
+                    },
+                }
+            },
             Cons(_, _) -> {
-                let maxAttempts = listLen(cands0);
+                let activeCfg = cell cfg;
+                let curModel = cell cfg.decideModel;
+                let modelDowngraded = cell false;
+                let maxAttempts = cell listLen(cands0);
                 let tried = cell Nil;
                 let attempts = cell 0;
                 let lastErr = cell "no eligible accounts";
                 let outcome: Cell (Option (Result LlmReply String)) = cell None;
-                while (@attempts < maxAttempts) {
+                while (@attempts < @maxAttempts) {
                     match @outcome {
-                        Some(_) -> attempts <- maxAttempts,
-                        None -> match acquireAccount(pool, cfg, "consult", "", cfg.providerKind, cfg.decideModel, true, @tried, nowMs()) {
+                        Some(_) -> attempts <- @maxAttempts,
+                        None -> match acquireAccount(pool, @activeCfg, "consult", "", cfg.providerKind, @curModel, true, @tried, nowMs()) {
                             None -> outcome <- Some(Err(@lastErr)),
-                            Some(AccountLease { account: acc, scope: _, switchedFrom: _ }) -> {
-                                let effCfg = configForAccount(cfg, acc);
+                            Some(AccountLease { account: acc0, scope: _, switchedFrom: _ }) -> {
+                                let acc = if (@modelDowngraded) clearModelOverridesForAccount(acc0) else acc0;
+                                let effCfg = configForAccount(@activeCfg, acc);
                                 let useModel = if (effCfg.decideModel != "") effCfg.decideModel else effCfg.model;
-                                let res = dispatchAccountCall(cfg, hub, "", acc, effCfg.decideModel, sys, [entry], Nil);
+                                let res = dispatchAccountCall(@activeCfg, hub, "", acc, effCfg.decideModel, sys, [entry], Nil);
                                 releaseAccount(pool, acc.id);
                                 match res {
                                     Ok(rep) -> outcome <- Some(Ok(rep)),
                                     Err(errMsg) -> {
                                         let cls = classifyProviderFailure(errMsg);
                                         if (cls == FailRateLimit) {
-                                            markAccountSpent(pool, cfg, acc, useModel, errMsg, nowMs());
+                                            markAccountSpent(pool, @activeCfg, acc, useModel, errMsg, nowMs());
                                             tried <- Cons(acc.id, @tried);
                                             lastErr <- errMsg;
                                             attempts <- @attempts + 1
@@ -2797,6 +2936,31 @@ pub def consultReadOnlyWithHub(
                                             tried <- Cons(acc.id, @tried);
                                             lastErr <- errMsg;
                                             attempts <- @attempts + 1
+                                        } else if (isModelUnavailableError(errMsg)) {
+                                            let nextTried = Cons(acc.id, @tried);
+                                            let moreCands = candidateAccountsFor(@activeCfg, cfg.providerKind, @curModel, true, nextTried);
+                                            match moreCands {
+                                                Cons(_, _) -> {
+                                                    tried <- nextTried;
+                                                    lastErr <- errMsg;
+                                                    attempts <- @attempts + 1
+                                                },
+                                                Nil -> {
+                                                    let effM = strTrim(useModel);
+                                                    if (!@modelDowngraded && effM != "" && effM != "mock-loom-v1") {
+                                                        modelDowngraded <- true;
+                                                        activeCfg <- clearModelOverridesForConfig(cfg);
+                                                        curModel <- "";
+                                                        let fbCands = candidateAccountsFor(@activeCfg, cfg.providerKind, "", true, Nil);
+                                                        tried <- Nil;
+                                                        lastErr <- errMsg;
+                                                        attempts <- 0;
+                                                        maxAttempts <- match fbCands { Nil -> 0, Cons(_, _) -> listLen(fbCands) }
+                                                    } else {
+                                                        outcome <- Some(Err(errMsg))
+                                                    }
+                                                },
+                                            }
                                         } else {
                                             outcome <- Some(Err(errMsg))
                                         }
