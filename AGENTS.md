@@ -1,0 +1,68 @@
+# AGENTS.md — Loom Architecture & Maintenance Rules
+
+**Loom** is a pure-Sidra (`.sdr`) single-binary, zero-Docker, sessionless Task-centric personal agent with a built-in Carafe WasmGC WebUI (`ui/`), flat plain-file persistence (`~/.loom`), and multi-platform IM / CLI Worker orchestration.
+
+## Architecture & Visual Identity
+
+1. **Single Binary + Embedded Carafe WasmGC UI**:
+   - Backend (`src/*.sdr`) serves HTTP/SSE (`web.sdr`), manages Router/Spaces/Tasks/Triggers/Jobs/IM, and embeds the compiled WebUI in `src/ui_assets.sdr` and starter skills in `src/builtin_skill_assets.sdr`.
+   - Frontend (`ui/src/*.sdr`, `ui/web/*`) builds to WasmGC (`ui/build/web/loom_ui.wasm`) using Carafe (`~/code/carafe`).
+2. **Flat Plain-File Persistence (`~/.loom`)**:
+   - No database or external daemon required: `loom.toml`, `WORKSPACE_MEMORY.md`, `spaces.json`, `spaces/<id>/MEMORY.md`, `sessions/*.jsonl`, `tasks/*.json`, `skills/<id>/SKILL.md`, `artifacts/`, `workspaces/`, `worktrees/`, and `jobs/`.
+   - CLI Workers do **not** use dedicated Memory/Skill MCP tools — they read and edit plain Markdown files directly when needed.
+3. **Pure Flat UI & Clean Typography**:
+   - Solid fills and crisp `1px` borders only — **zero gradients and zero drop shadows**.
+   - Use clean sans-serif typography for non-code UI (status rows, tool execution history, metadata); avoid overusing bold monospace outside code/IDs.
+4. **Sidra Conventions**:
+   - No `Mk*` constructor prefixes (use same-name shorthand `data Foo { ... }`).
+   - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
+   - Never hand-edit auto-generated `src/ui_assets.sdr` or `src/builtin_skill_assets.sdr`.
+
+## Concurrent Worktree & Main Merge Workflow
+
+1. **Isolate concurrent edits with `git worktree`**:
+   - Keep `~/code/loom` clean on `main`. Do not edit directly in the main checkout when concurrent tasks may be running; work in an isolated `git worktree` (e.g. Loom's auto-created worktree or `git -C ~/code/loom worktree add -b <branch> <dir> origin/main`).
+2. **Rebase before landing**:
+   - Always run `git fetch origin main && git rebase origin/main` before merging/pushing.
+   - Do not clobber concurrent `src/ui_assets.sdr` updates: if your change did not touch `ui/`, leave `src/ui_assets.sdr` untouched; if you touched `ui/`, rebuild `loom_ui.wasm` and re-run `python3 scripts/embed_ui.py` after rebasing.
+3. **Direct push for small verified changes**:
+   - For small fixes and routine improvements (UI polish, bug fixes, prompt/doc updates), commit and push directly to `main` once all checks and tests pass.
+
+## Build, Asset Embedding & Testing Rules
+
+1. **macOS deployment target (required)**:
+   - Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` on macOS (macOS 27 / Darwin 26 CommandLineTools otherwise tags Mach-O `minos` as `28.0`).
+2. **Re-embed WebUI after `ui/` or `carafe.js` changes**:
+   - Whenever you modify `ui/` or sync `~/code/carafe/host/web/carafe.js` into `ui/build/web/host.js` (along with `ui/web/*`), rebuild `ui/build/web/loom_ui.wasm` and run `python3 scripts/embed_ui.py` so `src/ui_assets.sdr` stays in sync.
+3. **Sync & re-embed `skills/loom/SKILL.md` on user-visible changes**:
+   - Whenever Loom adds or changes user-visible features, CLI commands, configuration options / `loom.toml` fields, HTTP API endpoints, IM slash commands, or Router/Worker tool capabilities, **update `skills/loom/SKILL.md`** so agents can accurately use and explain them, then run `python3 scripts/embed_skills.py` to regenerate `src/builtin_skill_assets.sdr`.
+   - Note: runtime `ensureStarterSkills` never overwrites an existing `~/.loom/skills/loom/SKILL.md`; after local development/verification, copy `skills/loom/SKILL.md` to `~/.loom/skills/loom/SKILL.md` as needed to keep your local copy current.
+4. **Unset inherited `LOOM_*` env vars when running backend tests inside a Worker**:
+   - Running `sidra test` inside a Loom Worker inherits `LOOM_TASK_ID`, `LOOM_WORKSPACE`, `LOOM_API_URL`, and `LOOM_API_TOKEN`, which can interfere with offline MCP/config tests. Always wrap backend `sidra test` with `env -u ...` as shown below.
+
+## Verification Commands
+
+```sh
+# Backend typecheck
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
+
+# Backend test suite (safe inside Loom Workers)
+env -u LOOM_TASK_ID -u LOOM_WORKSPACE -u LOOM_API_URL -u LOOM_API_TOKEN \
+  MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+
+# Frontend Carafe UI regression tests
+(cd ui && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test)
+
+# Rebuild & embed WebUI (after ui/ or carafe.js changes)
+(cd ui && mkdir -p build/web \
+  && cp web/index.html web/manifest.json web/apple-touch-icon.png web/icon-192.png web/icon-512.png build/web/ \
+  && cp ~/code/carafe/host/web/carafe.js build/web/host.js \
+  && MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target wasm-gc -o build/web/loom_ui.wasm)
+python3 scripts/embed_ui.py
+
+# Re-embed starter skills (after skills/ changes)
+python3 scripts/embed_skills.py
+
+# Release binary
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
+```
