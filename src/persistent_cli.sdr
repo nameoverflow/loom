@@ -1,0 +1,2382 @@
+/// Bidirectional persistent CLI session engine (`persistent_cli`):
+/// - `ProtoAgyAcp`: long-lived `agy acp` (JSON-RPC 2.0, per-session stdio `mcpServers`,
+///   `session/new` / `session/load`, `session/set_model`, `session/prompt`, `promptTakeover` steering,
+///   `session/cancel`, `ListExperiments` + `availableModels` startup verification)
+/// - `ProtoClaudeStream`: long-lived `claude -p --input-format stream-json --output-format stream-json`
+///   (open stdin `user` frames, in-flight steering, `control_request` interrupt, 401/403 `api_retry` fast-fail)
+/// - `ProtoCodexAppServer`: long-lived `codex app-server --listen stdio://` (JSON-RPC 2.0,
+///   `thread/start` / `thread/resume`, `mcpServerStatus/list` health check, `turn/start`,
+///   in-flight `turn/steer` with rejection recovery, `turn/interrupt`)
+///
+/// Unified exception handling & reliability layer:
+/// - `agy` `--log-file` post-OAuth `ListExperiments` failure detection & backoff reopen
+/// - `toolsLost` detection (`unknown tool` for Loom MCP tools, MCP load failures, transport drops)
+/// - Router silent-swallow guard when MCP tools were dropped
+/// - Stall watchdog & idle TTL reaping via `RuntimeHub` (`reapPersistentSessions`)
+/// - Corrupted resume fallback (`session/load` / `--resume` / `thread/resume`)
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{Value, VArr, VBool, VFloat, VInt, VNull, VObj, VStr}
+use std.conc.{AtomicInt, Chan, atomicAdd, atomicLoad, atomicNew, atomicStore, chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use std.list.{listAppend, listLen, listMap, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{fileExists, mkdirAll, readFile}
+use sys.proc.{
+    Command, Null, Piped, childStderr, childStdin, childStdout, cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio,
+    command, pipeClose, pipeRead, spawn as procSpawn,
+}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use types.{AccountConfig, LoomConfig, McpServerConfig}
+use store.{valBool, valField, valInt, valStr}
+use mcp.{buildAcpMcpServersValue, buildClaudeMcpConfigJson, buildCodexAppServerMcpConfigValue, mcpServersFingerprint}
+use accounts.{
+    buildAgyEnvCommand, buildClaudeEnvCommand, buildCodexEnvCommand, canonicalModelKey,
+    isCorruptedResumeSessionError, resolveAgyDirs,
+}
+use provider.{detectCliNoticeError}
+use runtime.{
+    PersistentHandle, PersistentProtocol, PersistentReadMsg, ProtoAgyAcp, ProtoClaudeStream,
+    ProtoCodexAppServer, ReadEof, ReadLine, RuntimeHub, SteerRecord, decPersistentOpenCalls,
+    disposePersistentHandle, disposePersistentSession, getPersistentSession, incPersistentOpenCalls,
+    markPersistentTurnEnd, markPersistentTurnStart, peekPendingSteers, persistentWriteLine,
+    putPersistentSession, registerChildDeadline, removePendingSteerByReqId, takePendingSteers,
+    takePersistentSession, touchPersistentActivity, unregisterChildDeadline,
+}
+
+// ---------------------------------------------------------------------------
+// Public Event & Outcome ADTs
+// ---------------------------------------------------------------------------
+
+/// Streaming events emitted by any bidirectional persistent CLI turn.
+pub data PersistentEvent {
+    PEvSessionId(String),
+    PEvProgress(String),
+    PEvToolCall { callId: String, toolName: String, inputJson: String },
+    PEvToolResult { callId: String, toolName: String, output: String, isError: Bool, durationMs: Int },
+    PEvThought(String),
+    PEvUsage {
+        modelCalls: Int,
+        inputTokens: Int,
+        cachedTokens: Int,
+        outputTokens: Int,
+        thinkingTokens: Int,
+        durationMs: Int,
+        cumulative: Bool,
+    },
+    PEvText(String),
+}
+
+/// Result of opening (or reusing) a persistent bidirectional CLI session.
+pub data PersistentOpenResult {
+    POpenReady { handle: PersistentHandle, resumedOk: Bool, sessionId: String, reused: Bool },
+    POpenResumeCorrupted(String),
+    POpenRetryable { err: String, isAgyExperiments: Bool },
+    POpenFatal(String),
+}
+
+/// Outcome of executing one turn on a persistent bidirectional CLI session.
+pub data PersistentTurnResult {
+    PTurnOk {
+        sessionId: String,
+        text: String,
+        hadSideEffects: Bool,
+        toolsLost: Bool,
+        toolsLostDetail: String,
+        unconsumedSteers: List String,
+        logFilePath: String,
+    },
+    PTurnAborted {
+        sessionId: String,
+        hadSideEffects: Bool,
+    },
+    PTurnErr {
+        err: String,
+        sessionId: String,
+        hadSideEffects: Bool,
+        toolsLost: Bool,
+        stalled: Bool,
+        resumeCorrupted: Bool,
+        unconsumedSteers: List String,
+    },
+}
+
+/// Configuration bundle for opening/reusing a persistent CLI session.
+pub data PersistentOpenSpec {
+    sessionKey: String,
+    protocol: PersistentProtocol,
+    dataDir: String,
+    workdir: String,
+    account: AccountConfig,
+    model: String,
+    thinkingLevel: String,
+    resumeSessionId: String,
+    isRouter: Bool,
+    systemPromptPath: String,
+    staticSystemPrompt: String,
+    promptVersion: String,
+    mcpServers: List McpServerConfig,
+    extraEnv: List (String, String),
+    addDirs: List String,
+    hasImages: Bool,
+    artifactsDir: String,
+    idleTtlMs: Int,
+    stallTimeoutMs: Int,
+}
+
+// ---------------------------------------------------------------------------
+// Pure Helpers: Diagnostics, Error Classification & Protocol Parsers
+// ---------------------------------------------------------------------------
+
+def toLowerAsciiP(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i);
+        if (ch >= 65 && ch <= 90) {
+            let _ = bytesPushStr(b, strSlice("abcdefghijklmnopqrstuvwxyz", ch - 65, ch - 64));
+            ()
+        } else {
+            let _ = bytesPushStr(b, strSlice(s, @i, @i + 1));
+            ()
+        };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def sanitizeKeyForFilename(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i);
+        let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 45 || ch == 95;
+        if (ok) {
+            let _ = bytesPushStr(b, strSlice(s, @i, @i + 1));
+            ()
+        } else {
+            let _ = bytesPushStr(b, "_");
+            ()
+        };
+        i <- @i + 1
+    };
+    let out = bytesToString(b);
+    if (out == "") "session" else out
+}
+
+/// Detect whether an `agy acp` `--log-file` shows a post-OAuth `ListExperiments` failure
+/// without subsequent Mendel recovery (`UseAICodeMendel routing switch changed: false -> true`).
+/// Mirrors `still.fail` PR #10549:
+/// - Ignores pre-auth noise (`You are not logged into Antigravity.`) before OAuth completes.
+/// - Fails open (`false`) on empty/missing/unrecognized log text so log format changes never wedge open.
+pub def detectAgyListExperimentsFailure(logText: String): Bool = {
+    let trimmed = strTrim(logText);
+    if (trimmed == "") {
+        false
+    } else {
+        let lines = strSplitChar(trimmed, '\n');
+        let authed = cell false;
+        let failedAfterAuth = cell false;
+        let recoveredAfterAuth = cell false;
+        let cur = cell lines;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(ln, rest) -> {
+                    cur <- rest;
+                    if (strContains(ln, "OAuth: authenticated successfully")) {
+                        authed <- true
+                    };
+                    if (@authed) {
+                        if (strContains(ln, "Failed to poll ListExperiments:")
+                            && !strContains(ln, "You are not logged into Antigravity")) {
+                            failedAfterAuth <- true
+                        };
+                        if (strContains(ln, "UseAICodeMendel routing switch changed: false -> true")) {
+                            recoveredAfterAuth <- true
+                        }
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        @failedAfterAuth && !@recoveredAfterAuth
+    }
+}
+
+/// Read an `agy acp` log file safely and check `detectAgyListExperimentsFailure` (fail-open if unreadable).
+pub def checkAgyLogFileExperimentsFailed(logFilePath: String): Bool = {
+    let p = strTrim(logFilePath);
+    if (p == "" || !fileExists(p)) {
+        false
+    } else match readFile(p) {
+        Ok(raw) -> detectAgyListExperimentsFailure(raw),
+        Err(_) -> false,
+    }
+}
+
+def isCoreLoomToolName(nameLower: String): Bool =
+    strStartsWith(nameLower, "mcp_loom_")
+        || strStartsWith(nameLower, "mcp__loom__")
+        || nameLower == "send_message"
+        || nameLower == "task_create"
+        || nameLower == "task_send"
+        || nameLower == "task_cancel"
+        || nameLower == "task_update"
+        || nameLower == "trigger_create"
+        || nameLower == "memory_update"
+        || nameLower == "skill_upsert"
+        || nameLower == "job_manage"
+        || nameLower == "loom_ask_human"
+        || nameLower == "loom_post"
+        || nameLower == "loom_search"
+        || nameLower == "loom_trigger_create"
+        || nameLower == "loom_job_start"
+        || nameLower == "loom_job_list"
+        || nameLower == "loom_job_log"
+        || nameLower == "loom_job_stop"
+        || nameLower == "loom_task_create"
+        || nameLower == "loom_task_send"
+        || nameLower == "loom_task_cancel"
+
+def mentionsQuotedCoreLoomTool(lowerText: String): Bool =
+    strContains(lowerText, "\"mcp_loom_")
+        || strContains(lowerText, "\"mcp__loom__")
+        || strContains(lowerText, "\"send_message\"")
+        || strContains(lowerText, "\"task_create\"")
+        || strContains(lowerText, "\"task_send\"")
+        || strContains(lowerText, "\"task_cancel\"")
+        || strContains(lowerText, "\"task_update\"")
+        || strContains(lowerText, "\"trigger_create\"")
+        || strContains(lowerText, "\"loom_ask_human\"")
+        || strContains(lowerText, "\"loom_post\"")
+        || strContains(lowerText, "\"loom_search\"")
+        || strContains(lowerText, "\"loom_trigger_create\"")
+        || strContains(lowerText, "\"loom_job_start\"")
+        || strContains(lowerText, "\"loom_job_list\"")
+        || strContains(lowerText, "\"loom_job_log\"")
+        || strContains(lowerText, "\"loom_job_stop\"")
+        || strContains(lowerText, "\"loom_task_create\"")
+        || strContains(lowerText, "\"loom_task_send\"")
+        || strContains(lowerText, "\"loom_task_cancel\"")
+
+/// Detect when the built-in `loom` MCP bridge is missing, disconnected, or stripped by Mendel
+/// (`CASCADE_ENABLE_MCP_TOOLS = false` -> `unknown tool: "mcp_loom_..."`).
+/// Narrowed to core Loom MCP tools so unrelated hallucinated tool names never kill a healthy process.
+pub def detectLoomToolsLost(toolName: String, output: String, isError: Bool): Bool = {
+    let lowOut = toLowerAsciiP(strTrim(output));
+    let lowName = toLowerAsciiP(strTrim(toolName));
+    if (lowOut == "") {
+        false
+    } else if (strContains(lowOut, "server name loom failed to load")
+        || strContains(lowOut, "mcp server \"loom\" failed")
+        || strContains(lowOut, "failed to load mcp server loom")
+        || strContains(lowOut, "failed to start mcp server loom")) {
+        true
+    } else if (isError && strContains(lowOut, "unknown tool") && (isCoreLoomToolName(lowName) || mentionsQuotedCoreLoomTool(lowOut))) {
+        true
+    } else if (isError && isCoreLoomToolName(lowName) && (
+        strContains(lowOut, "econnrefused")
+        || strContains(lowOut, "connection refused")
+        || strContains(lowOut, "unable to connect")
+        || strContains(lowOut, "is not connected")
+        || strContains(lowOut, "mcp server closed")
+        || strContains(lowOut, "transport closed")
+        || strContains(lowOut, "broken pipe")
+    )) {
+        true
+    } else {
+        false
+    }
+}
+
+/// Guard against a Router turn silently swallowing a user message because MCP tools were missing.
+/// Returns `Some(reason)` when the turn produced no visible reply AND evidence points to dropped MCP tools.
+pub def detectRouterSilentMcpFailure(rawSummary: String, logText: String, sawToolsLost: Bool): Option String = {
+    if (sawToolsLost) {
+        Some("loom MCP tools lost during Router turn")
+    } else if (detectAgyListExperimentsFailure(logText)) {
+        Some("agy ListExperiments failed after OAuth without Mendel recovery (MCP tools disabled)")
+    } else {
+        let low = toLowerAsciiP(strTrim(rawSummary));
+        if (strContains(low, "server name loom failed to load")
+            || strContains(low, "mcp server \"loom\" failed")
+            || (strContains(low, "unknown tool") && mentionsQuotedCoreLoomTool(low))) {
+            Some("Router reported missing loom MCP tools: " + strSlice(strTrim(rawSummary), 0, if (strLen(strTrim(rawSummary)) > 240) 240 else strLen(strTrim(rawSummary))))
+        } else {
+            None
+        }
+    }
+}
+
+/// Match a user-requested `(model, thinkingLevel)` against `agy acp`'s `availableModels` list.
+/// Supports exact modelId matches, `<model>-<effort>` variants (e.g. `gemini-4-neon` + `high` -> `gemini-4-neon-high`),
+/// and effort-only adjustments on `currentModelId`.
+pub def matchAgyAcpModelId(
+    requestedModel: String,
+    thinkingLevel: String,
+    availableModels: List String,
+    currentModelId: String
+): Option String = {
+    let reqM = strTrim(requestedModel);
+    let eff = toLowerAsciiP(strTrim(thinkingLevel));
+    let mappedEff = if (eff == "minimal" || eff == "none") "low" else eff;
+    let findExact = (target: String) -> {
+        let tLow = toLowerAsciiP(target);
+        let cur = cell availableModels;
+        let hit: Cell (Option String) = cell None;
+        while (match @hit { Some(_) -> false, None -> match @cur { Nil -> false, _ -> true } }) {
+            match @cur {
+                Cons(m, rest) -> {
+                    cur <- rest;
+                    if (toLowerAsciiP(m) == tLow) { hit <- Some(m) }
+                },
+                Nil -> (),
+            }
+        };
+        @hit
+    };
+    let findCanonical = (target: String) -> {
+        let tKey = canonicalModelKey(target);
+        let cur = cell availableModels;
+        let hit: Cell (Option String) = cell None;
+        while (match @hit { Some(_) -> false, None -> match @cur { Nil -> false, _ -> true } }) {
+            match @cur {
+                Cons(m, rest) -> {
+                    cur <- rest;
+                    if (canonicalModelKey(m) == tKey) { hit <- Some(m) }
+                },
+                Nil -> (),
+            }
+        };
+        @hit
+    };
+    if (reqM == "" && mappedEff == "") {
+        None
+    } else if (reqM == "" && mappedEff != "") {
+        // Adjust effort suffix on currentModelId if possible (e.g. gemini-4-neon-high -> gemini-4-neon-medium).
+        let curM = strTrim(currentModelId);
+        if (curM == "") {
+            None
+        } else {
+            let base = if (strEndsWith(curM, "-xhigh")) strSlice(curM, 0, strLen(curM) - 6)
+                else if (strEndsWith(curM, "-medium")) strSlice(curM, 0, strLen(curM) - 7)
+                else if (strEndsWith(curM, "-high")) strSlice(curM, 0, strLen(curM) - 5)
+                else if (strEndsWith(curM, "-low")) strSlice(curM, 0, strLen(curM) - 4)
+                else if (strEndsWith(curM, "-max")) strSlice(curM, 0, strLen(curM) - 4)
+                else curM;
+            findExact(base + "-" + mappedEff)
+        }
+    } else {
+        let withEff = if (mappedEff != "") findExact(reqM + "-" + mappedEff) else None;
+        match withEff {
+            Some(m) -> Some(m),
+            None -> match findExact(reqM) {
+                Some(m) -> Some(m),
+                None -> {
+                    let canonWithEff = if (mappedEff != "") findCanonical(reqM + "-" + mappedEff) else None;
+                    match canonWithEff {
+                        Some(m) -> Some(m),
+                        None -> findCanonical(reqM),
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Pure check for corrupted/expired resume errors across ACP (`session/load`), Claude (`--resume`), and Codex (`thread/resume`).
+pub def isCorruptedPersistentSessionError(errText: String): Bool = {
+    if (isCorruptedResumeSessionError(errText)) {
+        true
+    } else {
+        let low = toLowerAsciiP(strTrim(errText));
+        strContains(low, "session not found")
+            || strContains(low, "thread not found")
+            || strContains(low, "no such session")
+            || strContains(low, "no such thread")
+            || strContains(low, "unknown session")
+            || strContains(low, "unknown thread")
+            || strContains(low, "failed to load session")
+            || strContains(low, "failed to resume thread")
+    }
+}
+
+/// Deterministic session reuse fingerprint. If any of these change, the pool disposes the old
+/// persistent subprocess and opens a fresh one cleanly.
+pub def buildPersistentFingerprint(spec: PersistentOpenSpec): String = {
+    let protoTag = match spec.protocol {
+        ProtoAgyAcp -> "agy_acp",
+        ProtoClaudeStream -> "claude_stream",
+        ProtoCodexAppServer -> "codex_app",
+    };
+    let roleTag = if (spec.isRouter) "router" else "worker";
+    protoTag + "|" + roleTag + "|" + spec.account.id + "|" + spec.account.home
+        + "|" + spec.workdir + "|" + spec.model + "|" + spec.thinkingLevel
+        + "|" + spec.promptVersion + "|" + mcpServersFingerprint(spec.mcpServers)
+        + "|" + (if (spec.hasImages) "img1" else "img0")
+}
+
+// ---------------------------------------------------------------------------
+// Pure Protocol Frame Builders & Notification Parsers
+// ---------------------------------------------------------------------------
+
+def jsonRpcIdToStr(v: Value): String = match valField(v, "id") {
+    Some(VStr(s)) -> s,
+    Some(VInt(n)) -> intToStr(n),
+    Some(VFloat(f)) -> intToStr(floatToInt(f)),
+    _ -> "",
+}
+
+def extractJsonRpcErrorText(v: Value): String = match valField(v, "error") {
+    None -> "",
+    Some(VStr(s)) -> s,
+    Some(errObj) -> {
+        let msg = strTrim(valStr(errObj, "message", ""));
+        let dataStr = match valField(errObj, "data") {
+            Some(VStr(ds)) -> strTrim(ds),
+            Some(VObj(_)) -> {
+                let dm = strTrim(valStr(match valField(errObj, "data") { Some(d) -> d, None -> VObj([]) }, "message", ""));
+                let dd = strTrim(valStr(match valField(errObj, "data") { Some(d) -> d, None -> VObj([]) }, "details", ""));
+                if (dm != "") dm else dd
+            },
+            _ -> "",
+        };
+        if (msg != "" && dataStr != "" && msg != dataStr) msg + ": " + dataStr
+        else if (msg != "") msg
+        else if (dataStr != "") dataStr
+        else jsonStringify(errObj)
+    },
+}
+
+def extractAcpContentText(contentOpt: Option Value): String = match contentOpt {
+    None -> "",
+    Some(VStr(s)) -> s,
+    Some(VArr(items)) -> {
+        let b = bytesNew();
+        let cur = cell items;
+        let first = cell true;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(it, rest) -> {
+                    cur <- rest;
+                    let piece = extractAcpContentText(Some(it));
+                    if (piece != "") {
+                        if (!@first) { let _ = bytesPushStr(b, "\n"); () };
+                        let _ = bytesPushStr(b, piece);
+                        first <- false
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        bytesToString(b)
+    },
+    Some(obj) -> {
+        let direct = valStr(obj, "text", "");
+        if (direct != "") {
+            direct
+        } else if (valStr(obj, "type", "") == "content") {
+            extractAcpContentText(valField(obj, "content"))
+        } else {
+            ""
+        }
+    },
+}
+
+def extractAcpToolName(update: Value): String = {
+    let fromMeta = match valField(update, "_meta") {
+        Some(meta) -> {
+            let xai = match valField(meta, "x.ai/tool") { Some(o) -> strTrim(valStr(o, "name", "")), None -> "" };
+            if (xai != "") xai
+            else {
+                let cog = strTrim(valStr(meta, "cognition.ai/inferenceToolName", ""));
+                if (cog != "") cog
+                else {
+                    let agy = match valField(meta, "antigravity") { Some(o) -> strTrim(valStr(o, "toolName", "")), None -> "" };
+                    agy
+                }
+            }
+        },
+        None -> "",
+    };
+    if (fromMeta != "") {
+        fromMeta
+    } else {
+        let t = strTrim(valStr(update, "title", ""));
+        if (t != "") t else strTrim(valStr(update, "name", "tool"))
+    }
+}
+
+/// Pure, unit-testable parser for ACP `session/update` `params.update` objects.
+pub def parseAcpUpdateFrames(update: Value): List PersistentEvent = {
+    let kind = strTrim(valStr(update, "sessionUpdate", ""));
+    if (kind == "agent_message_chunk") {
+        let txt = extractAcpContentText(valField(update, "content"));
+        if (txt != "") [PEvText(txt), PEvProgress("Writing…")] else Nil
+    } else if (kind == "agent_thought_chunk") {
+        let txt = extractAcpContentText(valField(update, "content"));
+        if (txt != "") [PEvThought(txt), PEvProgress("Thinking…")] else Nil
+    } else if (kind == "tool_call") {
+        let cid = strTrim(valStr(update, "toolCallId", ""));
+        if (cid == "") {
+            Nil
+        } else {
+            let name = extractAcpToolName(update);
+            let inpJson = match valField(update, "rawInput") {
+                Some(VNull) -> "{}",
+                Some(v) -> jsonStringify(v),
+                None -> "{}",
+            };
+            let st = strTrim(valStr(update, "status", ""));
+            let callEv = PEvToolCall { callId: cid, toolName: name, inputJson: inpJson };
+            if (st == "completed" || st == "failed") {
+                let outTxt = extractAcpContentText(valField(update, "content"));
+                let rawOut = if (outTxt != "") outTxt else match valField(update, "rawOutput") {
+                    Some(VStr(s)) -> s,
+                    Some(VNull) -> "",
+                    Some(v) -> jsonStringify(v),
+                    None -> "",
+                };
+                [
+                    callEv,
+                    PEvToolResult {
+                        callId: cid,
+                        toolName: name,
+                        output: rawOut,
+                        isError: st == "failed",
+                        durationMs: 0,
+                    },
+                    PEvProgress("Thinking…"),
+                ]
+            } else {
+                [callEv]
+            }
+        }
+    } else if (kind == "tool_call_update") {
+        let cid = strTrim(valStr(update, "toolCallId", ""));
+        let st = strTrim(valStr(update, "status", ""));
+        if (cid == "" || (st != "completed" && st != "failed")) {
+            Nil
+        } else {
+            let name = extractAcpToolName(update);
+            let outTxt = extractAcpContentText(valField(update, "content"));
+            let rawOut = if (outTxt != "") outTxt else match valField(update, "rawOutput") {
+                Some(VStr(s)) -> s,
+                Some(VNull) -> "",
+                Some(v) -> jsonStringify(v),
+                None -> "",
+            };
+            [
+                PEvToolResult {
+                    callId: cid,
+                    toolName: if (name == "tool") "" else name,
+                    output: rawOut,
+                    isError: st == "failed",
+                    durationMs: 0,
+                },
+                PEvProgress("Thinking…"),
+            ]
+        }
+    } else if (kind == "usage_update") {
+        let inT = valInt(update, "inputTokens", valInt(update, "input_tokens", 0));
+        let cacheT = valInt(update, "cachedReadTokens", valInt(update, "cache_read_tokens", 0));
+        let outT = valInt(update, "outputTokens", valInt(update, "output_tokens", 0));
+        let thinkT = valInt(update, "thoughtTokens", valInt(update, "thinking_tokens", 0));
+        if (inT > 0 || outT > 0 || cacheT > 0 || thinkT > 0) {
+            [PEvUsage {
+                modelCalls: 1,
+                inputTokens: inT,
+                cachedTokens: cacheT,
+                outputTokens: outT,
+                thinkingTokens: thinkT,
+                durationMs: 0,
+                cumulative: false,
+            }]
+        } else {
+            Nil
+        }
+    } else {
+        Nil
+    }
+}
+
+/// Build the JSON-RPC response for ACP `session/request_permission`, auto-approving `allow_once`
+/// (or first `allow_*` option) so autonomous Loom sessions never deadlock on permission prompts.
+pub def buildAcpPermissionResponse(reqIdVal: Value, params: Value): String = {
+    let chosenId = cell "";
+    let fallbackAllow = cell "";
+    match valField(params, "options") {
+        Some(VArr(opts)) -> {
+            let cur = cell opts;
+            while (@chosenId == "" && match @cur { Nil -> false, _ -> true }) {
+                match @cur {
+                    Cons(o, rest) -> {
+                        cur <- rest;
+                        let k = strTrim(valStr(o, "kind", ""));
+                        let oid = strTrim(valStr(o, "optionId", ""));
+                        if (k == "allow_once" && oid != "") {
+                            chosenId <- oid
+                        } else if (@fallbackAllow == "" && strStartsWith(k, "allow") && oid != "") {
+                            fallbackAllow <- oid
+                        }
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        _ -> (),
+    };
+    let finalOpt = if (@chosenId != "") @chosenId else @fallbackAllow;
+    let outcome = if (finalOpt != "") {
+        VObj([("outcome", VStr("selected")), ("optionId", VStr(finalOpt))])
+    } else {
+        VObj([("outcome", VStr("cancelled"))])
+    };
+    jsonStringify(VObj([
+        ("jsonrpc", VStr("2.0")),
+        ("id", reqIdVal),
+        ("result", VObj([("outcome", outcome)])),
+    ]))
+}
+
+/// Pure, unit-testable parser for Codex `app-server` JSON-RPC notifications.
+pub def parseCodexAppServerNotification(method: String, params: Value): List PersistentEvent = {
+    if (method == "turn/started") {
+        [PEvProgress("Thinking…")]
+    } else if (method == "item/agentMessage/delta") {
+        let delta = valStr(params, "delta", "");
+        if (delta != "") [PEvText(delta), PEvProgress("Writing…")] else Nil
+    } else if (method == "item/reasoning/textDelta" || method == "item/reasoning/summaryTextDelta") {
+        let delta = valStr(params, "delta", "");
+        if (delta != "") [PEvThought(delta), PEvProgress("Thinking…")] else Nil
+    } else if (method == "thread/tokenUsage/updated") {
+        let uOpt = match valField(params, "tokenUsage") {
+            Some(tu) -> match valField(tu, "last") { Some(l) -> Some(l), None -> Some(tu) },
+            None -> valField(params, "usage"),
+        };
+        match uOpt {
+            Some(u) -> {
+                let inT = valInt(u, "inputTokens", valInt(u, "input_tokens", 0));
+                let cacheT = valInt(u, "cachedInputTokens", valInt(u, "cached_input_tokens", 0));
+                let outT = valInt(u, "outputTokens", valInt(u, "output_tokens", 0));
+                if (inT > 0 || outT > 0 || cacheT > 0) {
+                    [PEvUsage {
+                        modelCalls: 1,
+                        inputTokens: inT,
+                        cachedTokens: cacheT,
+                        outputTokens: outT,
+                        thinkingTokens: 0,
+                        durationMs: 0,
+                        cumulative: false,
+                    }]
+                } else {
+                    Nil
+                }
+            },
+            None -> Nil,
+        }
+    } else if (method == "item/started" || method == "item/completed") {
+        match valField(params, "item") {
+            None -> Nil,
+            Some(item) -> {
+                let itType = strTrim(valStr(item, "type", ""));
+                let itId = strTrim(valStr(item, "id", ""));
+                if (itType == "agentMessage") {
+                    if (method == "item/completed") {
+                        let txt = valStr(item, "text", "");
+                        if (txt != "") [PEvText(txt)] else Nil
+                    } else {
+                        Nil
+                    }
+                } else if (itType == "reasoning") {
+                    if (method == "item/completed") {
+                        let txt = strTrim(valStr(item, "text", ""));
+                        if (txt != "") [PEvThought(txt)] else Nil
+                    } else {
+                        [PEvProgress("Thinking…")]
+                    }
+                } else if (itType == "commandExecution") {
+                    if (method == "item/started") {
+                        [PEvToolCall { callId: itId, toolName: "run_command", inputJson: jsonStringify(item) }]
+                    } else {
+                        let out = valStr(item, "aggregatedOutput", valStr(item, "aggregated_output", ""));
+                        let ec = valInt(item, "exitCode", valInt(item, "exit_code", 0));
+                        let st = strTrim(valStr(item, "status", ""));
+                        [
+                            PEvToolResult {
+                                callId: itId,
+                                toolName: "run_command",
+                                output: out,
+                                isError: ec != 0 || st == "failed",
+                                durationMs: valInt(item, "durationMs", 0),
+                            },
+                            PEvProgress("Thinking…"),
+                        ]
+                    }
+                } else if (itType == "fileChange") {
+                    if (method == "item/started") {
+                        [PEvToolCall { callId: itId, toolName: "edit_file", inputJson: jsonStringify(item) }]
+                    } else {
+                        let st = strTrim(valStr(item, "status", ""));
+                        [
+                            PEvToolResult {
+                                callId: itId,
+                                toolName: "edit_file",
+                                output: jsonStringify(item),
+                                isError: st == "failed",
+                                durationMs: 0,
+                            },
+                            PEvProgress("Thinking…"),
+                        ]
+                    }
+                } else if (itType == "mcpToolCall" || itType == "dynamicToolCall") {
+                    let srv = strTrim(valStr(item, "server", ""));
+                    let toolBase = strTrim(valStr(item, "tool", valStr(item, "name", "mcp_tool")));
+                    let tName = if (srv != "" && !strStartsWith(toolBase, "mcp_")) "mcp__" + srv + "__" + toolBase else toolBase;
+                    let argsJson = match valField(item, "arguments") {
+                        Some(av) -> jsonStringify(av),
+                        None -> jsonStringify(item),
+                    };
+                    if (method == "item/started") {
+                        [PEvToolCall { callId: itId, toolName: tName, inputJson: argsJson }]
+                    } else {
+                        let errStr = match valField(item, "error") {
+                            Some(VStr(s)) -> strTrim(s),
+                            Some(VNull) -> "",
+                            Some(eo) -> strTrim(valStr(eo, "message", jsonStringify(eo))),
+                            None -> "",
+                        };
+                        let resOut = if (errStr != "") {
+                            errStr
+                        } else match valField(item, "result") {
+                            Some(rv) -> {
+                                let txt = extractAcpContentText(valField(rv, "content"));
+                                if (txt != "") txt else jsonStringify(rv)
+                            },
+                            None -> "",
+                        };
+                        let st = strTrim(valStr(item, "status", ""));
+                        [
+                            PEvToolResult {
+                                callId: itId,
+                                toolName: tName,
+                                output: resOut,
+                                isError: errStr != "" || st == "failed",
+                                durationMs: valInt(item, "durationMs", 0),
+                            },
+                            PEvProgress("Thinking…"),
+                        ]
+                    }
+                } else if (itType == "webSearch") {
+                    if (method == "item/started") {
+                        [PEvToolCall { callId: itId, toolName: "web_search", inputJson: jsonStringify(item) }]
+                    } else {
+                        [
+                            PEvToolResult {
+                                callId: itId,
+                                toolName: "web_search",
+                                output: jsonStringify(item),
+                                isError: strTrim(valStr(item, "status", "")) == "failed",
+                                durationMs: 0,
+                            },
+                            PEvProgress("Thinking…"),
+                        ]
+                    }
+                } else {
+                    Nil
+                }
+            },
+        }
+    } else {
+        Nil
+    }
+}
+
+/// Build a Claude Code bidirectional `stream-json` user input frame.
+pub def buildClaudeUserMessageJson(text: String): String =
+    jsonStringify(VObj([
+        ("type", VStr("user")),
+        ("message", VObj([
+            ("role", VStr("user")),
+            ("content", VArr([VObj([("type", VStr("text")), ("text", VStr(text))])])),
+        ])),
+    ]))
+
+/// Parse one NDJSON line from a Claude Code bidirectional `stream-json` subprocess.
+/// Returns `(events, finalOpt, authErrOpt)` where `finalOpt = Some((text, isError, sessionId))`.
+pub def parseClaudeStreamLine(v: Value): (List PersistentEvent, Option (String, Bool, String), Option String) = {
+    let kind = strTrim(valStr(v, "type", ""));
+    let sid = strTrim(valStr(v, "session_id", ""));
+    if (kind == "system") {
+        let sub = strTrim(valStr(v, "subtype", ""));
+        if (sub == "api_retry") {
+            let status = valInt(v, "status", valInt(v, "status_code", 0));
+            let errMsg = strTrim(valStr(v, "error", valStr(v, "message", "")));
+            if (status == 401 || status == 403 || strContains(toLowerAsciiP(errMsg), "unauthorized") || strContains(toLowerAsciiP(errMsg), "invalid_grant")) {
+                (Nil, None, Some("claude authentication failed (HTTP " + intToStr(status) + "): " + errMsg))
+            } else {
+                ([PEvProgress("Retrying upstream…")], None, None)
+            }
+        } else {
+            let evs = if (sid != "") [PEvSessionId(sid), PEvProgress("Thinking…")] else [PEvProgress("Thinking…")];
+            (evs, None, None)
+        }
+    } else if (kind == "result") {
+        let isErr = valBool(v, "is_error", false);
+        let resText = valStr(v, "result", "");
+        let durMs = valInt(v, "duration_ms", 0);
+        let turns = valInt(v, "num_turns", 1);
+        let usageEvs = match valField(v, "usage") {
+            Some(u) -> {
+                let inT = valInt(u, "input_tokens", 0);
+                let cacheT = valInt(u, "cache_read_input_tokens", 0);
+                let outT = valInt(u, "output_tokens", 0);
+                if (inT > 0 || outT > 0 || cacheT > 0) {
+                    [PEvUsage {
+                        modelCalls: if (turns > 0) turns else 1,
+                        inputTokens: inT,
+                        cachedTokens: cacheT,
+                        outputTokens: outT,
+                        thinkingTokens: 0,
+                        durationMs: durMs,
+                        cumulative: true,
+                    }]
+                } else {
+                    Nil
+                }
+            },
+            None -> Nil,
+        };
+        (usageEvs, Some((resText, isErr, sid)), None)
+    } else if (kind == "assistant") {
+        let evRev: Cell (List PersistentEvent) = cell Nil;
+        match valField(v, "message") {
+            Some(msg) -> match valField(msg, "content") {
+                Some(VArr(blocks)) -> {
+                    let cur = cell blocks;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(blk, rest) -> {
+                                cur <- rest;
+                                let bt = strTrim(valStr(blk, "type", ""));
+                                if (bt == "thinking") {
+                                    let th = strTrim(valStr(blk, "thinking", ""));
+                                    if (th != "") {
+                                        evRev <- Cons(PEvThought(th), @evRev);
+                                        evRev <- Cons(PEvProgress("Thinking…"), @evRev)
+                                    }
+                                } else if (bt == "tool_use") {
+                                    let nm = valStr(blk, "name", "tool");
+                                    let cid = valStr(blk, "id", "");
+                                    let inp = match valField(blk, "input") {
+                                        Some(iv) -> jsonStringify(iv),
+                                        None -> "{}",
+                                    };
+                                    evRev <- Cons(PEvToolCall { callId: cid, toolName: nm, inputJson: inp }, @evRev)
+                                } else if (bt == "text") {
+                                    let txt = valStr(blk, "text", "");
+                                    if (txt != "") {
+                                        evRev <- Cons(PEvText(txt), @evRev);
+                                        evRev <- Cons(PEvProgress("Writing…"), @evRev)
+                                    }
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+                _ -> (),
+            },
+            None -> (),
+        };
+        (listRev(@evRev), None, None)
+    } else if (kind == "user") {
+        let evRev: Cell (List PersistentEvent) = cell Nil;
+        match valField(v, "message") {
+            Some(msg) -> match valField(msg, "content") {
+                Some(VArr(blocks)) -> {
+                    let cur = cell blocks;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(blk, rest) -> {
+                                cur <- rest;
+                                if (strTrim(valStr(blk, "type", "")) == "tool_result") {
+                                    let cid = valStr(blk, "tool_use_id", "");
+                                    let isErr = valBool(blk, "is_error", false);
+                                    let out = extractAcpContentText(valField(blk, "content"));
+                                    evRev <- Cons(PEvToolResult {
+                                        callId: cid,
+                                        toolName: "",
+                                        output: out,
+                                        isError: isErr,
+                                        durationMs: 0,
+                                    }, @evRev)
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+                _ -> (),
+            },
+            None -> (),
+        };
+        let evs = listRev(@evRev);
+        match evs {
+            Nil -> (Nil, None, None),
+            Cons(_, _) -> (listAppend(evs, [PEvProgress("Thinking…")]), None, None),
+        }
+    } else if (sid != "") {
+        ([PEvSessionId(sid)], None, None)
+    } else {
+        (Nil, None, None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subprocess Builders & Persistent Reader Loop
+// ---------------------------------------------------------------------------
+
+def mapEffortForProtocol(proto: PersistentProtocol, raw: String): String = {
+    let low = toLowerAsciiP(strTrim(raw));
+    if (low == "") ""
+    else match proto {
+        ProtoCodexAppServer -> if (low == "max") "xhigh" else low,
+        ProtoAgyAcp -> if (low == "minimal" || low == "none") "low" else low,
+        ProtoClaudeStream -> if (low == "minimal" || low == "none") "low" else low,
+    }
+}
+
+def buildPersistentSpawnCommand(
+    spec: PersistentOpenSpec,
+    logFilePath: String
+): Command = {
+    let eff = mapEffortForProtocol(spec.protocol, spec.thinkingLevel);
+    let cleanModel = if (strTrim(spec.model) != "" && strTrim(spec.model) != "mock-loom-v1") strTrim(spec.model) else "";
+    let baseCmd = match spec.protocol {
+        ProtoAgyAcp -> {
+            let gemDir = if (!spec.account.machine && spec.account.home != "") {
+                let (_, gd) = resolveAgyDirs(spec.account.home);
+                gd
+            } else {
+                match getEnv("HOME") {
+                    Some(h) if (strTrim(h) != "") -> pathJoin(strTrim(h), ".gemini"),
+                    _ -> "",
+                }
+            };
+            let a0 = ["acp", "--dangerously-skip-permissions", "--disable-telemetry"];
+            let a1 = if (gemDir != "") listAppend(a0, ["--gemini-dir", gemDir]) else a0;
+            let a2 = if (strTrim(logFilePath) != "") listAppend(a1, ["--log-file", logFilePath]) else a1;
+            let a3 = if (spec.isRouter && strTrim(spec.systemPromptPath) != "") listAppend(a2, ["--agent", "loom-router"]) else a2;
+            let dirFlags = cell Nil;
+            let dc = cell spec.addDirs;
+            while (match @dc { Nil -> false, _ -> true }) {
+                match @dc {
+                    Cons(d, rest) -> {
+                        dc <- rest;
+                        if (strTrim(d) != "") {
+                            dirFlags <- listAppend(@dirFlags, ["--add-dir", strTrim(d)])
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            let args = listAppend(a3, @dirFlags);
+            cmdEnv(buildAgyEnvCommand(spec.account, args), spec.extraEnv)
+        },
+        ProtoClaudeStream -> {
+            let a0 = [
+                "-p",
+                "--input-format", "stream-json",
+                "--output-format", "stream-json",
+                "--verbose",
+                "--dangerously-skip-permissions",
+            ];
+            let a1 = if (spec.isRouter) {
+                let r0 = listAppend(a0, ["--disable-slash-commands"]);
+                let r1 = if (strTrim(spec.systemPromptPath) != "") listAppend(r0, ["--system-prompt-file", strTrim(spec.systemPromptPath)]) else r0;
+                if (spec.hasImages && strTrim(spec.artifactsDir) != "") {
+                    listAppend(r1, ["--tools", "Read", "--allowedTools", "mcp__loom__*,Read", "--add-dir", strTrim(spec.artifactsDir)])
+                } else {
+                    listAppend(r1, ["--tools", "", "--allowedTools", "mcp__loom__*"])
+                }
+            } else {
+                a0
+            };
+            let a2 = if (cleanModel != "") listAppend(a1, ["--model", cleanModel]) else a1;
+            let a3 = if (eff != "") listAppend(a2, ["--effort", eff]) else a2;
+            let a4 = if (strTrim(spec.resumeSessionId) != "") listAppend(a3, ["--resume", strTrim(spec.resumeSessionId)]) else a3;
+            let a5 = match buildClaudeMcpConfigJson(spec.mcpServers) {
+                Some(mcpJson) ->
+                    if (spec.isRouter) listAppend(a4, ["--strict-mcp-config", "--mcp-config", mcpJson])
+                    else listAppend(a4, ["--mcp-config", mcpJson]),
+                None -> if (spec.isRouter) listAppend(a4, ["--strict-mcp-config"]) else a4,
+            };
+            let claudeEnv = listAppend(
+                [("CLAUDE_CODE_CERT_STORE", "bundled"), ("CLAUDE_CODE_SILENT_TURN_REMINDER", "0")],
+                spec.extraEnv
+            );
+            cmdEnv(buildClaudeEnvCommand(spec.account, a5), claudeEnv)
+        },
+        ProtoCodexAppServer -> {
+            let args = ["app-server", "--listen", "stdio://"];
+            let caEnv = if (fileExists("/etc/ssl/cert.pem")) [("SSL_CERT_FILE", "/etc/ssl/cert.pem")] else Nil;
+            let codexEnv = listAppend(caEnv, spec.extraEnv);
+            cmdEnv(buildCodexEnvCommand(spec.account, args), codexEnv)
+        },
+    };
+    let piped = cmdStdio(cmdOwnGroup(baseCmd, true), Piped, Piped, Piped);
+    if (strTrim(spec.workdir) != "") cmdCwd(piped, strTrim(spec.workdir)) else piped
+}
+
+def spawnPersistentHandleRaw(
+    spec: PersistentOpenSpec,
+    cmdOverride: Option Command,
+    logFilePath: String,
+    stateDirPath: String
+): Result PersistentHandle String = {
+    let cmd = match cmdOverride {
+        Some(c) -> {
+            let c1 = if (logFilePath != "") cmdEnv(c, [("LOOM_ACP_LOG_FILE", logFilePath)]) else c;
+            cmdStdio(cmdOwnGroup(c1, true), Piped, Piped, Piped)
+        },
+        None -> buildPersistentSpawnCommand(spec, logFilePath),
+    };
+    let child = procSpawn(cmd)?;
+    let stdinPipe = match childStdin(child) {
+        Some(p) -> p,
+        None -> Err("persistent CLI missing stdin pipe")?,
+    };
+    let stdoutPipe = match childStdout(child) {
+        Some(p) -> p,
+        None -> Err("persistent CLI missing stdout pipe")?,
+    };
+    let stderrBox = mvarNew("");
+    match childStderr(child) {
+        Some(errPipe) -> {
+            let _ = spawn(() -> {
+                let eb = bytesNew();
+                let reading = cell true;
+                while (@reading) {
+                    match pipeRead(errPipe, 4096) {
+                        Ok(chunk) if (strLen(chunk) > 0) -> {
+                            let _ = bytesPushStr(eb, chunk);
+                            ()
+                        },
+                        _ -> reading <- false,
+                    }
+                };
+                pipeClose(errPipe);
+                let _ = mvarTake(stderrBox);
+                mvarPut(stderrBox, bytesToString(eb))
+            });
+            ()
+        },
+        None -> (),
+    };
+    let lineCh: Chan PersistentReadMsg = chanUnbounded();
+    let closedAtom = atomicNew(0);
+    let lastActAtom = atomicNew(monotonicMs());
+    let _ = spawn(() -> {
+        let rem = cell "";
+        let reading = cell true;
+        while (@reading) {
+            match pipeRead(stdoutPipe, 8192) {
+                Ok(chunk) if (strLen(chunk) > 0) -> {
+                    atomicStore(lastActAtom, monotonicMs());
+                    rem <- @rem + chunk;
+                    let draining = cell true;
+                    while (@draining) {
+                        let cur = @rem;
+                        match strIndexOfByte(cur, 10, 0) {
+                            Some(nlIdx) -> {
+                                let line = strSlice(cur, 0, nlIdx);
+                                rem <- strSlice(cur, nlIdx + 1, strLen(cur));
+                                if (strTrim(line) != "") {
+                                    let _ = chanSend(lineCh, ReadLine(line));
+                                    ()
+                                }
+                            },
+                            None -> draining <- false,
+                        }
+                    }
+                },
+                _ -> reading <- false,
+            }
+        };
+        if (strTrim(@rem) != "") {
+            let _ = chanSend(lineCh, ReadLine(@rem));
+            ()
+        };
+        pipeClose(stdoutPipe);
+        atomicStore(closedAtom, 1);
+        sleepMs(15);
+        let errTxt = mvarRead(stderrBox);
+        let _ = chanSend(lineCh, ReadEof(errTxt));
+        chanClose(lineCh)
+    });
+    let nowMono = monotonicMs();
+    Ok(PersistentHandle {
+        key: spec.sessionKey,
+        protocol: spec.protocol,
+        fingerprint: buildPersistentFingerprint(spec),
+        child: child,
+        stdinPipe: stdinPipe,
+        stdinLock: mvarNew(()),
+        stderrBox: stderrBox,
+        lineCh: lineCh,
+        closed: closedAtom,
+        busy: atomicNew(0),
+        aborting: atomicNew(0),
+        openToolCalls: atomicNew(0),
+        lastActivityMonoMs: lastActAtom,
+        lastUsedMonoMs: atomicNew(nowMono),
+        idleTtlMs: if (spec.idleTtlMs > 0) spec.idleTtlMs else if (spec.isRouter) 900000 else 300000,
+        stallTimeoutMs: if (spec.stallTimeoutMs > 0) spec.stallTimeoutMs else 480000,
+        stalledFlag: atomicNew(0),
+        nextReqId: atomicNew(1),
+        remoteSessionId: mvarNew(strTrim(spec.resumeSessionId)),
+        activeTurnId: mvarNew(""),
+        currentModelId: mvarNew(""),
+        logFilePath: logFilePath,
+        stateDirPath: stateDirPath,
+        pendingSteers: mvarNew(Nil),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC Handshake Helpers (zero busy-wait; deadline via RuntimeHub reaper)
+// ---------------------------------------------------------------------------
+
+def waitForJsonRpcResponse(
+    hub: RuntimeHub,
+    h: PersistentHandle,
+    expectedId: String,
+    timeoutMs: Int,
+    autoAnswerRequests: Bool
+): Result Value String = {
+    let deadlineKey = "rpc:" + h.key + ":" + expectedId;
+    let timedOut = atomicNew(0);
+    registerChildDeadline(hub, deadlineKey, h.child, monotonicMs() + timeoutMs, timedOut);
+    let result: Cell (Result Value String) = cell Err("JSON-RPC response ended unexpectedly");
+    let done = cell false;
+    while (!@done) {
+        match chanRecv(h.lineCh) {
+            None -> {
+                result <- Err(if (atomicLoad(timedOut) != 0) "RPC request timed out after " + intToStr(timeoutMs) + "ms" else "persistent CLI closed before replying");
+                done <- true
+            },
+            Some(ReadEof(errTxt)) -> {
+                let msg = if (atomicLoad(timedOut) != 0) {
+                    "RPC request timed out after " + intToStr(timeoutMs) + "ms"
+                } else if (strTrim(errTxt) != "") {
+                    "persistent CLI exited during handshake: " + strTrim(errTxt)
+                } else {
+                    "persistent CLI closed unexpectedly during handshake"
+                };
+                result <- Err(msg);
+                done <- true
+            },
+            Some(ReadLine(rawLine)) -> {
+                touchPersistentActivity(h);
+                match jsonParse(strTrim(rawLine)) {
+                    Err(_) -> (),
+                    Ok(v) -> {
+                        let respId = jsonRpcIdToStr(v);
+                        let meth = strTrim(valStr(v, "method", ""));
+                        if (meth != "" && respId != "" && autoAnswerRequests) {
+                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(respId) };
+                            if (meth == "session/request_permission") {
+                                let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
+                                let _ = persistentWriteLine(h, buildAcpPermissionResponse(idVal, params));
+                                ()
+                            } else {
+                                let _ = persistentWriteLine(h, jsonStringify(VObj([
+                                    ("jsonrpc", VStr("2.0")),
+                                    ("id", idVal),
+                                    ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
+                                ])));
+                                ()
+                            }
+                        } else if (respId == expectedId && meth == "") {
+                            result <- Ok(v);
+                            done <- true
+                        }
+                    },
+                }
+            },
+        }
+    };
+    unregisterChildDeadline(hub, deadlineKey);
+    @result
+}
+
+def extractAvailableAcpModels(openRes: Value): (Bool, List String, String) =
+    match valField(openRes, "models") {
+        None -> (false, Nil, ""),
+        Some(VNull) -> (true, Nil, ""),
+        Some(mObj) -> {
+            let curId = strTrim(valStr(mObj, "currentModelId", ""));
+            let acc = cell Nil;
+            match valField(mObj, "availableModels") {
+                Some(VArr(items)) -> {
+                    let cur = cell items;
+                    while (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(it, rest) -> {
+                                cur <- rest;
+                                let mid = strTrim(valStr(it, "modelId", valStr(it, "id", "")));
+                                if (mid != "") { acc <- Cons(mid, @acc) }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+                _ -> (),
+            };
+            (true, listRev(@acc), curId)
+        },
+    }
+
+def openAgyAcpHandshake(
+    hub: RuntimeHub,
+    h: PersistentHandle,
+    spec: PersistentOpenSpec,
+    allowDegradedExperiments: Bool
+): PersistentOpenResult = {
+    let initReq = jsonStringify(VObj([
+        ("jsonrpc", VStr("2.0")),
+        ("id", VStr("init")),
+        ("method", VStr("initialize")),
+        ("params", VObj([
+            ("protocolVersion", VInt(1)),
+            ("clientCapabilities", VObj([])),
+            ("clientInfo", VObj([("name", VStr("loom")), ("version", VStr("1"))])),
+        ])),
+    ]));
+    match persistentWriteLine(h, initReq) {
+        Err(e) -> POpenRetryable { err: "agy acp initialize write failed: " + e, isAgyExperiments: false },
+        Ok(()) -> match waitForJsonRpcResponse(hub, h, "init", 35000, true) {
+            Err(e) -> POpenRetryable { err: "agy acp initialize failed: " + e, isAgyExperiments: false },
+            Ok(initResp) -> {
+                let initErr = extractJsonRpcErrorText(initResp);
+                if (initErr != "") {
+                    POpenFatal("agy acp initialize error: " + initErr)
+                } else {
+                    let effCwd = if (strTrim(spec.workdir) != "") strTrim(spec.workdir) else spec.dataDir;
+                    let mcpVal = buildAcpMcpServersValue(spec.mcpServers);
+                    let resumeSid = strTrim(spec.resumeSessionId);
+                    let baseFields0 = [("cwd", VStr(effCwd)), ("mcpServers", mcpVal)];
+                    let baseFields = if (spec.isRouter && strTrim(spec.systemPromptPath) == "" && strTrim(spec.staticSystemPrompt) != "") {
+                        listAppend(baseFields0, [(
+                            "_meta",
+                            VObj([("antigravity", VObj([("systemPrompt", VObj([("append", VStr(spec.staticSystemPrompt))]))]))])
+                        )])
+                    } else {
+                        baseFields0
+                    };
+                    let (openMethod, openParams) = if (resumeSid != "") {
+                        ("session/load", VObj(Cons(("sessionId", VStr(resumeSid)), baseFields)))
+                    } else {
+                        ("session/new", VObj(baseFields))
+                    };
+                    let openReq = jsonStringify(VObj([
+                        ("jsonrpc", VStr("2.0")),
+                        ("id", VStr("open")),
+                        ("method", VStr(openMethod)),
+                        ("params", openParams),
+                    ]));
+                    match persistentWriteLine(h, openReq) {
+                        Err(e) -> POpenRetryable { err: "agy acp " + openMethod + " write failed: " + e, isAgyExperiments: false },
+                        Ok(()) -> match waitForJsonRpcResponse(hub, h, "open", 60000, true) {
+                            Err(e) ->
+                                if (resumeSid != "" && isCorruptedPersistentSessionError(e)) POpenResumeCorrupted(e)
+                                else POpenRetryable { err: "agy acp " + openMethod + " failed: " + e, isAgyExperiments: false },
+                            Ok(openResp) -> {
+                                let openErr = extractJsonRpcErrorText(openResp);
+                                if (openErr != "") {
+                                    if (resumeSid != "") {
+                                        if (isCorruptedPersistentSessionError(openErr) || !strContains(toLowerAsciiP(openErr), "authentication")) {
+                                            POpenResumeCorrupted("agy acp session/load error: " + openErr)
+                                        } else {
+                                            POpenFatal("agy acp session/load auth error: " + openErr)
+                                        }
+                                    } else {
+                                        POpenFatal("agy acp session/new error: " + openErr)
+                                    }
+                                } else {
+                                    let resObj = match valField(openResp, "result") { Some(r) -> r, None -> VObj([]) };
+                                    let sid = if (resumeSid != "") {
+                                        let rSid = strTrim(valStr(resObj, "sessionId", ""));
+                                        if (rSid != "") rSid else resumeSid
+                                    } else {
+                                        strTrim(valStr(resObj, "sessionId", ""))
+                                    };
+                                    if (sid == "") {
+                                        POpenRetryable { err: "agy acp returned empty sessionId", isAgyExperiments: false }
+                                    } else {
+                                        let (hasModelsField, availModels, curModelId) = extractAvailableAcpModels(resObj);
+                                        if (hasModelsField && match availModels { Nil -> true, Cons(_, _) -> false }) {
+                                            POpenRetryable { err: "agy acp returned empty model catalog (AgyNoCatalog)", isAgyExperiments: false }
+                                        } else if (!allowDegradedExperiments && checkAgyLogFileExperimentsFailed(h.logFilePath)) {
+                                            POpenRetryable { err: "agy acp ListExperiments failed after OAuth (AgyNoExperiments)", isAgyExperiments: true }
+                                        } else {
+                                            let _ = mvarTake(h.remoteSessionId);
+                                            mvarPut(h.remoteSessionId, sid);
+                                            let _ = mvarTake(h.currentModelId);
+                                            mvarPut(h.currentModelId, curModelId);
+                                            // Apply requested model/effort via `session/set_model` when available.
+                                            let targetModelOpt = matchAgyAcpModelId(spec.model, spec.thinkingLevel, availModels, curModelId);
+                                            let setModelErr = match targetModelOpt {
+                                                Some(targetId) if (targetId != "" && targetId != curModelId) -> {
+                                                    let mReqId = "model:" + intToStr(atomicAdd(h.nextReqId, 1) + 1);
+                                                    let mReq = jsonStringify(VObj([
+                                                        ("jsonrpc", VStr("2.0")),
+                                                        ("id", VStr(mReqId)),
+                                                        ("method", VStr("session/set_model")),
+                                                        ("params", VObj([("sessionId", VStr(sid)), ("modelId", VStr(targetId))])),
+                                                    ]));
+                                                    match persistentWriteLine(h, mReq) {
+                                                        Err(we) -> Some("session/set_model write failed: " + we),
+                                                        Ok(()) -> match waitForJsonRpcResponse(hub, h, mReqId, 15000, true) {
+                                                            Err(re) -> Some("session/set_model failed: " + re),
+                                                            Ok(mr) -> {
+                                                                let me = extractJsonRpcErrorText(mr);
+                                                                if (me != "") {
+                                                                    Some("session/set_model error: " + me)
+                                                                } else {
+                                                                    let _ = mvarTake(h.currentModelId);
+                                                                    mvarPut(h.currentModelId, targetId);
+                                                                    None
+                                                                }
+                                                            },
+                                                        },
+                                                    }
+                                                },
+                                                _ -> None,
+                                            };
+                                            match setModelErr {
+                                                Some(e) -> POpenFatal(e),
+                                                None -> POpenReady { handle: h, resumedOk: resumeSid != "", sessionId: sid, reused: false },
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        },
+                    }
+                }
+            },
+        },
+    }
+}
+
+def openCodexAppServerHandshake(
+    hub: RuntimeHub,
+    h: PersistentHandle,
+    spec: PersistentOpenSpec
+): PersistentOpenResult = {
+    let initReq = jsonStringify(VObj([
+        ("id", VInt(1)),
+        ("method", VStr("initialize")),
+        ("params", VObj([
+            ("clientInfo", VObj([("name", VStr("loom")), ("version", VStr("1"))])),
+            ("capabilities", VObj([("experimentalApi", VBool(true))])),
+        ])),
+    ]));
+    match persistentWriteLine(h, initReq) {
+        Err(e) -> POpenRetryable { err: "codex app-server initialize write failed: " + e, isAgyExperiments: false },
+        Ok(()) -> match waitForJsonRpcResponse(hub, h, "1", 35000, false) {
+            Err(e) -> POpenRetryable { err: "codex app-server initialize failed: " + e, isAgyExperiments: false },
+            Ok(initResp) -> {
+                let initErr = extractJsonRpcErrorText(initResp);
+                if (initErr != "") {
+                    POpenFatal("codex app-server initialize error: " + initErr)
+                } else {
+                    let _ = persistentWriteLine(h, jsonStringify(VObj([("method", VStr("initialized")), ("params", VObj([]))])));
+                    let effCwd = if (strTrim(spec.workdir) != "") strTrim(spec.workdir) else spec.dataDir;
+                    let eff = mapEffortForProtocol(ProtoCodexAppServer, spec.thinkingLevel);
+                    let cfg0: List (String, Value) = [("mcp_servers", buildCodexAppServerMcpConfigValue(spec.mcpServers))];
+                    let cfg1 = if (eff != "") listAppend(cfg0, [("model_reasoning_effort", VStr(eff))]) else cfg0;
+                    let cfg2 = if (spec.isRouter) {
+                        listAppend(cfg1, [
+                            ("project_doc_max_bytes", VInt(0)),
+                            ("features.apps", VBool(false)),
+                            ("features.memories", VBool(false)),
+                            ("features.plugins", VBool(false)),
+                            ("features.goals", VBool(false)),
+                            ("features.computer_use", VBool(false)),
+                            ("features.browser_use", VBool(false)),
+                            ("features.image_generation", VBool(false)),
+                            ("features.shell_tool", VBool(false)),
+                            ("features.unified_exec", VBool(false)),
+                            ("features.skill_search", VBool(false)),
+                            ("features.sleep_tool", VBool(false)),
+                        ])
+                    } else {
+                        cfg1
+                    };
+                    let cleanModel = if (strTrim(spec.model) != "" && strTrim(spec.model) != "mock-loom-v1") strTrim(spec.model) else "";
+                    let p0 = [
+                        ("cwd", VStr(effCwd)),
+                        ("approvalPolicy", VStr("never")),
+                        ("sandbox", VStr("danger-full-access")),
+                        ("config", VObj(cfg2)),
+                    ];
+                    let p1 = if (cleanModel != "") listAppend(p0, [("model", VStr(cleanModel))]) else p0;
+                    let p2 = if (spec.isRouter && strTrim(spec.staticSystemPrompt) != "") {
+                        listAppend(p1, [("developerInstructions", VStr(spec.staticSystemPrompt))])
+                    } else {
+                        p1
+                    };
+                    let resumeSid = strTrim(spec.resumeSessionId);
+                    let reqNum = atomicAdd(h.nextReqId, 1) + 1;
+                    let reqIdStr = intToStr(reqNum);
+                    let (openMethod, openParams) = if (resumeSid != "") {
+                        ("thread/resume", VObj(listAppend(p2, [("threadId", VStr(resumeSid)), ("excludeTurns", VBool(true))])))
+                    } else {
+                        ("thread/start", VObj(p2))
+                    };
+                    let openReq = jsonStringify(VObj([
+                        ("id", VInt(reqNum)),
+                        ("method", VStr(openMethod)),
+                        ("params", openParams),
+                    ]));
+                    match persistentWriteLine(h, openReq) {
+                        Err(e) -> POpenRetryable { err: "codex " + openMethod + " write failed: " + e, isAgyExperiments: false },
+                        Ok(()) -> match waitForJsonRpcResponse(hub, h, reqIdStr, 45000, false) {
+                            Err(e) ->
+                                if (resumeSid != "" && isCorruptedPersistentSessionError(e)) POpenResumeCorrupted(e)
+                                else POpenRetryable { err: "codex " + openMethod + " failed: " + e, isAgyExperiments: false },
+                            Ok(openResp) -> {
+                                let openErr = extractJsonRpcErrorText(openResp);
+                                if (openErr != "") {
+                                    if (resumeSid != "") POpenResumeCorrupted("codex thread/resume error: " + openErr)
+                                    else POpenFatal("codex thread/start error: " + openErr)
+                                } else {
+                                    let resObj = match valField(openResp, "result") { Some(r) -> r, None -> VObj([]) };
+                                    let tid = match valField(resObj, "thread") {
+                                        Some(th) -> strTrim(valStr(th, "id", "")),
+                                        None -> strTrim(valStr(resObj, "threadId", "")),
+                                    };
+                                    let finalTid = if (tid != "") tid else resumeSid;
+                                    if (finalTid == "") {
+                                        POpenRetryable { err: "codex app-server returned empty thread id", isAgyExperiments: false }
+                                    } else {
+                                        // Best-effort MCP health check (`mcpServerStatus/list`), fail-open if unsupported.
+                                        let chkNum = atomicAdd(h.nextReqId, 1) + 1;
+                                        let chkIdStr = intToStr(chkNum);
+                                        let chkReq = jsonStringify(VObj([
+                                            ("id", VInt(chkNum)),
+                                            ("method", VStr("mcpServerStatus/list")),
+                                            ("params", VObj([
+                                                ("threadId", VStr(finalTid)),
+                                                ("serverName", VStr("loom")),
+                                                ("detail", VStr("toolsAndAuthOnly")),
+                                            ])),
+                                        ]));
+                                        let loomFailed = match persistentWriteLine(h, chkReq) {
+                                            Err(_) -> false,
+                                            Ok(()) -> match waitForJsonRpcResponse(hub, h, chkIdStr, 10000, false) {
+                                                Err(_) -> false,
+                                                Ok(chkResp) -> match valField(chkResp, "result") {
+                                                    Some(cr) -> match valField(cr, "data") {
+                                                        Some(VArr(items)) -> {
+                                                            let cur = cell items;
+                                                            let failed = cell false;
+                                                            while (!@failed && match @cur { Nil -> false, _ -> true }) {
+                                                                match @cur {
+                                                                    Cons(it, rest) -> {
+                                                                        cur <- rest;
+                                                                        if (strTrim(valStr(it, "name", "")) == "loom"
+                                                                            && strTrim(valStr(it, "runtimeStatus", "")) == "failed") {
+                                                                            failed <- true
+                                                                        }
+                                                                    },
+                                                                    Nil -> (),
+                                                                }
+                                                            };
+                                                            @failed
+                                                        },
+                                                        _ -> false,
+                                                    },
+                                                    None -> false,
+                                                },
+                                            },
+                                        };
+                                        if (loomFailed) {
+                                            POpenRetryable { err: "codex thread loom MCP server failed to connect", isAgyExperiments: false }
+                                        } else {
+                                            let _ = mvarTake(h.remoteSessionId);
+                                            mvarPut(h.remoteSessionId, finalTid);
+                                            POpenReady { handle: h, resumedOk: resumeSid != "", sessionId: finalTid, reused: false }
+                                        }
+                                    }
+                                }
+                            },
+                        },
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Reuse an existing matching live `PersistentHandle` in `hub` or open a new one with full
+/// handshake + `agy` `ListExperiments`/`AgyNoCatalog` retry loop (1s / 2s / 4s backoff).
+pub def acquireOrOpenPersistentSessionWithCmd(
+    hub: RuntimeHub,
+    spec: PersistentOpenSpec,
+    cmdOverride: Option Command,
+    isCancelledFn: () -> Bool
+): PersistentOpenResult = {
+    let wantFp = buildPersistentFingerprint(spec);
+    let existingReusable = match getPersistentSession(hub, spec.sessionKey) {
+        Some(h) if (atomicLoad(h.closed) == 0 && atomicLoad(h.stalledFlag) == 0 && h.fingerprint == wantFp) -> Some(h),
+        Some(_) -> {
+            let _ = disposePersistentSession(hub, spec.sessionKey);
+            None
+        },
+        None -> None,
+    };
+    match existingReusable {
+        Some(h) -> POpenReady {
+            handle: h,
+            resumedOk: true,
+            sessionId: strTrim(mvarRead(h.remoteSessionId)),
+            reused: true,
+        },
+        None -> {
+            let maxAttempts = match spec.protocol { ProtoAgyAcp -> 4, _ -> 2 };
+            let attempt = cell 0;
+            let done = cell false;
+            let out: Cell PersistentOpenResult = cell POpenFatal("persistent open uninitialized");
+            while (!@done && @attempt < maxAttempts) {
+                if (isCancelledFn()) {
+                    out <- POpenFatal("aborted by user");
+                    done <- true
+                } else {
+                    let isLastAttempt = (@attempt + 1) >= maxAttempts;
+                    let (stateDirPath, logFilePath) = match spec.protocol {
+                        ProtoAgyAcp -> {
+                            let baseLogs = pathJoin(pathJoin(spec.dataDir, "runtime"), "acp-logs");
+                            let dirName = sanitizeKeyForFilename(spec.sessionKey)
+                                + "_" + intToStr(nowMs())
+                                + "_" + intToStr(@attempt);
+                            let sDir = pathJoin(baseLogs, dirName);
+                            let _ = mkdirAll(sDir);
+                            (sDir, pathJoin(sDir, "acp.log"))
+                        },
+                        _ -> ("", ""),
+                    };
+                    match spawnPersistentHandleRaw(spec, cmdOverride, logFilePath, stateDirPath) {
+                        Err(e) -> {
+                            out <- POpenFatal("failed to spawn persistent CLI: " + e);
+                            done <- true
+                        },
+                        Ok(h) -> {
+                            let hsRes = match spec.protocol {
+                                ProtoAgyAcp -> openAgyAcpHandshake(hub, h, spec, isLastAttempt),
+                                ProtoCodexAppServer -> openCodexAppServerHandshake(hub, h, spec),
+                                ProtoClaudeStream -> POpenReady {
+                                    handle: h,
+                                    resumedOk: strTrim(spec.resumeSessionId) != "",
+                                    sessionId: strTrim(spec.resumeSessionId),
+                                    reused: false,
+                                },
+                            };
+                            match hsRes {
+                                POpenReady { handle: readyH, resumedOk, sessionId, reused } -> {
+                                    putPersistentSession(hub, spec.sessionKey, readyH);
+                                    out <- POpenReady { handle: readyH, resumedOk: resumedOk, sessionId: sessionId, reused: reused };
+                                    done <- true
+                                },
+                                POpenResumeCorrupted(err) -> {
+                                    disposePersistentHandle(h);
+                                    out <- POpenResumeCorrupted(err);
+                                    done <- true
+                                },
+                                POpenFatal(err) -> {
+                                    disposePersistentHandle(h);
+                                    out <- POpenFatal(err);
+                                    done <- true
+                                },
+                                POpenRetryable { err, isAgyExperiments: _ } -> {
+                                    disposePersistentHandle(h);
+                                    attempt <- @attempt + 1;
+                                    if (@attempt >= maxAttempts) {
+                                        out <- POpenRetryable { err: err, isAgyExperiments: false };
+                                        done <- true
+                                    } else {
+                                        let delayMs = if (@attempt == 1) 1000 else if (@attempt == 2) 2000 else 4000;
+                                        let waited = cell 0;
+                                        while (@waited < delayMs && !isCancelledFn()) {
+                                            let step = if (delayMs - @waited < 150) (delayMs - @waited) else 150;
+                                            sleepMs(step);
+                                            waited <- @waited + step
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            };
+            @out
+        },
+    }
+}
+
+pub def acquireOrOpenPersistentSession(
+    hub: RuntimeHub,
+    spec: PersistentOpenSpec,
+    isCancelledFn: () -> Bool
+): PersistentOpenResult =
+    acquireOrOpenPersistentSessionWithCmd(hub, spec, None, isCancelledFn)
+
+// ---------------------------------------------------------------------------
+// Bidirectional Turn Execution Across All 3 Protocols
+// ---------------------------------------------------------------------------
+
+def strInListP(xs: List String, target: String): Bool = {
+    let cur = cell xs;
+    let found = cell false;
+    while (!@found && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(x, rest) -> if (x == target) { found <- true } else { cur <- rest },
+            Nil -> (),
+        }
+    };
+    @found
+}
+
+def collectSteerTexts(steers: List SteerRecord): List String =
+    listMap(steers, (sr: SteerRecord) -> sr.text)
+
+/// Execute one streaming turn on an already-open `PersistentHandle`.
+/// Handles live event delivery, in-flight steering takeover/rejection tracking,
+/// `toolsLost` detection, stall watchdog kill, timeout deadline, and graceful abort.
+pub def runTurnOnPersistentHandle(
+    hub: RuntimeHub,
+    h: PersistentHandle,
+    promptText: String,
+    imagePaths: List String,
+    timeoutMs: Int,
+    onEvent: (PersistentEvent) -> Void
+): PersistentTurnResult = {
+    markPersistentTurnStart(h);
+    let effTimeout = if (timeoutMs >= 5000) timeoutMs else 1800000;
+    let deadlineKey = "turn:" + h.key;
+    let timedOutFlag = atomicNew(0);
+    registerChildDeadline(hub, deadlineKey, h.child, monotonicMs() + effTimeout, timedOutFlag);
+
+    let hadSideEffects = cell false;
+    let sawToolsLost = cell false;
+    let toolsLostDetail = cell "";
+    let accText = bytesNew();
+    let accThought = bytesNew();
+    let finalTextOverride = cell "";
+    let callIdToTool: Cell (List (String, String)) = cell Nil;
+    let unconsumedSteersRev: Cell (List String) = cell Nil;
+
+    let flushThought = () -> {
+        let th = strTrim(bytesToString(accThought));
+        if (th != "") {
+            onEvent(PEvThought(th))
+        }
+    };
+    // We keep a cell Bytes so flushing resets it cleanly.
+    let thoughtBufCell = cell accThought;
+    let flushThoughtClean = () -> {
+        let th = strTrim(bytesToString(@thoughtBufCell));
+        if (th != "") {
+            thoughtBufCell <- bytesNew();
+            onEvent(PEvThought(th))
+        }
+    };
+
+    let lookupTool = (cid: String) -> {
+        let cur = cell @callIdToTool;
+        let hit = cell "";
+        while (@hit == "" && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons((k, nm), rest) -> {
+                    cur <- rest;
+                    if (k == cid) { hit <- nm }
+                },
+                Nil -> (),
+            }
+        };
+        @hit
+    };
+
+    let emitEvent = (ev: PersistentEvent) -> {
+        match ev {
+            PEvThought(delta) -> {
+                let _ = bytesPushStr(@thoughtBufCell, delta);
+                ()
+            },
+            PEvText(delta) -> {
+                flushThoughtClean();
+                let _ = bytesPushStr(accText, delta);
+                onEvent(ev)
+            },
+            PEvToolCall { callId, toolName, inputJson } -> {
+                flushThoughtClean();
+                hadSideEffects <- true;
+                incPersistentOpenCalls(h);
+                if (callId != "" && toolName != "") {
+                    callIdToTool <- Cons((callId, toolName), @callIdToTool)
+                };
+                onEvent(PEvToolCall { callId: callId, toolName: toolName, inputJson: inputJson })
+            },
+            PEvToolResult { callId, toolName, output, isError, durationMs } -> {
+                decPersistentOpenCalls(h);
+                let effName = if (toolName != "") toolName else lookupTool(callId);
+                if (detectLoomToolsLost(effName, output, isError)) {
+                    sawToolsLost <- true;
+                    if (@toolsLostDetail == "") {
+                        toolsLostDetail <- if (strLen(output) > 300) strSlice(output, 0, 300) else output
+                    }
+                };
+                onEvent(PEvToolResult {
+                    callId: callId,
+                    toolName: effName,
+                    output: output,
+                    isError: isError,
+                    durationMs: durationMs,
+                })
+            },
+            PEvSessionId(sid) -> {
+                if (strTrim(sid) != "") {
+                    let _ = mvarTake(h.remoteSessionId);
+                    mvarPut(h.remoteSessionId, strTrim(sid))
+                };
+                onEvent(ev)
+            },
+            _ -> onEvent(ev),
+        }
+    };
+
+    let emitEventList = (evs: List PersistentEvent) -> {
+        let cur = cell evs;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(ev, rest) -> {
+                    cur <- rest;
+                    emitEvent(ev)
+                },
+                Nil -> (),
+            }
+        }
+    };
+
+    let outcome: Cell PersistentTurnResult = cell PTurnErr {
+        err: "persistent turn did not finish",
+        sessionId: strTrim(mvarRead(h.remoteSessionId)),
+        hadSideEffects: false,
+        toolsLost: false,
+        stalled: false,
+        resumeCorrupted: false,
+        unconsumedSteers: Nil,
+    };
+
+    match h.protocol {
+        ProtoAgyAcp -> {
+            let sid = strTrim(mvarRead(h.remoteSessionId));
+            let ownerNum = atomicAdd(h.nextReqId, 1) + 1;
+            let initOwnerId = "prompt:" + intToStr(ownerNum);
+            let activeOwnerId = cell initOwnerId;
+            let supersededIds: Cell (List String) = cell Nil;
+            let _ = mvarTake(h.activeTurnId);
+            mvarPut(h.activeTurnId, initOwnerId);
+
+            let promptReq = jsonStringify(VObj([
+                ("jsonrpc", VStr("2.0")),
+                ("id", VStr(initOwnerId)),
+                ("method", VStr("session/prompt")),
+                ("params", VObj([
+                    ("sessionId", VStr(sid)),
+                    ("prompt", VArr([VObj([("type", VStr("text")), ("text", VStr(promptText))])])),
+                ])),
+            ]));
+            match persistentWriteLine(h, promptReq) {
+                Err(we) -> {
+                    outcome <- PTurnErr {
+                        err: "agy acp prompt write failed: " + we,
+                        sessionId: sid,
+                        hadSideEffects: false,
+                        toolsLost: false,
+                        stalled: false,
+                        resumeCorrupted: false,
+                        unconsumedSteers: Nil,
+                    }
+                },
+                Ok(()) -> {
+                    let syncOwnerFromSteers = () -> {
+                        let steers = peekPendingSteers(h);
+                        let sc = cell steers;
+                        while (match @sc { Nil -> false, _ -> true }) {
+                            match @sc {
+                                Cons(sr, rest) -> {
+                                    sc <- rest;
+                                    if (sr.reqId != @activeOwnerId && !strInListP(@supersededIds, sr.reqId)) {
+                                        supersededIds <- Cons(@activeOwnerId, @supersededIds);
+                                        activeOwnerId <- sr.reqId;
+                                        let _ = mvarTake(h.activeTurnId);
+                                        mvarPut(h.activeTurnId, sr.reqId)
+                                    }
+                                },
+                                Nil -> (),
+                            }
+                        }
+                    };
+                    let done = cell false;
+                    while (!@done) {
+                        match chanRecv(h.lineCh) {
+                            None -> {
+                                let remSteers = collectSteerTexts(takePendingSteers(h));
+                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
+                                let wasAborted = atomicLoad(h.aborting) != 0;
+                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
+                                if (wasAborted) {
+                                    outcome <- PTurnAborted { sessionId: sid, hadSideEffects: @hadSideEffects }
+                                } else {
+                                    let msg = if (wasStalled) "agy acp turn stalled (no output)"
+                                        else if (wasTimedOut) "agy acp turn timed out after " + intToStr(effTimeout) + "ms"
+                                        else "agy acp stream closed unexpectedly";
+                                    outcome <- PTurnErr {
+                                        err: msg,
+                                        sessionId: sid,
+                                        hadSideEffects: @hadSideEffects,
+                                        toolsLost: @sawToolsLost,
+                                        stalled: wasStalled,
+                                        resumeCorrupted: false,
+                                        unconsumedSteers: remSteers,
+                                    }
+                                };
+                                done <- true
+                            },
+                            Some(ReadEof(errTxt)) -> {
+                                let remSteers = collectSteerTexts(takePendingSteers(h));
+                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
+                                let wasAborted = atomicLoad(h.aborting) != 0;
+                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
+                                if (wasAborted) {
+                                    outcome <- PTurnAborted { sessionId: sid, hadSideEffects: @hadSideEffects }
+                                } else {
+                                    let detail = strTrim(errTxt);
+                                    let msg = if (wasStalled) "agy acp turn stalled (no output)"
+                                        else if (wasTimedOut) "agy acp turn timed out after " + intToStr(effTimeout) + "ms"
+                                        else if (detail != "") "agy acp exited mid-turn: " + detail
+                                        else "agy acp exited unexpectedly mid-turn";
+                                    outcome <- PTurnErr {
+                                        err: msg,
+                                        sessionId: sid,
+                                        hadSideEffects: @hadSideEffects,
+                                        toolsLost: @sawToolsLost,
+                                        stalled: wasStalled,
+                                        resumeCorrupted: isCorruptedPersistentSessionError(detail),
+                                        unconsumedSteers: remSteers,
+                                    }
+                                };
+                                done <- true
+                            },
+                            Some(ReadLine(rawLine)) -> {
+                                touchPersistentActivity(h);
+                                syncOwnerFromSteers();
+                                match jsonParse(strTrim(rawLine)) {
+                                    Err(_) -> (),
+                                    Ok(v) -> {
+                                        let meth = strTrim(valStr(v, "method", ""));
+                                        let rid = jsonRpcIdToStr(v);
+                                        if (meth == "session/request_permission" && rid != "") {
+                                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                                            let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
+                                            let _ = persistentWriteLine(h, buildAcpPermissionResponse(idVal, params));
+                                            ()
+                                        } else if (meth == "session/update") {
+                                            match valField(v, "params") {
+                                                Some(p) -> match valField(p, "update") {
+                                                    Some(u) -> emitEventList(parseAcpUpdateFrames(u)),
+                                                    None -> (),
+                                                },
+                                                None -> (),
+                                            }
+                                        } else if (meth != "" && rid != "") {
+                                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                                            let _ = persistentWriteLine(h, jsonStringify(VObj([
+                                                ("jsonrpc", VStr("2.0")),
+                                                ("id", idVal),
+                                                ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
+                                            ])));
+                                            ()
+                                        } else if (rid != "" && meth == "") {
+                                            syncOwnerFromSteers();
+                                            if (strInListP(@supersededIds, rid)) {
+                                                // Superseded prompt's immediate answer after promptTakeover — ignore and keep running!
+                                                let _ = removePendingSteerByReqId(h, rid);
+                                                ()
+                                            } else if (rid == @activeOwnerId) {
+                                                let _ = removePendingSteerByReqId(h, rid);
+                                                syncOwnerFromSteers();
+                                                // If another steer arrived simultaneously before we closed out, keep waiting for it.
+                                                if (rid != @activeOwnerId) {
+                                                    ()
+                                                } else {
+                                                    flushThoughtClean();
+                                                    let _ = takePendingSteers(h);
+                                                    let rpcErr = extractJsonRpcErrorText(v);
+                                                    if (rpcErr != "") {
+                                                        outcome <- PTurnErr {
+                                                            err: "agy acp prompt error: " + rpcErr,
+                                                            sessionId: sid,
+                                                            hadSideEffects: @hadSideEffects,
+                                                            toolsLost: @sawToolsLost,
+                                                            stalled: false,
+                                                            resumeCorrupted: isCorruptedPersistentSessionError(rpcErr),
+                                                            unconsumedSteers: Nil,
+                                                        }
+                                                    } else {
+                                                        let resObj = match valField(v, "result") { Some(r) -> r, None -> VObj([]) };
+                                                        let stopReason = strTrim(valStr(resObj, "stopReason", ""));
+                                                        let fullTxt = strTrim(bytesToString(accText));
+                                                        if (atomicLoad(h.aborting) != 0 || stopReason == "cancelled") {
+                                                            outcome <- PTurnAborted { sessionId: sid, hadSideEffects: @hadSideEffects }
+                                                        } else match detectCliNoticeError(fullTxt) {
+                                                            Some(notice) -> outcome <- PTurnErr {
+                                                                err: notice,
+                                                                sessionId: sid,
+                                                                hadSideEffects: @hadSideEffects,
+                                                                toolsLost: @sawToolsLost,
+                                                                stalled: false,
+                                                                resumeCorrupted: false,
+                                                                unconsumedSteers: Nil,
+                                                            },
+                                                            None -> outcome <- PTurnOk {
+                                                                sessionId: sid,
+                                                                text: fullTxt,
+                                                                hadSideEffects: @hadSideEffects,
+                                                                toolsLost: @sawToolsLost,
+                                                                toolsLostDetail: @toolsLostDetail,
+                                                                unconsumedSteers: Nil,
+                                                                logFilePath: h.logFilePath,
+                                                            },
+                                                        }
+                                                    };
+                                                    done <- true
+                                                }
+                                            }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        ProtoClaudeStream -> {
+            let msgLine = buildClaudeUserMessageJson(promptText);
+            match persistentWriteLine(h, msgLine) {
+                Err(we) -> {
+                    outcome <- PTurnErr {
+                        err: "claude stream-json write failed: " + we,
+                        sessionId: strTrim(mvarRead(h.remoteSessionId)),
+                        hadSideEffects: false,
+                        toolsLost: false,
+                        stalled: false,
+                        resumeCorrupted: false,
+                        unconsumedSteers: Nil,
+                    }
+                },
+                Ok(()) -> {
+                    let done = cell false;
+                    while (!@done) {
+                        match chanRecv(h.lineCh) {
+                            None -> {
+                                let remSteers = collectSteerTexts(takePendingSteers(h));
+                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
+                                let wasAborted = atomicLoad(h.aborting) != 0;
+                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
+                                let sidNow = strTrim(mvarRead(h.remoteSessionId));
+                                if (wasAborted) {
+                                    outcome <- PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
+                                } else {
+                                    let msg = if (wasStalled) "claude stream stalled (no output)"
+                                        else if (wasTimedOut) "claude turn timed out after " + intToStr(effTimeout) + "ms"
+                                        else "claude stream closed unexpectedly";
+                                    outcome <- PTurnErr {
+                                        err: msg,
+                                        sessionId: sidNow,
+                                        hadSideEffects: @hadSideEffects,
+                                        toolsLost: @sawToolsLost,
+                                        stalled: wasStalled,
+                                        resumeCorrupted: false,
+                                        unconsumedSteers: remSteers,
+                                    }
+                                };
+                                done <- true
+                            },
+                            Some(ReadEof(errTxt)) -> {
+                                let remSteers = collectSteerTexts(takePendingSteers(h));
+                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
+                                let wasAborted = atomicLoad(h.aborting) != 0;
+                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
+                                let sidNow = strTrim(mvarRead(h.remoteSessionId));
+                                if (wasAborted) {
+                                    outcome <- PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
+                                } else {
+                                    let detail = strTrim(errTxt);
+                                    let msg = if (wasStalled) "claude stream stalled (no output)"
+                                        else if (wasTimedOut) "claude turn timed out after " + intToStr(effTimeout) + "ms"
+                                        else if (detail != "") "claude exited mid-turn: " + detail
+                                        else "claude exited unexpectedly mid-turn";
+                                    outcome <- PTurnErr {
+                                        err: msg,
+                                        sessionId: sidNow,
+                                        hadSideEffects: @hadSideEffects,
+                                        toolsLost: @sawToolsLost,
+                                        stalled: wasStalled,
+                                        resumeCorrupted: isCorruptedPersistentSessionError(detail),
+                                        unconsumedSteers: remSteers,
+                                    }
+                                };
+                                done <- true
+                            },
+                            Some(ReadLine(rawLine)) -> {
+                                touchPersistentActivity(h);
+                                match jsonParse(strTrim(rawLine)) {
+                                    Err(_) -> (),
+                                    Ok(v) -> {
+                                        let (evs, finalOpt, authErrOpt) = parseClaudeStreamLine(v);
+                                        emitEventList(evs);
+                                        match authErrOpt {
+                                            Some(authErr) -> {
+                                                let remSteers = collectSteerTexts(takePendingSteers(h));
+                                                outcome <- PTurnErr {
+                                                    err: authErr,
+                                                    sessionId: strTrim(mvarRead(h.remoteSessionId)),
+                                                    hadSideEffects: @hadSideEffects,
+                                                    toolsLost: false,
+                                                    stalled: false,
+                                                    resumeCorrupted: false,
+                                                    unconsumedSteers: remSteers,
+                                                };
+                                                done <- true
+                                            },
+                                            None -> match finalOpt {
+                                                None -> (),
+                                                Some((resText, isErr, rSid)) -> {
+                                                    flushThoughtClean();
+                                                    if (rSid != "") {
+                                                        let _ = mvarTake(h.remoteSessionId);
+                                                        mvarPut(h.remoteSessionId, rSid)
+                                                    };
+                                                    let sidNow = strTrim(mvarRead(h.remoteSessionId));
+                                                    let _ = takePendingSteers(h);
+                                                    let chosenTxt = if (strTrim(resText) != "") strTrim(resText) else strTrim(bytesToString(accText));
+                                                    if (atomicLoad(h.aborting) != 0) {
+                                                        outcome <- PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
+                                                    } else if (isErr) {
+                                                        outcome <- PTurnErr {
+                                                            err: if (chosenTxt != "") chosenTxt else "claude reported turn error",
+                                                            sessionId: sidNow,
+                                                            hadSideEffects: @hadSideEffects,
+                                                            toolsLost: @sawToolsLost,
+                                                            stalled: false,
+                                                            resumeCorrupted: isCorruptedPersistentSessionError(chosenTxt),
+                                                            unconsumedSteers: Nil,
+                                                        }
+                                                    } else match detectCliNoticeError(chosenTxt) {
+                                                        Some(notice) -> outcome <- PTurnErr {
+                                                            err: notice,
+                                                            sessionId: sidNow,
+                                                            hadSideEffects: @hadSideEffects,
+                                                            toolsLost: @sawToolsLost,
+                                                            stalled: false,
+                                                            resumeCorrupted: false,
+                                                            unconsumedSteers: Nil,
+                                                        },
+                                                        None -> outcome <- PTurnOk {
+                                                            sessionId: sidNow,
+                                                            text: chosenTxt,
+                                                            hadSideEffects: @hadSideEffects,
+                                                            toolsLost: @sawToolsLost,
+                                                            toolsLostDetail: @toolsLostDetail,
+                                                            unconsumedSteers: Nil,
+                                                            logFilePath: "",
+                                                        },
+                                                    };
+                                                    done <- true
+                                                },
+                                            },
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        ProtoCodexAppServer -> {
+            let tid = strTrim(mvarRead(h.remoteSessionId));
+            let imgItems = cell Nil;
+            let ic = cell imagePaths;
+            while (match @ic { Nil -> false, _ -> true }) {
+                match @ic {
+                    Cons(p, rest) -> {
+                        ic <- rest;
+                        if (strTrim(p) != "") {
+                            imgItems <- Cons(VObj([("type", VStr("localImage")), ("path", VStr(strTrim(p)))]), @imgItems)
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            let inputItems = Cons(VObj([("type", VStr("text")), ("text", VStr(promptText))]), listRev(@imgItems));
+            let startReqNum = atomicAdd(h.nextReqId, 1) + 1;
+            let startReqId = intToStr(startReqNum);
+            let startReq = jsonStringify(VObj([
+                ("id", VInt(startReqNum)),
+                ("method", VStr("turn/start")),
+                ("params", VObj([
+                    ("threadId", VStr(tid)),
+                    ("input", VArr(inputItems)),
+                ])),
+            ]));
+            match persistentWriteLine(h, startReq) {
+                Err(we) -> {
+                    outcome <- PTurnErr {
+                        err: "codex turn/start write failed: " + we,
+                        sessionId: tid,
+                        hadSideEffects: false,
+                        toolsLost: false,
+                        stalled: false,
+                        resumeCorrupted: false,
+                        unconsumedSteers: Nil,
+                    }
+                },
+                Ok(()) -> {
+                    let done = cell false;
+                    while (!@done) {
+                        match chanRecv(h.lineCh) {
+                            None -> {
+                                let remSteers = listAppend(listRev(@unconsumedSteersRev), collectSteerTexts(takePendingSteers(h)));
+                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
+                                let wasAborted = atomicLoad(h.aborting) != 0;
+                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
+                                if (wasAborted) {
+                                    outcome <- PTurnAborted { sessionId: tid, hadSideEffects: @hadSideEffects }
+                                } else {
+                                    let msg = if (wasStalled) "codex app-server turn stalled (no output)"
+                                        else if (wasTimedOut) "codex turn timed out after " + intToStr(effTimeout) + "ms"
+                                        else "codex app-server stream closed unexpectedly";
+                                    outcome <- PTurnErr {
+                                        err: msg,
+                                        sessionId: tid,
+                                        hadSideEffects: @hadSideEffects,
+                                        toolsLost: @sawToolsLost,
+                                        stalled: wasStalled,
+                                        resumeCorrupted: false,
+                                        unconsumedSteers: remSteers,
+                                    }
+                                };
+                                done <- true
+                            },
+                            Some(ReadEof(errTxt)) -> {
+                                let remSteers = listAppend(listRev(@unconsumedSteersRev), collectSteerTexts(takePendingSteers(h)));
+                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
+                                let wasAborted = atomicLoad(h.aborting) != 0;
+                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
+                                if (wasAborted) {
+                                    outcome <- PTurnAborted { sessionId: tid, hadSideEffects: @hadSideEffects }
+                                } else {
+                                    let detail = strTrim(errTxt);
+                                    let msg = if (wasStalled) "codex app-server turn stalled (no output)"
+                                        else if (wasTimedOut) "codex turn timed out after " + intToStr(effTimeout) + "ms"
+                                        else if (detail != "") "codex app-server exited mid-turn: " + detail
+                                        else "codex app-server exited unexpectedly mid-turn";
+                                    outcome <- PTurnErr {
+                                        err: msg,
+                                        sessionId: tid,
+                                        hadSideEffects: @hadSideEffects,
+                                        toolsLost: @sawToolsLost,
+                                        stalled: wasStalled,
+                                        resumeCorrupted: isCorruptedPersistentSessionError(detail),
+                                        unconsumedSteers: remSteers,
+                                    }
+                                };
+                                done <- true
+                            },
+                            Some(ReadLine(rawLine)) -> {
+                                touchPersistentActivity(h);
+                                match jsonParse(strTrim(rawLine)) {
+                                    Err(_) -> (),
+                                    Ok(v) -> {
+                                        let meth = strTrim(valStr(v, "method", ""));
+                                        let rid = jsonRpcIdToStr(v);
+                                        if (rid == startReqId && meth == "") {
+                                            let rpcErr = extractJsonRpcErrorText(v);
+                                            if (rpcErr != "") {
+                                                outcome <- PTurnErr {
+                                                    err: "codex turn/start error: " + rpcErr,
+                                                    sessionId: tid,
+                                                    hadSideEffects: @hadSideEffects,
+                                                    toolsLost: @sawToolsLost,
+                                                    stalled: false,
+                                                    resumeCorrupted: isCorruptedPersistentSessionError(rpcErr),
+                                                    unconsumedSteers: listRev(@unconsumedSteersRev),
+                                                };
+                                                done <- true
+                                            } else match valField(v, "result") {
+                                                Some(r) -> match valField(r, "turn") {
+                                                    Some(tObj) -> {
+                                                        let turnId = strTrim(valStr(tObj, "id", ""));
+                                                        if (turnId != "") {
+                                                            let _ = mvarTake(h.activeTurnId);
+                                                            mvarPut(h.activeTurnId, turnId)
+                                                        }
+                                                    },
+                                                    None -> (),
+                                                },
+                                                None -> (),
+                                            }
+                                        } else if (rid != "" && meth == "") {
+                                            // Check if this is the reply to an in-flight `turn/steer` request.
+                                            match removePendingSteerByReqId(h, rid) {
+                                                Some(sr) -> {
+                                                    let rpcErr = extractJsonRpcErrorText(v);
+                                                    if (rpcErr != "") {
+                                                        unconsumedSteersRev <- Cons(sr.text, @unconsumedSteersRev)
+                                                    }
+                                                },
+                                                None -> (),
+                                            }
+                                        } else if (meth != "" && rid != "") {
+                                            // Auto-approve any server approval request so autonomous sessions never hang.
+                                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                                            if (strContains(toLowerAsciiP(meth), "approval")) {
+                                                let _ = persistentWriteLine(h, jsonStringify(VObj([
+                                                    ("id", idVal),
+                                                    ("result", VObj([("decision", VStr("accept"))])),
+                                                ])));
+                                                ()
+                                            } else {
+                                                let _ = persistentWriteLine(h, jsonStringify(VObj([
+                                                    ("id", idVal),
+                                                    ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
+                                                ])));
+                                                ()
+                                            }
+                                        } else if (meth != "") {
+                                            let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
+                                            if (meth == "turn/started") {
+                                                match valField(params, "turn") {
+                                                    Some(tObj) -> {
+                                                        let turnId = strTrim(valStr(tObj, "id", ""));
+                                                        if (turnId != "") {
+                                                            let _ = mvarTake(h.activeTurnId);
+                                                            mvarPut(h.activeTurnId, turnId)
+                                                        }
+                                                    },
+                                                    None -> (),
+                                                };
+                                                emitEventList(parseCodexAppServerNotification(meth, params))
+                                            } else if (meth == "item/completed") {
+                                                match valField(params, "item") {
+                                                    Some(item) if (strTrim(valStr(item, "type", "")) == "agentMessage") -> {
+                                                        let txt = strTrim(valStr(item, "text", ""));
+                                                        if (txt != "") { finalTextOverride <- txt }
+                                                    },
+                                                    _ -> (),
+                                                };
+                                                emitEventList(parseCodexAppServerNotification(meth, params))
+                                            } else if (meth == "turn/completed") {
+                                                flushThoughtClean();
+                                                let remSteers = listAppend(listRev(@unconsumedSteersRev), collectSteerTexts(takePendingSteers(h)));
+                                                let tObj = match valField(params, "turn") { Some(o) -> o, None -> VObj([]) };
+                                                let st = strTrim(valStr(tObj, "status", "completed"));
+                                                let errMsg = match valField(tObj, "error") {
+                                                    Some(VStr(s)) -> strTrim(s),
+                                                    Some(VNull) -> "",
+                                                    Some(eo) -> strTrim(valStr(eo, "message", jsonStringify(eo))),
+                                                    None -> "",
+                                                };
+                                                let chosenTxt = if (@finalTextOverride != "") @finalTextOverride else strTrim(bytesToString(accText));
+                                                if (atomicLoad(h.aborting) != 0 || st == "interrupted") {
+                                                    outcome <- PTurnAborted { sessionId: tid, hadSideEffects: @hadSideEffects }
+                                                } else if (st == "failed" || errMsg != "") {
+                                                    let msg = if (errMsg != "") errMsg else if (chosenTxt != "") chosenTxt else "codex turn failed";
+                                                    outcome <- PTurnErr {
+                                                        err: msg,
+                                                        sessionId: tid,
+                                                        hadSideEffects: @hadSideEffects,
+                                                        toolsLost: @sawToolsLost,
+                                                        stalled: false,
+                                                        resumeCorrupted: isCorruptedPersistentSessionError(msg),
+                                                        unconsumedSteers: remSteers,
+                                                    }
+                                                } else match detectCliNoticeError(chosenTxt) {
+                                                    Some(notice) -> outcome <- PTurnErr {
+                                                        err: notice,
+                                                        sessionId: tid,
+                                                        hadSideEffects: @hadSideEffects,
+                                                        toolsLost: @sawToolsLost,
+                                                        stalled: false,
+                                                        resumeCorrupted: false,
+                                                        unconsumedSteers: remSteers,
+                                                    },
+                                                    None -> outcome <- PTurnOk {
+                                                        sessionId: tid,
+                                                        text: chosenTxt,
+                                                        hadSideEffects: @hadSideEffects,
+                                                        toolsLost: @sawToolsLost,
+                                                        toolsLostDetail: @toolsLostDetail,
+                                                        unconsumedSteers: remSteers,
+                                                        logFilePath: "",
+                                                    },
+                                                };
+                                                done <- true
+                                            } else {
+                                                emitEventList(parseCodexAppServerNotification(meth, params))
+                                            }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    };
+
+    unregisterChildDeadline(hub, deadlineKey);
+    markPersistentTurnEnd(h);
+
+    // Dispose dead/corrupted/toolsLost/stalled handles immediately; keep healthy handles warm in hub.
+    match @outcome {
+        PTurnOk { sessionId: _, text: _, hadSideEffects: _, toolsLost, toolsLostDetail: _, unconsumedSteers: _, logFilePath: _ } ->
+            if (toolsLost || atomicLoad(h.closed) != 0) {
+                let _ = disposePersistentSession(hub, h.key);
+                ()
+            },
+        PTurnAborted { sessionId: _, hadSideEffects: _ } ->
+            if (atomicLoad(h.closed) != 0) {
+                let _ = disposePersistentSession(hub, h.key);
+                ()
+            },
+        PTurnErr { err: _, sessionId: _, hadSideEffects: _, toolsLost: _, stalled: _, resumeCorrupted: _, unconsumedSteers: _ } -> {
+            let _ = disposePersistentSession(hub, h.key);
+            ()
+        },
+    };
+
+    @outcome
+}

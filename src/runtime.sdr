@@ -6,11 +6,14 @@
 /// - Router actor lifecycle, live step status, abort & coalescing wake queue
 /// - Outbound IM sinks & shared `AccountPool`
 
+use std.codec.{VArr, VInt, VObj, VStr}
 use std.list.{listAppend, listFilter, listLen, listRev}
-use std.sync.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarTake}
-use std.task.{spawn}
-use sys.proc.{Child, SigKill, SigTerm, childSignal, childWaitTimeout}
+use std.str.{intToStr, strTrim}
+use std.conc.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use sys.fs.{removeDirAll, removeFile}
+use sys.proc.{Child, Pipe, SigKill, SigTerm, childSignal, childWaitTimeout, pipeClose, pipeWrite}
 use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{stringify as jsonStringify}
 use accounts.{AccountPool, newAccountPool}
 use types.{normalizeSpaceId, routerSessionIdForSpace}
 
@@ -45,6 +48,55 @@ pub data ChildDeadline {
     deadlineMonoMs: Int,
     sigTermSentAtMs: Int,
     timedOutFlag: AtomicInt,
+}
+
+/// Protocol flavor of a live bidirectional persistent CLI subprocess.
+pub data PersistentProtocol : Eq {
+    ProtoAgyAcp,
+    ProtoClaudeStream,
+    ProtoCodexAppServer,
+}
+
+/// Message pushed by a persistent CLI session's dedicated stdout reader thread.
+pub data PersistentReadMsg {
+    ReadLine(String),
+    ReadEof(String),
+}
+
+/// In-flight steering message injected into a running bidirectional CLI turn.
+pub data SteerRecord {
+    reqId: String,
+    text: String,
+}
+
+/// Live bidirectional persistent CLI session handle stored in `RuntimeHub`.
+/// Supports multi-turn reuse, thread-safe stdin writes, real-time in-flight steering,
+/// protocol-level cancellation, idle TTL reaping, and silent-hang stall watchdog detection.
+pub data PersistentHandle {
+    key: String,
+    protocol: PersistentProtocol,
+    fingerprint: String,
+    child: Child,
+    stdinPipe: Pipe,
+    stdinLock: MVar Void,
+    stderrBox: MVar String,
+    lineCh: Chan PersistentReadMsg,
+    closed: AtomicInt,
+    busy: AtomicInt,
+    aborting: AtomicInt,
+    openToolCalls: AtomicInt,
+    lastActivityMonoMs: AtomicInt,
+    lastUsedMonoMs: AtomicInt,
+    idleTtlMs: Int,
+    stallTimeoutMs: Int,
+    stalledFlag: AtomicInt,
+    nextReqId: AtomicInt,
+    remoteSessionId: MVar String,
+    activeTurnId: MVar String,
+    currentModelId: MVar String,
+    logFilePath: String,
+    stateDirPath: String,
+    pendingSteers: MVar (List SteerRecord),
 }
 
 /// `Send`-safe supervision hub shared across WebUI, CLI, Workers, and Daemon.
@@ -84,6 +136,8 @@ pub opaque data RuntimeHub {
     spaceWakeRunners: MVar(List(String, Bool)),
     serverApiUrl: MVar String,
     workerApiToken: MVar String,
+    persistentSessions: MVar(List(String, PersistentHandle)),
+    spaceRouterTurnCtx: MVar(List(String, (String, Int))),
 }
 
 /// Create a `RuntimeHub` bound to a shared `stateVersion` atomic (used by WebUI SSE).
@@ -126,6 +180,8 @@ pub def newRuntimeHubWithTz(stateVersion: AtomicInt, tzOffsetMin: Int): RuntimeH
     spaceWakeRunners: mvarNew(Nil),
     serverApiUrl: mvarNew(""),
     workerApiToken: mvarNew(""),
+    persistentSessions: mvarNew(Nil),
+    spaceRouterTurnCtx: mvarNew(Nil),
 }
 
 /// Read the cached local UTC offset in minutes for Cron/Trigger evaluation.
@@ -514,11 +570,12 @@ pub def unregisterTaskChild(hub: RuntimeHub, taskId: String): Void = {
 pub def cancelTaskChild(hub: RuntimeHub, taskId: String): Bool = {
     clearTaskPendingInputs(hub, taskId);
     unregisterChildDeadline(hub, taskId);
+    let stoppedPers = disposePersistentSession(hub, taskId) || disposePersistentSession(hub, "task:" + taskId);
     let cur = mvarTake(hub.activeChildren);
     match assocFind(cur, taskId) {
         None -> {
             mvarPut(hub.activeChildren, cur);
-            false
+            stoppedPers
         },
         Some(child) -> {
             mvarPut(hub.activeChildren, assocRemove(cur, taskId));
@@ -831,13 +888,15 @@ pub def isSpaceRouterAborted(hub: RuntimeHub, spaceId: String): Bool =
 
 pub def isRouterAborted(hub: RuntimeHub): Bool = isSpaceRouterAborted(hub, "main")
 
-/// Request aborting `spaceId`'s current Router turn and immediately terminate its running CLI subprocess.
+/// Request aborting `spaceId`'s current Router turn and immediately cancel/terminate its running CLI subprocess.
 pub def requestSpaceRouterAbort(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
     let wasRunning = isSpaceRouterRunning(hub, sid);
     mapBoolSet(hub.spaceAbortFlags, sid, true);
-    let killed = cancelTaskChild(hub, routerSessionIdForSpace(sid));
-    if (wasRunning || killed) {
+    let rKey = routerSessionIdForSpace(sid);
+    let abortedPers = abortPersistentSession(hub, rKey);
+    let killed = cancelTaskChild(hub, rKey);
+    if (wasRunning || abortedPers || killed) {
         setSpaceRouterStatus(hub, sid, "Stopping…");
         true
     } else {
@@ -1132,12 +1191,13 @@ pub def stopJobChild(hub: RuntimeHub, jobId: String): Bool = {
     }
 }
 
-/// Kill all active task children and background job children cleanly on shutdown.
+/// Kill all active task children, persistent CLI sessions, and background job children cleanly on shutdown.
 pub def shutdownHub(hub: RuntimeHub): Void = {
     let _ = mvarTake(hub.childDeadlines);
     mvarPut(hub.childDeadlines, Nil);
     let _ = mvarTake(hub.taskPendingInputs);
     mvarPut(hub.taskPendingInputs, Nil);
+    closeAllPersistentSessions(hub);
     let children = mvarTake(hub.activeChildren);
     mvarPut(hub.activeChildren, Nil);
     let c1 = cell children;
@@ -1164,4 +1224,489 @@ pub def shutdownHub(hub: RuntimeHub): Void = {
             },
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Live Per-Space Router Turn Context (keeps persistent MCP server turn-accurate)
+// ---------------------------------------------------------------------------
+
+/// Record the active turn's `(sourceJson, seenUserSeq)` for `spaceId` so a long-lived
+/// `loom worker-mcp` subprocess always routes replies to the current WebUI/IM surface.
+pub def setSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String, sourceJson: String, seenUserSeq: Int): Void = {
+    let sid = normalizeSpaceId(spaceId);
+    let cur = mvarTake(hub.spaceRouterTurnCtx);
+    mvarPut(hub.spaceRouterTurnCtx, assocPut(cur, sid, (sourceJson, seenUserSeq)))
+}
+
+/// Read the active turn's `(sourceJson, seenUserSeq)` for `spaceId`, if any.
+pub def getSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String): Option (String, Int) = {
+    let sid = normalizeSpaceId(spaceId);
+    let cur = mvarTake(hub.spaceRouterTurnCtx);
+    let res = assocFind(cur, sid);
+    mvarPut(hub.spaceRouterTurnCtx, cur);
+    res
+}
+
+/// Advance the active turn's `seenUserSeq` for `spaceId` (e.g. after `search` or `held:`).
+pub def advanceSpaceRouterSeenUserSeq(hub: RuntimeHub, spaceId: String, nextSeq: Int): Void = {
+    let sid = normalizeSpaceId(spaceId);
+    let cur = mvarTake(hub.spaceRouterTurnCtx);
+    let updated = match assocFind(cur, sid) {
+        Some((src, prevSeq)) -> if (nextSeq > prevSeq) assocPut(cur, sid, (src, nextSeq)) else cur,
+        None -> cur,
+    };
+    mvarPut(hub.spaceRouterTurnCtx, updated)
+}
+
+/// Clear the active turn context for `spaceId` once the turn completes.
+pub def clearSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String): Void = {
+    let sid = normalizeSpaceId(spaceId);
+    let cur = mvarTake(hub.spaceRouterTurnCtx);
+    mvarPut(hub.spaceRouterTurnCtx, assocRemove(cur, sid))
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional Persistent CLI Session Pool, In-Flight Steering & Watchdog
+// ---------------------------------------------------------------------------
+
+/// Write one NDJSON line atomically to a persistent CLI subprocess's stdin.
+pub def persistentWriteLine(h: PersistentHandle, jsonLine: String): Result Void String = {
+    if (atomicLoad(h.closed) != 0) {
+        Err("persistent CLI session is closed")
+    } else {
+        let _ = mvarTake(h.stdinLock);
+        let res = if (atomicLoad(h.closed) != 0) {
+            Err("persistent CLI session is closed")
+        } else {
+            pipeWrite(h.stdinPipe, jsonLine + "\n")
+        };
+        mvarPut(h.stdinLock, ());
+        match res {
+            Ok(()) -> Ok(()),
+            Err(e) -> {
+                atomicStore(h.closed, 1);
+                Err(e)
+            },
+        }
+    }
+}
+
+/// Look up an active persistent CLI session handle by key (`router*` or `task:<id>`).
+pub def getPersistentSession(hub: RuntimeHub, key: String): Option PersistentHandle = {
+    let cur = mvarTake(hub.persistentSessions);
+    let found = assocFind(cur, key);
+    mvarPut(hub.persistentSessions, cur);
+    found
+}
+
+/// Register (or replace) a persistent CLI session handle under `key`.
+pub def putPersistentSession(hub: RuntimeHub, key: String, h: PersistentHandle): Void = {
+    let cur = mvarTake(hub.persistentSessions);
+    let prev = assocFind(cur, key);
+    mvarPut(hub.persistentSessions, assocPut(cur, key, h));
+    match prev {
+        Some(oldH) -> disposePersistentHandle(oldH),
+        None -> (),
+    }
+}
+
+/// Remove a persistent CLI session handle from the pool without disposing it (caller takes ownership).
+pub def takePersistentSession(hub: RuntimeHub, key: String): Option PersistentHandle = {
+    let cur = mvarTake(hub.persistentSessions);
+    let found = assocFind(cur, key);
+    mvarPut(hub.persistentSessions, assocRemove(cur, key));
+    found
+}
+
+/// Return the number of currently registered persistent CLI sessions.
+pub def persistentSessionCount(hub: RuntimeHub): Int = {
+    let cur = mvarTake(hub.persistentSessions);
+    let n = listLen(cur);
+    mvarPut(hub.persistentSessions, cur);
+    n
+}
+
+/// Terminate a persistent CLI subprocess cleanly, close stdin, reap process group, and remove temp files.
+pub def disposePersistentHandle(h: PersistentHandle): Void = {
+    let wasClosed = atomicLoad(h.closed);
+    atomicStore(h.closed, 1);
+    atomicStore(h.busy, 0);
+    if (wasClosed == 0) {
+        let _ = mvarTake(h.stdinLock);
+        pipeClose(h.stdinPipe);
+        mvarPut(h.stdinLock, ());
+        let _ = childSignal(h.child, SigTerm);
+        match childWaitTimeout(h.child, 1200) {
+            Ok(Some(_)) -> (),
+            _ -> {
+                let _ = childSignal(h.child, SigKill);
+                let _ = childWaitTimeout(h.child, 500);
+                ()
+            },
+        }
+    };
+    if (strTrim(h.logFilePath) != "") {
+        let _ = removeFile(h.logFilePath);
+        ()
+    };
+    if (strTrim(h.stateDirPath) != "") {
+        let _ = removeDirAll(h.stateDirPath);
+        ()
+    }
+}
+
+/// Remove and dispose the persistent CLI session registered under `key` (returns `true` if one existed).
+pub def disposePersistentSession(hub: RuntimeHub, key: String): Bool =
+    match takePersistentSession(hub, key) {
+        None -> false,
+        Some(h) -> {
+            disposePersistentHandle(h);
+            true
+        },
+    }
+
+/// Gracefully dispose all live persistent CLI sessions (called on shutdown / hot-reload).
+pub def closeAllPersistentSessions(hub: RuntimeHub): Void = {
+    let all = mvarTake(hub.persistentSessions);
+    mvarPut(hub.persistentSessions, Nil);
+    let cur = cell all;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons((_, h), rest) -> {
+                cur <- rest;
+                disposePersistentHandle(h)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+/// Mark the start of an active turn on `h`, arming the stall watchdog and clearing prior steer/abort state.
+pub def markPersistentTurnStart(h: PersistentHandle): Void = {
+    let now = monotonicMs();
+    atomicStore(h.aborting, 0);
+    atomicStore(h.stalledFlag, 0);
+    atomicStore(h.openToolCalls, 0);
+    atomicStore(h.lastActivityMonoMs, now);
+    let _ = mvarTake(h.pendingSteers);
+    mvarPut(h.pendingSteers, Nil);
+    let _ = mvarTake(h.activeTurnId);
+    mvarPut(h.activeTurnId, "");
+    atomicStore(h.busy, 1)
+}
+
+/// Mark the end of an active turn on `h`, refreshing `lastUsedMonoMs` for idle TTL reaping.
+pub def markPersistentTurnEnd(h: PersistentHandle): Void = {
+    let now = monotonicMs();
+    atomicStore(h.busy, 0);
+    atomicStore(h.openToolCalls, 0);
+    atomicStore(h.lastUsedMonoMs, now);
+    atomicStore(h.lastActivityMonoMs, now);
+    let _ = mvarTake(h.activeTurnId);
+    mvarPut(h.activeTurnId, "")
+}
+
+/// Record streaming activity on `h` to reset the silent-hang stall watchdog.
+pub def touchPersistentActivity(h: PersistentHandle): Void = {
+    atomicStore(h.lastActivityMonoMs, monotonicMs())
+}
+
+/// Increment active foreground tool call count on `h` (disarms stall watchdog while a tool runs).
+pub def incPersistentOpenCalls(h: PersistentHandle): Void = {
+    let _ = atomicAdd(h.openToolCalls, 1);
+    touchPersistentActivity(h)
+}
+
+/// Decrement active foreground tool call count on `h` (clamped at 0).
+pub def decPersistentOpenCalls(h: PersistentHandle): Void = {
+    let prev = atomicLoad(h.openToolCalls);
+    if (prev > 0) {
+        let _ = atomicAdd(h.openToolCalls, -1);
+        ()
+    };
+    touchPersistentActivity(h)
+}
+
+/// Read and clear all steer records injected during the current turn.
+pub def takePendingSteers(h: PersistentHandle): List SteerRecord = {
+    let xs = mvarTake(h.pendingSteers);
+    mvarPut(h.pendingSteers, Nil);
+    xs
+}
+
+/// Peek at current steer records injected during the active turn.
+pub def peekPendingSteers(h: PersistentHandle): List SteerRecord = mvarRead(h.pendingSteers)
+
+/// Remove one steer record by its request ID once acknowledged/settled.
+pub def removePendingSteerByReqId(h: PersistentHandle, reqId: String): Option SteerRecord = {
+    let xs = mvarTake(h.pendingSteers);
+    let found: Cell (Option SteerRecord) = cell None;
+    let keptRev: Cell (List SteerRecord) = cell Nil;
+    let cur = cell xs;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(sr, rest) -> {
+                cur <- rest;
+                if (sr.reqId == reqId && match @found { None -> true, Some(_) -> false }) {
+                    found <- Some(sr)
+                } else {
+                    keptRev <- Cons(sr, @keptRev)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    mvarPut(h.pendingSteers, listRev(@keptRev));
+    @found
+}
+
+/// Attempt real-time in-flight steering into an actively running bidirectional CLI session.
+/// Returns `true` if the message was written live into the active turn's protocol stream:
+/// - `ProtoAgyAcp`: `session/prompt` takeover (`promptTakeover`, takes over turn ownership)
+/// - `ProtoClaudeStream`: `{"type":"user", ...}` injected directly onto open stdin
+/// - `ProtoCodexAppServer`: `turn/steer` with `expectedTurnId`
+pub def trySteerPersistentSession(hub: RuntimeHub, key: String, textRaw: String): Bool = {
+    let text = strTrim(textRaw);
+    if (text == "") {
+        false
+    } else match getPersistentSession(hub, key) {
+        None -> false,
+        Some(h) -> {
+            if (atomicLoad(h.closed) != 0 || atomicLoad(h.busy) == 0 || atomicLoad(h.aborting) != 0) {
+                false
+            } else match h.protocol {
+                ProtoAgyAcp -> {
+                    let sid = strTrim(mvarRead(h.remoteSessionId));
+                    if (sid == "") {
+                        false
+                    } else {
+                        let reqNum = atomicAdd(h.nextReqId, 1) + 1;
+                        let reqId = "steer:" + intToStr(reqNum);
+                        let payload = jsonStringify(VObj([
+                            ("jsonrpc", VStr("2.0")),
+                            ("id", VStr(reqId)),
+                            ("method", VStr("session/prompt")),
+                            ("params", VObj([
+                                ("sessionId", VStr(sid)),
+                                ("prompt", VArr([VObj([("type", VStr("text")), ("text", VStr(text))])])),
+                            ])),
+                        ]));
+                        // Record before writing so the reader loop immediately recognizes takeover ownership.
+                        let prevSteers = mvarTake(h.pendingSteers);
+                        mvarPut(h.pendingSteers, listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text }]));
+                        match persistentWriteLine(h, payload) {
+                            Ok(()) -> {
+                                touchPersistentActivity(h);
+                                true
+                            },
+                            Err(_) -> {
+                                let _ = removePendingSteerByReqId(h, reqId);
+                                false
+                            },
+                        }
+                    }
+                },
+                ProtoClaudeStream -> {
+                    let reqNum = atomicAdd(h.nextReqId, 1) + 1;
+                    let reqId = "claude_steer:" + intToStr(reqNum);
+                    let payload = jsonStringify(VObj([
+                        ("type", VStr("user")),
+                        ("message", VObj([
+                            ("role", VStr("user")),
+                            ("content", VArr([VObj([("type", VStr("text")), ("text", VStr(text))])])),
+                        ])),
+                    ]));
+                    let prevSteers = mvarTake(h.pendingSteers);
+                    mvarPut(h.pendingSteers, listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text }]));
+                    match persistentWriteLine(h, payload) {
+                        Ok(()) -> {
+                            touchPersistentActivity(h);
+                            true
+                        },
+                        Err(_) -> {
+                            let _ = removePendingSteerByReqId(h, reqId);
+                            false
+                        },
+                    }
+                },
+                ProtoCodexAppServer -> {
+                    let tid = strTrim(mvarRead(h.remoteSessionId));
+                    let turnId = strTrim(mvarRead(h.activeTurnId));
+                    if (tid == "" || turnId == "") {
+                        false
+                    } else {
+                        let reqNum = atomicAdd(h.nextReqId, 1) + 1;
+                        let reqId = intToStr(reqNum);
+                        let payload = jsonStringify(VObj([
+                            ("id", VInt(reqNum)),
+                            ("method", VStr("turn/steer")),
+                            ("params", VObj([
+                                ("threadId", VStr(tid)),
+                                ("input", VArr([VObj([("type", VStr("text")), ("text", VStr(text))])])),
+                                ("expectedTurnId", VStr(turnId)),
+                            ])),
+                        ]));
+                        let prevSteers = mvarTake(h.pendingSteers);
+                        mvarPut(h.pendingSteers, listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text }]));
+                        match persistentWriteLine(h, payload) {
+                            Ok(()) -> {
+                                touchPersistentActivity(h);
+                                true
+                            },
+                            Err(_) -> {
+                                let _ = removePendingSteerByReqId(h, reqId);
+                                false
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Request a graceful protocol-level cancel/interrupt on an active persistent CLI turn.
+/// Sends `session/cancel` (ACP), `control_request(interrupt)` (Claude), or `turn/interrupt` (Codex).
+pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
+    match getPersistentSession(hub, key) {
+        None -> false,
+        Some(h) -> {
+            atomicStore(h.aborting, 1);
+            if (atomicLoad(h.closed) != 0) {
+                false
+            } else {
+                let sent = match h.protocol {
+                    ProtoAgyAcp -> {
+                        let sid = strTrim(mvarRead(h.remoteSessionId));
+                        if (sid != "") {
+                            let payload = jsonStringify(VObj([
+                                ("jsonrpc", VStr("2.0")),
+                                ("method", VStr("session/cancel")),
+                                ("params", VObj([("sessionId", VStr(sid))])),
+                            ]));
+                            match persistentWriteLine(h, payload) { Ok(()) -> true, Err(_) -> false }
+                        } else {
+                            false
+                        }
+                    },
+                    ProtoClaudeStream -> {
+                        let reqNum = atomicAdd(h.nextReqId, 1) + 1;
+                        let payload = jsonStringify(VObj([
+                            ("type", VStr("control_request")),
+                            ("request_id", VStr("interrupt-" + intToStr(reqNum))),
+                            ("request", VObj([("subtype", VStr("interrupt"))])),
+                        ]));
+                        match persistentWriteLine(h, payload) { Ok(()) -> true, Err(_) -> false }
+                    },
+                    ProtoCodexAppServer -> {
+                        let tid = strTrim(mvarRead(h.remoteSessionId));
+                        let turnId = strTrim(mvarRead(h.activeTurnId));
+                        if (tid != "" && turnId != "") {
+                            let reqNum = atomicAdd(h.nextReqId, 1) + 1;
+                            let payload = jsonStringify(VObj([
+                                ("id", VInt(reqNum)),
+                                ("method", VStr("turn/interrupt")),
+                                ("params", VObj([("threadId", VStr(tid)), ("turnId", VStr(turnId))])),
+                            ]));
+                            match persistentWriteLine(h, payload) { Ok(()) -> true, Err(_) -> false }
+                        } else {
+                            false
+                        }
+                    },
+                };
+                if (!sent) {
+                    let _ = disposePersistentSession(hub, key);
+                    true
+                } else {
+                    true
+                }
+            }
+        },
+    }
+
+/// Sweep persistent CLI sessions for:
+/// 1. Dead/closed handles (cleanup from pool + temp files),
+/// 2. Idle handles past `idleTtlMs` (graceful eviction to reclaim memory),
+/// 3. Hung busy turns with zero open tool calls silent past `stallTimeoutMs` (stall watchdog kill).
+/// Returns the number of handles reaped or killed.
+pub def reapPersistentSessions(hub: RuntimeHub, currentMonoMs: Int): Int = {
+    let cur = mvarTake(hub.persistentSessions);
+    let keepRev: Cell (List (String, PersistentHandle)) = cell Nil;
+    let disposeRev: Cell (List PersistentHandle) = cell Nil;
+    let it = cell cur;
+    while (match @it { Nil -> false, _ -> true }) {
+        match @it {
+            Cons((k, h), rest) -> {
+                it <- rest;
+                let isClosed = atomicLoad(h.closed) != 0;
+                let isBusy = atomicLoad(h.busy) != 0;
+                let openCalls = atomicLoad(h.openToolCalls);
+                let lastUsed = atomicLoad(h.lastUsedMonoMs);
+                let lastAct = atomicLoad(h.lastActivityMonoMs);
+                let idleExpired = !isBusy && h.idleTtlMs > 0 && lastUsed > 0 && (currentMonoMs - lastUsed) >= h.idleTtlMs;
+                let stalled = isBusy && openCalls <= 0 && h.stallTimeoutMs > 0 && lastAct > 0 && (currentMonoMs - lastAct) >= h.stallTimeoutMs;
+                if (isClosed || idleExpired || stalled) {
+                    if (stalled) {
+                        atomicStore(h.stalledFlag, 1)
+                    };
+                    disposeRev <- Cons(h, @disposeRev)
+                } else {
+                    keepRev <- Cons((k, h), @keepRev)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    mvarPut(hub.persistentSessions, listRev(@keepRev));
+    let count = cell 0;
+    let dc = cell listRev(@disposeRev);
+    while (match @dc { Nil -> false, _ -> true }) {
+        match @dc {
+            Cons(h, rest) -> {
+                dc <- rest;
+                disposePersistentHandle(h);
+                count <- @count + 1
+            },
+            Nil -> (),
+        }
+    };
+    @count
+}
+
+/// Check whether `taskId` currently has an active Task actor running.
+pub def isTaskActorActive(hub: RuntimeHub, taskId: String): Bool = {
+    let cur = mvarTake(hub.taskActorActive);
+    let active = match assocFind(cur, taskId) { Some(b) -> b, None -> false };
+    mvarPut(hub.taskActorActive, cur);
+    active
+}
+
+/// Push unconsumed in-flight steer messages onto `taskId`'s pending FIFO queue so the Task actor
+/// drains them on the very next pass (guarantees zero dropped steers on turn-boundary races).
+pub def requeueTaskPendingInputs(hub: RuntimeHub, taskId: String, msgs: List String, tsMs: Int): Void = match msgs {
+    Nil -> (),
+    Cons(_, _) -> {
+        let itemsRev: Cell (List QueuedTaskInput) = cell Nil;
+        let mc = cell msgs;
+        while (match @mc { Nil -> false, _ -> true }) {
+            match @mc {
+                Cons(m, rest) -> {
+                    mc <- rest;
+                    if (strTrim(m) != "") {
+                        itemsRev <- Cons(QueuedTaskInput { message: m, tsMs: tsMs }, @itemsRev)
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        let toAdd = listRev(@itemsRev);
+        match toAdd {
+            Nil -> (),
+            Cons(_, _) -> {
+                let qCur = mvarTake(hub.taskPendingInputs);
+                let existing = match assocFind(qCur, taskId) { Some(xs) -> xs, None -> Nil };
+                mvarPut(hub.taskPendingInputs, assocPut(qCur, taskId, listAppend(toAdd, existing)))
+            },
+        }
+    },
 }

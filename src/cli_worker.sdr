@@ -34,10 +34,19 @@ use store.{
 }
 use skills.{loadSkillsForConfig, renderSkillsSection, syncCliSkillLinks}
 use runtime.{
-    RuntimeHub, bumpHubVersion, clearTaskProgress, getServerApiEndpoint, hubAccountPool,
-    isSpaceRouterAborted, newStandaloneHub, registerChildDeadline, registerTaskChild,
-    setSpaceRouterStatus, setTaskProgress, touchSpaceRouterActivity, touchTaskActivity,
-    unregisterChildDeadline, unregisterTaskChild, withSpaceSessionLock,
+    PersistentProtocol, ProtoAgyAcp, ProtoClaudeStream, ProtoCodexAppServer, RuntimeHub,
+    bumpHubVersion, clearSpaceRouterTurnContext, clearTaskProgress, disposePersistentSession,
+    getServerApiEndpoint, hubAccountPool, isSpaceRouterAborted, markSpaceRouterWakePending,
+    newStandaloneHub, registerChildDeadline, registerTaskChild, requeueTaskPendingInputs,
+    setSpaceRouterStatus, setSpaceRouterTurnContext, setTaskProgress, touchSpaceRouterActivity,
+    touchTaskActivity, unregisterChildDeadline, unregisterTaskChild, withSpaceSessionLock,
+}
+use persistent_cli.{
+    PEvProgress, PEvSessionId, PEvText, PEvThought, PEvToolCall, PEvToolResult, PEvUsage,
+    POpenFatal, POpenReady, POpenResumeCorrupted, POpenRetryable, PTurnAborted, PTurnErr, PTurnOk,
+    PersistentEvent, PersistentOpenSpec, acquireOrOpenPersistentSession,
+    checkAgyLogFileExperimentsFailed, detectLoomToolsLost, detectRouterSilentMcpFailure,
+    isCorruptedPersistentSessionError, runTurnOnPersistentHandle,
 }
 use mcp.{buildClaudeMcpConfigJson, buildCodexMcpFlags, syncAgyMcpConfig, withBuiltinLoomMcp, withBuiltinLoomRouterMcpForSpace}
 use accounts.{
@@ -1009,6 +1018,300 @@ data CliAttemptResult {
     CliAttemptError { text: String, sid: String, hadSideEffects: Bool },
 }
 
+def protocolForCliEngine(engine: CliEngine): Option PersistentProtocol = match engine {
+    EngineAgy -> Some(ProtoAgyAcp),
+    EngineClaude -> Some(ProtoClaudeStream),
+    EngineCodex -> Some(ProtoCodexAppServer),
+    EngineCustom(_) -> None,
+}
+
+def syncSkillsForWorkerEngine(cfg: LoomConfig, acc: AccountConfig, engine: CliEngine): Void = match engine {
+    EngineClaude -> {
+        let dir = if (!acc.machine && acc.home != "") {
+            pathJoin(acc.home, "skills")
+        } else {
+            match getEnv("HOME") {
+                Some(h) if (cfg.dataDir == pathJoin(h, ".loom")) -> pathJoin(pathJoin(h, ".claude"), "skills"),
+                _ -> "",
+            }
+        };
+        if (dir != "") { syncCliSkillLinks(cfg.dataDir, dir) }
+    },
+    EngineCodex -> {
+        let dir = if (!acc.machine && acc.home != "") {
+            pathJoin(acc.home, "skills")
+        } else {
+            match getEnv("HOME") {
+                Some(h) if (cfg.dataDir == pathJoin(h, ".loom")) -> pathJoin(pathJoin(h, ".codex"), "skills"),
+                _ -> "",
+            }
+        };
+        if (dir != "") { syncCliSkillLinks(cfg.dataDir, dir) }
+    },
+    EngineAgy -> {
+        let agyGemDir = if (!acc.machine && acc.home != "") {
+            let (_, gd) = resolveAgyDirs(acc.home);
+            gd
+        } else {
+            match getEnv("HOME") {
+                Some(h) -> pathJoin(h, ".gemini"),
+                None -> ".gemini",
+            }
+        };
+        let shouldLink = if (!acc.machine && acc.home != "") {
+            true
+        } else {
+            match getEnv("HOME") {
+                Some(h) -> cfg.dataDir == pathJoin(h, ".loom"),
+                None -> false,
+            }
+        };
+        if (shouldLink) {
+            syncCliSkillLinks(cfg.dataDir, pathJoin(pathJoin(agyGemDir, "config"), "skills"))
+        }
+    },
+    EngineCustom(_) -> (),
+}
+
+/// Run one Task Worker turn over a bidirectional persistent CLI session (`agy acp` / `claude` stream-json / `codex app-server`).
+/// Supports multi-turn reuse on the same process, in-flight steering, `ListExperiments` startup validation,
+/// `toolsLost` detection, stall watchdog recovery, and zero-loss unconsumed-steer requeuing.
+def runPersistentWorkerAttempt(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    task: TaskRecord,
+    acc: AccountConfig,
+    engine: CliEngine,
+    proto: PersistentProtocol,
+    cliName: String,
+    promptForCli: String,
+    allowResume: Bool
+): CliAttemptResult = {
+    syncSkillsForWorkerEngine(cfg, acc, engine);
+    let effCfg = configForAccount(cfg, acc);
+    let resumeSid = if (allowResume) task.cliSessionId else "";
+    let useModel = resolveTaskModel(effCfg, task);
+    let useThinking = resolveTaskThinkingLevel(effCfg, task);
+    let (apiUrl, apiTok) = getServerApiEndpoint(hub);
+    let mcpPerProc = withBuiltinLoomMcp(cfg.dataDir, task.id, apiUrl, apiTok, cfg.mcpServers, true);
+    let wsDir = if (strTrim(task.workspaceDir) != "") {
+        strTrim(task.workspaceDir)
+    } else {
+        match ensureTaskWorkspace(cfg.dataDir, task.id) {
+            Ok(p) -> p,
+            Err(_) -> "",
+        }
+    };
+    let loomEnv0 = [("LOOM_TASK_ID", task.id), ("LOOM_DATA_DIR", cfg.dataDir)];
+    let loomEnvWs = if (wsDir != "") listAppend(loomEnv0, [("LOOM_WORKSPACE", wsDir)]) else loomEnv0;
+    let loomEnv1 = if (apiUrl != "") listAppend(loomEnvWs, [("LOOM_API_URL", apiUrl)]) else loomEnvWs;
+    let loomEnv = if (apiTok != "") listAppend(loomEnv1, [("LOOM_API_TOKEN", apiTok)]) else loomEnv1;
+
+    let labelSuffix = if (acc.id != "default" && acc.name != "") " (" + acc.name + ")" else "";
+    setTaskProgress(hub, task.id, "starting cli:" + cliName + labelSuffix + "...");
+
+    let openSpec = PersistentOpenSpec {
+        sessionKey: "task:" + task.id,
+        protocol: proto,
+        dataDir: cfg.dataDir,
+        workdir: if (strTrim(task.workdir) != "") strTrim(task.workdir) else wsDir,
+        account: acc,
+        model: useModel,
+        thinkingLevel: useThinking,
+        resumeSessionId: resumeSid,
+        isRouter: false,
+        systemPromptPath: "",
+        staticSystemPrompt: "",
+        promptVersion: "worker-v1",
+        mcpServers: mcpPerProc,
+        extraEnv: loomEnv,
+        addDirs: Nil,
+        hasImages: false,
+        artifactsDir: "",
+        idleTtlMs: 300000,
+        stallTimeoutMs: 600000,
+    };
+
+    let isCancelled = () -> match loadTask(cfg.dataDir, task.id) {
+        Ok(dt) if (dt.status == TaskCancelled) -> true,
+        _ -> false,
+    };
+
+    match acquireOrOpenPersistentSession(hub, openSpec, isCancelled) {
+        POpenResumeCorrupted(err) -> {
+            clearTaskProgress(hub, task.id);
+            CliAttemptError { text: err, sid: task.cliSessionId, hadSideEffects: false }
+        },
+        POpenRetryable { err, isAgyExperiments: _ } -> {
+            clearTaskProgress(hub, task.id);
+            CliAttemptError { text: err, sid: task.cliSessionId, hadSideEffects: false }
+        },
+        POpenFatal(err) -> {
+            clearTaskProgress(hub, task.id);
+            match loadTask(cfg.dataDir, task.id) {
+                Ok(dt) if (dt.status == TaskCancelled) -> CliAttemptCancelled(dt),
+                _ -> CliAttemptError { text: err, sid: task.cliSessionId, hadSideEffects: false },
+            }
+        },
+        POpenReady { handle, resumedOk: _, sessionId: openSid, reused: _ } -> {
+            let sessId = "task_" + task.id;
+            let persistedSid = cell task.cliSessionId;
+            if (openSid != "" && openSid != @persistedSid) {
+                persistedSid <- openSid;
+                match loadTask(cfg.dataDir, task.id) {
+                    Ok(dt) -> {
+                        let _ = saveTask(cfg.dataDir, withTaskCliSession(dt, openSid, nowMs()));
+                        ()
+                    },
+                    Err(_) -> (),
+                }
+            };
+            let seenCallIds: Cell (List String) = cell Nil;
+            let sawIncrementalUsage = cell false;
+            let hasSeenCallId = (cid: String) -> {
+                if (cid == "") {
+                    false
+                } else {
+                    let sc = cell @seenCallIds;
+                    let hit = cell false;
+                    while (!@hit && match @sc { Nil -> false, _ -> true }) {
+                        match @sc {
+                            Cons(x, r) -> if (x == cid) { hit <- true } else { sc <- r },
+                            Nil -> (),
+                        }
+                    };
+                    @hit
+                }
+            };
+            let onEv = (ev: PersistentEvent) -> {
+                touchTaskActivity(hub, task.id, nowMs());
+                match ev {
+                    PEvSessionId(sid) -> if (sid != "" && sid != @persistedSid) {
+                        persistedSid <- sid;
+                        match loadTask(cfg.dataDir, task.id) {
+                            Ok(dt) -> {
+                                let _ = saveTask(cfg.dataDir, withTaskCliSession(dt, sid, nowMs()));
+                                ()
+                            },
+                            Err(_) -> (),
+                        }
+                    },
+                    PEvProgress(msg) -> setTaskProgress(hub, task.id, sanitizeRouterProgressStatus(msg)),
+                    PEvToolCall { callId, toolName, inputJson } -> {
+                        let effCid = if (callId != "") callId else "call_" + intToStr(nowMs());
+                        if (!hasSeenCallId(effCid)) {
+                            seenCallIds <- Cons(effCid, @seenCallIds);
+                            setTaskProgress(hub, task.id, formatRouterLiveToolStatus(toolName, inputJson));
+                            let curSess = loadSession(cfg.dataDir, sessId);
+                            let tcEntry = plainEntry(
+                                nextSeq(curSess.entries),
+                                nowMs(),
+                                curSess.generation,
+                                RoleToolCall,
+                                clipTraceText(inputJson, 4000),
+                                toolName,
+                                effCid
+                            );
+                            let _ = appendSessionEntry(cfg.dataDir, curSess, tcEntry);
+                            let _ = bumpHubVersion(hub);
+                            ()
+                        }
+                    },
+                    PEvToolResult { callId, toolName, output, isError, durationMs } -> {
+                        let effName = if (toolName != "") toolName else "tool";
+                        let curSess = loadSession(cfg.dataDir, sessId);
+                        let trEntry = toolResultEntry(
+                            nextSeq(curSess.entries),
+                            nowMs(),
+                            curSess.generation,
+                            clipTraceText(output, 4000),
+                            effName,
+                            callId,
+                            !isError,
+                            durationMs
+                        );
+                        let _ = appendSessionEntry(cfg.dataDir, curSess, trEntry);
+                        let _ = bumpHubVersion(hub);
+                        ()
+                    },
+                    PEvThought(th) -> {
+                        let cleanTh = strTrim(th);
+                        if (cleanTh != "") {
+                            let curSess = loadSession(cfg.dataDir, sessId);
+                            let thEntry = plainEntry(
+                                nextSeq(curSess.entries),
+                                nowMs(),
+                                curSess.generation,
+                                RoleAssistant,
+                                clipTraceText(cleanTh, 4000),
+                                "thought",
+                                ""
+                            );
+                            let _ = appendSessionEntry(cfg.dataDir, curSess, thEntry);
+                            let _ = bumpHubVersion(hub);
+                            ()
+                        }
+                    },
+                    PEvUsage { modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, cumulative } -> {
+                        if (!cumulative) {
+                            sawIncrementalUsage <- true;
+                            let _ = addSessionUsage(
+                                cfg.dataDir, sessId, modelCalls, inputTokens, cachedTokens,
+                                outputTokens, thinkingTokens, durationMs, useModel, nowMs()
+                            );
+                            let _ = bumpHubVersion(hub);
+                            ()
+                        } else if (!@sawIncrementalUsage) {
+                            let _ = addSessionUsage(
+                                cfg.dataDir, sessId, modelCalls, inputTokens, cachedTokens,
+                                outputTokens, thinkingTokens, durationMs, useModel, nowMs()
+                            );
+                            let _ = bumpHubVersion(hub);
+                            ()
+                        }
+                    },
+                    PEvText(_) -> (),
+                }
+            };
+            let timeoutMs = if (cfg.cliWorkerTimeoutMs >= 5000) cfg.cliWorkerTimeoutMs else 1800000;
+            let turnRes = runTurnOnPersistentHandle(hub, handle, promptForCli, Nil, timeoutMs, onEv);
+            clearTaskProgress(hub, task.id);
+            match loadTask(cfg.dataDir, task.id) {
+                Ok(dt) if (dt.status == TaskCancelled) -> {
+                    let _ = disposePersistentSession(hub, "task:" + task.id);
+                    CliAttemptCancelled(dt)
+                },
+                _ -> match turnRes {
+                    PTurnAborted { sessionId: _, hadSideEffects: _ } ->
+                        match loadTask(cfg.dataDir, task.id) {
+                            Ok(dt) -> CliAttemptCancelled(dt),
+                            Err(_) -> CliAttemptError { text: "task worker aborted", sid: @persistedSid, hadSideEffects: false },
+                        },
+                    PTurnOk { sessionId, text, hadSideEffects, toolsLost, toolsLostDetail, unconsumedSteers, logFilePath: _ } -> {
+                        requeueTaskPendingInputs(hub, task.id, unconsumedSteers, nowMs());
+                        let finalSid = if (sessionId != "") sessionId else @persistedSid;
+                        if (toolsLost && !hadSideEffects) {
+                            let _ = disposePersistentSession(hub, "task:" + task.id);
+                            CliAttemptError {
+                                text: "loom MCP tools lost: " + toolsLostDetail,
+                                sid: finalSid,
+                                hadSideEffects: false,
+                            }
+                        } else {
+                            CliAttemptSucceeded { text: text, sid: finalSid }
+                        }
+                    },
+                    PTurnErr { err, sessionId, hadSideEffects, toolsLost: _, stalled: _, resumeCorrupted: _, unconsumedSteers } -> {
+                        requeueTaskPendingInputs(hub, task.id, unconsumedSteers, nowMs());
+                        let finalSid = if (sessionId != "") sessionId else @persistedSid;
+                        CliAttemptError { text: err, sid: finalSid, hadSideEffects: hadSideEffects }
+                    },
+                },
+            }
+        },
+    }
+}
+
 def runSingleCliAttempt(
     cfg: LoomConfig,
     hub: RuntimeHub,
@@ -1018,7 +1321,9 @@ def runSingleCliAttempt(
     cliName: String,
     promptForCli: String,
     allowResume: Bool
-): CliAttemptResult = {
+): CliAttemptResult = match protocolForCliEngine(engine) {
+    Some(proto) -> runPersistentWorkerAttempt(cfg, hub, task, acc, engine, proto, cliName, promptForCli, allowResume),
+    None -> {
     let spec = buildCliCommandForAccount(cfg, hub, task, acc, engine, promptForCli, allowResume);
     let labelSuffix = if (acc.id != "default" && acc.name != "") " (" + acc.name + ")" else "";
     setTaskProgress(hub, task.id, "starting cli:" + cliName + labelSuffix + "...");
@@ -1343,6 +1648,7 @@ def runSingleCliAttempt(
             }
         },
     }
+    },
 }
 
 def sleepTaskRetryBackoff(dataDir: String, taskId: String, delayMs: Int): Bool = {
@@ -1522,7 +1828,8 @@ pub def runCliWorkerEx(
                             let attemptRes0 = runCliWorkerAttemptWithTransientRetry(cfg, hub, task, acc, engine, cliName, promptForCli, allowResume);
                             let (attemptRes, clearedResume) = match attemptRes0 {
                                 CliAttemptError { text: rawErr, sid: _, hadSideEffects }
-                                    if (usedResume && isCorruptedResumeSessionError(rawErr)) -> {
+                                    if (usedResume && isCorruptedPersistentSessionError(rawErr)) -> {
+                                    let _ = disposePersistentSession(hub, "task:" + task.id);
                                     let latestDisk = match loadTask(cfg.dataDir, task.id) { Ok(dt) -> dt, Err(_) -> task };
                                     let clearedTask = withTaskCliSession(latestDisk, "", nowMs);
                                     let _ = saveTask(cfg.dataDir, clearedTask);
@@ -3364,16 +3671,13 @@ pub def formatRouterLiveToolStatus(toolName: String, inputJson: String): String 
     }
 }
 
-/// Detect fatal `loom` MCP bridge spawn/load failures reported by CLI engines (`agy`, `claude`, `codex`)
-/// so Loom surfaces a visible error instead of silently marking the turn handled when `send_message` was unavailable.
+/// Detect fatal `loom` MCP bridge spawn/load failures or missing `loom` MCP tools (`unknown tool`)
+/// reported by CLI engines (`agy`, `claude`, `codex`) so Loom triggers automatic reopen & retry.
 pub def detectLoomMcpLoadError(text: String): Option String = {
     let low = toLowerAsciiCli(strTrim(text));
     if (low == "") {
         None
-    } else if (strContains(low, "server name loom failed to load")
-        || strContains(low, "mcp server \"loom\" failed")
-        || strContains(low, "failed to load mcp server loom")
-        || strContains(low, "failed to start mcp server loom")) {
+    } else if (detectLoomToolsLost("", text, true)) {
         Some(clipTraceText(strTrim(text), 400))
     } else {
         None
@@ -3413,6 +3717,8 @@ def runSingleCliRouterAttempt(
     seenUserSeq: Int,
     resumeSid: String,
     systemPromptPath: String,
+    staticSystemPrompt: String,
+    promptVersion: String,
     prompt: String,
     imagePaths: List String
 ): CliRouterAttemptResult = {
@@ -3421,7 +3727,6 @@ def runSingleCliRouterAttempt(
     let (apiUrl, apiTok) = getServerApiEndpoint(hub);
     let artifactsDir = pathJoin(cfg.dataDir, "artifacts");
     let mcpPerProc = withBuiltinLoomRouterMcpForSpace(cfg.dataDir, sid, apiUrl, apiTok, sourceJson, seenUserSeq, cfg.mcpServers, true);
-    let mcpSharedAgy = withBuiltinLoomRouterMcpForSpace(cfg.dataDir, sid, apiUrl, apiTok, sourceJson, seenUserSeq, cfg.mcpServers, false);
 
     let env0 = [("LOOM_MCP_ROLE", "router"), ("LOOM_ROUTER_SPACE_ID", sid), ("LOOM_DATA_DIR", cfg.dataDir)];
     let env1 = if (apiUrl != "") listAppend(env0, [("LOOM_API_URL", apiUrl)]) else env0;
@@ -3429,292 +3734,217 @@ def runSingleCliRouterAttempt(
     let env3 = if (strTrim(sourceJson) != "") listAppend(env2, [("LOOM_ROUTER_SOURCE_JSON", strTrim(sourceJson))]) else env2;
     let loomEnv = if (seenUserSeq > 0) listAppend(env3, [("LOOM_ROUTER_SEEN_USER_SEQ", intToStr(seenUserSeq))]) else env3;
 
-    let (baseCmd, stdinPayload) = match engine {
-        EngineClaude -> {
-            let args = buildCliRouterArgs(EngineClaude, useModel, useThinking, resumeSid, mcpPerProc, imagePaths, artifactsDir, systemPromptPath);
-            (cmdEnv(buildClaudeEnvCommand(acc, args), loomEnv), prompt)
-        },
-        EngineCodex -> {
-            let args = buildCliRouterArgs(EngineCodex, useModel, useThinking, resumeSid, mcpPerProc, imagePaths, artifactsDir, systemPromptPath);
-            (cmdEnv(buildCodexEnvCommand(acc, args), loomEnv), prompt)
-        },
-        EngineAgy -> {
-            let agyGemDir = resolveAgyGeminiDirForAccount(acc);
-            let _ = syncAgyMcpConfig(agyGemDir, mcpSharedAgy);
-            let args = buildCliRouterArgs(EngineAgy, useModel, useThinking, resumeSid, mcpSharedAgy, imagePaths, artifactsDir, systemPromptPath);
-            (cmdEnv(buildAgyEnvCommand(acc, args), loomEnv), encodeAgyStreamUserInput(prompt))
-        },
-        EngineCustom(c) -> (cmdEnv(command("/bin/sh", ["-c", c]), loomEnv), prompt),
-    };
+    // Publish live turn context on RuntimeHub so long-lived `loom worker-mcp` always routes replies
+    // to this turn's originating WebUI/IM surface and checks `held:` against the current `seenUserSeq`.
+    setSpaceRouterTurnContext(hub, sid, sourceJson, seenUserSeq);
 
-    let cmd = cmdCwd(cmdStdio(cmdOwnGroup(baseCmd, true), Piped, Piped, Piped), cfg.dataDir);
-    match procSpawn(cmd) {
-        Err(e) -> RouterAttemptErr { err: "failed to spawn router CLI: " + e, hadSideEffects: false },
-        Ok(child) -> {
-            registerTaskChild(hub, sessId, child);
-            let timedOut = atomicNew(0);
-            let timeoutMs = if (cfg.cliWorkerTimeoutMs >= 5000) cfg.cliWorkerTimeoutMs else 1800000;
-            registerChildDeadline(hub, sessId, child, monotonicMs() + timeoutMs, timedOut);
+    let hasImgs = match imagePaths { Nil -> false, Cons(_, _) -> true };
+    let addDirs = if (hasImgs && strTrim(artifactsDir) != "") [artifactsDir] else Nil;
 
-            // Write <= 12 KiB stdin inline on the caller thread (safely below the 16 KiB OS pipe buffer)
-            // so Router CLI turns never deadlock if the fixed worker thread pool is busy.
-            // Use `Chan` (never `std.task.await`) for async stdin/stderr handoff so Sidra's work-helping
-            // in `sdr_task_await` can NEVER hijack Router's thread into executing an unrelated long-running Task.
-            let inDoneChOpt: Option (Chan Bool) = if (strLen(stdinPayload) <= 12288) {
-                match childStdin(child) {
-                    None -> (),
-                    Some(p) -> {
-                        let _ = pipeWrite(p, stdinPayload);
-                        pipeClose(p)
-                    },
-                };
-                None
-            } else {
-                let ch: Chan Bool = chanUnbounded();
-                let _ = spawn(() -> {
-                    match childStdin(child) {
-                        None -> (),
-                        Some(p) -> {
-                            let _ = pipeWrite(p, stdinPayload);
-                            pipeClose(p)
-                        },
+    let res = match protocolForCliEngine(engine) {
+        Some(proto) -> {
+            let openSpec = PersistentOpenSpec {
+                sessionKey: sessId,
+                protocol: proto,
+                dataDir: cfg.dataDir,
+                workdir: cfg.dataDir,
+                account: acc,
+                model: useModel,
+                thinkingLevel: useThinking,
+                resumeSessionId: resumeSid,
+                isRouter: true,
+                systemPromptPath: systemPromptPath,
+                staticSystemPrompt: staticSystemPrompt,
+                promptVersion: promptVersion,
+                mcpServers: mcpPerProc,
+                extraEnv: loomEnv,
+                addDirs: addDirs,
+                hasImages: hasImgs,
+                artifactsDir: artifactsDir,
+                idleTtlMs: 900000,
+                stallTimeoutMs: 480000,
+            };
+            let isAborted = () -> isSpaceRouterAborted(hub, sid);
+            match acquireOrOpenPersistentSession(hub, openSpec, isAborted) {
+                POpenResumeCorrupted(err) -> RouterAttemptErr { err: err, hadSideEffects: false },
+                POpenRetryable { err, isAgyExperiments: _ } -> RouterAttemptErr { err: err, hadSideEffects: false },
+                POpenFatal(err) -> RouterAttemptErr { err: err, hadSideEffects: false },
+                POpenReady { handle, resumedOk: _, sessionId: openSid, reused: _ } -> {
+                    let discoveredSid = cell (if (openSid != "") openSid else resumeSid);
+                    let seenCallIds: Cell (List String) = cell Nil;
+                    let callIdToTool: Cell (List (String, String)) = cell Nil;
+                    let sawIncrementalUsage = cell false;
+                    let sawSentVisible = cell false;
+                    let hasSeenCallId = (cid: String) -> {
+                        let cur = cell @seenCallIds;
+                        let hit = cell false;
+                        while (!@hit && match @cur { Nil -> false, _ -> true }) {
+                            match @cur {
+                                Cons(x, r) -> if (x == cid) { hit <- true } else { cur <- r },
+                                Nil -> (),
+                            }
+                        };
+                        @hit
                     };
-                    let _ = chanSend(ch, true);
-                    ()
-                });
-                Some(ch)
-            };
-            let errCh: Chan String = chanUnbounded();
-            let _ = spawn(() -> {
-                let txt = drainPipeText(childStderr(child));
-                let _ = chanSend(errCh, txt);
-                ()
-            });
-
-            let discoveredSid = cell resumeSid;
-            let finalText = cell "";
-            let finalIsErr = cell false;
-            let rawLines = bufNew();
-            let seenCallIds: Cell (List String) = cell Nil;
-            let callIdToTool: Cell (List (String, String)) = cell Nil;
-            let sawIncrementalUsage = cell false;
-            let hadSideEffects = cell false;
-
-            let hasSeenCallId = (cid: String) -> {
-                let cur = cell @seenCallIds;
-                let hit = cell false;
-                while (!@hit && match @cur { Nil -> false, _ -> true }) {
-                    match @cur {
-                        Cons(x, r) -> if (x == cid) { hit <- true } else { cur <- r },
-                        Nil -> (),
-                    }
-                };
-                @hit
-            };
-            let lookupToolName = (cid: String) -> {
-                let cur = cell @callIdToTool;
-                let found = cell "";
-                while (@found == "" && match @cur { Nil -> false, _ -> true }) {
-                    match @cur {
-                        Cons((k, nm), r) -> {
-                    cur <- r;
-                    if (k == cid) { found <- nm }
-                },
-                        Nil -> (),
-                    }
-                };
-                @found
-            };
-
-            let appendRouterLocked = (makeEntry: (Int, Int) -> TranscriptEntry) -> {
-                let _ = withSpaceSessionLock(hub, sid, () -> {
-                    let curSess = loadSession(cfg.dataDir, sessId);
-                    let e = makeEntry(nextSeq(curSess.entries), curSess.generation);
-                    appendSessionEntry(cfg.dataDir, curSess, e)
-                });
-                let _ = bumpHubVersion(hub);
-                ()
-            };
-
-            let sawActiveToolInLine = cell false;
-            let sawSentVisible = cell false;
-            let mcpLoadErr = cell "";
-
-            let handleEvent = (ev: CliFrame) -> {
-                match ev {
-                    FrameIgnore -> (),
-                    _ -> touchSpaceRouterActivity(hub, sid, nowMs()),
-                };
-                match ev {
-                FrameIgnore -> (),
-                FrameSessionId(dsid) -> if (strTrim(dsid) != "") { discoveredSid <- strTrim(dsid) },
-                FrameProgress(msg) -> if (!@sawActiveToolInLine) {
-                    setSpaceRouterStatus(hub, sid, sanitizeRouterProgressStatus(msg))
-                },
-                FrameToolCall { callId, toolName, inputJson, summary: _ } -> {
-                    hadSideEffects <- true;
-                    let (unwrappedName, _, unwrappedJson) = unwrapRouterToolCall(toolName, inputJson);
-                    let cleanName = if (unwrappedName != "") unwrappedName else stripMcpLoomPrefix(toolName);
-                    let storedJson = if (unwrappedName != "" && toLowerAsciiCli(stripAnyMcpPrefix(toolName)) == "call_mcp_tool") unwrappedJson else inputJson;
-                    let effCid = if (callId != "") callId else "rcall_" + intToStr(nowMs());
-                    if (!hasSeenCallId(effCid)) {
-                        seenCallIds <- Cons(effCid, @seenCallIds);
-                        callIdToTool <- Cons((effCid, cleanName), @callIdToTool);
-                        sawActiveToolInLine <- true;
-                        setSpaceRouterStatus(hub, sid, formatRouterLiveToolStatus(toolName, inputJson));
-                        appendRouterLocked((sq, gn) -> plainEntry(sq, nowMs(), gn, RoleToolCall, clipTraceText(storedJson, 4000), cleanName, effCid))
-                    }
-                },
-                FrameToolResult { callId, toolName, output, isError, durationMs } -> {
-                    sawActiveToolInLine <- false;
-                    let resolved = lookupToolName(callId);
-                    let effName0 = if (resolved != "") resolved
-                        else if (toolName != "") stripMcpLoomPrefix(toolName)
-                        else "tool";
-                    if (effName0 == "send_message" && !isError && !strContains(output, "held:")) {
-                        sawSentVisible <- true
+                    let lookupToolName = (cid: String) -> {
+                        let cur = cell @callIdToTool;
+                        let found = cell "";
+                        while (@found == "" && match @cur { Nil -> false, _ -> true }) {
+                            match @cur {
+                                Cons((k, nm), r) -> {
+                                    cur <- r;
+                                    if (k == cid) { found <- nm }
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        @found
                     };
-                    if (isError && @mcpLoadErr == "") {
-                        match detectLoomMcpLoadError(output) {
-                            Some(m) -> mcpLoadErr <- m,
-                            None -> (),
-                        }
-                    };
-                    appendRouterLocked((sq, gn) -> toolResultEntry(sq, nowMs(), gn, clipTraceText(output, 4000), effName0, callId, !isError, durationMs))
-                },
-                FrameThought { text } -> {
-                    let cleanTh = strTrim(text);
-                    if (cleanTh != "") {
-                        appendRouterLocked((sq, gn) -> plainEntry(sq, nowMs(), gn, RoleAssistant, clipTraceText(cleanTh, 4000), "thought", ""))
-                    }
-                },
-                FrameUsage { modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, cumulative } -> {
-                    if (!cumulative) {
-                        sawIncrementalUsage <- true;
-                        let _ = addSessionUsage(cfg.dataDir, sessId, modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, useModel, nowMs());
+                    let appendRouterLocked = (makeEntry: (Int, Int) -> TranscriptEntry) -> {
+                        let _ = withSpaceSessionLock(hub, sid, () -> {
+                            let curSess = loadSession(cfg.dataDir, sessId);
+                            let e = makeEntry(nextSeq(curSess.entries), curSess.generation);
+                            appendSessionEntry(cfg.dataDir, curSess, e)
+                        });
                         let _ = bumpHubVersion(hub);
                         ()
-                    } else if (!@sawIncrementalUsage) {
-                        let _ = addSessionUsage(cfg.dataDir, sessId, modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, useModel, nowMs());
-                        let _ = bumpHubVersion(hub);
-                        ()
-                    }
-                },
-                FrameFinal { text, isError, sessionId } -> {
-                    if (strTrim(sessionId) != "") { discoveredSid <- strTrim(sessionId) };
-                    if (text != "") { finalText <- text };
-                    if (isError) { finalIsErr <- true }
-                },
-                FramePlain(txt) -> {
-                    let _ = bufPushStr(rawLines, txt);
-                    let _ = bufPushStr(rawLines, "\n");
-                    ()
-                },
-                }
-            };
-
-            let handleLine = (rawLine: String) -> {
-                sawActiveToolInLine <- false;
-                let evs = parseCliStreamEvents(engine, rawLine);
-                let ec = cell evs;
-                while (match @ec { Nil -> false, _ -> true }) {
-                    match @ec {
-                        Cons(ev, rest) -> {
-                            ec <- rest;
-                            handleEvent(ev)
-                        },
-                        Nil -> (),
-                    }
-                }
-            };
-
-            match childStdout(child) {
-                Some(outPipe) -> {
-                    let rem = cell "";
-                    let reading = cell true;
-                    while (@reading) {
-                        match pipeRead(outPipe, 8192) {
-                            Ok(chunk) if (strLen(chunk) > 0) -> {
-                                rem <- @rem + chunk;
-                                let draining = cell true;
-                                while (@draining) {
-                                    let cur = @rem;
-                                    match strIndexOfByte(cur, 10, 0) {
-                                        Some(nlIdx) -> {
-                                            let line = strSlice(cur, 0, nlIdx);
-                                            rem <- strSlice(cur, nlIdx + 1, strLen(cur));
-                                            handleLine(line)
-                                        },
-                                        None -> draining <- false,
-                                    }
+                    };
+                    let onEv = (ev: PersistentEvent) -> {
+                        touchSpaceRouterActivity(hub, sid, nowMs());
+                        match ev {
+                            PEvSessionId(dsid) -> if (strTrim(dsid) != "") { discoveredSid <- strTrim(dsid) },
+                            PEvProgress(msg) -> setSpaceRouterStatus(hub, sid, sanitizeRouterProgressStatus(msg)),
+                            PEvToolCall { callId, toolName, inputJson } -> {
+                                let (unwrappedName, _, unwrappedJson) = unwrapRouterToolCall(toolName, inputJson);
+                                let cleanName = if (unwrappedName != "") unwrappedName else stripMcpLoomPrefix(toolName);
+                                let storedJson = if (unwrappedName != "" && toLowerAsciiCli(stripAnyMcpPrefix(toolName)) == "call_mcp_tool") unwrappedJson else inputJson;
+                                let effCid = if (callId != "") callId else "rcall_" + intToStr(nowMs());
+                                if (!hasSeenCallId(effCid)) {
+                                    seenCallIds <- Cons(effCid, @seenCallIds);
+                                    callIdToTool <- Cons((effCid, cleanName), @callIdToTool);
+                                    setSpaceRouterStatus(hub, sid, formatRouterLiveToolStatus(toolName, inputJson));
+                                    appendRouterLocked((sq, gn) -> plainEntry(sq, nowMs(), gn, RoleToolCall, clipTraceText(storedJson, 4000), cleanName, effCid))
                                 }
                             },
-                            _ -> reading <- false,
+                            PEvToolResult { callId, toolName, output, isError, durationMs } -> {
+                                let resolved = lookupToolName(callId);
+                                let effName0 = if (resolved != "") resolved
+                                    else if (toolName != "") stripMcpLoomPrefix(toolName)
+                                    else "tool";
+                                if (effName0 == "send_message" && !isError && !strContains(output, "held:")) {
+                                    sawSentVisible <- true
+                                };
+                                appendRouterLocked((sq, gn) -> toolResultEntry(sq, nowMs(), gn, clipTraceText(output, 4000), effName0, callId, !isError, durationMs))
+                            },
+                            PEvThought(th) -> {
+                                let cleanTh = strTrim(th);
+                                if (cleanTh != "") {
+                                    appendRouterLocked((sq, gn) -> plainEntry(sq, nowMs(), gn, RoleAssistant, clipTraceText(cleanTh, 4000), "thought", ""))
+                                }
+                            },
+                            PEvUsage { modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, cumulative } -> {
+                                if (!cumulative) {
+                                    sawIncrementalUsage <- true;
+                                    let _ = addSessionUsage(cfg.dataDir, sessId, modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, useModel, nowMs());
+                                    let _ = bumpHubVersion(hub);
+                                    ()
+                                } else if (!@sawIncrementalUsage) {
+                                    let _ = addSessionUsage(cfg.dataDir, sessId, modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, useModel, nowMs());
+                                    let _ = bumpHubVersion(hub);
+                                    ()
+                                }
+                            },
+                            PEvText(_) -> (),
                         }
                     };
-                    if (strTrim(@rem) != "") { handleLine(@rem) };
-                    pipeClose(outPipe)
-                },
-                None -> (),
-            };
-
-            let waitRes = childWait(child);
-            unregisterChildDeadline(hub, sessId);
-            unregisterTaskChild(hub, sessId);
-            match inDoneChOpt {
-                None -> (),
-                Some(ch) -> {
-                    let _ = chanRecv(ch);
-                    ()
-                },
-            };
-            let stderrText = match chanRecv(errCh) {
-                Some(s) -> s,
-                None -> "",
-            };
-            let wasTimedOut = atomicLoad(timedOut) == 1;
-            let rawSummary = strTrim(if (@finalText != "") @finalText else bufToString(rawLines));
-
-            if (isSpaceRouterAborted(hub, sid)) {
-                RouterAttemptErr { err: "router aborted by user", hadSideEffects: @hadSideEffects }
-            } else if (wasTimedOut) {
-                RouterAttemptErr { err: "router CLI timed out after " + intToStr(timeoutMs) + "ms", hadSideEffects: @hadSideEffects }
-            } else match waitRes {
-                Err(e) -> RouterAttemptErr { err: "router CLI wait failed: " + e, hadSideEffects: @hadSideEffects },
-                Ok(status) -> match status {
-                    Exited(0) ->
-                        if (@finalIsErr) {
-                            RouterAttemptErr {
-                                err: "router CLI error: " + (if (rawSummary != "") rawSummary else strTrim(stderrText)),
-                                hadSideEffects: @hadSideEffects,
+                    let timeoutMs = if (cfg.cliWorkerTimeoutMs >= 5000) cfg.cliWorkerTimeoutMs else 1800000;
+                    let turnRes = runTurnOnPersistentHandle(hub, handle, prompt, imagePaths, timeoutMs, onEv);
+                    if (isSpaceRouterAborted(hub, sid)) {
+                        RouterAttemptErr { err: "router aborted by user", hadSideEffects: true }
+                    } else match turnRes {
+                        PTurnAborted { sessionId: _, hadSideEffects } ->
+                            RouterAttemptErr { err: "router aborted by user", hadSideEffects: hadSideEffects },
+                        PTurnOk { sessionId, text, hadSideEffects, toolsLost, toolsLostDetail: _, unconsumedSteers, logFilePath } -> {
+                            match unconsumedSteers {
+                                Cons(_, _) -> markSpaceRouterWakePending(hub, sid),
+                                Nil -> (),
+                            };
+                            let finalSid = if (sessionId != "") sessionId else @discoveredSid;
+                            if (!@sawSentVisible) {
+                                let logText = if (strTrim(logFilePath) != "" && fileExists(logFilePath)) {
+                                    match readFile(logFilePath) { Ok(s) -> s, Err(_) -> "" }
+                                } else {
+                                    ""
+                                };
+                                match detectRouterSilentMcpFailure(text, logText, toolsLost) {
+                                    Some(reason) -> {
+                                        let _ = disposePersistentSession(hub, sessId);
+                                        RouterAttemptErr {
+                                            err: "loom MCP tools lost: " + reason,
+                                            hadSideEffects: false,
+                                        }
+                                    },
+                                    None -> RouterAttemptOk { sid: finalSid, text: text },
+                                }
+                            } else {
+                                RouterAttemptOk { sid: finalSid, text: text }
                             }
-                        } else if (!@sawSentVisible && @mcpLoadErr != "") {
-                            RouterAttemptErr {
-                                err: "loom MCP bridge failed to load: " + @mcpLoadErr,
-                                hadSideEffects: @hadSideEffects,
-                            }
-                        } else match (if (!@sawSentVisible) detectLoomMcpLoadError(rawSummary) else None) {
-                            Some(mcpErr) -> RouterAttemptErr {
-                                err: "loom MCP bridge failed to load: " + mcpErr,
-                                hadSideEffects: @hadSideEffects,
-                            },
-                            None -> match detectCliNoticeError(rawSummary) {
-                                Some(notice) -> RouterAttemptErr { err: "cli notice error: " + notice, hadSideEffects: @hadSideEffects },
-                                None -> RouterAttemptOk { sid: @discoveredSid, text: rawSummary },
-                            },
                         },
-                    Exited(code) -> {
-                        let detail = if (strTrim(stderrText) != "") strTrim(stderrText) else rawSummary;
-                        RouterAttemptErr {
-                            err: "router CLI exited with code " + intToStr(code) + (if (detail != "") ": " + detail else ""),
-                            hadSideEffects: @hadSideEffects,
-                        }
-                    },
-                    Signaled(sig) -> RouterAttemptErr { err: "router CLI killed by signal " + intToStr(sig), hadSideEffects: @hadSideEffects },
+                        PTurnErr { err, sessionId: _, hadSideEffects, toolsLost, stalled: _, resumeCorrupted: _, unconsumedSteers } -> {
+                            match unconsumedSteers {
+                                Cons(_, _) -> markSpaceRouterWakePending(hub, sid),
+                                Nil -> (),
+                            };
+                            let effErr = if (toolsLost) "loom MCP tools lost: " + err else err;
+                            RouterAttemptErr {
+                                err: effErr,
+                                hadSideEffects: hadSideEffects && !toolsLost,
+                            }
+                        },
+                    }
                 },
             }
         },
-    }
+        None -> {
+            let baseCmd = match engine {
+                EngineCustom(c) -> cmdEnv(command("/bin/sh", ["-c", c]), loomEnv),
+                _ -> cmdEnv(command("/bin/sh", ["-c", "echo unsupported"]), loomEnv),
+            };
+            let cmd = cmdCwd(cmdStdio(cmdOwnGroup(baseCmd, true), Piped, Piped, Piped), cfg.dataDir);
+            match procSpawn(cmd) {
+                Err(e) -> RouterAttemptErr { err: "failed to spawn router CLI: " + e, hadSideEffects: false },
+                Ok(child) -> {
+                    registerTaskChild(hub, sessId, child);
+                    let timedOut = atomicNew(0);
+                    let timeoutMs = if (cfg.cliWorkerTimeoutMs >= 5000) cfg.cliWorkerTimeoutMs else 1800000;
+                    registerChildDeadline(hub, sessId, child, monotonicMs() + timeoutMs, timedOut);
+                    match childStdin(child) {
+                        None -> (),
+                        Some(p) -> {
+                            let _ = pipeWrite(p, prompt);
+                            pipeClose(p)
+                        },
+                    };
+                    let outTxt = drainPipeText(childStdout(child));
+                    let errTxt = drainPipeText(childStderr(child));
+                    let waitRes = childWait(child);
+                    unregisterChildDeadline(hub, sessId);
+                    unregisterTaskChild(hub, sessId);
+                    match waitRes {
+                        Ok(Exited(0)) -> RouterAttemptOk { sid: resumeSid, text: strTrim(outTxt) },
+                        Ok(Exited(code)) -> RouterAttemptErr {
+                            err: "router CLI exited with code " + intToStr(code) + ": " + (if (strTrim(errTxt) != "") strTrim(errTxt) else strTrim(outTxt)),
+                            hadSideEffects: false,
+                        },
+                        Ok(Signaled(sig)) -> RouterAttemptErr { err: "router CLI killed by signal " + intToStr(sig), hadSideEffects: false },
+                        Err(e) -> RouterAttemptErr { err: "router CLI wait failed: " + e, hadSideEffects: false },
+                    }
+                },
+            }
+        },
+    };
+    clearSpaceRouterTurnContext(hub, sid);
+    res
 }
 
 def sleepRouterRetryBackoff(hub: RuntimeHub, spaceId: String, delayMs: Int): Bool = {
@@ -3744,6 +3974,8 @@ def runCliRouterAttemptWithTransientRetry(
     seenUserSeq: Int,
     resumeSid: String,
     systemPromptPath: String,
+    staticSystemPrompt: String,
+    promptVersion: String,
     prompt: String,
     imagePaths: List String
 ): Result (String, String) String = {
@@ -3754,7 +3986,8 @@ def runCliRouterAttemptWithTransientRetry(
     let out: Cell (Result (String, String) String) = cell Err("router CLI retry uninitialized");
     while (!@done) {
         match runSingleCliRouterAttempt(
-            cfg, hub, sid, acc, engine, useModel, useThinking, sourceJson, seenUserSeq, resumeSid, systemPromptPath, prompt, imagePaths
+            cfg, hub, sid, acc, engine, useModel, useThinking, sourceJson, seenUserSeq,
+            resumeSid, systemPromptPath, staticSystemPrompt, promptVersion, prompt, imagePaths
         ) {
             RouterAttemptOk { sid: finalSid, text: finalTxt } -> {
                 out <- Ok((finalSid, finalTxt));
@@ -3767,7 +4000,7 @@ def runCliRouterAttemptWithTransientRetry(
                     setSpaceRouterStatus(
                         hub,
                         sid,
-                        "Retrying after transient network error (" + intToStr(@retries) + "/" + intToStr(maxRetries) + ")…"
+                        "Retrying after transient error (" + intToStr(@retries) + "/" + intToStr(maxRetries) + ")…"
                     );
                     if (sleepRouterRetryBackoff(hub, sid, delayMs)) {
                         out <- Err("router aborted by user");
@@ -3851,24 +4084,25 @@ pub def runCliRouterTurnForSpaceWithHub(
                 let cliBudgetCap = cliRouterDefaultTranscriptBudgetBytes();
                 let transcriptBudget = if (rawBudget > 0 && rawBudget < cliBudgetCap) rawBudget else cliBudgetCap;
                 let prompt = formatCliRouterNativePrompt(staticSystemPrompt, dynamicState, messages, imgs, allowLocalImg, transcriptBudget, nativeSysLoaded);
-                runCliRouterAttemptWithTransientRetry(effCfg, hub, sid, acc, engine, useModel, useThinking, sourceJson, seenUserSeq, "", sysPromptPath, prompt, imgs)
+                runCliRouterAttemptWithTransientRetry(effCfg, hub, sid, acc, engine, useModel, useThinking, sourceJson, seenUserSeq, "", sysPromptPath, staticSystemPrompt, expectedPromptVer, prompt, imgs)
             };
 
             let res = match deltaMsgs {
                 Cons(_, _) -> {
                     let imgs = collectRecentImagePaths(cfg.dataDir, deltaMsgs, 6);
                     let prompt = formatCliRouterNativeDeltaPrompt(deltaMsgs, dynamicState, imgs, allowLocalImg);
-                    match runCliRouterAttemptWithTransientRetry(effCfg, hub, sid, acc, engine, useModel, useThinking, sourceJson, seenUserSeq, routerCli.cliSessionId, sysPromptPath, prompt, imgs) {
+                    match runCliRouterAttemptWithTransientRetry(effCfg, hub, sid, acc, engine, useModel, useThinking, sourceJson, seenUserSeq, routerCli.cliSessionId, sysPromptPath, staticSystemPrompt, expectedPromptVer, prompt, imgs) {
                         Ok(okPair) -> Ok(okPair),
                         Err(errMsg) -> {
                             let cls = classifyProviderFailure(errMsg);
                             if (isSpaceRouterAborted(hub, sid) || cls == FailRateLimit || cls == FailAuth || isTransientNetworkFailure(errMsg)) {
                                 Err(errMsg)
                             } else {
-                                // Resumed session expired/corrupted (e.g. `tool call id ... not found in map`):
-                                // clear the broken `cli_session_id` immediately and retry once transparently as a fresh session.
+                                // Resumed session expired/corrupted (e.g. `tool call id ... not found in map` / ACP `session/load` / Codex `thread/resume`):
+                                // dispose the broken persistent session, clear `cli_session_id`, and retry once transparently as a fresh session.
+                                let _ = disposePersistentSession(hub, sessId);
                                 let _ = clearRouterCliSession(cfg.dataDir, sessId);
-                                if (isCorruptedResumeSessionError(errMsg)) {
+                                if (isCorruptedPersistentSessionError(errMsg)) {
                                     setSpaceRouterStatus(hub, sid, "Resumed session corrupted; retrying fresh…");
                                     ()
                                 };
