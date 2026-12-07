@@ -5,7 +5,7 @@ description: 当用户询问 Loom 自身的架构、功能、配置、部署、C
 
 # Loom 项目知识手册
 
-Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**无会话（sessionless）且以 Task 为中心**的个人 Agent，内置基于 `web.sdr` + Carafe WasmGC 的纯扁平 5 视图 WebUI。
+Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**无会话（sessionless）且以 Task 为中心**的个人 Agent，内置基于 `web.sdr` + Carafe WasmGC 的纯扁平 6 视图 WebUI。
 
 - 源码仓库根目录：`~/code/loom`（修改 Loom 代码前优先遵循仓库 `AGENTS.md` 中的构建、并发 worktree、Skill 同步与测试规范）
 - 默认数据目录：`~/.loom`（可通过全局参数 `loom --data <dir> ...` 覆盖）
@@ -98,10 +98,10 @@ loom accounts [--refresh] | account-login <id> | wechat-login [name] [--space <s
 ```
 
 ### 3.3 WebUI 特性与主要 HTTP API
-- **5 视图扁平界面**：`Router`、`Task`、`Accounts`、`IM`、`Settings`（纯扁平实色与 `1px` 边框，零渐变零阴影，非代码正文使用清爽无衬线排版）。
+- **6 视图扁平界面**：`Router`、`All Tasks`（任务管理：状态筛选、空间切换、关键词搜索、批量归档已完成/失败任务与单条重试/归档/删除）、`Task`、`Accounts`、`IM`、`Settings`；侧边栏聚焦置顶活跃/失败项 + 最多 5 条最近已完成项 + 底部「查看全部任务」入口（纯扁平实色与 `1px` 边框，零渐变零阴影，非代码正文使用清爽无衬线排版）。
 - **富文本与内联协议**：数学公式仅用 `$$...$$`（单 `$` 为货币）；支持 `mermaid`/`svg`/轻量 `viz`；Task/Trigger 引用统一用显式 Markdown 链接 `[Task Title](loom://task/<id>)` 渲染为可换行内联状态小卡片（缺失任务静默降级，IM 端自动降级为纯文本 `Title (tid)`）。
 - **跨端交互**：支持粘贴/拖拽图片与文件、桌面端双击选词/三击选整段及按词按段拖拽、移动端统一导航层级 + 120Hz 零上传 GPU Overlay Slide（侧边栏抽屉与右滑返回）+ 软键盘收起零延迟回底。
-- **主要端点**：`/api/health`、`/api/p2p/status`、`/api/p2p/signal`（WebRTC DataChannel P2P 信令，搭配 `/p2p.js` 实现 `/api/*` 与 `/api/events` SSE 透明直连、断连自动回落）、`/api/state?space=<id>`、`/api/spaces`（GET/POST/DELETE）、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop`、`/api/uploads`、`/api/artifacts/:name`、`/api/tasks`、`/api/tasks/:tid`（及 `/diff` `/meta` `/archive` `/message` `/cancel`）、`/api/cards/:cid/answer|withdraw`、`/api/jobs`（及 `/:jid/log` `/:jid/stop`）、`/api/accounts`（及 `/refresh` `/:aid/reset`）、`/api/im`（及 `/channels/:name/space` `/bindings` `/wechat/login/*` `/webhook/:name` `/feishu/:name`）、`/api/config`、`/api/memory`、`/api/handover`、`/api/history/search`、`/api/triggers/tick`、`/api/dev/*`。
+- **主要端点**：`/api/health`、`/api/p2p/status`、`/api/p2p/signal`（WebRTC DataChannel P2P 信令，搭配 `/p2p.js` 实现 `/api/*` 与 `/api/events` SSE 透明直连、断连自动回落）、`/api/state?space=<id>`、`/api/spaces`（GET/POST/DELETE）、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop`、`/api/uploads`、`/api/artifacts/:name`、`/api/tasks`（GET 查询支持 `space`/`archived`/`status` 过滤、POST 新建）、`/api/tasks/archive-batch`（POST 批量归档终结态任务）、`/api/tasks/:tid`（GET 详情、DELETE 永久删除非运行态任务，及 `/diff` `/meta` `/archive` `/message` `/cancel`）、`/api/cards/:cid/answer|withdraw`、`/api/jobs`（及 `/:jid/log` `/:jid/stop`）、`/api/accounts`（及 `/refresh` `/:aid/reset`）、`/api/im`（及 `/channels/:name/space` `/bindings` `/wechat/login/*` `/webhook/:name` `/feishu/:name`）、`/api/config`、`/api/memory`、`/api/handover`、`/api/history/search`、`/api/triggers/tick`、`/api/dev/*`。
 
 ## 4. 构建测试与运维排障
 
