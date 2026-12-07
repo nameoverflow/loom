@@ -1770,11 +1770,18 @@ pub def acquireOrOpenPersistentSession(
 def collectSteerTexts(steers: List SteerRecord): List String =
     listMap(steers, (sr: SteerRecord) -> sr.text)
 
+/// Pure protocol strategy record supplied by ACP / Claude / Codex into the unified turn loop.
+data CliProtoOps {
+    label: String,
+    sendPrompt: () -> Result Void String,
+    onJsonLine: (Value) -> Option PersistentTurnResult,
+    onHeartbeat: () -> Void,
+    collectRemainingSteers: () -> List String,
+}
+
 /// Execute one streaming turn on an already-open `PersistentHandle`.
-/// Handles live event delivery, in-flight steering takeover/rejection tracking,
-/// `toolsLost` detection, stall watchdog kill (when `openToolCalls <= 0`),
-/// sliding inactivity timeout (refreshed on every streaming chunk/frame/steer; `timeoutMs <= 0` disables),
-/// and graceful abort.
+/// Uses a single shared event loop parameterized by `CliProtoOps` (ACP / Claude / Codex) for
+/// live event delivery, in-flight steering, `toolsLost` detection, stall/inactivity timeout, and abort.
 pub def runTurnOnPersistentHandle(
     hub: RuntimeHub,
     h: PersistentHandle,
@@ -1795,12 +1802,11 @@ pub def runTurnOnPersistentHandle(
     let sawToolsLost = cell false;
     let toolsLostDetail = cell "";
     let accText = bytesNew();
-    let accThought = bytesNew();
     let finalTextOverride = cell "";
     let callIdToTool: Cell (List (String, String)) = cell Nil;
     let unconsumedSteersRev: Cell (List String) = cell Nil;
+    let thoughtBufCell = cell bytesNew();
 
-    let thoughtBufCell = cell accThought;
     let flushThoughtClean = () -> {
         let th = strTrim(bytesToString(@thoughtBufCell));
         if (th != "") {
@@ -1995,350 +2001,164 @@ pub def runTurnOnPersistentHandle(
             _ -> onEvent(ev),
         }
     };
-
     let emitEventList = (evs: List PersistentEvent) -> forEach(evs, (ev: PersistentEvent) -> emitEvent(ev));
 
-    let outcome: Cell PersistentTurnResult = cell PTurnErr {
-        err: "persistent turn did not finish",
-        sessionId: strTrim(mvarRead(h.remoteSessionId)),
-        hadSideEffects: false,
-        toolsLost: false,
-        stalled: false,
-        resumeCorrupted: false,
-        unconsumedSteers: Nil,
-    };
+    let mkTurnErr = (errMsg: String, sidNow: String, stalled: Bool, resumeCorrupted: Bool, remSteers: List String) ->
+        PTurnErr {
+            err: errMsg,
+            sessionId: sidNow,
+            hadSideEffects: @hadSideEffects,
+            toolsLost: @sawToolsLost,
+            stalled: stalled,
+            resumeCorrupted: resumeCorrupted,
+            unconsumedSteers: remSteers,
+        };
 
-    match h.protocol {
+    let finalizeOkText = (sidNow: String, chosenTxt: String, remSteers: List String, logFile: String) ->
+        match detectCliNoticeError(chosenTxt) {
+            Some(notice) -> mkTurnErr(notice, sidNow, false, false, remSteers),
+            None -> PTurnOk {
+                sessionId: sidNow,
+                text: chosenTxt,
+                hadSideEffects: @hadSideEffects,
+                toolsLost: @sawToolsLost,
+                toolsLostDetail: @toolsLostDetail,
+                unconsumedSteers: remSteers,
+                logFilePath: logFile,
+            },
+        };
+
+    let ops = match h.protocol {
         ProtoAgyAcp -> {
             let sid = strTrim(mvarRead(h.remoteSessionId));
-            let ownerNum = atomicAdd(h.nextReqId, 1) + 1;
-            let initOwnerId = "prompt:" + intToStr(ownerNum);
+            let initOwnerId = "prompt:" + intToStr(atomicAdd(h.nextReqId, 1) + 1);
             let activeOwnerId = cell initOwnerId;
             let supersededIds: Cell (List String) = cell Nil;
             let _ = mvarTake(h.activeTurnId);
             mvarPut(h.activeTurnId, initOwnerId);
-
-            let promptReq = jsonStringify(VObj([
-                ("jsonrpc", VStr("2.0")),
-                ("id", VStr(initOwnerId)),
-                ("method", VStr("session/prompt")),
-                ("params", VObj([
-                    ("sessionId", VStr(sid)),
-                    ("prompt", VArr([VObj([("type", VStr("text")), ("text", VStr(promptText))])])),
-                ])),
-            ]));
-            match persistentWriteLine(h, promptReq) {
-                Err(we) -> {
-                    outcome <- PTurnErr {
-                        err: "agy acp prompt write failed: " + we,
-                        sessionId: sid,
-                        hadSideEffects: false,
-                        toolsLost: false,
-                        stalled: false,
-                        resumeCorrupted: false,
-                        unconsumedSteers: Nil,
-                    }
-                },
-                Ok(()) -> {
-                    onEvent(PEvPhase { kind: "requesting", text: "Waiting for model…" });
-                    let syncOwnerFromSteers = () -> forEach(peekPendingSteers(h), (sr: SteerRecord) -> {
-                        if (sr.reqId != @activeOwnerId && !contains(@supersededIds, sr.reqId)) {
-                            supersededIds <- Cons(@activeOwnerId, @supersededIds);
-                            activeOwnerId <- sr.reqId;
-                            let _ = mvarTake(h.activeTurnId);
-                            mvarPut(h.activeTurnId, sr.reqId)
-                        }
-                    });
-                    let done = cell false;
-                    while (!@done) {
-                        match chanRecv(h.lineCh) {
-                            None -> {
-                                let remSteers = collectSteerTexts(takePendingSteers(h));
-                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
-                                let wasAborted = atomicLoad(h.aborting) != 0;
-                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
-                                if (wasAborted) {
-                                    outcome <- PTurnAborted { sessionId: sid, hadSideEffects: @hadSideEffects }
-                                } else {
-                                    let msg = if (wasStalled) "agy acp turn stalled (no output)"
-                                        else if (wasTimedOut) "agy acp turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
-                                        else "agy acp stream closed unexpectedly";
-                                    outcome <- PTurnErr {
-                                        err: msg,
-                                        sessionId: sid,
-                                        hadSideEffects: @hadSideEffects,
-                                        toolsLost: @sawToolsLost,
-                                        stalled: wasStalled,
-                                        resumeCorrupted: false,
-                                        unconsumedSteers: remSteers,
-                                    }
-                                };
-                                done <- true
+            let syncOwnerFromSteers = () -> forEach(peekPendingSteers(h), (sr: SteerRecord) -> {
+                if (sr.reqId != @activeOwnerId && !contains(@supersededIds, sr.reqId)) {
+                    supersededIds <- Cons(@activeOwnerId, @supersededIds);
+                    activeOwnerId <- sr.reqId;
+                    let _ = mvarTake(h.activeTurnId);
+                    mvarPut(h.activeTurnId, sr.reqId)
+                }
+            });
+            CliProtoOps {
+                label: "agy acp",
+                onHeartbeat: () -> probeAgyHeartbeat(sid),
+                sendPrompt: () -> persistentWriteLine(h, jsonStringify(VObj([
+                    ("jsonrpc", VStr("2.0")),
+                    ("id", VStr(initOwnerId)),
+                    ("method", VStr("session/prompt")),
+                    ("params", VObj([
+                        ("sessionId", VStr(sid)),
+                        ("prompt", VArr([VObj([("type", VStr("text")), ("text", VStr(promptText))])])),
+                    ])),
+                ]))),
+                collectRemainingSteers: () -> collectSteerTexts(takePendingSteers(h)),
+                onJsonLine: (v: Value) -> {
+                    syncOwnerFromSteers();
+                    let meth = strTrim(valStr(v, "method", ""));
+                    let rid = jsonRpcIdToStr(v);
+                    if (meth == "session/request_permission" && rid != "") {
+                        let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                        let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
+                        let _ = persistentWriteLine(h, buildAcpPermissionResponse(idVal, params));
+                        None
+                    } else if (meth == "session/update") {
+                        match valField(v, "params") {
+                            Some(p) -> match valField(p, "update") {
+                                Some(u) -> emitEventList(parseAcpUpdateFrames(u)),
+                                None -> (),
                             },
-                            Some(ReadEof(errTxt)) -> {
-                                let remSteers = collectSteerTexts(takePendingSteers(h));
-                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
-                                let wasAborted = atomicLoad(h.aborting) != 0;
-                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
-                                if (wasAborted) {
-                                    outcome <- PTurnAborted { sessionId: sid, hadSideEffects: @hadSideEffects }
+                            None -> (),
+                        };
+                        None
+                    } else if (meth != "" && rid != "") {
+                        let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                        let _ = persistentWriteLine(h, jsonStringify(VObj([
+                            ("jsonrpc", VStr("2.0")),
+                            ("id", idVal),
+                            ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
+                        ])));
+                        None
+                    } else if (rid != "" && meth == "") {
+                        syncOwnerFromSteers();
+                        if (contains(@supersededIds, rid)) {
+                            let _ = removePendingSteerByReqId(h, rid);
+                            None
+                        } else if (rid == @activeOwnerId) {
+                            let _ = removePendingSteerByReqId(h, rid);
+                            syncOwnerFromSteers();
+                            if (rid != @activeOwnerId) {
+                                None
+                            } else {
+                                flushThoughtClean();
+                                let _ = takePendingSteers(h);
+                                let rpcErr = extractJsonRpcErrorText(v);
+                                if (rpcErr != "") {
+                                    Some(mkTurnErr("agy acp prompt error: " + rpcErr, sid, false, shouldResetPersistentResumeError(rpcErr), Nil))
                                 } else {
-                                    let detail = strTrim(errTxt);
-                                    let msg = if (wasStalled) "agy acp turn stalled (no output)"
-                                        else if (wasTimedOut) "agy acp turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
-                                        else if (detail != "") "agy acp exited mid-turn: " + detail
-                                        else "agy acp exited unexpectedly mid-turn";
-                                    outcome <- PTurnErr {
-                                        err: msg,
-                                        sessionId: sid,
-                                        hadSideEffects: @hadSideEffects,
-                                        toolsLost: @sawToolsLost,
-                                        stalled: wasStalled,
-                                        resumeCorrupted: shouldResetPersistentResumeError(detail),
-                                        unconsumedSteers: remSteers,
+                                    let resObj = match valField(v, "result") { Some(r) -> r, None -> VObj([]) };
+                                    let stopReason = strTrim(valStr(resObj, "stopReason", ""));
+                                    let fullTxt = strTrim(bytesToString(accText));
+                                    if (atomicLoad(h.aborting) != 0 || stopReason == "cancelled") {
+                                        Some(PTurnAborted { sessionId: sid, hadSideEffects: @hadSideEffects })
+                                    } else {
+                                        Some(finalizeOkText(sid, fullTxt, Nil, h.logFilePath))
                                     }
-                                };
-                                done <- true
-                            },
-                            Some(ReadHeartbeat) -> probeAgyHeartbeat(sid),
-            Some(ReadLine(rawLine)) -> {
-                                touchPersistentActivity(h);
-                                syncOwnerFromSteers();
-                                match jsonParse(strTrim(rawLine)) {
-                                    Err(_) -> (),
-                                    Ok(v) -> {
-                                        let meth = strTrim(valStr(v, "method", ""));
-                                        let rid = jsonRpcIdToStr(v);
-                                        if (meth == "session/request_permission" && rid != "") {
-                                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
-                                            let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
-                                            let _ = persistentWriteLine(h, buildAcpPermissionResponse(idVal, params));
-                                            ()
-                                        } else if (meth == "session/update") {
-                                            match valField(v, "params") {
-                                                Some(p) -> match valField(p, "update") {
-                                                    Some(u) -> emitEventList(parseAcpUpdateFrames(u)),
-                                                    None -> (),
-                                                },
-                                                None -> (),
-                                            }
-                                        } else if (meth != "" && rid != "") {
-                                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
-                                            let _ = persistentWriteLine(h, jsonStringify(VObj([
-                                                ("jsonrpc", VStr("2.0")),
-                                                ("id", idVal),
-                                                ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
-                                            ])));
-                                            ()
-                                        } else if (rid != "" && meth == "") {
-                                            syncOwnerFromSteers();
-                                            if (contains(@supersededIds, rid)) {
-                                                // Superseded prompt's immediate answer after promptTakeover — ignore and keep running!
-                                                let _ = removePendingSteerByReqId(h, rid);
-                                                ()
-                                            } else if (rid == @activeOwnerId) {
-                                                let _ = removePendingSteerByReqId(h, rid);
-                                                syncOwnerFromSteers();
-                                                // If another steer arrived simultaneously before we closed out, keep waiting for it.
-                                                if (rid != @activeOwnerId) {
-                                                    ()
-                                                } else {
-                                                    flushThoughtClean();
-                                                    let _ = takePendingSteers(h);
-                                                    let rpcErr = extractJsonRpcErrorText(v);
-                                                    if (rpcErr != "") {
-                                                        outcome <- PTurnErr {
-                                                            err: "agy acp prompt error: " + rpcErr,
-                                                            sessionId: sid,
-                                                            hadSideEffects: @hadSideEffects,
-                                                            toolsLost: @sawToolsLost,
-                                                            stalled: false,
-                                                            resumeCorrupted: shouldResetPersistentResumeError(rpcErr),
-                                                            unconsumedSteers: Nil,
-                                                        }
-                                                    } else {
-                                                        let resObj = match valField(v, "result") { Some(r) -> r, None -> VObj([]) };
-                                                        let stopReason = strTrim(valStr(resObj, "stopReason", ""));
-                                                        let fullTxt = strTrim(bytesToString(accText));
-                                                        if (atomicLoad(h.aborting) != 0 || stopReason == "cancelled") {
-                                                            outcome <- PTurnAborted { sessionId: sid, hadSideEffects: @hadSideEffects }
-                                                        } else match detectCliNoticeError(fullTxt) {
-                                                            Some(notice) -> outcome <- PTurnErr {
-                                                                err: notice,
-                                                                sessionId: sid,
-                                                                hadSideEffects: @hadSideEffects,
-                                                                toolsLost: @sawToolsLost,
-                                                                stalled: false,
-                                                                resumeCorrupted: false,
-                                                                unconsumedSteers: Nil,
-                                                            },
-                                                            None -> outcome <- PTurnOk {
-                                                                sessionId: sid,
-                                                                text: fullTxt,
-                                                                hadSideEffects: @hadSideEffects,
-                                                                toolsLost: @sawToolsLost,
-                                                                toolsLostDetail: @toolsLostDetail,
-                                                                unconsumedSteers: Nil,
-                                                                logFilePath: h.logFilePath,
-                                                            },
-                                                        }
-                                                    };
-                                                    done <- true
-                                                }
-                                            }
-                                        }
-                                    },
                                 }
-                            },
+                            }
+                        } else {
+                            None
                         }
+                    } else {
+                        None
                     }
                 },
             }
         },
-        ProtoClaudeStream -> {
-            let msgLine = buildClaudeUserMessageJson(promptText);
-            match persistentWriteLine(h, msgLine) {
-                Err(we) -> {
-                    outcome <- PTurnErr {
-                        err: "claude stream-json write failed: " + we,
+        ProtoClaudeStream -> CliProtoOps {
+            label: "claude",
+            sendPrompt: () -> persistentWriteLine(h, buildClaudeUserMessageJson(promptText)),
+            collectRemainingSteers: () -> collectSteerTexts(takePendingSteers(h)),
+            onJsonLine: (v: Value) -> {
+                let (evs, finalOpt, authErrOpt) = parseClaudeStreamLine(v);
+                emitEventList(evs);
+                match authErrOpt {
+                    Some(authErr) -> Some(PTurnErr {
+                        err: authErr,
                         sessionId: strTrim(mvarRead(h.remoteSessionId)),
-                        hadSideEffects: false,
+                        hadSideEffects: @hadSideEffects,
                         toolsLost: false,
                         stalled: false,
                         resumeCorrupted: false,
-                        unconsumedSteers: Nil,
-                    }
-                },
-                Ok(()) -> {
-                    let done = cell false;
-                    while (!@done) {
-                        match chanRecv(h.lineCh) {
-                            None -> {
-                                let remSteers = collectSteerTexts(takePendingSteers(h));
-                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
-                                let wasAborted = atomicLoad(h.aborting) != 0;
-                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
-                                let sidNow = strTrim(mvarRead(h.remoteSessionId));
-                                if (wasAborted) {
-                                    outcome <- PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
-                                } else {
-                                    let msg = if (wasStalled) "claude stream stalled (no output)"
-                                        else if (wasTimedOut) "claude turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
-                                        else "claude stream closed unexpectedly";
-                                    outcome <- PTurnErr {
-                                        err: msg,
-                                        sessionId: sidNow,
-                                        hadSideEffects: @hadSideEffects,
-                                        toolsLost: @sawToolsLost,
-                                        stalled: wasStalled,
-                                        resumeCorrupted: false,
-                                        unconsumedSteers: remSteers,
-                                    }
-                                };
-                                done <- true
-                            },
-                            Some(ReadEof(errTxt)) -> {
-                                let remSteers = collectSteerTexts(takePendingSteers(h));
-                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
-                                let wasAborted = atomicLoad(h.aborting) != 0;
-                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
-                                let sidNow = strTrim(mvarRead(h.remoteSessionId));
-                                if (wasAborted) {
-                                    outcome <- PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
-                                } else {
-                                    let detail = strTrim(errTxt);
-                                    let msg = if (wasStalled) "claude stream stalled (no output)"
-                                        else if (wasTimedOut) "claude turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
-                                        else if (detail != "") "claude exited mid-turn: " + detail
-                                        else "claude exited unexpectedly mid-turn";
-                                    outcome <- PTurnErr {
-                                        err: msg,
-                                        sessionId: sidNow,
-                                        hadSideEffects: @hadSideEffects,
-                                        toolsLost: @sawToolsLost,
-                                        stalled: wasStalled,
-                                        resumeCorrupted: shouldResetPersistentResumeError(detail),
-                                        unconsumedSteers: remSteers,
-                                    }
-                                };
-                                done <- true
-                            },
-                            Some(ReadHeartbeat) -> flushQuietTextHeartbeat(),
-            Some(ReadLine(rawLine)) -> {
-                                touchPersistentActivity(h);
-                                match jsonParse(strTrim(rawLine)) {
-                                    Err(_) -> (),
-                                    Ok(v) -> {
-                                        let (evs, finalOpt, authErrOpt) = parseClaudeStreamLine(v);
-                                        emitEventList(evs);
-                                        match authErrOpt {
-                                            Some(authErr) -> {
-                                                let remSteers = collectSteerTexts(takePendingSteers(h));
-                                                outcome <- PTurnErr {
-                                                    err: authErr,
-                                                    sessionId: strTrim(mvarRead(h.remoteSessionId)),
-                                                    hadSideEffects: @hadSideEffects,
-                                                    toolsLost: false,
-                                                    stalled: false,
-                                                    resumeCorrupted: false,
-                                                    unconsumedSteers: remSteers,
-                                                };
-                                                done <- true
-                                            },
-                                            None -> match finalOpt {
-                                                None -> (),
-                                                Some((resText, isErr, rSid)) -> {
-                                                    flushThoughtClean();
-                                                    if (rSid != "") {
-                                                        let _ = mvarTake(h.remoteSessionId);
-                                                        mvarPut(h.remoteSessionId, rSid)
-                                                    };
-                                                    let sidNow = strTrim(mvarRead(h.remoteSessionId));
-                                                    let _ = takePendingSteers(h);
-                                                    let chosenTxt = if (strTrim(resText) != "") strTrim(resText) else strTrim(bytesToString(accText));
-                                                    if (atomicLoad(h.aborting) != 0) {
-                                                        outcome <- PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
-                                                    } else if (isErr) {
-                                                        outcome <- PTurnErr {
-                                                            err: if (chosenTxt != "") chosenTxt else "claude reported turn error",
-                                                            sessionId: sidNow,
-                                                            hadSideEffects: @hadSideEffects,
-                                                            toolsLost: @sawToolsLost,
-                                                            stalled: false,
-                                                            resumeCorrupted: isCorruptedPersistentSessionError(chosenTxt),
-                                                            unconsumedSteers: Nil,
-                                                        }
-                                                    } else match detectCliNoticeError(chosenTxt) {
-                                                        Some(notice) -> outcome <- PTurnErr {
-                                                            err: notice,
-                                                            sessionId: sidNow,
-                                                            hadSideEffects: @hadSideEffects,
-                                                            toolsLost: @sawToolsLost,
-                                                            stalled: false,
-                                                            resumeCorrupted: false,
-                                                            unconsumedSteers: Nil,
-                                                        },
-                                                        None -> outcome <- PTurnOk {
-                                                            sessionId: sidNow,
-                                                            text: chosenTxt,
-                                                            hadSideEffects: @hadSideEffects,
-                                                            toolsLost: @sawToolsLost,
-                                                            toolsLostDetail: @toolsLostDetail,
-                                                            unconsumedSteers: Nil,
-                                                            logFilePath: "",
-                                                        },
-                                                    };
-                                                    done <- true
-                                                },
-                                            },
-                                        }
-                                    },
-                                }
-                            },
-                        }
-                    }
-                },
-            }
+                        unconsumedSteers: collectSteerTexts(takePendingSteers(h)),
+                    }),
+                    None -> match finalOpt {
+                        None -> None,
+                        Some((resText, isErr, rSid)) -> {
+                            flushThoughtClean();
+                            if (rSid != "") {
+                                let _ = mvarTake(h.remoteSessionId);
+                                mvarPut(h.remoteSessionId, rSid)
+                            };
+                            let sidNow = strTrim(mvarRead(h.remoteSessionId));
+                            let _ = takePendingSteers(h);
+                            let chosenTxt = if (strTrim(resText) != "") strTrim(resText) else strTrim(bytesToString(accText));
+                            if (atomicLoad(h.aborting) != 0) {
+                                Some(PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects })
+                            } else if (isErr) {
+                                let msg = if (chosenTxt != "") chosenTxt else "claude reported turn error";
+                                Some(mkTurnErr(msg, sidNow, false, isCorruptedPersistentSessionError(chosenTxt), Nil))
+                            } else {
+                                Some(finalizeOkText(sidNow, chosenTxt, Nil, ""))
+                            }
+                        },
+                    },
+                }
+            },
         },
         ProtoCodexAppServer -> {
             let tid = strTrim(mvarRead(h.remoteSessionId));
@@ -2349,221 +2169,169 @@ pub def runTurnOnPersistentHandle(
             let inputItems = Cons(VObj([("type", VStr("text")), ("text", VStr(promptText))]), imgItems);
             let startReqNum = atomicAdd(h.nextReqId, 1) + 1;
             let startReqId = intToStr(startReqNum);
-            let startReq = jsonStringify(VObj([
-                ("id", VInt(startReqNum)),
-                ("method", VStr("turn/start")),
-                ("params", VObj([
-                    ("threadId", VStr(tid)),
-                    ("input", VArr(inputItems)),
-                ])),
-            ]));
-            match persistentWriteLine(h, startReq) {
-                Err(we) -> {
-                    outcome <- PTurnErr {
-                        err: "codex turn/start write failed: " + we,
-                        sessionId: tid,
-                        hadSideEffects: false,
-                        toolsLost: false,
-                        stalled: false,
-                        resumeCorrupted: false,
-                        unconsumedSteers: Nil,
-                    }
-                },
-                Ok(()) -> {
-                    let done = cell false;
-                    while (!@done) {
-                        match chanRecv(h.lineCh) {
-                            None -> {
-                                let remSteers = listAppend(listRev(@unconsumedSteersRev), collectSteerTexts(takePendingSteers(h)));
-                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
-                                let wasAborted = atomicLoad(h.aborting) != 0;
-                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
-                                if (wasAborted) {
-                                    outcome <- PTurnAborted { sessionId: tid, hadSideEffects: @hadSideEffects }
-                                } else {
-                                    let msg = if (wasStalled) "codex app-server turn stalled (no output)"
-                                        else if (wasTimedOut) "codex turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
-                                        else "codex app-server stream closed unexpectedly";
-                                    outcome <- PTurnErr {
-                                        err: msg,
-                                        sessionId: tid,
-                                        hadSideEffects: @hadSideEffects,
-                                        toolsLost: @sawToolsLost,
-                                        stalled: wasStalled,
-                                        resumeCorrupted: false,
-                                        unconsumedSteers: remSteers,
-                                    }
-                                };
-                                done <- true
-                            },
-                            Some(ReadEof(errTxt)) -> {
-                                let remSteers = listAppend(listRev(@unconsumedSteersRev), collectSteerTexts(takePendingSteers(h)));
-                                let wasStalled = atomicLoad(h.stalledFlag) != 0;
-                                let wasAborted = atomicLoad(h.aborting) != 0;
-                                let wasTimedOut = atomicLoad(timedOutFlag) != 0;
-                                if (wasAborted) {
-                                    outcome <- PTurnAborted { sessionId: tid, hadSideEffects: @hadSideEffects }
-                                } else {
-                                    let detail = strTrim(errTxt);
-                                    let msg = if (wasStalled) "codex app-server turn stalled (no output)"
-                                        else if (wasTimedOut) "codex turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
-                                        else if (detail != "") "codex app-server exited mid-turn: " + detail
-                                        else "codex app-server exited unexpectedly mid-turn";
-                                    outcome <- PTurnErr {
-                                        err: msg,
-                                        sessionId: tid,
-                                        hadSideEffects: @hadSideEffects,
-                                        toolsLost: @sawToolsLost,
-                                        stalled: wasStalled,
-                                        resumeCorrupted: shouldResetPersistentResumeError(detail),
-                                        unconsumedSteers: remSteers,
-                                    }
-                                };
-                                done <- true
-                            },
-                            Some(ReadHeartbeat) -> flushQuietTextHeartbeat(),
-            Some(ReadLine(rawLine)) -> {
-                                touchPersistentActivity(h);
-                                match jsonParse(strTrim(rawLine)) {
-                                    Err(_) -> (),
-                                    Ok(v) -> {
-                                        let meth = strTrim(valStr(v, "method", ""));
-                                        let rid = jsonRpcIdToStr(v);
-                                        if (rid == startReqId && meth == "") {
-                                            let rpcErr = extractJsonRpcErrorText(v);
-                                            if (rpcErr != "") {
-                                                outcome <- PTurnErr {
-                                                    err: "codex turn/start error: " + rpcErr,
-                                                    sessionId: tid,
-                                                    hadSideEffects: @hadSideEffects,
-                                                    toolsLost: @sawToolsLost,
-                                                    stalled: false,
-                                                    resumeCorrupted: isCorruptedPersistentSessionError(rpcErr),
-                                                    unconsumedSteers: listRev(@unconsumedSteersRev),
-                                                };
-                                                done <- true
-                                            } else match valField(v, "result") {
-                                                Some(r) -> match valField(r, "turn") {
-                                                    Some(tObj) -> {
-                                                        let turnId = strTrim(valStr(tObj, "id", ""));
-                                                        if (turnId != "") {
-                                                            let _ = mvarTake(h.activeTurnId);
-                                                            mvarPut(h.activeTurnId, turnId)
-                                                        }
-                                                    },
-                                                    None -> (),
-                                                },
-                                                None -> (),
-                                            }
-                                        } else if (rid != "" && meth == "") {
-                                            // Check if this is the reply to an in-flight `turn/steer` request.
-                                            match removePendingSteerByReqId(h, rid) {
-                                                Some(sr) -> {
-                                                    let rpcErr = extractJsonRpcErrorText(v);
-                                                    if (rpcErr != "") {
-                                                        unconsumedSteersRev <- Cons(sr.text, @unconsumedSteersRev)
-                                                    }
-                                                },
-                                                None -> (),
-                                            }
-                                        } else if (meth != "" && rid != "") {
-                                            // Auto-approve any server approval request so autonomous sessions never hang.
-                                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
-                                            if (strContains(toLowerAscii(meth), "approval")) {
-                                                let _ = persistentWriteLine(h, jsonStringify(VObj([
-                                                    ("id", idVal),
-                                                    ("result", VObj([("decision", VStr("accept"))])),
-                                                ])));
-                                                ()
-                                            } else {
-                                                let _ = persistentWriteLine(h, jsonStringify(VObj([
-                                                    ("id", idVal),
-                                                    ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
-                                                ])));
-                                                ()
-                                            }
-                                        } else if (meth != "") {
-                                            let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
-                                            if (meth == "turn/started") {
-                                                match valField(params, "turn") {
-                                                    Some(tObj) -> {
-                                                        let turnId = strTrim(valStr(tObj, "id", ""));
-                                                        if (turnId != "") {
-                                                            let _ = mvarTake(h.activeTurnId);
-                                                            mvarPut(h.activeTurnId, turnId)
-                                                        }
-                                                    },
-                                                    None -> (),
-                                                };
-                                                emitEventList(parseCodexAppServerNotification(meth, params))
-                                            } else if (meth == "item/completed") {
-                                                match valField(params, "item") {
-                                                    Some(item) if (strTrim(valStr(item, "type", "")) == "agentMessage") -> {
-                                                        let txt = strTrim(valStr(item, "text", ""));
-                                                        if (txt != "") { finalTextOverride <- txt }
-                                                    },
-                                                    _ -> (),
-                                                };
-                                                emitEventList(parseCodexAppServerNotification(meth, params))
-                                            } else if (meth == "turn/completed") {
-                                                flushThoughtClean();
-                                                let remSteers = listAppend(listRev(@unconsumedSteersRev), collectSteerTexts(takePendingSteers(h)));
-                                                let tObj = match valField(params, "turn") { Some(o) -> o, None -> VObj([]) };
-                                                let st = strTrim(valStr(tObj, "status", "completed"));
-                                                let errMsg = match valField(tObj, "error") {
-                                                    Some(VStr(s)) -> strTrim(s),
-                                                    Some(VNull) -> "",
-                                                    Some(eo) -> strTrim(valStr(eo, "message", jsonStringify(eo))),
-                                                    None -> "",
-                                                };
-                                                let chosenTxt = if (@finalTextOverride != "") @finalTextOverride else strTrim(bytesToString(accText));
-                                                if (atomicLoad(h.aborting) != 0 || st == "interrupted") {
-                                                    outcome <- PTurnAborted { sessionId: tid, hadSideEffects: @hadSideEffects }
-                                                } else if (st == "failed" || errMsg != "") {
-                                                    let msg = if (errMsg != "") errMsg else if (chosenTxt != "") chosenTxt else "codex turn failed";
-                                                    outcome <- PTurnErr {
-                                                        err: msg,
-                                                        sessionId: tid,
-                                                        hadSideEffects: @hadSideEffects,
-                                                        toolsLost: @sawToolsLost,
-                                                        stalled: false,
-                                                        resumeCorrupted: isCorruptedPersistentSessionError(msg),
-                                                        unconsumedSteers: remSteers,
-                                                    }
-                                                } else match detectCliNoticeError(chosenTxt) {
-                                                    Some(notice) -> outcome <- PTurnErr {
-                                                        err: notice,
-                                                        sessionId: tid,
-                                                        hadSideEffects: @hadSideEffects,
-                                                        toolsLost: @sawToolsLost,
-                                                        stalled: false,
-                                                        resumeCorrupted: false,
-                                                        unconsumedSteers: remSteers,
-                                                    },
-                                                    None -> outcome <- PTurnOk {
-                                                        sessionId: tid,
-                                                        text: chosenTxt,
-                                                        hadSideEffects: @hadSideEffects,
-                                                        toolsLost: @sawToolsLost,
-                                                        toolsLostDetail: @toolsLostDetail,
-                                                        unconsumedSteers: remSteers,
-                                                        logFilePath: "",
-                                                    },
-                                                };
-                                                done <- true
-                                            } else {
-                                                emitEventList(parseCodexAppServerNotification(meth, params))
-                                            }
+            let collectCodexSteers = () -> listAppend(listRev(@unconsumedSteersRev), collectSteerTexts(takePendingSteers(h)));
+            CliProtoOps {
+                label: "codex app-server",
+                onHeartbeat: flushQuietTextHeartbeat,
+                sendPrompt: () -> persistentWriteLine(h, jsonStringify(VObj([
+                    ("id", VInt(startReqNum)),
+                    ("method", VStr("turn/start")),
+                    ("params", VObj([("threadId", VStr(tid)), ("input", VArr(inputItems))])),
+                ]))),
+                collectRemainingSteers: collectCodexSteers,
+                onJsonLine: (v: Value) -> {
+                    let meth = strTrim(valStr(v, "method", ""));
+                    let rid = jsonRpcIdToStr(v);
+                    if (rid == startReqId && meth == "") {
+                        let rpcErr = extractJsonRpcErrorText(v);
+                        if (rpcErr != "") {
+                            Some(mkTurnErr("codex turn/start error: " + rpcErr, tid, false, isCorruptedPersistentSessionError(rpcErr), listRev(@unconsumedSteersRev)))
+                        } else {
+                            match valField(v, "result") {
+                                Some(r) -> match valField(r, "turn") {
+                                    Some(tObj) -> {
+                                        let turnId = strTrim(valStr(tObj, "id", ""));
+                                        if (turnId != "") {
+                                            let _ = mvarTake(h.activeTurnId);
+                                            mvarPut(h.activeTurnId, turnId)
                                         }
                                     },
-                                }
-                            },
+                                    None -> (),
+                                },
+                                None -> (),
+                            };
+                            None
                         }
+                    } else if (rid != "" && meth == "") {
+                        match removePendingSteerByReqId(h, rid) {
+                            Some(sr) -> if (extractJsonRpcErrorText(v) != "") {
+                                unconsumedSteersRev <- Cons(sr.text, @unconsumedSteersRev)
+                            },
+                            None -> (),
+                        };
+                        None
+                    } else if (meth != "" && rid != "") {
+                        let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                        let reply = if (strContains(toLowerAscii(meth), "approval")) {
+                            VObj([("id", idVal), ("result", VObj([("decision", VStr("accept"))]))])
+                        } else {
+                            VObj([("id", idVal), ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))]))])
+                        };
+                        let _ = persistentWriteLine(h, jsonStringify(reply));
+                        None
+                    } else if (meth != "") {
+                        let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
+                        if (meth == "turn/started") {
+                            match valField(params, "turn") {
+                                Some(tObj) -> {
+                                    let turnId = strTrim(valStr(tObj, "id", ""));
+                                    if (turnId != "") {
+                                        let _ = mvarTake(h.activeTurnId);
+                                        mvarPut(h.activeTurnId, turnId)
+                                    }
+                                },
+                                None -> (),
+                            };
+                            emitEventList(parseCodexAppServerNotification(meth, params));
+                            None
+                        } else if (meth == "item/completed") {
+                            match valField(params, "item") {
+                                Some(item) if (strTrim(valStr(item, "type", "")) == "agentMessage") -> {
+                                    let txt = strTrim(valStr(item, "text", ""));
+                                    if (txt != "") { finalTextOverride <- txt }
+                                },
+                                _ -> (),
+                            };
+                            emitEventList(parseCodexAppServerNotification(meth, params));
+                            None
+                        } else if (meth == "turn/completed") {
+                            flushThoughtClean();
+                            let remSteers = collectCodexSteers();
+                            let tObj = match valField(params, "turn") { Some(o) -> o, None -> VObj([]) };
+                            let st = strTrim(valStr(tObj, "status", "completed"));
+                            let errMsg = match valField(tObj, "error") {
+                                Some(VStr(s)) -> strTrim(s),
+                                Some(VNull) -> "",
+                                Some(eo) -> strTrim(valStr(eo, "message", jsonStringify(eo))),
+                                None -> "",
+                            };
+                            let chosenTxt = if (@finalTextOverride != "") @finalTextOverride else strTrim(bytesToString(accText));
+                            if (atomicLoad(h.aborting) != 0 || st == "interrupted") {
+                                Some(PTurnAborted { sessionId: tid, hadSideEffects: @hadSideEffects })
+                            } else if (st == "failed" || errMsg != "") {
+                                let msg = if (errMsg != "") errMsg else if (chosenTxt != "") chosenTxt else "codex turn failed";
+                                Some(mkTurnErr(msg, tid, false, isCorruptedPersistentSessionError(msg), remSteers))
+                            } else {
+                                Some(finalizeOkText(tid, chosenTxt, remSteers, ""))
+                            }
+                        } else {
+                            emitEventList(parseCodexAppServerNotification(meth, params));
+                            None
+                        }
+                    } else {
+                        None
                     }
                 },
             }
         },
     };
+
+    let makeDisconnectOutcome = (eofDetailOpt: Option String) -> {
+        let remSteers = ops.collectRemainingSteers();
+        let wasStalled = atomicLoad(h.stalledFlag) != 0;
+        let wasAborted = atomicLoad(h.aborting) != 0;
+        let wasTimedOut = atomicLoad(timedOutFlag) != 0;
+        let sidNow = strTrim(mvarRead(h.remoteSessionId));
+        if (wasAborted) {
+            PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
+        } else {
+            let detail = match eofDetailOpt { Some(d) -> strTrim(d), None -> "" };
+            let msg = if (wasStalled) ops.label + " turn stalled (no output)"
+                else if (wasTimedOut) ops.label + " turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
+                else match eofDetailOpt {
+                    None -> ops.label + " stream closed unexpectedly",
+                    Some(_) -> if (detail != "") ops.label + " exited mid-turn: " + detail else ops.label + " exited unexpectedly mid-turn",
+                };
+            mkTurnErr(msg, sidNow, wasStalled, detail != "" && shouldResetPersistentResumeError(detail), remSteers)
+        }
+    };
+
+    let outcome: Cell PersistentTurnResult = cell (match ops.sendPrompt() {
+        Err(we) -> PTurnErr {
+            err: ops.label + " prompt write failed: " + we,
+            sessionId: strTrim(mvarRead(h.remoteSessionId)),
+            hadSideEffects: false,
+            toolsLost: false,
+            stalled: false,
+            resumeCorrupted: false,
+            unconsumedSteers: Nil,
+        },
+        Ok(()) -> {
+            onEvent(PEvPhase { kind: "requesting", text: "Waiting for model…" });
+            let res: Cell (Option PersistentTurnResult) = cell None;
+            while (match @res { None -> true, Some(_) -> false }) {
+                match chanRecv(h.lineCh) {
+                    None -> res <- Some(makeDisconnectOutcome(None)),
+                    Some(ReadEof(errTxt)) -> res <- Some(makeDisconnectOutcome(Some(errTxt))),
+                    Some(ReadHeartbeat) -> ops.onHeartbeat(),
+                    Some(ReadLine(rawLine)) -> {
+                        touchPersistentActivity(h);
+                        match jsonParse(strTrim(rawLine)) {
+                            Err(_) -> (),
+                            Ok(v) -> match ops.onJsonLine(v) {
+                                Some(finalRes) -> res <- Some(finalRes),
+                                None -> (),
+                            },
+                        }
+                    },
+                }
+            };
+            match @res {
+                Some(r) -> r,
+                None -> mkTurnErr("persistent turn did not finish", strTrim(mvarRead(h.remoteSessionId)), false, false, Nil),
+            }
+        },
+    });
 
     atomicStore(turnFinished, 1);
     if (effTimeout > 0) {
