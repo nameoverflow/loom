@@ -146,7 +146,7 @@ args = []
 
 # Optional built-in IM channels (`loom serve` runs pull/WS channels automatically):
 # 0. WeChat Personal iLink Bot (QR scan, auto-loaded from ~/.loom/wechat_*.json):
-#    Run `./build/loom wechat-login` or click "Connect WeChat" in WebUI -> IM tab.
+#    Run `./build/loom wechat-login [name] [--space <space_id>]` or click "Connect WeChat" in WebUI -> IM tab.
 # 1. Telegram / 2. Slack Socket Mode / 3. WeCom AI Bot WS / 4. Feishu Webhook / 5. Generic Webhook
-#    Configured via [[im_channels]] entries.
+#    Configured via [[im_channels]] entries (supports optional `default_space = "<space_id>"`).
 ```
