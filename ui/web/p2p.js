@@ -154,19 +154,32 @@
           }
         }
       }
+      const status = meta.status || 200;
+      const isNullBody = status === 101 || status === 204 || status === 205 || status === 304;
+      const enc = (hdrs.get("content-encoding") || "").toLowerCase();
+      const canGunzip = !isNullBody && enc.includes("gzip") && typeof DecompressionStream === "function";
+      if (canGunzip) {
+        hdrs.delete("content-encoding");
+        hdrs.delete("content-length");
+      }
       hdrs.set("X-Loom-Transport", "p2p");
-      const stream = new ReadableStream({
-        start(controller) {
-          entry.controller = controller;
-        },
-        cancel() {
-          pendingReqs.delete(meta.id);
-          if (dc && dc.readyState === "open") {
-            try { dc.send(encodeFrame({ t: "abort", id: meta.id })); } catch (_) {}
-          }
-        },
-      });
-      entry.resolveHeaders(new Response(stream, { status: meta.status || 200, headers: hdrs }));
+      if (isNullBody) {
+        entry.resolveHeaders(new Response(null, { status, headers: hdrs }));
+      } else {
+        const stream = new ReadableStream({
+          start(controller) {
+            entry.controller = controller;
+          },
+          cancel() {
+            pendingReqs.delete(meta.id);
+            if (dc && dc.readyState === "open") {
+              try { dc.send(encodeFrame({ t: "abort", id: meta.id })); } catch (_) {}
+            }
+          },
+        });
+        const resBody = canGunzip ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
+        entry.resolveHeaders(new Response(resBody, { status, headers: hdrs }));
+      }
     } else if (meta.t === "res_c") {
       if (entry.controller && payload && payload.byteLength > 0) {
         try { entry.controller.enqueue(new Uint8Array(payload)); } catch (_) {}
@@ -288,6 +301,10 @@
     if (init && init.headers) {
       const h = new Headers(init.headers);
       h.forEach((v, k) => { hdrObj[k] = v; });
+    }
+    const acceptHdr = String(hdrObj["accept"] || "").toLowerCase();
+    if (typeof DecompressionStream === "function" && !hdrObj["accept-encoding"] && !acceptHdr.includes("text/event-stream")) {
+      hdrObj["accept-encoding"] = "gzip";
     }
     let bodyBytes = null;
     if (init && init.body != null && method !== "GET" && method !== "HEAD") {
