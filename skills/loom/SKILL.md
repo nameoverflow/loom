@@ -35,7 +35,7 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 
 ### 2.1 Sessionless Router、Persistent Spaces 与 13 个正交工具
 - **Persistent Spaces（隔离注意力，共享能力）**：默认保留 `"main"` Space（`sessions/router.jsonl`），可按低关联长期领域创建持久 Space（`spaces.json`）。每个 Space 独享独立 Router 对话流（`sessions/router_<id>.jsonl`）、独立并发 Actor 与锁、归属 Task/Trigger 与唤醒路由（`space_id`）、独立 Space 记忆（`spaces/<id>/MEMORY.md`）及可选默认 `workdir` / `model` / `thinking_level` / `instructions`；账号配额池、MCP、Skills、浏览器、IM 渠道、文件系统与只读跨 Space `search` 全局共享。
-- 每次调用注入全局 Shared Workspace Memory + 外部只读记忆 + 当前 Space Memory（非 `main` 时）、所有 Spaces 索引、当前 Space 的 Top-8 开放任务板、最近 5 条失败任务（`Recently Failed`）、最近 5 条已完成任务（`Recently Done`）与热加载共享 Skills 索引。
+- 首次会话（及内容哈希变化热加载时）注入全局 Shared Workspace Memory + 外部只读记忆 + 当前 Space Memory（非 `main` 时）、所有 Spaces / IM 渠道与共享 Skills 索引；`--resume` 增量回合不再重复粘贴这些半静态上下文，仅携带当前回复渠道与活跃任务（`running` / `needs_input`），已完成/已失败任务由 Router 在派单或追问前按需通过 `search` 检索并优先用 `task_send` 复用。
 - **Explicit Egress + Held Post + 一等交互卡片**：纯文本 assistant 输出仅作为内部思考，不对用户可见；所有可见回复、跨渠道推送、附件发送（`files`）与结构化决策卡片（`card: {type: "options"|"text", options: [...]}`，含 `recommended` 与零 Token `action: "close"`；可 `withdraw_card_id` 撤回旧卡片）必须通过 `send_message` 完成。思考期间有新用户消息到达时，`send_message` 返回 `held:` 令 Router 重读后再答；IM 端自动渲染为 `1/2/3` 编号快捷回复。
 - **13 个 Router 工具**：
   - 交互、记忆与技能：`send_message`、`memory_update`（`scope: "space"|"global"`，`mode: "append"|"replace"`，每层软上限 4 KB）、`skill_upsert`（直接读写 `~/.loom/skills/<id>/SKILL.md`）
