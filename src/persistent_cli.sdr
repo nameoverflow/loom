@@ -24,7 +24,7 @@ use std.path.{pathJoin}
 use std.str.{intToStr, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use util.{toLowerAscii}
 use sys.env.{getEnv}
-use sys.fs.{fileExists, mkdirAll, readFile}
+use sys.fs.{fileExists, fileMtimeMs, mkdirAll, readFile}
 use sys.proc.{
     Command, Null, Piped, childStderr, childStdin, childStdout, cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio,
     command, pipeClose, pipeRead, spawn as procSpawn,
@@ -42,7 +42,7 @@ use accounts.{
 use provider.{detectCliNoticeError}
 use runtime.{
     PersistentHandle, PersistentProtocol, PersistentReadMsg, ProtoAgyAcp, ProtoClaudeStream,
-    ProtoCodexAppServer, ReadEof, ReadLine, RuntimeHub, SteerRecord, decPersistentOpenCalls,
+    ProtoCodexAppServer, ReadEof, ReadHeartbeat, ReadLine, RuntimeHub, SteerRecord, decPersistentOpenCalls,
     disposePersistentHandle, disposePersistentSession, getPersistentSession, incPersistentOpenCalls,
     markPersistentTurnEnd, markPersistentTurnStart, peekPendingSteers, persistentWriteLine,
     putPersistentSession, registerChildDeadline, registerSlidingChildDeadline,
@@ -58,9 +58,11 @@ use runtime.{
 pub data PersistentEvent {
     PEvSessionId(String),
     PEvProgress(String),
+    PEvPhase { kind: String, text: String },
     PEvToolCall { callId: String, toolName: String, inputJson: String },
     PEvToolResult { callId: String, toolName: String, output: String, isError: Bool, durationMs: Int },
     PEvThought(String),
+    PEvTextSegment(String),
     PEvUsage {
         modelCalls: Int,
         inputTokens: Int,
@@ -473,15 +475,206 @@ def extractAcpToolName(update: Value): String = {
     }
 }
 
+/// Return `true` when `toolName` spawns an internal CLI subagent (`invoke_subagent`, `agent`, `spawn_agent`, etc.).
+pub def isSubagentLaunchToolName(toolName: String): Bool = {
+    let low = toLowerAscii(strTrim(toolName));
+    low == "invoke_subagent"
+        || low == "run invoke_subagent"
+        || strEndsWith(low, "invoke_subagent")
+        || low == "spawn_agent"
+        || low == "agent"
+        || low == "task"
+}
+
+def findSubstrFrom(hay: String, needle: String, startIdx: Int): Int = {
+    let hn = strLen(hay);
+    let nn = strLen(needle);
+    if (nn == 0 || startIdx < 0 || startIdx + nn > hn) {
+        -1
+    } else {
+        let firstB = strByteAt(needle, 0);
+        let limit = hn - nn;
+        let i = cell startIdx;
+        let found = cell (-1);
+        while (@found < 0 && @i <= limit) {
+            if (strByteAt(hay, @i) == firstB) {
+                let j = cell 1;
+                let ok = cell true;
+                while (@ok && @j < nn) {
+                    if (strByteAt(hay, @i + @j) != strByteAt(needle, @j)) {
+                        ok <- false
+                    } else {
+                        j <- @j + 1
+                    }
+                };
+                if (@ok) { found <- @i }
+            };
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+def extractQuotedValueAfterKey(text: String, keyToken: String): String = {
+    let idx = findSubstrFrom(text, keyToken, 0);
+    if (idx < 0) {
+        ""
+    } else {
+        let n = strLen(text);
+        let i = cell (idx + strLen(keyToken));
+        // Skip optional escaped quote / colon / whitespace until value quote
+        while (@i < n && (strByteAt(text, @i) == 32 || strByteAt(text, @i) == 9 || strByteAt(text, @i) == 58 || strByteAt(text, @i) == 92 || strByteAt(text, @i) == 34)) {
+            i <- @i + 1
+        };
+        let start = @i;
+        while (@i < n && strByteAt(text, @i) != 34 && strByteAt(text, @i) != 92 && strByteAt(text, @i) != 10 && strByteAt(text, @i) != 13 && strByteAt(text, @i) != 32) {
+            i <- @i + 1
+        };
+        if (@i > start) strSlice(text, start, @i) else ""
+    }
+}
+
+def extractSenderIdFromMsgLine(line: String): String = {
+    let idx = findSubstrFrom(line, "sender=", 0);
+    if (idx < 0) {
+        ""
+    } else {
+        let start = idx + 7;
+        let n = strLen(line);
+        let k = cell start;
+        let stop = cell false;
+        while (!@stop && @k < n) {
+            let b = strByteAt(line, @k);
+            let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95;
+            if (ok) { k <- @k + 1 } else { stop <- true }
+        };
+        if (@k > start) strSlice(line, start, @k) else ""
+    }
+}
+
+def stripFileUriPrefix(uri: String): String =
+    if (strStartsWith(uri, "file://")) strSlice(uri, 7, strLen(uri)) else uri
+
+/// Pure, unit-testable parser for an `agy` parent `transcript.jsonl` to count subagents launched
+/// in the current turn (since the last `USER_INPUT`), how many have already reported back via
+/// `[Message] ... sender=<id>`, and the local transcript file paths of still-pending subagents.
+pub def parseAgySubagentProgress(parentTranscript: String, geminiDir: String): (Int, Int, List String) = {
+    let lines = strSplitChar(parentTranscript, '\n');
+    let launched: Cell (List (String, String)) = cell Nil;
+    let doneIds: Cell (List String) = cell Nil;
+    let cur = cell lines;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(ln, rest) -> {
+                cur <- rest;
+                if (strContains(ln, "\"USER_INPUT\"") && strContains(ln, "\"type\"")) {
+                    launched <- Nil;
+                    doneIds <- Nil
+                } else if (strContains(ln, "Created the following subagent:") && strContains(ln, "conversationId")) {
+                    let cid = extractQuotedValueAfterKey(ln, "conversationId");
+                    if (cid != "") {
+                        let rawUri = extractQuotedValueAfterKey(ln, "logAbsoluteUri");
+                        let logPath = if (rawUri != "") {
+                            stripFileUriPrefix(rawUri)
+                        } else if (strTrim(geminiDir) != "") {
+                            pathJoin(strTrim(geminiDir), "antigravity-cli/brain/" + cid + "/.system_generated/logs/transcript.jsonl")
+                        } else {
+                            ""
+                        };
+                        let dup = cell false;
+                        let lc = cell @launched;
+                        while (!@dup && match @lc { Nil -> false, _ -> true }) {
+                            match @lc {
+                                Cons((eid, _), lr) -> if (eid == cid) { dup <- true } else { lc <- lr },
+                                Nil -> (),
+                            }
+                        };
+                        if (!@dup) {
+                            launched <- Cons((cid, logPath), @launched)
+                        }
+                    }
+                } else if (strContains(ln, "[Message]") && strContains(ln, "sender=")) {
+                    let sid = extractSenderIdFromMsgLine(ln);
+                    if (sid != "" && !contains(@doneIds, sid)) {
+                        doneIds <- Cons(sid, @doneIds)
+                    }
+                }
+            },
+            Nil -> (),
+        }
+    };
+    let total = cell 0;
+    let doneCnt = cell 0;
+    let pendingPaths: Cell (List String) = cell Nil;
+    let lc2 = cell listRev(@launched);
+    while (match @lc2 { Nil -> false, _ -> true }) {
+        match @lc2 {
+            Cons((cid, lp), rest) -> {
+                lc2 <- rest;
+                total <- @total + 1;
+                if (contains(@doneIds, cid)) {
+                    doneCnt <- @doneCnt + 1
+                } else if (lp != "") {
+                    pendingPaths <- Cons(lp, @pendingPaths)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    (@total, @doneCnt, listRev(@pendingPaths))
+}
+
+/// Detect whether the tail of an `agy` `--log-file` shows an active upstream retry backoff (e.g. HTTP 503/429).
+pub def detectAgyLogRetryNotice(logText: String): Option String = {
+    let trimmed = strTrim(logText);
+    if (trimmed == "") {
+        None
+    } else {
+        let len = strLen(trimmed);
+        let tail = if (len > 4096) strSlice(trimmed, len - 4096, len) else trimmed;
+        let lines = listRev(strSplitChar(tail, '\n'));
+        let cur = cell lines;
+        let res: Cell (Option String) = cell None;
+        let checked = cell 0;
+        while (@checked < 4 && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(ln, rest) -> {
+                    cur <- rest;
+                    let t = strTrim(ln);
+                    if (t != "") {
+                        checked <- @checked + 1;
+                        let low = toLowerAscii(t);
+                        if (strContains(low, "retrying in ")) {
+                            if (strContains(low, "503") || strContains(low, "no capacity")) {
+                                res <- Some("Retrying model request (upstream busy)…")
+                            } else if (strContains(low, "429") || strContains(low, "rate limit") || strContains(low, "quota")) {
+                                res <- Some("Retrying model request (rate limited)…")
+                            } else {
+                                res <- Some("Retrying model request…")
+                            };
+                            checked <- 99
+                        } else if (strContains(low, "streamgeneratecontent")) {
+                            // Latest line is a fresh streaming request — retry already moved on.
+                            checked <- 99
+                        }
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        @res
+    }
+}
+
 /// Pure, unit-testable parser for ACP `session/update` `params.update` objects.
 pub def parseAcpUpdateFrames(update: Value): List PersistentEvent = {
     let kind = strTrim(valStr(update, "sessionUpdate", ""));
     if (kind == "agent_message_chunk") {
         let txt = extractAcpContentText(valField(update, "content"));
-        if (txt != "") [PEvText(txt), PEvProgress("Writing…")] else Nil
+        if (txt != "") [PEvText(txt), PEvPhase { kind: "writing", text: "Writing…" }] else Nil
     } else if (kind == "agent_thought_chunk") {
         let txt = extractAcpContentText(valField(update, "content"));
-        if (txt != "") [PEvThought(txt), PEvProgress("Thinking…")] else Nil
+        if (txt != "") [PEvThought(txt), PEvPhase { kind: "thinking", text: "Thinking…" }] else Nil
     } else if (kind == "tool_call") {
         let cid = strTrim(valStr(update, "toolCallId", ""));
         if (cid == "") {
@@ -512,7 +705,7 @@ pub def parseAcpUpdateFrames(update: Value): List PersistentEvent = {
                         isError: st == "failed",
                         durationMs: 0,
                     },
-                    PEvProgress("Thinking…"),
+                    PEvPhase { kind: "requesting", text: "Waiting for model…" },
                 ]
             } else {
                 [callEv]
@@ -540,7 +733,7 @@ pub def parseAcpUpdateFrames(update: Value): List PersistentEvent = {
                     isError: st == "failed",
                     durationMs: 0,
                 },
-                PEvProgress("Thinking…"),
+                PEvPhase { kind: "requesting", text: "Waiting for model…" },
             ]
         }
     } else if (kind == "usage_update") {
@@ -602,13 +795,13 @@ pub def buildAcpPermissionResponse(reqIdVal: Value, params: Value): String = {
 /// Pure, unit-testable parser for Codex `app-server` JSON-RPC notifications.
 pub def parseCodexAppServerNotification(method: String, params: Value): List PersistentEvent = {
     if (method == "turn/started") {
-        [PEvProgress("Thinking…")]
+        [PEvPhase { kind: "requesting", text: "Waiting for model…" }]
     } else if (method == "item/agentMessage/delta") {
         let delta = valStr(params, "delta", "");
-        if (delta != "") [PEvText(delta), PEvProgress("Writing…")] else Nil
+        if (delta != "") [PEvText(delta), PEvPhase { kind: "writing", text: "Writing…" }] else Nil
     } else if (method == "item/reasoning/textDelta" || method == "item/reasoning/summaryTextDelta") {
         let delta = valStr(params, "delta", "");
-        if (delta != "") [PEvThought(delta), PEvProgress("Thinking…")] else Nil
+        if (delta != "") [PEvThought(delta), PEvPhase { kind: "thinking", text: "Thinking…" }] else Nil
     } else if (method == "thread/tokenUsage/updated") {
         let uOpt = match valField(params, "tokenUsage") {
             Some(tu) -> match valField(tu, "last") { Some(l) -> Some(l), None -> Some(tu) },
@@ -775,10 +968,10 @@ pub def parseClaudeStreamLine(v: Value): (List PersistentEvent, Option (String, 
             if (status == 401 || status == 403 || strContains(toLowerAscii(errMsg), "unauthorized") || strContains(toLowerAscii(errMsg), "invalid_grant")) {
                 (Nil, None, Some("claude authentication failed (HTTP " + intToStr(status) + "): " + errMsg))
             } else {
-                ([PEvProgress("Retrying upstream…")], None, None)
+                ([PEvPhase { kind: "retrying", text: "Retrying upstream…" }], None, None)
             }
         } else {
-            let evs = if (sid != "") [PEvSessionId(sid), PEvProgress("Thinking…")] else [PEvProgress("Thinking…")];
+            let evs = if (sid != "") [PEvSessionId(sid), PEvPhase { kind: "requesting", text: "Waiting for model…" }] else [PEvPhase { kind: "requesting", text: "Waiting for model…" }];
             (evs, None, None)
         }
     } else if (kind == "result") {
@@ -818,7 +1011,7 @@ pub def parseClaudeStreamLine(v: Value): (List PersistentEvent, Option (String, 
                         let th = strTrim(valStr(blk, "thinking", ""));
                         if (th != "") {
                             evRev <- Cons(PEvThought(th), @evRev);
-                            evRev <- Cons(PEvProgress("Thinking…"), @evRev)
+                            evRev <- Cons(PEvPhase { kind: "thinking", text: "Thinking…" }, @evRev)
                         }
                     } else if (bt == "tool_use") {
                         let nm = valStr(blk, "name", "tool");
@@ -832,7 +1025,7 @@ pub def parseClaudeStreamLine(v: Value): (List PersistentEvent, Option (String, 
                         let txt = valStr(blk, "text", "");
                         if (txt != "") {
                             evRev <- Cons(PEvText(txt), @evRev);
-                            evRev <- Cons(PEvProgress("Writing…"), @evRev)
+                            evRev <- Cons(PEvPhase { kind: "writing", text: "Writing…" }, @evRev)
                         }
                     }
                 }),
@@ -866,7 +1059,7 @@ pub def parseClaudeStreamLine(v: Value): (List PersistentEvent, Option (String, 
         let evs = listRev(@evRev);
         match evs {
             Nil -> (Nil, None, None),
-            Cons(_, _) -> (listAppend(evs, [PEvProgress("Thinking…")]), None, None),
+            Cons(_, _) -> (listAppend(evs, [PEvPhase { kind: "requesting", text: "Waiting for model…" }]), None, None),
         }
     } else if (sid != "") {
         ([PEvSessionId(sid)], None, None)
@@ -889,6 +1082,21 @@ def mapEffortForProtocol(proto: PersistentProtocol, raw: String): String = {
     }
 }
 
+def resolveAgyGeminiDirForSpec(spec: PersistentOpenSpec): String =
+    match spec.protocol {
+        ProtoAgyAcp ->
+            if (!spec.account.machine && spec.account.home != "") {
+                let (_, gd) = resolveAgyDirs(spec.account.home);
+                gd
+            } else {
+                match getEnv("HOME") {
+                    Some(h) if (strTrim(h) != "") -> pathJoin(strTrim(h), ".gemini"),
+                    _ -> "",
+                }
+            },
+        _ -> "",
+    }
+
 def buildPersistentSpawnCommand(
     spec: PersistentOpenSpec,
     logFilePath: String
@@ -897,15 +1105,7 @@ def buildPersistentSpawnCommand(
     let cleanModel = if (strTrim(spec.model) != "" && strTrim(spec.model) != "mock-loom-v1") strTrim(spec.model) else "";
     let baseCmd = match spec.protocol {
         ProtoAgyAcp -> {
-            let gemDir = if (!spec.account.machine && spec.account.home != "") {
-                let (_, gd) = resolveAgyDirs(spec.account.home);
-                gd
-            } else {
-                match getEnv("HOME") {
-                    Some(h) if (strTrim(h) != "") -> pathJoin(strTrim(h), ".gemini"),
-                    _ -> "",
-                }
-            };
+            let gemDir = resolveAgyGeminiDirForSpec(spec);
             let a0 = ["acp", "--dangerously-skip-permissions", "--disable-telemetry"];
             let a1 = if (gemDir != "") listAppend(a0, ["--gemini-dir", gemDir]) else a0;
             let a2 = if (strTrim(logFilePath) != "") listAppend(a1, ["--log-file", logFilePath]) else a1;
@@ -1072,6 +1272,9 @@ def spawnPersistentHandleRaw(
         currentModelId: mvarNew(""),
         logFilePath: logFilePath,
         stateDirPath: stateDirPath,
+        geminiDirPath: resolveAgyGeminiDirForSpec(spec),
+        subagentsLaunchedInTurn: atomicNew(0),
+        activeSubagents: atomicNew(0),
         pendingSteers: mvarNew(Nil),
     })
 }
@@ -1109,6 +1312,7 @@ def waitForJsonRpcResponse(
                 result <- Err(msg);
                 done <- true
             },
+            Some(ReadHeartbeat) -> (),
             Some(ReadLine(rawLine)) -> {
                 touchPersistentActivity(h);
                 match jsonParse(strTrim(rawLine)) {
@@ -1596,19 +1800,128 @@ pub def runTurnOnPersistentHandle(
     let callIdToTool: Cell (List (String, String)) = cell Nil;
     let unconsumedSteersRev: Cell (List String) = cell Nil;
 
-    let flushThought = () -> {
-        let th = strTrim(bytesToString(accThought));
-        if (th != "") {
-            onEvent(PEvThought(th))
-        }
-    };
-    // We keep a cell Bytes so flushing resets it cleanly.
     let thoughtBufCell = cell accThought;
     let flushThoughtClean = () -> {
         let th = strTrim(bytesToString(@thoughtBufCell));
         if (th != "") {
             thoughtBufCell <- bytesNew();
             onEvent(PEvThought(th))
+        }
+    };
+    let textSegBufCell = cell bytesNew();
+    let lastTextMono = cell 0;
+    let flushTextSegClean = () -> {
+        let seg = strTrim(bytesToString(@textSegBufCell));
+        if (seg != "") {
+            textSegBufCell <- bytesNew();
+            onEvent(PEvTextSegment(seg))
+        }
+    };
+
+    let turnFinished = atomicNew(0);
+    let tickCh = h.lineCh;
+    let _ = spawn(() -> {
+        while (atomicLoad(turnFinished) == 0) {
+            sleepMs(2500);
+            if (atomicLoad(turnFinished) == 0) {
+                let _ = chanSend(tickCh, ReadHeartbeat);
+                ()
+            }
+        }
+    });
+
+    let lastLogMtime = cell {
+        if (strTrim(h.logFilePath) != "") {
+            match fileMtimeMs(h.logFilePath) { Ok(m) -> m, Err(_) -> 0 }
+        } else 0
+    };
+    let lastSubPhaseText = cell "";
+    let lastSubEmitMono = cell 0;
+    let lastRetryEmitMono = cell 0;
+
+    let probeAgyHeartbeat = (sid: String) -> {
+        let nowMono = monotonicMs();
+        if (@lastTextMono > 0 && (nowMono - @lastTextMono) >= 2000) {
+            flushTextSegClean()
+        };
+        let logAdvanced = cell false;
+        let logMtimeNow = if (strTrim(h.logFilePath) != "") {
+            match fileMtimeMs(h.logFilePath) {
+                Ok(m) -> {
+                    if (m > @lastLogMtime) {
+                        lastLogMtime <- m;
+                        logAdvanced <- true
+                    };
+                    m
+                },
+                Err(_) -> 0,
+            }
+        } else 0;
+        if (@logAdvanced) {
+            touchPersistentActivity(h);
+            match readFile(h.logFilePath) {
+                Ok(logTxt) -> match detectAgyLogRetryNotice(logTxt) {
+                    Some(retryMsg) -> if (nowMono - @lastRetryEmitMono >= 5000) {
+                        lastRetryEmitMono <- nowMono;
+                        onEvent(PEvPhase { kind: "retrying", text: retryMsg })
+                    },
+                    None -> (),
+                },
+                Err(_) -> (),
+            }
+        };
+        let quietMs = nowMono - atomicLoad(h.lastActivityMonoMs);
+        let launchedSub = atomicLoad(h.subagentsLaunchedInTurn) > 0;
+        if (strTrim(h.geminiDirPath) != "" && strTrim(sid) != "" && (launchedSub || quietMs >= 10000)) {
+            let parentPath = pathJoin(h.geminiDirPath, "antigravity-cli/brain/" + sid + "/.system_generated/logs/transcript.jsonl");
+            match readFile(parentPath) {
+                Ok(rawTranscript) -> {
+                    let (total, doneCnt, pendingPaths) = parseAgySubagentProgress(rawTranscript, h.geminiDirPath);
+                    if (total > 0 && doneCnt < total) {
+                        let maxMt = cell logMtimeNow;
+                        match fileMtimeMs(parentPath) {
+                            Ok(pm) if (pm > @maxMt) -> maxMt <- pm,
+                            _ -> (),
+                        };
+                        let pc = cell pendingPaths;
+                        while (match @pc { Nil -> false, _ -> true }) {
+                            match @pc {
+                                Cons(pp, rest) -> {
+                                    pc <- rest;
+                                    match fileMtimeMs(pp) {
+                                        Ok(sm) if (sm > @maxMt) -> maxMt <- sm,
+                                        _ -> (),
+                                    }
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        let wallNow = nowMs();
+                        if (@maxMt > 0 && (wallNow - @maxMt) < 180000) {
+                            atomicStore(h.activeSubagents, total - doneCnt);
+                            touchPersistentActivity(h);
+                            let msg = "Waiting for subagents (" + intToStr(doneCnt) + "/" + intToStr(total) + " done)…";
+                            if (msg != @lastSubPhaseText || (nowMono - @lastSubEmitMono) >= 15000) {
+                                lastSubPhaseText <- msg;
+                                lastSubEmitMono <- nowMono;
+                                onEvent(PEvPhase { kind: "waiting_subagents", text: msg })
+                            }
+                        } else {
+                            atomicStore(h.activeSubagents, 0)
+                        }
+                    } else {
+                        atomicStore(h.activeSubagents, 0)
+                    }
+                },
+                Err(_) -> (),
+            }
+        }
+    };
+
+    let flushQuietTextHeartbeat = () -> {
+        let nowMono = monotonicMs();
+        if (@lastTextMono > 0 && (nowMono - @lastTextMono) >= 2000) {
+            flushTextSegClean()
         }
     };
 
@@ -1622,18 +1935,26 @@ pub def runTurnOnPersistentHandle(
     let emitEvent = (ev: PersistentEvent) -> {
         match ev {
             PEvThought(delta) -> {
+                flushTextSegClean();
                 let _ = bytesPushStr(@thoughtBufCell, delta);
                 ()
             },
             PEvText(delta) -> {
                 flushThoughtClean();
                 let _ = bytesPushStr(accText, delta);
+                let _ = bytesPushStr(@textSegBufCell, delta);
+                lastTextMono <- monotonicMs();
                 onEvent(ev)
             },
             PEvToolCall { callId, toolName, inputJson } -> {
                 flushThoughtClean();
+                flushTextSegClean();
                 hadSideEffects <- true;
                 incPersistentOpenCalls(h);
+                if (isSubagentLaunchToolName(toolName)) {
+                    let _ = atomicAdd(h.subagentsLaunchedInTurn, 1);
+                    ()
+                };
                 if (callId != "" && toolName != "") {
                     callIdToTool <- Cons((callId, toolName), @callIdToTool)
                 };
@@ -1655,6 +1976,14 @@ pub def runTurnOnPersistentHandle(
                     isError: isError,
                     durationMs: durationMs,
                 })
+            },
+            PEvPhase { kind, text } -> {
+                // While foreground tool calls are still in flight, do not overwrite tool status with generic "requesting".
+                if (kind == "requesting" && atomicLoad(h.openToolCalls) > 0) {
+                    ()
+                } else {
+                    onEvent(PEvPhase { kind: kind, text: text })
+                }
             },
             PEvSessionId(sid) -> {
                 if (strTrim(sid) != "") {
@@ -1711,6 +2040,7 @@ pub def runTurnOnPersistentHandle(
                     }
                 },
                 Ok(()) -> {
+                    onEvent(PEvPhase { kind: "requesting", text: "Waiting for model…" });
                     let syncOwnerFromSteers = () -> forEach(peekPendingSteers(h), (sr: SteerRecord) -> {
                         if (sr.reqId != @activeOwnerId && !contains(@supersededIds, sr.reqId)) {
                             supersededIds <- Cons(@activeOwnerId, @supersededIds);
@@ -1770,7 +2100,8 @@ pub def runTurnOnPersistentHandle(
                                 };
                                 done <- true
                             },
-                            Some(ReadLine(rawLine)) -> {
+                            Some(ReadHeartbeat) -> probeAgyHeartbeat(sid),
+            Some(ReadLine(rawLine)) -> {
                                 touchPersistentActivity(h);
                                 syncOwnerFromSteers();
                                 match jsonParse(strTrim(rawLine)) {
@@ -1932,7 +2263,8 @@ pub def runTurnOnPersistentHandle(
                                 };
                                 done <- true
                             },
-                            Some(ReadLine(rawLine)) -> {
+                            Some(ReadHeartbeat) -> flushQuietTextHeartbeat(),
+            Some(ReadLine(rawLine)) -> {
                                 touchPersistentActivity(h);
                                 match jsonParse(strTrim(rawLine)) {
                                     Err(_) -> (),
@@ -2089,7 +2421,8 @@ pub def runTurnOnPersistentHandle(
                                 };
                                 done <- true
                             },
-                            Some(ReadLine(rawLine)) -> {
+                            Some(ReadHeartbeat) -> flushQuietTextHeartbeat(),
+            Some(ReadLine(rawLine)) -> {
                                 touchPersistentActivity(h);
                                 match jsonParse(strTrim(rawLine)) {
                                     Err(_) -> (),
@@ -2232,6 +2565,7 @@ pub def runTurnOnPersistentHandle(
         },
     };
 
+    atomicStore(turnFinished, 1);
     if (effTimeout > 0) {
         unregisterChildDeadline(hub, deadlineKey)
     };

@@ -15,7 +15,7 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 - `src/main.sdr` — CLI 入口、参数解析、`service`（macOS launchd）管理、WeChat 登录、`jobs`/`job` 管理、`worker-mcp`
 - `src/types.sdr` — 核心领域 ADT（`TaskStatus`、`TaskKind`/`TriggerSpec`、`WorkerBackend`、`LoomConfig`、`TurnSource`、`ImPlatform` 等）与纯状态转换
 - `src/router.sdr` — Sessionless Router 循环（最多 16 步）、13 个正交工具定义与执行（含 `send_message` 卡片与 Held Post 保护、`task_update`、`skill_upsert`、`job_manage`）、Top-8 优先级任务板
-- `src/worker.sdr` / `src/cli_worker.sdr` / `src/persistent_cli.sdr` / `src/mcp.sdr` / `src/worker_mcp.sdr` / `src/jobs.sdr` — 外部 CLI Worker 流式与持久双向执行引擎、内置 `loom worker-mcp` 控制面桥（11 个 `loom_*` 工具）、持久后台作业托管与 `loom job notify`、会话 `--resume`、MCP 配置透传、文件/目录/Office 读取封装
+- `src/worker.sdr` / `src/cli_worker.sdr` / `src/persistent_cli.sdr` / `src/mcp.sdr` / `src/worker_mcp.sdr` / `src/jobs.sdr` — 外部 CLI Worker 流式与持久双向执行引擎（含 `agy` 子代理 transcript 与 `acp.log` 存活感知、细粒度 `phaseKind` 与 `progress_text` 中间文本落盘）、内置 `loom worker-mcp` 控制面桥（12 个 `loom_*` 工具，含 `loom_wait`）、持久后台作业托管与 `loom job notify`、会话 `--resume`、MCP 配置透传、文件/目录/Office 读取封装
 - `src/runtime.sdr` — 线程安全 `RuntimeHub`（按 Space/Task 的锁与队列、子进程组注册表、SSE 进度与版本、Router 中断与 coalescing wake、IM sink）
 - `src/store.sdr` — 无数据库平铺持久化（`loom.toml` 读写、追加式 JSONL 会话、原子 Task JSON、全局/Space Memory 与外部只读记忆、输入框草稿 `drafts.json`、artifact 溢出、IM 绑定）
 - `src/handover.sdr` — Zero-LLM Context Handover、工具闭合边界计算、`historySearch` / `historyRead`
@@ -43,16 +43,17 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
   - 委派、调度与后台作业：`task_create`、`task_send`（续跑/重试 `running`/`needs_input`/`done`/`failed` 任务，保留 `--resume` 缓存）、`task_update`（改 `project`/`tags`/`model`/`thinking_level`/`archived`、暂停或编辑 Trigger、执行 `worktree_action: "diff"|"merge"|"cleanup"`）、`task_cancel`、`trigger_create`、`job_manage`（`list`/`log`/`stop`/`start`）
 
 ### 2.2 Task 状态机、协作层级与目录生命周期
-- **4+1 状态 + 归档位**：`Running` | `NeedsInput(question)` | `Done` | `Failed(err)` | `Cancelled`，外加 `archived` 归档位（归档后隐藏并自动清理干净 git worktree）。
-- **无缝续跑与崩溃恢复**：向 `Running`/`NeedsInput`/`Done`/`Failed` 任意状态发消息均通过持久化 `cliSessionId` 续跑原 CLI 会话；仅 `Cancelled` 拒绝后续消息。服务重启时无活跃进程的 `Running` 任务自动转为 `NeedsInput` 等待安全续跑。
+- **5+1 状态 + `watching` 标志 + 归档位**：`Running` | `Waiting(reason)` | `NeedsInput(question)` | `Done` | `Failed(err)` | `Cancelled`，外加派生 `watching`（运行中 `watch` 后台作业或空闲周期 `TriggerTask`）与 `archived` 归档位（归档后隐藏并自动清理干净 git worktree）。Worker 结束本轮时若仍持有未完成 led 子任务或运行中后台作业，会自动进入 `Waiting(reason)` 而不是过早标 `Done`。
+- **无缝续跑与崩溃恢复**：向 `Running`/`Waiting`/`NeedsInput`/`Done`/`Failed` 任意状态发消息（含子任务完成、后台作业事件或人工回复）均通过持久化 `cliSessionId` 续跑原 CLI 会话；仅 `Cancelled` 拒绝后续消息。服务重启时无活跃进程的 `Running` 任务自动转为 `NeedsInput` 等待安全续跑，主动 `Waiting` 任务不受重启恢复与 stale watchdog 误报影响。
 - **专属 Scratch Workspace 与并发保护**：每个 Task 自动分配 `<dataDir>/workspaces/<tid>/`（`$LOOM_WORKSPACE`）；目标 Git 仓库已有其他 `Running` Task 占用时自动启用 `isolate_branch` 创建 `<dataDir>/worktrees/<tid>`（分支 `loom/<tid>`）。取消任务时终止进程组并级联停止非 `watch` 后台作业、取消子任务与清理 worktree；daemon 每小时惰性 GC 已归档或结束超 14 天的 workspace 与干净 worktree。
 
 ### 2.3 外部 CLI Worker、内置 `loom` MCP 桥与纯文件记忆
 - 支持 `cli:agy`、`cli:claude`、`cli:codex` 及自定义 shell 命令（`$LOOM_TASK_PROMPT`），采用**滑动活跃超时 + Stall Watchdog**两层防卡死机制：
-  - **Stall Watchdog**：持久双向会话无未返回工具调用（`openToolCalls <= 0`）且持续无输出超 `stallTimeoutMs`（Task 默认 10m、Router 默认 8m）时判卡死回收。
-  - **滑动不活跃超时（`cli_worker_timeout_ms`，默认 `1800000` 即 30m，`0` 表示禁用）**：每次流式输出、协议帧或 steer 刷新截止时间，活跃长任务不会被固定墙钟硬杀；仅持续无输出（含工具调用期死锁）超时才回收。
-- **内置 `loom` Worker MCP（`loom worker-mcp`）**：启动外部 CLI Worker 时自动注入 11 个控制面工具：
+  - **Stall Watchdog + `agy` 子代理存活感知**：持久双向会话仅在无未返回工具调用（`openToolCalls <= 0`）、无活跃 `agy` 子代理（`activeSubagents <= 0`）且 stdout/`acp.log` 持续无输出超 `stallTimeoutMs`（Task 默认 10m、Router 默认 8m）时判卡死回收。`agy` 调用 `invoke_subagent` 后，持久层会自动巡检主/子 transcript 与 `acp.log` 活跃度，展示 `waiting_subagents` 进度（如 `等待子代理（已完成 x/y）`）并刷新心跳防止误杀，同时识别 `503`/`429` 重试并按段落实时落盘中间汇报（`progress_text`）。
+  - **滑动不活跃超时（`cli_worker_timeout_ms`，默认 `1800000` 即 30m，`0` 表示禁用）**：每次流式输出、协议帧、活跃子代理/日志心跳或 steer 刷新截止时间，活跃长任务不会被固定墙钟硬杀；仅持续无输出（含工具调用期死锁）超时才回收。
+- **内置 `loom` Worker MCP（`loom worker-mcp`）**：启动外部 CLI Worker 时自动注入 12 个控制面工具：
   - `loom_ask_human(question, options?, placeholder?)` — 转入 `NeedsInput` 并呈现交互卡片（子任务时转父任务拍板）
+  - `loom_wait(reason, watch?)` — 转入主动 `Waiting(reason)`（或 `watch: true` 标记为监控中），记录时间线标记并结束本轮，等待子任务/后台作业唤醒（不触发 Router/IM 误报）
   - `loom_post(text, files?)` — 推送中途进度或附带图表/截图/文档到消息流（含已绑定 IM 线程）
   - `loom_search(query?, task_id?, space?, from_seq?, count?)` — 反查 Router 历史与历史 Task（默认当前 Space，传 `space: "all"` 或 `space: "<id>"` 跨 Space；无参列出任务摘要，传 `task_id` 直读具体任务记录；亦可直接读取/grep `<dataDir>/sessions/`、`tasks/`、`workspaces/` 明文文件）
   - `loom_trigger_create(...)` — 创建提醒、Cron 或零 Token `guard_cmd` 哨兵
@@ -98,7 +99,7 @@ loom accounts [--refresh] | account-login <id> | wechat-login [name] [--space <s
 ```
 
 ### 3.3 WebUI 特性与主要 HTTP API
-- **6 视图扁平界面**：`Router`、`All Tasks`（任务管理：状态筛选、空间切换、关键词搜索、批量归档已完成/失败任务与单条重试/归档/删除）、`Task`、`Accounts`、`IM`、`Settings`；侧边栏聚焦置顶活跃/失败项 + 最多 5 条最近已完成项 + 底部「查看全部任务」入口（纯扁平实色与 `1px` 边框，零渐变零阴影，非代码正文使用清爽无衬线排版）。
+- **6 视图扁平界面**：`Router`、`All Tasks`（任务管理：状态筛选含 `等待/监控`、空间切换、关键词搜索、批量归档已完成/失败任务与单条重试/归档/删除）、`Task`、`Accounts`、`IM`、`Settings`；侧边栏、任务详情与执行历史统一区分 **运行中**（`starting`/`requesting`/`thinking`/`writing`/`tool`）、**等待子代理**（`waiting_subagents`）、**重试中**（`retrying`）、**等待中**（`waiting`）、**监控中**（`watching`）、**待回复**（`needs_input`）、**疑似卡住** 与 **失败**（纯扁平实色与 `1px` 边框，零渐变零阴影，非代码正文使用清爽无衬线排版）。
 - **富文本与内联协议**：数学公式仅用 `$$...$$`（单 `$` 为货币）；支持 `mermaid`/`svg`/轻量 `viz`；Task/Trigger 引用统一用显式 Markdown 链接 `[Task Title](loom://task/<id>)` 渲染为可换行内联状态小卡片（缺失任务静默降级，IM 端自动降级为纯文本 `Title (tid)`）。
 - **跨端交互**：支持粘贴/拖拽图片与文件、按 Space（`router:<spaceId>`）与 Task（`task:<taskId>`）隔离持久化的输入框草稿（含文本、已上传附件与引用条，存于 `<dataDir>/drafts.json`，经 `/api/state` 自动水合与防抖/即时 `PUT /api/drafts` 保存、发送/删除时原子清空）、桌面端双击选词/三击选整段及按词按段拖拽、移动端统一导航层级 + 120Hz 零上传 GPU Overlay Slide（侧边栏抽屉与右滑返回）+ 软键盘收起零延迟回底。
 - **主要端点**：`/api/health`、`/api/p2p/status`、`/api/p2p/signal`（WebRTC DataChannel P2P 信令，搭配 `/p2p.js` 实现 `/api/*` 与 `/api/events` SSE 透明直连、断连自动回落）、`/api/state?space=<id>`（含 `drafts` 快照）、`/api/drafts`（GET/PUT/POST）、`/api/spaces`（GET/POST/DELETE）、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop`、`/api/uploads`、`/api/artifacts/:name`、`/api/tasks`（GET 查询支持 `space`/`archived`/`status` 过滤、POST 新建）、`/api/tasks/archive-batch`（POST 批量归档终结态任务）、`/api/tasks/:tid`（GET 详情、DELETE 永久删除非运行态任务，及 `/diff` `/meta` `/archive` `/message` `/cancel`）、`/api/cards/:cid/answer|withdraw`、`/api/jobs`（及 `/:jid/log` `/:jid/stop`）、`/api/accounts`（及 `/refresh` `/:aid/reset`）、`/api/im`（及 `/channels/:name/space` `/bindings` `/wechat/login/*` `/webhook/:name` `/feishu/:name`）、`/api/config`、`/api/memory`、`/api/handover`、`/api/history/search`、`/api/triggers/tick`、`/api/dev/*`。
