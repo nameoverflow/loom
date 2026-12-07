@@ -1,0 +1,685 @@
+/// Native WebRTC DataChannel P2P transport for Loom (`p2p`, zero FFI / pure Sidra).
+/// Delegates ICE/STUN/DTLS/SCTP/DCEP to `net_sdr.webrtc` and multiplexes `/api/*`
+/// HTTP requests, binary `/api/artifacts/*` responses, and real-time `/api/events`
+/// SSE streams directly between browser clients and Loom's loopback HTTP server.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{
+    Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushStr, bytesPushBytes,
+    bytesPushSlice, bytesFromString, bytesSlice, bytesToString
+}
+use std.codec.{Value, VBool, VInt, VObj, VStr}
+use std.conc.{
+    AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake, spawn
+}
+use std.str.{intToStr, parseInt, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use sys.net.{TcpStream, tcpClose, tcpConnect, tcpRead, tcpSetReadTimeout, tcpWrite}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use store.{valBool, valField, valInt, valStr}
+use net_sdr.webrtc.{
+    DataChannel, WebRtcAnswer, WebRtcConfig, WebRtcServer,
+    dcLabel, dcSendRaw, webrtcAcceptOffer, webrtcDefaultConfig, webrtcServerActivePeers,
+    webrtcServerFingerprint, webrtcServerNew
+}
+
+pub data P2pHub {
+    server: Option WebRtcServer,
+    originPort: AtomicInt,
+    initError: String,
+}
+
+pub def newP2pHub(): P2pHub =
+    match webrtcServerNew() {
+        Ok(srv) -> P2pHub {
+            server: Some(srv),
+            originPort: atomicNew(7420),
+            initError: "",
+        },
+        Err(e) -> P2pHub {
+            server: None,
+            originPort: atomicNew(7420),
+            initError: e,
+        },
+    }
+
+pub def p2pSetOriginPort(hub: P2pHub, port: Int): Void =
+    atomicStore(hub.originPort, port)
+
+pub def p2pStatusJson(hub: P2pHub): String =
+    match hub.server {
+        Some(srv) ->
+            jsonStringify(VObj([
+                ("available", VBool(true)),
+                ("activePeers", VInt(webrtcServerActivePeers(srv))),
+                ("fingerprint", VStr(webrtcServerFingerprint(srv))),
+            ])),
+        None ->
+            jsonStringify(VObj([
+                ("available", VBool(false)),
+                ("activePeers", VInt(0)),
+                ("error", VStr(hub.initError)),
+            ])),
+    }
+
+// ---------------------------------------------------------------------------
+// Wire framing: [4-byte u32 BE metaLen][UTF-8 JSON meta][optional raw payload]
+// ---------------------------------------------------------------------------
+
+def encodeWireFrame(metaJson: String, payload: String): String = {
+    let mlen = strLen(metaJson);
+    let b = bytesNew();
+    bytesPushByte(b, (mlen >> 24) & 255);
+    bytesPushByte(b, (mlen >> 16) & 255);
+    bytesPushByte(b, (mlen >> 8) & 255);
+    bytesPushByte(b, mlen & 255);
+    bytesPushStr(b, metaJson);
+    if (strLen(payload) > 0) bytesPushStr(b, payload);
+    bytesToString(b)
+}
+
+def decodeWireFrame(raw: String): Option (String, String) = {
+    let total = strLen(raw);
+    if (total < 4) {
+        None
+    } else {
+        let mlen = ((strByteAt(raw, 0) & 255) << 24)
+            | ((strByteAt(raw, 1) & 255) << 16)
+            | ((strByteAt(raw, 2) & 255) << 8)
+            | (strByteAt(raw, 3) & 255);
+        if (mlen <= 0 || 4 + mlen > total) None
+        else Some((strSlice(raw, 4, 4 + mlen), strSlice(raw, 4 + mlen, total)))
+    }
+}
+
+def sendMeta(dc: DataChannel, pairs: List (String, Value), payload: String): Void = {
+    let _ = dcSendRaw(dc, encodeWireFrame(jsonStringify(VObj(pairs)), payload));
+    ()
+}
+
+def sendReqErr(dc: DataChannel, reqId: Int, msg: String): Void =
+    sendMeta(dc, [
+        ("t", VStr("err")),
+        ("id", VInt(reqId)),
+        ("message", VStr(msg)),
+    ], "")
+
+// ---------------------------------------------------------------------------
+// Path & header sanitization
+// ---------------------------------------------------------------------------
+
+def asciiLower(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i) & 255;
+        if (ch >= 65 && ch <= 90) bytesPushByte(b, ch + 32)
+        else bytesPushByte(b, ch);
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def strContainsSub(hay: String, needle: String): Bool = {
+    let hn = strLen(hay);
+    let nn = strLen(needle);
+    if (nn == 0) true
+    else if (nn > hn) false
+    else {
+        let i = cell 0;
+        let found = cell false;
+        while (@i + nn <= hn && !@found) {
+            if (strSlice(hay, @i, @i + nn) == needle) found <- true;
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+def isSafeApiPath(p: String): Bool =
+    strStartsWith(p, "/api/")
+    && !strStartsWith(p, "/api/p2p/")
+    && !strContainsSub(p, "..")
+    && !strContainsSub(p, "://")
+    && !strContainsSub(p, "\r")
+    && !strContainsSub(p, "\n")
+
+def isAllowedReqHeader(low: String): Bool =
+    low == "accept"
+    || low == "content-type"
+    || low == "authorization"
+    || low == "x-loom-token"
+    || low == "cookie"
+    || low == "if-none-match"
+    || low == "if-modified-since"
+    || low == "range"
+    || low == "cache-control"
+
+def isAllowedResHeader(low: String): Bool =
+    low == "content-type"
+    || low == "cache-control"
+    || low == "etag"
+    || low == "content-length"
+    || low == "content-disposition"
+    || low == "accept-ranges"
+    || low == "content-range"
+    || low == "set-cookie"
+    || strStartsWith(low, "x-")
+
+def isAllowedMethod(m: String): Bool =
+    m == "GET" || m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" || m == "HEAD" || m == "OPTIONS"
+
+// ---------------------------------------------------------------------------
+// Per-peer active request tracking (for aborting SSE / multi-chunk bodies)
+// ---------------------------------------------------------------------------
+
+data ActiveStream {
+    reqId: Int,
+    stream: TcpStream,
+    aborted: AtomicInt,
+}
+
+data PendingUpload {
+    reqId: Int,
+    method: String,
+    path: String,
+    headers: List (String, String),
+    body: String,
+}
+
+data PeerBridgeState {
+    streams: MVar (List ActiveStream),
+    uploads: MVar (List PendingUpload),
+}
+
+def newPeerBridgeState(): PeerBridgeState =
+    PeerBridgeState {
+        streams: mvarNew(Nil),
+        uploads: mvarNew(Nil),
+    }
+
+def registerActiveStream(st: PeerBridgeState, item: ActiveStream): Void = {
+    let cur = mvarTake(st.streams);
+    mvarPut(st.streams, Cons(item, cur))
+}
+
+def filterOutStream(xs: List ActiveStream, reqId: Int): List ActiveStream = match xs {
+    Nil -> Nil,
+    Cons(x, rest) -> if (x.reqId == reqId) filterOutStream(rest, reqId) else Cons(x, filterOutStream(rest, reqId)),
+}
+
+def unregisterActiveStream(st: PeerBridgeState, reqId: Int): Void = {
+    let cur = mvarTake(st.streams);
+    mvarPut(st.streams, filterOutStream(cur, reqId))
+}
+
+def abortStreamInList(xs: List ActiveStream, reqId: Int): List ActiveStream = match xs {
+    Nil -> Nil,
+    Cons(x, rest) ->
+        if (x.reqId == reqId) {
+            atomicStore(x.aborted, 1);
+            tcpClose(x.stream);
+            abortStreamInList(rest, reqId)
+        } else Cons(x, abortStreamInList(rest, reqId)),
+}
+
+def abortActiveStream(st: PeerBridgeState, reqId: Int): Void = {
+    let cur = mvarTake(st.streams);
+    mvarPut(st.streams, abortStreamInList(cur, reqId))
+}
+
+def closeAllStreamsList(xs: List ActiveStream): Void = match xs {
+    Nil -> (),
+    Cons(x, rest) -> {
+        atomicStore(x.aborted, 1);
+        tcpClose(x.stream);
+        closeAllStreamsList(rest)
+    },
+}
+
+def abortAllStreams(st: PeerBridgeState): Void = {
+    let cur = mvarTake(st.streams);
+    closeAllStreamsList(cur);
+    mvarPut(st.streams, Nil)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming loopback HTTP/1.1 proxy (supports chunked SSE & binary artifacts)
+// ---------------------------------------------------------------------------
+
+def findCrlfCrlf(b: Bytes): Int = {
+    let n = bytesLen(b);
+    let i = cell 0;
+    let found = cell -1;
+    while (@i + 3 < n && @found < 0) {
+        if (bytesGet(b, @i) == 13 && bytesGet(b, @i + 1) == 10 && bytesGet(b, @i + 2) == 13 && bytesGet(b, @i + 3) == 10) {
+            found <- @i
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+def findCrlfFrom(b: Bytes, start: Int): Int = {
+    let n = bytesLen(b);
+    let i = cell start;
+    let found = cell -1;
+    while (@i + 1 < n && @found < 0) {
+        if (bytesGet(b, @i) == 13 && bytesGet(b, @i + 1) == 10) {
+            found <- @i
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+def parseHexLen(s: String): Option Int = {
+    let t = strTrim(s);
+    let semi = match strIndexOfByte(t, 59, 0) { Some(i) -> i, None -> strLen(t) };
+    let clean = strTrim(strSlice(t, 0, semi));
+    let n = strLen(clean);
+    if (n == 0) {
+        None
+    } else {
+        let acc = cell 0;
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let c = strByteAt(clean, @i) & 255;
+            if (c >= 48 && c <= 57) acc <- (@acc << 4) | (c - 48)
+            else if (c >= 97 && c <= 102) acc <- (@acc << 4) | (c - 87)
+            else if (c >= 65 && c <= 70) acc <- (@acc << 4) | (c - 55)
+            else ok <- false;
+            i <- @i + 1
+        };
+        if (@ok) Some(@acc) else None
+    }
+}
+
+def emitBodyChunks(dc: DataChannel, reqId: Int, payload: String): Void = {
+    let total = strLen(payload);
+    let off = cell 0;
+    let step = 32768;
+    while (@off < total) {
+        let end = if (@off + step < total) @off + step else total;
+        sendMeta(dc, [("t", VStr("res_c")), ("id", VInt(reqId))], strSlice(payload, @off, end));
+        off <- end
+    }
+}
+
+def executeLoopbackHttp(
+    dc: DataChannel,
+    st: PeerBridgeState,
+    originPort: Int,
+    reqId: Int,
+    method: String,
+    path: String,
+    headers: List (String, String),
+    body: String,
+    sessionAuthCookie: String,
+    sessionAuthHeader: String,
+): Void = {
+    let m = if (strLen(method) == 0) "GET" else method;
+    if (!isAllowedMethod(m) || !isSafeApiPath(path)) {
+        sendReqErr(dc, reqId, "invalid P2P HTTP method or path")
+    } else {
+        match tcpConnect("127.0.0.1", originPort) {
+            Err(e) -> sendReqErr(dc, reqId, "origin connect failed: " + e),
+            Ok(stream) -> {
+                let aborted = atomicNew(0);
+                registerActiveStream(st, ActiveStream { reqId: reqId, stream: stream, aborted: aborted });
+
+                // Build HTTP/1.1 request
+                let reqBuf = bytesNew();
+                bytesPushStr(reqBuf, m + " " + path + " HTTP/1.1\r\n");
+                bytesPushStr(reqBuf, "Host: 127.0.0.1:" + intToStr(originPort) + "\r\n");
+                bytesPushStr(reqBuf, "Connection: close\r\n");
+                bytesPushStr(reqBuf, "Accept-Encoding: identity\r\n");
+                let hasCookie = cell false;
+                let hasAuth = cell false;
+                let curH = cell headers;
+                let moreH = cell true;
+                while (@moreH) {
+                    match @curH {
+                        Nil -> moreH <- false,
+                        Cons((k, v), rest) -> {
+                            curH <- rest;
+                            let lk = asciiLower(strTrim(k));
+                            if (isAllowedReqHeader(lk) && !strContainsSub(v, "\r") && !strContainsSub(v, "\n")) {
+                                if (lk == "cookie") hasCookie <- true;
+                                if (lk == "authorization") hasAuth <- true;
+                                bytesPushStr(reqBuf, k + ": " + v + "\r\n")
+                            }
+                        },
+                    }
+                };
+                if (!@hasCookie && strLen(sessionAuthCookie) > 0) {
+                    bytesPushStr(reqBuf, "Cookie: " + sessionAuthCookie + "\r\n")
+                };
+                if (!@hasAuth && strLen(sessionAuthHeader) > 0) {
+                    bytesPushStr(reqBuf, "Authorization: " + sessionAuthHeader + "\r\n")
+                };
+                let bodyLen = strLen(body);
+                if (m != "GET" && m != "HEAD") {
+                    bytesPushStr(reqBuf, "Content-Length: " + intToStr(bodyLen) + "\r\n")
+                };
+                bytesPushStr(reqBuf, "\r\n");
+                if (bodyLen > 0 && m != "GET" && m != "HEAD") {
+                    bytesPushStr(reqBuf, body)
+                };
+
+                match tcpWrite(stream, bytesToString(reqBuf)) {
+                    Err(e) -> {
+                        unregisterActiveStream(st, reqId);
+                        tcpClose(stream);
+                        if (atomicLoad(aborted) == 0) sendReqErr(dc, reqId, "origin write failed: " + e)
+                    },
+                    Ok(()) -> {
+                        // Read response headers
+                        let hdrBuf = bytesNew();
+                        let hdrEnd = cell -1;
+                        let readErr = cell "";
+                        while (@hdrEnd < 0 && strLen(@readErr) == 0 && atomicLoad(aborted) == 0) {
+                            match tcpRead(stream, 8192) {
+                                Err(e) -> readErr <- e,
+                                Ok(chunk) ->
+                                    if (strLen(chunk) == 0) {
+                                        readErr <- "unexpected EOF reading headers"
+                                    } else {
+                                        bytesPushStr(hdrBuf, chunk);
+                                        hdrEnd <- findCrlfCrlf(hdrBuf);
+                                        if (bytesLen(hdrBuf) > 65536) readErr <- "response headers too large"
+                                    },
+                            }
+                        };
+
+                        if (atomicLoad(aborted) != 0) {
+                            unregisterActiveStream(st, reqId);
+                            tcpClose(stream)
+                        } else if (strLen(@readErr) > 0 || @hdrEnd < 0) {
+                            unregisterActiveStream(st, reqId);
+                            tcpClose(stream);
+                            sendReqErr(dc, reqId, @readErr)
+                        } else {
+                            let hdrText = bytesToString(bytesSlice(hdrBuf, 0, @hdrEnd));
+                            let leftover = bytesSlice(hdrBuf, @hdrEnd + 4, bytesLen(hdrBuf));
+                            let status = cell 200;
+                            let isChunked = cell false;
+                            let contentLen = cell -1;
+                            let resHdrPairs: Cell (List (String, Value)) = cell Nil;
+                            let firstLine = cell true;
+                            let lines = cell strSplitChar(hdrText, '\n');
+                            let moreL = cell true;
+                            while (@moreL) {
+                                match @lines {
+                                    Nil -> moreL <- false,
+                                    Cons(rawL, rest) -> {
+                                        lines <- rest;
+                                        let ln = strTrim(rawL);
+                                        if (@firstLine) {
+                                            firstLine <- false;
+                                            match strIndexOfByte(ln, 32, 0) {
+                                                Some(sp1) -> {
+                                                    let after = strTrim(strSlice(ln, sp1 + 1, strLen(ln)));
+                                                    let sp2 = match strIndexOfByte(after, 32, 0) {
+                                                        Some(i) -> i,
+                                                        None -> strLen(after),
+                                                    };
+                                                    match parseInt(strSlice(after, 0, sp2)) {
+                                                        Ok(code) -> status <- code,
+                                                        Err(_) -> (),
+                                                    }
+                                                },
+                                                None -> (),
+                                            }
+                                        } else {
+                                            match strIndexOfByte(ln, 58, 0) {
+                                                Some(cIdx) if (cIdx > 0) -> {
+                                                    let k = asciiLower(strTrim(strSlice(ln, 0, cIdx)));
+                                                    let v = strTrim(strSlice(ln, cIdx + 1, strLen(ln)));
+                                                    if (k == "transfer-encoding" && strContainsSub(asciiLower(v), "chunked")) {
+                                                        isChunked <- true
+                                                    };
+                                                    if (k == "content-length") {
+                                                        match parseInt(v) { Ok(cl) -> contentLen <- cl, Err(_) -> () }
+                                                    };
+                                                    if (isAllowedResHeader(k)) {
+                                                        resHdrPairs <- Cons((k, VStr(v)), @resHdrPairs)
+                                                    }
+                                                },
+                                                _ -> (),
+                                            }
+                                        }
+                                    },
+                                }
+                            };
+
+                            sendMeta(dc, [
+                                ("t", VStr("res")),
+                                ("id", VInt(reqId)),
+                                ("status", VInt(@status)),
+                                ("headers", VObj(@resHdrPairs)),
+                            ], "");
+
+                            if (m == "HEAD") {
+                                sendMeta(dc, [("t", VStr("res_e")), ("id", VInt(reqId))], "")
+                            } else if (@isChunked) {
+                                // Streaming chunked decoder (flushes every chunk immediately for SSE!)
+                                let cbuf = cell bytesNew();
+                                bytesPushBytes(@cbuf, leftover);
+                                let done = cell false;
+                                while (!@done && atomicLoad(aborted) == 0) {
+                                    // Parse as many complete chunks as currently buffered
+                                    let parsing = cell true;
+                                    while (@parsing && !@done) {
+                                        let nl = findCrlfFrom(@cbuf, 0);
+                                        if (nl < 0) {
+                                            parsing <- false
+                                        } else {
+                                            let szLine = bytesToString(bytesSlice(@cbuf, 0, nl));
+                                            match parseHexLen(szLine) {
+                                                None -> { done <- true; parsing <- false },
+                                                Some(0) -> { done <- true; parsing <- false },
+                                                Some(csz) -> {
+                                                    let need = nl + 2 + csz + 2;
+                                                    if (bytesLen(@cbuf) < need) {
+                                                        parsing <- false
+                                                    } else {
+                                                        let part = bytesToString(bytesSlice(@cbuf, nl + 2, nl + 2 + csz));
+                                                        emitBodyChunks(dc, reqId, part);
+                                                        let rem = bytesSlice(@cbuf, need, bytesLen(@cbuf));
+                                                        cbuf <- rem
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    };
+                                    if (!@done && atomicLoad(aborted) == 0) {
+                                        match tcpRead(stream, 16384) {
+                                            Err(_) -> done <- true,
+                                            Ok(more) ->
+                                                if (strLen(more) == 0) done <- true
+                                                else bytesPushStr(@cbuf, more),
+                                        }
+                                    }
+                                };
+                                if (atomicLoad(aborted) == 0) {
+                                    sendMeta(dc, [("t", VStr("res_e")), ("id", VInt(reqId))], "")
+                                }
+                            } else {
+                                // Raw body streaming (Content-Length or Connection: close)
+                                let sent = cell 0;
+                                if (bytesLen(leftover) > 0) {
+                                    let lstr = bytesToString(leftover);
+                                    emitBodyChunks(dc, reqId, lstr);
+                                    sent <- strLen(lstr)
+                                };
+                                let done = cell (@contentLen >= 0 && @sent >= @contentLen);
+                                while (!@done && atomicLoad(aborted) == 0) {
+                                    match tcpRead(stream, 16384) {
+                                        Err(_) -> done <- true,
+                                        Ok(part) ->
+                                            if (strLen(part) == 0) {
+                                                done <- true
+                                            } else {
+                                                emitBodyChunks(dc, reqId, part);
+                                                sent <- @sent + strLen(part);
+                                                if (@contentLen >= 0 && @sent >= @contentLen) done <- true
+                                            },
+                                    }
+                                };
+                                if (atomicLoad(aborted) == 0) {
+                                    sendMeta(dc, [("t", VStr("res_e")), ("id", VInt(reqId))], "")
+                                }
+                            };
+
+                            unregisterActiveStream(st, reqId);
+                            tcpClose(stream)
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+def convHeaderPairs(xs: List (String, Value)): List (String, String) = match xs {
+    Nil -> Nil,
+    Cons((k, VStr(s)), rest) -> Cons((k, s), convHeaderPairs(rest)),
+    Cons(_, rest) -> convHeaderPairs(rest),
+}
+
+def extractHeadersList(v: Value): List (String, String) =
+    match valField(v, "headers") {
+        Some(VObj(entries)) -> convHeaderPairs(entries),
+        _ -> Nil,
+    }
+
+def appendPendingChunk(xs: List PendingUpload, rid: Int, payload: String): List PendingUpload = match xs {
+    Nil -> Nil,
+    Cons(u, rest) ->
+        if (u.reqId == rid && strLen(u.body) + strLen(payload) <= 33554432) {
+            Cons(PendingUpload {
+                reqId: u.reqId, method: u.method, path: u.path, headers: u.headers,
+                body: u.body + payload,
+            }, rest)
+        } else Cons(u, appendPendingChunk(rest, rid, payload)),
+}
+
+def takePendingUpload(xs: List PendingUpload, rid: Int): (Option PendingUpload, List PendingUpload) = match xs {
+    Nil -> (None, Nil),
+    Cons(u, rest) ->
+        if (u.reqId == rid) {
+            (Some(u), rest)
+        } else {
+            let (found, tail) = takePendingUpload(rest, rid);
+            (found, Cons(u, tail))
+        },
+}
+
+def handleDataChannelMessage(
+    dc: DataChannel,
+    st: PeerBridgeState,
+    originPort: Int,
+    raw: String,
+    sessionAuthCookie: String,
+    sessionAuthHeader: String,
+): Void =
+    match decodeWireFrame(raw) {
+        None -> (),
+        Some((metaStr, payload)) ->
+            match jsonParse(metaStr) {
+                Err(_) -> (),
+                Ok(v) -> {
+                    let typ = valStr(v, "t", "");
+                    if (typ == "ping") {
+                        let ts = valInt(v, "ts", 0);
+                        sendMeta(dc, [("t", VStr("pong")), ("ts", VInt(ts))], "")
+                    } else if (typ == "abort") {
+                        let rid = valInt(v, "id", 0);
+                        abortActiveStream(st, rid)
+                    } else if (typ == "req") {
+                        let rid = valInt(v, "id", 0);
+                        let method = valStr(v, "method", "GET");
+                        let path = valStr(v, "path", "");
+                        let hdrs = extractHeadersList(v);
+                        let isEnd = valBool(v, "end", false);
+                        if (isEnd) {
+                            let _ = spawn(() -> executeLoopbackHttp(
+                                dc, st, originPort, rid, method, path, hdrs, payload, sessionAuthCookie, sessionAuthHeader
+                            ));
+                            ()
+                        } else {
+                            let cur = mvarTake(st.uploads);
+                            mvarPut(st.uploads, Cons(PendingUpload {
+                                reqId: rid, method: method, path: path, headers: hdrs, body: payload,
+                            }, cur))
+                        }
+                    } else if (typ == "req_c") {
+                        let rid = valInt(v, "id", 0);
+                        let cur = mvarTake(st.uploads);
+                        mvarPut(st.uploads, appendPendingChunk(cur, rid, payload))
+                    } else if (typ == "req_e") {
+                        let rid = valInt(v, "id", 0);
+                        let cur = mvarTake(st.uploads);
+                        let (found, rem) = takePendingUpload(cur, rid);
+                        mvarPut(st.uploads, rem);
+                        match found {
+                            Some(u) -> {
+                                let _ = spawn(() -> executeLoopbackHttp(
+                                    dc, st, originPort, u.reqId, u.method, u.path, u.headers, u.body,
+                                    sessionAuthCookie, sessionAuthHeader
+                                ));
+                                ()
+                            },
+                            None -> (),
+                        }
+                    }
+                },
+            },
+    }
+
+/// Handle `POST /api/p2p/signal`: accept a browser WebRTC Offer JSON and return the SDP Answer JSON.
+pub def p2pAcceptSignal(
+    hub: P2pHub,
+    offerJson: String,
+    sessionAuthCookie: String,
+    sessionAuthHeader: String,
+): Result String String =
+    match hub.server {
+        None -> Err("P2P WebRTC unavailable: " + hub.initError),
+        Some(srv) ->
+            match jsonParse(offerJson) {
+                Err(e) -> Err("invalid JSON offer: " + e),
+                Ok(parsed) -> {
+                    let offerSdp = valStr(parsed, "sdp", "");
+                    if (strLen(offerSdp) == 0) {
+                        Err("missing sdp in offer payload")
+                    } else {
+                        let port = atomicLoad(hub.originPort);
+                        let peerSt = newPeerBridgeState();
+                        let cfg = webrtcDefaultConfig();
+                        let ans = webrtcAcceptOffer(
+                            srv,
+                            offerSdp,
+                            cfg,
+                            (_dc: DataChannel) -> (),
+                            (dc: DataChannel, raw: String) ->
+                                if (dcLabel(dc) == "loom-http") {
+                                    handleDataChannelMessage(dc, peerSt, port, raw, sessionAuthCookie, sessionAuthHeader)
+                                },
+                            (_pid: String) -> abortAllStreams(peerSt),
+                        )?;
+                        Ok(jsonStringify(VObj([
+                            ("type", VStr("answer")),
+                            ("sdp", VStr(ans.sdp)),
+                            ("peerId", VStr(ans.peerId)),
+                            ("host", VStr(ans.hostIp + ":" + intToStr(ans.hostPort))),
+                            ("srflx", VStr(if (strLen(ans.srflxIp) > 0) ans.srflxIp + ":" + intToStr(ans.srflxPort) else "")),
+                        ])))
+                    }
+                },
+            },
+    }

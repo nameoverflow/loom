@@ -47,6 +47,7 @@ def read_web_asset(name: str) -> Path:
 def main() -> None:
     html = (BUILD_DIR / "index.html").read_text(encoding="utf-8")
     host_js = (BUILD_DIR / "host.js").read_text(encoding="utf-8")
+    p2p_js = read_web_asset("p2p.js").read_text(encoding="utf-8")
     glue_mjs = (BUILD_DIR / "loom_ui.mjs").read_text(encoding="utf-8")
     manifest_json = read_web_asset("manifest.json").read_text(encoding="utf-8")
     apple_icon_b64 = base64.b64encode(read_web_asset("apple-touch-icon.png").read_bytes()).decode("ascii")
@@ -58,14 +59,17 @@ def main() -> None:
     wasm_b64 = base64.b64encode(wasm_bytes).decode("ascii")
     html_gz = gzip.compress(html.encode("utf-8"), compresslevel=9, mtime=0)
     host_js_gz = gzip.compress(host_js.encode("utf-8"), compresslevel=9, mtime=0)
+    p2p_js_gz = gzip.compress(p2p_js.encode("utf-8"), compresslevel=9, mtime=0)
     glue_mjs_gz = gzip.compress(glue_mjs.encode("utf-8"), compresslevel=9, mtime=0)
     wasm_gz = gzip.compress(wasm_bytes, compresslevel=9, mtime=0)
     html_gz_b64 = base64.b64encode(html_gz).decode("ascii")
     host_js_gz_b64 = base64.b64encode(host_js_gz).decode("ascii")
+    p2p_js_gz_b64 = base64.b64encode(p2p_js_gz).decode("ascii")
     glue_mjs_gz_b64 = base64.b64encode(glue_mjs_gz).decode("ascii")
     wasm_gz_b64 = base64.b64encode(wasm_gz).decode("ascii")
     etag_hash = hashlib.sha256()
     etag_hash.update(host_js.encode("utf-8"))
+    etag_hash.update(p2p_js.encode("utf-8"))
     etag_hash.update(glue_mjs.encode("utf-8"))
     etag_hash.update(wasm_bytes)
     assets_etag = f'"{etag_hash.hexdigest()[:16]}"'
@@ -85,6 +89,10 @@ def main() -> None:
         emit_str_fn("uiHostJs", host_js, chunk_size=2048),
         "",
         emit_str_fn("uiHostJsGzipBase64", host_js_gz_b64, chunk_size=2048),
+        "",
+        emit_str_fn("uiP2pJs", p2p_js, chunk_size=2048),
+        "",
+        emit_str_fn("uiP2pJsGzipBase64", p2p_js_gz_b64, chunk_size=2048),
         "",
         emit_str_fn("uiGlueMjs", glue_mjs, chunk_size=2048),
         "",

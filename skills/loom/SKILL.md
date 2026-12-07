@@ -24,7 +24,8 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 - `src/accounts.sdr` / `src/provider.sdr` — 多账号隔离 Home、配额探测、紧急度加权调度、429/鉴权自动 failover、`agy` 异常模型键/`AGY_ERROR` 兜底恢复；Router 模型调用（OpenAI/Anthropic/CLI/Mock）
 - `src/im.sdr` / `src/im_send.sdr` — 6 平台 IM 网关收发、防重回执、零 Token 斜杠命令、chat/thread 到 Task 或 Space 绑定
 - `src/dev_tools.sdr` / `src/media.sdr` — Git worktree 隔离与 diff/merge/cleanup、`http_request`、异步 webhook 通知、附件与图片安全处理
-- `src/webui.sdr` / `src/ui_assets.sdr` — HTTP/SSE/Auth 中间件、REST API、Carafe WasmGC UI 静态资源与 HMR 集成
+- `src/webui.sdr` / `src/ui_assets.sdr` / `src/p2p.sdr` — HTTP/SSE/Auth 中间件、REST API、Carafe WasmGC UI 静态资源与 HMR 集成，以及基于 `net.sdr` (`net.webrtc`) 的纯 Sidra WebRTC DataChannel P2P 传输层（零 FFI）
+- `cf-shell/` & `scripts/deploy_cf_shell.sh` — Cloudflare Worker 外网静态壳（`loom-shell`，托管 `ui/build/web/*` 边缘直出，`/api/*` 透传原 Tunnel 作为信令与降级兜底）
 - `src/dev_supervisor.sdr` — `loom dev` 全栈热重载守护（Staging 编译、排空切换、git rebase/merge 与 `ui_assets.sdr` 编译保护、启动探活与自动回滚）
 - `ui/` — Carafe WasmGC 前端源码（`ui/src/*.sdr`、`ui/web/*`、`ui/tests/ui_spec.sdr`）
 - `skills/` & `scripts/` — 仓库预置 Skill 模板目录；`scripts/embed_skills.py` 生成 `src/builtin_skill_assets.sdr`，`scripts/embed_ui.py` 将 `ui/build/web/*` 嵌入 `src/ui_assets.sdr`
@@ -100,7 +101,7 @@ loom accounts [--refresh] | account-login <id> | wechat-login [name] [--space <s
 - **5 视图扁平界面**：`Router`、`Task`、`Accounts`、`IM`、`Settings`（纯扁平实色与 `1px` 边框，零渐变零阴影，非代码正文使用清爽无衬线排版）。
 - **富文本与内联协议**：数学公式仅用 `$$...$$`（单 `$` 为货币）；支持 `mermaid`/`svg`/轻量 `viz`；Task/Trigger 引用统一用显式 Markdown 链接 `[Task Title](loom://task/<id>)` 渲染为可换行内联状态小卡片（缺失任务静默降级，IM 端自动降级为纯文本 `Title (tid)`）。
 - **跨端交互**：支持粘贴/拖拽图片与文件、桌面端双击选词/三击选整段及按词按段拖拽、移动端统一导航层级 + 120Hz 零上传 GPU Overlay Slide（侧边栏抽屉与右滑返回）+ 软键盘收起零延迟回底。
-- **主要端点**：`/api/health`、`/api/state?space=<id>`、`/api/spaces`（GET/POST/DELETE）、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop`、`/api/uploads`、`/api/artifacts/:name`、`/api/tasks`、`/api/tasks/:tid`（及 `/diff` `/meta` `/archive` `/message` `/cancel`）、`/api/cards/:cid/answer|withdraw`、`/api/jobs`（及 `/:jid/log` `/:jid/stop`）、`/api/accounts`（及 `/refresh` `/:aid/reset`）、`/api/im`（及 `/channels/:name/space` `/bindings` `/wechat/login/*` `/webhook/:name` `/feishu/:name`）、`/api/config`、`/api/memory`、`/api/handover`、`/api/history/search`、`/api/triggers/tick`、`/api/dev/*`。
+- **主要端点**：`/api/health`、`/api/p2p/status`、`/api/p2p/signal`（WebRTC DataChannel P2P 信令，搭配 `/p2p.js` 实现 `/api/*` 与 `/api/events` SSE 透明直连、断连自动回落）、`/api/state?space=<id>`、`/api/spaces`（GET/POST/DELETE）、`/api/events`（SSE）、`/api/chat`、`/api/chat/stop`、`/api/uploads`、`/api/artifacts/:name`、`/api/tasks`、`/api/tasks/:tid`（及 `/diff` `/meta` `/archive` `/message` `/cancel`）、`/api/cards/:cid/answer|withdraw`、`/api/jobs`（及 `/:jid/log` `/:jid/stop`）、`/api/accounts`（及 `/refresh` `/:aid/reset`）、`/api/im`（及 `/channels/:name/space` `/bindings` `/wechat/login/*` `/webhook/:name` `/feishu/:name`）、`/api/config`、`/api/memory`、`/api/handover`、`/api/history/search`、`/api/triggers/tick`、`/api/dev/*`。
 
 ## 4. 构建测试与运维排障
 
