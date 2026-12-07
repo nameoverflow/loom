@@ -14,7 +14,7 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Si
    - Sending a follow-up message (`task_send` or direct Task chat) to `Running`, `NeedsInput`, `Done`, or `Failed` cleanly resumes the Worker (`--resume` on its CLI session); only `Cancelled` rejects follow-ups.
    - On restart, orphaned `Running` Job tasks recover safely to `NeedsInput` rather than silently hanging or blindly re-executing side effects.
 3. **Pure External CLI Workers + Native MCP Passthrough (`src/cli_worker.sdr`, `src/mcp.sdr`, `src/runtime.sdr`)**:
-   - Delegates execution directly to `cli:agy`, `cli:claude`, `cli:codex` (or custom commands via `$LOOM_TASK_PROMPT`) over piped `sys.proc.spawn` streaming with configurable `cli_worker_timeout_ms` (default 30 min).
+   - Delegates execution directly to `cli:agy`, `cli:claude`, `cli:codex` (or custom commands via `$LOOM_TASK_PROMPT`) over piped `sys.proc.spawn` streaming with a Stall Watchdog (silent model/protocol hang detection when no tool call is open) and a configurable sliding inactivity timeout `cli_worker_timeout_ms` (default 30 min without output; `0` disables while keeping the Stall Watchdog).
    - Persists `cliSessionId` (`conversation_id` / `session_id` / `thread_id`) for true `--resume`, streams live progress over SSE, serializes concurrent follow-ups via per-task `MVar` locks, and terminates child process groups (`SigTerm` -> `SigKill`) on `cancel`.
    - Passes `[[mcp_servers]]` straight into each CLI's native MCP runtime: `agy --settings`, `claude --mcp-config`, and `codex -c mcp_servers.*` (including `@playwright/mcp` browser automation and the included zero-dependency macOS Computer Use MCP server in `tools/macos-computer-use/`).
    - Optional `isolate_branch: true` on `task_create` spins up an isolated `git worktree` under `<dataDir>/worktrees/<tid>` on branch `loom/<tid>`, previewable in WebUI via `GET /api/tasks/:tid/diff`.
@@ -124,7 +124,7 @@ provider = "agy"                  # "agy" | "codex" | "claude" | "openai" | "ant
 model = ""                        # optional model override; empty uses CLI default
 search_cli = "auto"               # "auto" | "agy" | "codex" | "claude" (used by `web_search` tool)
 default_worker_backend = "cli:agy" # "cli:agy" | "cli:claude" | "cli:codex"
-cli_worker_timeout_ms = 1800000   # 30 min timeout for external CLI workers
+cli_worker_timeout_ms = 1800000   # 30 min sliding inactivity timeout without output (0 = disabled)
 notify_macos = true
 notify_webhook = ""               # optional Feishu bot or generic JSON webhook URL
 auth_token = ""                   # optional WebUI/API bearer/cookie token (or set LOOM_AUTH_TOKEN)

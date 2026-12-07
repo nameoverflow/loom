@@ -47,7 +47,9 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 - **专属 Scratch Workspace 与并发保护**：每个 Task 自动分配 `<dataDir>/workspaces/<tid>/`（`$LOOM_WORKSPACE`）；目标 Git 仓库已有其他 `Running` Task 占用时自动启用 `isolate_branch` 创建 `<dataDir>/worktrees/<tid>`（分支 `loom/<tid>`）。取消任务时终止进程组并级联停止非 `watch` 后台作业、取消子任务与清理 worktree；daemon 每小时惰性 GC 已归档或结束超 14 天的 workspace 与干净 worktree。
 
 ### 2.3 外部 CLI Worker、内置 `loom` MCP 桥与纯文件记忆
-- 支持 `cli:agy`、`cli:claude`、`cli:codex` 及自定义 shell 命令（`$LOOM_TASK_PROMPT`），默认超时 `cli_worker_timeout_ms = 1800000`（30 分钟）。
+- 支持 `cli:agy`、`cli:claude`、`cli:codex` 及自定义 shell 命令（`$LOOM_TASK_PROMPT`），采用**滑动活跃超时 + Stall Watchdog**两层防卡死机制：
+  - **Stall Watchdog**：持久双向会话无未返回工具调用（`openToolCalls <= 0`）且持续无输出超 `stallTimeoutMs`（Task 默认 10m、Router 默认 8m）时判卡死回收。
+  - **滑动不活跃超时（`cli_worker_timeout_ms`，默认 `1800000` 即 30m，`0` 表示禁用）**：每次流式输出、协议帧或 steer 刷新截止时间，活跃长任务不会被固定墙钟硬杀；仅持续无输出（含工具调用期死锁）超时才回收。
 - **内置 `loom` Worker MCP（`loom worker-mcp`）**：启动外部 CLI Worker 时自动注入 11 个控制面工具：
   - `loom_ask_human(question, options?, placeholder?)` — 转入 `NeedsInput` 并呈现交互卡片（子任务时转父任务拍板）
   - `loom_post(text, files?)` — 推送中途进度或附带图表/截图/文档到消息流（含已绑定 IM 线程）
@@ -75,7 +77,7 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 ## 3. 配置、CLI、WebUI 与 HTTP API 速查
 
 ### 3.1 `loom.toml` 常用配置与环境变量
-- 顶层键：`provider`（`agy`/`claude`/`codex`/`openai`/`anthropic`/`mock`）、`model`、`decide_model`、`thinking_level`（`low`|`medium`|`high`|`xhigh`|`max`）、`default_worker_backend`、`search_cli`（`auto`|`agy`|`codex`|`claude`）、`cli_worker_timeout_ms`（1800000）、`context_soft_cap`（120000）、`cache_ttl_ms`、`cold_cache_token_threshold`、`max_tool_output_bytes`（12288）、`ui_lang`、`notify_macos`、`notify_webhook`、`auth_token`。
+- 顶层键：`provider`（`agy`/`claude`/`codex`/`openai`/`anthropic`/`mock`）、`model`、`decide_model`、`thinking_level`（`low`|`medium`|`high`|`xhigh`|`max`）、`default_worker_backend`、`search_cli`（`auto`|`agy`|`codex`|`claude`）、`cli_worker_timeout_ms`（1800000 滑动无活动超时，`0` 禁用或 `>= 5000`）、`context_soft_cap`（120000）、`cache_ttl_ms`、`cold_cache_token_threshold`、`max_tool_output_bytes`（12288）、`ui_lang`、`notify_macos`、`notify_webhook`、`auth_token`。
 - 数组段：`[[accounts]]`（别名 `[[profiles]]`）、`[[im_channels]]`、`[[mcp_servers]]`、`[[external_memories]]`、`[[external_skills]]`。
 - 环境变量：`LOOM_AUTH_TOKEN`、`PORT`（默认 `7420`）、`SIDRA_BIN`、`MACOSX_DEPLOYMENT_TARGET=14.0`。
 
@@ -124,7 +126,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
 - **`loom dev` 热重载**：监控 `src/*.sdr`（排除 `ui_assets.sdr`），先编 Staging、排空活跃任务（`pending_reload`）后切换并探活回滚；如需立即切换可调用 `POST /api/dev/reload`。LaunchAgent plist 位于 `~/Library/LaunchAgents/com.loom.agent.plist`。
 - **排障速查**：
   - 服务与日志：`loom service status`、`curl -s http://127.0.0.1:7420/api/health`、`~/.loom/logs/loom.stderr.log`、`~/.loom/dev_reload.json`
-  - 账号限流/鉴权失败：`loom accounts --refresh`、`loom account-login <id>`；长任务超时调大 `cli_worker_timeout_ms`
+  - 账号限流/鉴权失败：`loom accounts --refresh`、`loom account-login <id>`；单次静默工具调用超 30m 可调大 `cli_worker_timeout_ms` 或设为 `0`（仅保留 Stall Watchdog）
   - Task 重启变 `NeedsInput`：属于崩溃保护，直接发消息即可通过 `cliSessionId` 续跑
   - 修改 `ui/` 或 `skills/` 未生效：确认已重跑 `embed_ui.py`（并刷新页面）或 `embed_skills.py`（注意 `ensureStarterSkills` 不会覆盖 `~/.loom/skills/` 已存在的同名文件）
   - Office/WPS 读取失败：依赖 `uv` 运行 `~/.loom/skills/office-docs/scripts/office_doc.py`，旧格式 `.doc`/`.xls`/`.wps`/`.et` 需安装 LibreOffice（`soffice`）

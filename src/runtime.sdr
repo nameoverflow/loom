@@ -43,10 +43,14 @@ pub data QueuedTaskInput {
 }
 
 /// Subprocess timeout deadline monitored by the single shared timeout reaper (0 per-child timer threads).
+/// Supports both fixed deadlines (`activityMonoMs = None`) and lock-free sliding inactivity deadlines
+/// (`activityMonoMs = Some(lastActivityAtom)` with `inactivityTimeoutMs > 0`).
 pub data ChildDeadline {
     key: String,
     child: Child,
-    deadlineMonoMs: Int,
+    deadlineMonoMs: AtomicInt,
+    activityMonoMs: Option AtomicInt,
+    inactivityTimeoutMs: Int,
     sigTermSentAtMs: Int,
     timedOutFlag: AtomicInt,
 }
@@ -551,8 +555,11 @@ pub def markHubExternalReaper(hub: RuntimeHub): Void = {
 }
 
 /// Non-blocking sweep of registered subprocess deadlines.
-/// Sends `SigTerm` once `currentMonoMs >= deadlineMonoMs`, then escalates to `SigKill` 1s later
-/// if the child has not yet been unregistered. Returns the number of entries signaled.
+/// For fixed deadlines, fires once `currentMonoMs >= deadlineMonoMs`.
+/// For sliding inactivity deadlines (`activityMonoMs = Some(atom)` and `inactivityTimeoutMs > 0`),
+/// the effective deadline automatically slides forward to `max(deadlineMonoMs, atom + inactivityTimeoutMs)`.
+/// Sends `SigTerm` once expired, then escalates to `SigKill` 1s later if the child has not yet been
+/// unregistered. Returns the number of entries signaled.
 pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
     let cur = mvarTake(hub.childDeadlines);
     let keepRev: Cell (List ChildDeadline) = cell Nil;
@@ -564,12 +571,22 @@ pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
             Cons(d, rest) -> {
                 it <- rest;
                 if (d.sigTermSentAtMs == 0) {
-                    if (currentMonoMs >= d.deadlineMonoMs) {
+                    let effDeadline = match d.activityMonoMs {
+                        Some(actAtom) if (d.inactivityTimeoutMs > 0) -> {
+                            let base = atomicLoad(d.deadlineMonoMs);
+                            let slid = atomicLoad(actAtom) + d.inactivityTimeoutMs;
+                            if (slid > base) slid else base
+                        },
+                        _ -> atomicLoad(d.deadlineMonoMs),
+                    };
+                    if (currentMonoMs >= effDeadline) {
                         toTermRev <- Cons((d.child, d.timedOutFlag), @toTermRev);
                         keepRev <- Cons(ChildDeadline {
                             key: d.key,
                             child: d.child,
                             deadlineMonoMs: d.deadlineMonoMs,
+                            activityMonoMs: d.activityMonoMs,
+                            inactivityTimeoutMs: d.inactivityTimeoutMs,
                             sigTermSentAtMs: currentMonoMs,
                             timedOutFlag: d.timedOutFlag,
                         }, @keepRev)
@@ -650,7 +667,7 @@ def ensureStandaloneReaperRunning(hub: RuntimeHub): Void = {
     }
 }
 
-/// Register a subprocess timeout deadline under `key` with zero per-subprocess watchdog threads.
+/// Register a fixed subprocess timeout deadline under `key` with zero per-subprocess watchdog threads.
 pub def registerChildDeadline(
     hub: RuntimeHub,
     key: String,
@@ -663,12 +680,69 @@ pub def registerChildDeadline(
     let next = Cons(ChildDeadline {
         key: key,
         child: child,
-        deadlineMonoMs: deadlineMonoMs,
+        deadlineMonoMs: atomicNew(deadlineMonoMs),
+        activityMonoMs: None,
+        inactivityTimeoutMs: 0,
         sigTermSentAtMs: 0,
         timedOutFlag: timedOutFlag,
     }, filtered);
     mvarPut(hub.childDeadlines, next);
     ensureStandaloneReaperRunning(hub)
+}
+
+/// Register a sliding inactivity timeout deadline under `key` backed by `activityMonoMs`.
+/// Whenever the subprocess updates `activityMonoMs`, the effective deadline automatically extends
+/// lock-free to `activityMonoMs + inactivityTimeoutMs`. Does nothing when `inactivityTimeoutMs <= 0`.
+pub def registerSlidingChildDeadline(
+    hub: RuntimeHub,
+    key: String,
+    child: Child,
+    activityMonoMs: AtomicInt,
+    inactivityTimeoutMs: Int,
+    timedOutFlag: AtomicInt
+): Void = {
+    if (inactivityTimeoutMs > 0) {
+        let now = monotonicMs();
+        let act = atomicLoad(activityMonoMs);
+        let initBase = if (act > 0) act + inactivityTimeoutMs else now + inactivityTimeoutMs;
+        let cur = mvarTake(hub.childDeadlines);
+        let filtered = listFilter(cur, (d: ChildDeadline) -> d.key != key);
+        let next = Cons(ChildDeadline {
+            key: key,
+            child: child,
+            deadlineMonoMs: atomicNew(initBase),
+            activityMonoMs: Some(activityMonoMs),
+            inactivityTimeoutMs: inactivityTimeoutMs,
+            sigTermSentAtMs: 0,
+            timedOutFlag: timedOutFlag,
+        }, filtered);
+        mvarPut(hub.childDeadlines, next);
+        ensureStandaloneReaperRunning(hub)
+    }
+}
+
+/// Slide an existing registered deadline forward to `newDeadlineMonoMs` (no-op if already past `SigTerm`).
+pub def refreshChildDeadline(hub: RuntimeHub, key: String, newDeadlineMonoMs: Int): Bool = {
+    let cur = mvarTake(hub.childDeadlines);
+    let updated = cell false;
+    let it = cell cur;
+    while (match @it { Nil -> false, _ -> true }) {
+        match @it {
+            Cons(d, rest) -> {
+                it <- rest;
+                if (d.key == key && d.sigTermSentAtMs == 0) {
+                    let prev = atomicLoad(d.deadlineMonoMs);
+                    if (newDeadlineMonoMs > prev) {
+                        atomicStore(d.deadlineMonoMs, newDeadlineMonoMs)
+                    };
+                    updated <- true
+                }
+            },
+            Nil -> (),
+        }
+    };
+    mvarPut(hub.childDeadlines, cur);
+    @updated
 }
 
 /// Remove the subprocess timeout deadline for `key` once the process exits.
@@ -698,6 +772,8 @@ pub def unregisterTaskChild(hub: RuntimeHub, taskId: String): Void = {
 pub def cancelTaskChild(hub: RuntimeHub, taskId: String): Bool = {
     clearTaskPendingInputs(hub, taskId);
     unregisterChildDeadline(hub, taskId);
+    unregisterChildDeadline(hub, "turn:" + taskId);
+    unregisterChildDeadline(hub, "turn:task:" + taskId);
     let stoppedPers = disposePersistentSession(hub, taskId) || disposePersistentSession(hub, "task:" + taskId);
     let cur = mvarTake(hub.activeChildren);
     match assocFind(cur, taskId) {
