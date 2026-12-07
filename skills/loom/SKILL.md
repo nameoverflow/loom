@@ -53,7 +53,7 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 - **内置 `loom` Worker MCP（`loom worker-mcp`）**：启动外部 CLI Worker 时自动注入 11 个控制面工具：
   - `loom_ask_human(question, options?, placeholder?)` — 转入 `NeedsInput` 并呈现交互卡片（子任务时转父任务拍板）
   - `loom_post(text, files?)` — 推送中途进度或附带图表/截图/文档到消息流（含已绑定 IM 线程）
-  - `loom_search(query?, task_id?, from_seq?, count?)` — 反查 Router 历史与兄弟 Task
+  - `loom_search(query?, task_id?, space?, from_seq?, count?)` — 反查 Router 历史与历史 Task（默认当前 Space，传 `space: "all"` 或 `space: "<id>"` 跨 Space；无参列出任务摘要，传 `task_id` 直读具体任务记录；亦可直接读取/grep `<dataDir>/sessions/`、`tasks/`、`workspaces/` 明文文件）
   - `loom_trigger_create(...)` — 创建提醒、Cron 或零 Token `guard_cmd` 哨兵
   - `loom_job_start/list/log/stop` — 托管脱离单轮 Worker 的持久后台 shell 作业（日志 `<dataDir>/jobs/<jid>.log`；脚本内调用 `loom job notify "<msg>"` 实时唤醒汇报）
   - `loom_task_create(title, content, for?: "parent"|"router", ...)` / `loom_task_send` / `loom_task_cancel` — 跨引擎/多 worktree 子任务协作（最大嵌套深度 ≤ 2，默认 `for: "parent"` 由父任务验收不刷屏人类）
