@@ -65,7 +65,8 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 - 支持零 Token 守卫 `guard_cmd`（15s 超时，仅 stdout 哈希变更时唤醒；连续失败 3 次自动暂停转 `NeedsInput`）。
 
 ### 2.5 Anti-Amnesia（Handover、Memory & Skills）
-- **Zero-LLM Context Handover**：不调 LLM 摘要，触及 `context_soft_cap`（默认 120000）、冷缓存阈值或切换模型时自动推进 `generation`，完整历史永久存于 `sessions/router*.jsonl` 供 `search` 回查。
+- **Zero-LLM Context Handover**：不调 LLM 摘要，触及 `context_soft_cap`（`0` 自动按模型窗口 85% / Codex `model_auto_compact_token_limit` 对齐，或 `>= 8000` 显式上限）、按 Provider 差异化的冷缓存策略或切换模型（live ≥ 12k tokens）时自动推进 `generation`，完整历史永久存于 `sessions/router*.jsonl` 供 `search` 回查。
+  - **按 Provider 自动冷缓存策略（`cache_ttl_ms` / `cold_cache_token_threshold`）**：`0` 表示按 Provider 自动、`< 0`（如 `-1`）显式禁用冷缓存触发、正数表示显式覆盖。Auto 默认值：`agy` 12h（`43200000` ms）且 ≥ `200000` tokens；`codex` 关闭（仅靠上下文上限与切模型触发，显式设 `cache_ttl_ms > 0` 时可启用且未设阈值兜底 `150000`）；`claude` 1h（`3600000` ms）且 ≥ `80000` tokens；`anthropic` 5m（`300000` ms）且 ≥ `50000` tokens；`openai` 1h（`3600000` ms）且 ≥ `120000` tokens；`mock` 5m（`300000` ms）且 ≥ `50000` tokens。
 - **双层 Memory + 外部只读挂载**：全局 `WORKSPACE_MEMORY.md` + Space `spaces/<id>/MEMORY.md`（每层软上限 4 KB），以及 `loom.toml` 中 `[[external_memories]]`（支持 `format = "hermes"`、`exclude_contains`、`max_bytes`）只读热加载。
 - **Flat Markdown Skills**：`<dataDir>/skills/<id>/SKILL.md` 每轮热加载；支持 `[[external_skills]]` 只读挂载（`max_depth`、`exclude`、跳过隐藏目录，按 `Loom 本地 > 先声明外部源 > 后声明外部源` 去重）；仅本地 Skill 软链投影至外部 CLI 原生技能目录；内置模板经 `scripts/embed_skills.py` 打包并在目标文件不存在时由 `ensureStarterSkills` 释放（不覆盖已有本地修改）。
 
@@ -77,7 +78,7 @@ Loom 是一个用纯 **Sidra (`.sdr`)** 编写的单二进制、无 Docker、**�
 ## 3. 配置、CLI、WebUI 与 HTTP API 速查
 
 ### 3.1 `loom.toml` 常用配置与环境变量
-- 顶层键：`provider`（`agy`/`claude`/`codex`/`openai`/`anthropic`/`mock`）、`model`、`decide_model`、`thinking_level`（`low`|`medium`|`high`|`xhigh`|`max`）、`default_worker_backend`、`search_cli`（`auto`|`agy`|`codex`|`claude`）、`cli_worker_timeout_ms`（1800000 滑动无活动超时，`0` 禁用或 `>= 5000`）、`context_soft_cap`（120000）、`cache_ttl_ms`、`cold_cache_token_threshold`、`max_tool_output_bytes`（12288）、`ui_lang`、`notify_macos`、`notify_webhook`、`auth_token`。
+- 顶层键：`provider`（`agy`/`claude`/`codex`/`openai`/`anthropic`/`mock`）、`model`、`decide_model`、`thinking_level`（`low`|`medium`|`high`|`xhigh`|`max`）、`default_worker_backend`、`search_cli`（`auto`|`agy`|`codex`|`claude`）、`cli_worker_timeout_ms`（1800000 滑动无活动超时，`0` 禁用或 `>= 5000`）、`context_soft_cap`（默认 `0` 自动对齐模型窗口，或 `>= 8000` 显式覆盖）、`cache_ttl_ms`（默认 `0` 按 Provider 自动，`< 0` 如 `-1` 禁用，正数显式覆盖）、`cold_cache_token_threshold`（默认 `0` 按 Provider 自动，正数显式覆盖）、`max_tool_output_bytes`（12288）、`ui_lang`、`notify_macos`、`notify_webhook`、`auth_token`。
 - 数组段：`[[accounts]]`（别名 `[[profiles]]`）、`[[im_channels]]`、`[[mcp_servers]]`、`[[external_memories]]`、`[[external_skills]]`。
 - 环境变量：`LOOM_AUTH_TOKEN`、`PORT`（默认 `7420`）、`SIDRA_BIN`、`MACOSX_DEPLOYMENT_TARGET=14.0`。
 
