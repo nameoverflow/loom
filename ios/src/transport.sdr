@@ -1,0 +1,1048 @@
+/// Pure-Sidra Dual-Path Transport for Loom Native iOS App (`transport`, zero FFI).
+///
+/// Architecture:
+/// 1. Instant Cold Start / Fallback Path:
+///    Routes HTTP/SSE through Carafe's native `NSURLSession` (`baseHost.asyncHost`) to
+///    Cloudflare Tunnel (`apiBase`) with optional `CF-Access-Client-Id` / `CF-Access-Client-Secret`
+///    and `Authorization: Bearer` headers, inheriting iOS system root CAs, HTTP/3, and VPN routing.
+/// 2. Direct P2P Upgrade Path (STUN + OpenSSL 3.6 QUIC):
+///    In the background, binds a dual-stack UDP socket, discovers iPhone's STUN reflexive address,
+///    exchanges candidates + Mac's self-signed ECDSA P-256 SHA-256 fingerprint via
+///    `POST <apiBase>/api/p2p/quic-signal`, and upgrades to a direct encrypted QUIC connection
+///    (LAN IPv4 -> Direct IPv6 -> STUN NAT hole-punched IPv4) with strict fingerprint pinning.
+/// 3. Compile-Time Verified Thread Isolation:
+///    All background fibers capture ONLY `TransportCore` (100% `Send`: immutable config + `MVar`s)
+///    and never touch Carafe's main-thread `HostBridge` or `Runtime`. Results enqueue into
+///    `core.eventsBox` and wake UIKit via thread-safe `carafe.requestRedraw()`;
+///    `transportDrainMainThread` replays them on the UIKit main thread inside `carafe_step_frame`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{Value, VBool, VInt, VObj, VStr}
+use std.conc.{MVar, mvarNew, mvarTake, mvarPut, spawn}
+use std.list.{listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strStartsWith, strTrim, strSplitChar}
+use std.vec.{Vec, vecNew, vecPush}
+use sys.env.{getEnv}
+use sys.fs.{fileExists, readFile}
+use sys.time.{sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use net.http.{HttpHeader, parseUrl, parseStatusLine, parseHeadersList, httpHeaderGet, decodeChunkedBody}
+use net.udp.{UdpSocket, udpBindDualStack, udpSendTo, udpClose}
+use net.ice.{iceGatherSrflx, stunRandomTxId, stunBuildDiscoveryRequest}
+use net.quic.{
+    QuicConn, QuicStream,
+    quicConnect, quicConnectOnSocket, quicConnOpenStream, quicConnIsClosed, quicConnClose,
+    quicStreamWrite, quicStreamConclude, quicStreamRead, quicStreamClose
+}
+use carafe.{
+    Runtime, HostBridge, AsyncHost,
+    runtimeOnHttpResponse, runtimeOnSseEvent, runtimeOnSseError, uploadImage
+}
+
+pub data LoomIosConfig {
+    apiBase: String,
+    cfClientId: String,
+    cfClientSecret: String,
+    apiToken: String,
+    alpn: String,
+    stunServers: List String,
+}
+
+data MainThreadEvent {
+    MtHttpResp { reqId: Int, status: Int, body: String },
+    MtSseEvent { subId: Int, evType: String, payload: String },
+    MtSseError { subId: Int, err: String },
+    MtImageUpload { url: String, b64: String },
+    MtHostHttpSend { reqId: Int, method: String, url: String, headersJson: String, body: String },
+}
+
+data SignalWaiter {
+    reqId: Int,
+    replyBox: MVar (Int, String),
+}
+
+data SseCancelEntry {
+    subId: Int,
+    cancelled: MVar Bool,
+}
+
+data TransportCore {
+    cfg: LoomIosConfig,
+    quicBox: MVar (Option QuicConn),
+    upgradingBox: MVar Bool,
+    nextSignalIdBox: MVar Int,
+    signalWaitersBox: MVar (List SignalWaiter),
+    sseCancelsBox: MVar (List SseCancelEntry),
+    eventsBox: MVar (List MainThreadEvent),
+}
+
+pub data LoomTransport {
+    core: TransportCore,
+    baseHost: HostBridge,
+}
+
+def defaultStunServers(): List String = [
+    "stun.cloudflare.com:3478",
+    "stun.miwifi.com:3478",
+    "stun.l.google.com:19302",
+]
+
+def listToStringVec(xs: List String): Vec String = {
+    let v: Vec String = vecNew();
+    let cur = cell xs;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(h, t) -> { vecPush(v, h); cur <- t },
+        }
+    };
+    v
+}
+
+def findObjVal(pairs: List (String, Value), key: String): Option Value = match pairs {
+    Nil -> None,
+    Cons((k, val), rest) -> if (k == key) Some(val) else findObjVal(rest, key),
+}
+
+def jsonValStr(v: Value, key: String, fallback: String): String = match v {
+    VObj(pairs) -> match findObjVal(pairs, key) {
+        Some(VStr(s)) -> s,
+        _ -> fallback,
+    },
+    _ -> fallback,
+}
+
+def jsonValInt(v: Value, key: String, fallback: Int): Int = match v {
+    VObj(pairs) -> match findObjVal(pairs, key) {
+        Some(VInt(n)) -> n,
+        Some(VStr(s)) -> match parseInt(strTrim(s)) { Ok(n) -> n, Err(_) -> fallback },
+        _ -> fallback,
+    },
+    _ -> fallback,
+}
+
+def jsonValBool(v: Value, key: String, fallback: Bool): Bool = match v {
+    VObj(pairs) -> match findObjVal(pairs, key) {
+        Some(VBool(b)) -> b,
+        _ -> fallback,
+    },
+    _ -> fallback,
+}
+
+def stripTrailingSlash(s: String): String = {
+    let t = strTrim(s);
+    let n = strLen(t);
+    if (n > 1 && strByteAt(t, n - 1) == 47) strSlice(t, 0, n - 1) else t
+}
+
+def readEnvTrim(name: String): String = match getEnv(name) {
+    Some(v) -> strTrim(v),
+    None -> "",
+}
+
+/// Load runtime configuration from iOS app sandbox `$HOME/Documents/loom-ios.json`
+/// overridden by `LOOM_API_BASE` / `LOOM_CF_CLIENT_ID` / `LOOM_CF_CLIENT_SECRET` / `LOOM_API_TOKEN`.
+pub def loadLoomIosConfig(): LoomIosConfig = {
+    let base = cell "https://loom.hcyue.me";
+    let cfId = cell "";
+    let cfSec = cell "";
+    let tok = cell "";
+    let home = readEnvTrim("HOME");
+    if (strLen(home) > 0) {
+        let cfgPath = pathJoin(pathJoin(home, "Documents"), "loom-ios.json");
+        if (fileExists(cfgPath)) {
+            match readFile(cfgPath) {
+                Ok(raw) -> match jsonParse(raw) {
+                    Ok(v) -> {
+                        let b = stripTrailingSlash(jsonValStr(v, "apiBase", ""));
+                        if (strLen(b) > 0) { base <- b };
+                        let i = strTrim(jsonValStr(v, "cfClientId", ""));
+                        if (strLen(i) > 0) { cfId <- i };
+                        let s = strTrim(jsonValStr(v, "cfClientSecret", ""));
+                        if (strLen(s) > 0) { cfSec <- s };
+                        let t = strTrim(jsonValStr(v, "apiToken", ""));
+                        if (strLen(t) > 0) { tok <- t }
+                    },
+                    Err(_) -> (),
+                },
+                Err(_) -> (),
+            }
+        }
+    };
+    let envBase = stripTrailingSlash(readEnvTrim("LOOM_API_BASE"));
+    if (strLen(envBase) > 0) { base <- envBase };
+    let envCfId = readEnvTrim("LOOM_CF_CLIENT_ID");
+    if (strLen(envCfId) > 0) { cfId <- envCfId };
+    let envCfSec = readEnvTrim("LOOM_CF_CLIENT_SECRET");
+    if (strLen(envCfSec) > 0) { cfSec <- envCfSec };
+    let envTok = readEnvTrim("LOOM_API_TOKEN");
+    if (strLen(envTok) > 0) { tok <- envTok };
+    LoomIosConfig {
+        apiBase: @base,
+        cfClientId: @cfId,
+        cfClientSecret: @cfSec,
+        apiToken: @tok,
+        alpn: "loom-quic/1",
+        stunServers: defaultStunServers(),
+    }
+}
+
+pub def newLoomTransport(cfg: LoomIosConfig, baseHost: HostBridge): LoomTransport =
+    LoomTransport {
+        core: TransportCore {
+            cfg: cfg,
+            quicBox: mvarNew(None),
+            upgradingBox: mvarNew(false),
+            nextSignalIdBox: mvarNew(-1000),
+            signalWaitersBox: mvarNew(Nil),
+            sseCancelsBox: mvarNew(Nil),
+            eventsBox: mvarNew(Nil),
+        },
+        baseHost: baseHost,
+    }
+
+def coreIsQuicConnected(core: TransportCore): Bool = {
+    let cur = mvarTake(core.quicBox);
+    mvarPut(core.quicBox, cur);
+    match cur {
+        Some(c) -> !quicConnIsClosed(c),
+        None -> false,
+    }
+}
+
+pub def transportIsQuicConnected(tr: LoomTransport): Bool =
+    coreIsQuicConnected(tr.core)
+
+pub def transportCloseQuic(tr: LoomTransport): Void = {
+    let prev = mvarTake(tr.core.quicBox);
+    mvarPut(tr.core.quicBox, None);
+    match prev {
+        Some(c) -> quicConnClose(c),
+        None -> (),
+    }
+}
+
+def enqueueMainEvent(core: TransportCore, ev: MainThreadEvent): Void = {
+    let cur = mvarTake(core.eventsBox);
+    mvarPut(core.eventsBox, Cons(ev, cur))
+}
+
+def asciiLowerStr(s: String): String = {
+    let n = strLen(s);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        if (b >= 65 && b <= 90) bytesPushByte(out, b + 32)
+        else bytesPushByte(out, b);
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+def pairsHasKeyLower(pairs: List (String, Value), lowerKey: String): Bool = match pairs {
+    Nil -> false,
+    Cons((k, _), rest) -> if (asciiLowerStr(k) == lowerKey) true else pairsHasKeyLower(rest, lowerKey),
+}
+
+def mergeAuthHeadersPairs(cfg: LoomIosConfig, headersJson: String, includeCfAccess: Bool): List (String, Value) = {
+    let basePairs = if (strLen(strTrim(headersJson)) > 0) {
+        match jsonParse(headersJson) {
+            Ok(VObj(ps)) -> ps,
+            _ -> Nil,
+        }
+    } else Nil;
+    let p1 = if (includeCfAccess && strLen(cfg.cfClientId) > 0 && !pairsHasKeyLower(basePairs, "cf-access-client-id")) {
+        Cons(("CF-Access-Client-Id", VStr(cfg.cfClientId)), basePairs)
+    } else basePairs;
+    let p2 = if (includeCfAccess && strLen(cfg.cfClientSecret) > 0 && !pairsHasKeyLower(p1, "cf-access-client-secret")) {
+        Cons(("CF-Access-Client-Secret", VStr(cfg.cfClientSecret)), p1)
+    } else p1;
+    if (strLen(cfg.apiToken) > 0 && !pairsHasKeyLower(p2, "authorization")) {
+        Cons(("Authorization", VStr("Bearer " + cfg.apiToken)), p2)
+    } else p2
+}
+
+def mergeHeadersJsonForFallback(cfg: LoomIosConfig, headersJson: String): String =
+    jsonStringify(VObj(mergeAuthHeadersPairs(cfg, headersJson, true)))
+
+def pairsToHttpHeaders(pairs: List (String, Value)): List HttpHeader = match pairs {
+    Nil -> Nil,
+    Cons((k, VStr(v)), rest) -> Cons(HttpHeader(k, v), pairsToHttpHeaders(rest)),
+    Cons(_, rest) -> pairsToHttpHeaders(rest),
+}
+
+/// Extract relative `/api/...` path from either a relative URL or an `apiBase`-prefixed URL.
+def extractApiPath(apiBase: String, url: String): Option String = {
+    let u = strTrim(url);
+    if (strStartsWith(u, "/")) {
+        Some(u)
+    } else if (strLen(apiBase) > 0 && strStartsWith(u, apiBase)) {
+        let tail = strSlice(u, strLen(apiBase), strLen(u));
+        if (strLen(tail) == 0) Some("/")
+        else if (strStartsWith(tail, "/")) Some(tail)
+        else Some("/" + tail)
+    } else {
+        None
+    }
+}
+
+def resolveAbsoluteUrl(apiBase: String, url: String): String = {
+    let u = strTrim(url);
+    if (strStartsWith(u, "http://") || strStartsWith(u, "https://")) u
+    else if (strStartsWith(u, "/")) apiBase + u
+    else apiBase + "/" + u
+}
+
+def apiHostHeader(apiBase: String): String = match parseUrl(apiBase) {
+    Ok(p) -> p.host,
+    Err(_) -> "loom.local",
+}
+
+def findHeaderBoundary(raw: String): Int = {
+    let n = strLen(raw);
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i + 3 < n && @found < 0) {
+        if (strByteAt(raw, @i) == 13 && strByteAt(raw, @i + 1) == 10
+            && strByteAt(raw, @i + 2) == 13 && strByteAt(raw, @i + 3) == 10) {
+            found <- @i
+        } else {
+            i <- @i + 1
+        }
+    };
+    @found
+}
+
+def stripTrailingCr(s: String): String = {
+    let n = strLen(s);
+    if (n > 0 && strByteAt(s, n - 1) == 13) strSlice(s, 0, n - 1) else s
+}
+
+def writeQuicHeaders(out: Bytes, hs: List HttpHeader): Void = match hs {
+    Nil -> (),
+    Cons(HttpHeader(k, v), rest) -> {
+        let kl = asciiLowerStr(k);
+        if (kl != "host" && kl != "connection" && kl != "content-length") {
+            bytesPushStr(out, k + ": " + v + "\r\n")
+        };
+        writeQuicHeaders(out, rest)
+    },
+}
+
+def buildQuicHttpPayload(method: String, host: String, path: String, headers: List HttpHeader, body: String): String = {
+    let out = bytesNew();
+    bytesPushStr(out, method + " " + path + " HTTP/1.1\r\n");
+    bytesPushStr(out, "Host: " + host + "\r\n");
+    bytesPushStr(out, "Connection: close\r\n");
+    writeQuicHeaders(out, headers);
+    let bodyLen = strLen(body);
+    if (bodyLen > 0) {
+        bytesPushStr(out, "Content-Length: " + intToStr(bodyLen) + "\r\n")
+    };
+    bytesPushStr(out, "\r\n");
+    if (bodyLen > 0) {
+        bytesPushStr(out, body)
+    };
+    bytesToString(out)
+}
+
+/// Execute a single HTTP/1.1 request/response over a dedicated bidirectional QUIC stream.
+/// Binary-safe: returns raw response body bytes intact (including PNG/JPEG artifacts).
+def quicHttpExchange(
+    conn: QuicConn,
+    method: String,
+    host: String,
+    path: String,
+    headers: List HttpHeader,
+    body: String
+): Result (Int, String) String = {
+    let stream = quicConnOpenStream(conn)?;
+    let reqWire = buildQuicHttpPayload(method, host, path, headers, body);
+    match quicStreamWrite(stream, reqWire) {
+        Err(e) -> { quicStreamClose(stream); Err(e) },
+        Ok(_) -> {
+            let _ = quicStreamConclude(stream);
+            let out = bytesNew();
+            let done = cell false;
+            let failed = cell false;
+            let errMsg = cell "";
+            while (!@done && !@failed) {
+                match quicStreamRead(stream, 16384) {
+                    Ok(chunk) -> {
+                        if (strLen(chunk) == 0) { done <- true }
+                        else bytesPushStr(out, chunk)
+                    },
+                    Err(e) -> { errMsg <- e; failed <- true },
+                }
+            };
+            quicStreamClose(stream);
+            if (@failed) {
+                Err(@errMsg)
+            } else {
+                let raw = bytesToString(out);
+                let boundary = findHeaderBoundary(raw);
+                if (boundary < 0) {
+                    Err("malformed HTTP response over QUIC (missing CRLFCRLF)")
+                } else {
+                    let hdrBlock = strSlice(raw, 0, boundary);
+                    let rawBody = strSlice(raw, boundary + 4, strLen(raw));
+                    match strSplitChar(hdrBlock, '\n') {
+                        Nil -> Err("empty HTTP status line over QUIC"),
+                        Cons(statusLine, hdrLines) ->
+                            match parseStatusLine(stripTrailingCr(statusLine)) {
+                                Err(e) -> Err(e),
+                                Ok(code) -> {
+                                    let respHdrs = parseHeadersList(hdrLines);
+                                    let isChunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
+                                        Some(te) -> strContains(asciiLowerStr(te), "chunked"),
+                                        None -> false,
+                                    };
+                                    if (isChunked) {
+                                        match decodeChunkedBody(rawBody) {
+                                            Ok(decoded) -> Ok((code, decoded)),
+                                            Err(e) -> Err(e),
+                                        }
+                                    } else {
+                                        Ok((code, rawBody))
+                                    }
+                                },
+                            },
+                    }
+                }
+            }
+        },
+    }
+}
+
+def base64TableByte(idx: Int): Int =
+    if (idx < 26) 65 + idx
+    else if (idx < 52) 97 + (idx - 26)
+    else if (idx < 62) 48 + (idx - 52)
+    else if (idx == 62) 43
+    else 47
+
+/// Pure-Sidra RFC 4648 Base64 encoder for uploading raw image bytes into Carafe's GPU texture cache.
+pub def base64EncodeStr(raw: String): String = {
+    let n = strLen(raw);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b0 = strByteAt(raw, @i) & 255;
+        let has1 = (@i + 1) < n;
+        let has2 = (@i + 2) < n;
+        let b1 = if (has1) strByteAt(raw, @i + 1) & 255 else 0;
+        let b2 = if (has2) strByteAt(raw, @i + 2) & 255 else 0;
+        let tri = (b0 << 16) | (b1 << 8) | b2;
+        bytesPushByte(out, base64TableByte((tri >> 18) & 63));
+        bytesPushByte(out, base64TableByte((tri >> 12) & 63));
+        if (has1) bytesPushByte(out, base64TableByte((tri >> 6) & 63)) else bytesPushByte(out, 61);
+        if (has2) bytesPushByte(out, base64TableByte(tri & 63)) else bytesPushByte(out, 61);
+        i <- @i + 3
+    };
+    bytesToString(out)
+}
+
+def dropFailedQuicConn(core: TransportCore, failedConn: QuicConn): Void = {
+    let cur = mvarTake(core.quicBox);
+    match cur {
+        Some(c) -> {
+            mvarPut(core.quicBox, None);
+            quicConnClose(c)
+        },
+        None -> mvarPut(core.quicBox, None),
+    };
+    let _ = failedConn;
+    coreScheduleUpgrade(core)
+}
+
+def getActiveQuicConn(core: TransportCore): Option QuicConn = {
+    let cur = mvarTake(core.quicBox);
+    match cur {
+        Some(c) ->
+            if (quicConnIsClosed(c)) {
+                mvarPut(core.quicBox, None);
+                quicConnClose(c);
+                None
+            } else {
+                mvarPut(core.quicBox, Some(c));
+                Some(c)
+            },
+        None -> {
+            mvarPut(core.quicBox, None);
+            None
+        },
+    }
+}
+
+def sseCancelled(flagBox: MVar Bool): Bool = {
+    let v = mvarTake(flagBox);
+    mvarPut(flagBox, v);
+    v
+}
+
+def registerSseCancel(core: TransportCore, subId: Int): MVar Bool = {
+    let flag = mvarNew(false);
+    let cur = mvarTake(core.sseCancelsBox);
+    mvarPut(core.sseCancelsBox, Cons(SseCancelEntry { subId: subId, cancelled: flag }, cur));
+    flag
+}
+
+def filterSseCancelEntries(xs: List SseCancelEntry, subId: Int, found: Cell Bool): List SseCancelEntry = match xs {
+    Nil -> Nil,
+    Cons(e, rest) ->
+        if (e.subId == subId) {
+            let _ = mvarTake(e.cancelled);
+            mvarPut(e.cancelled, true);
+            found <- true;
+            filterSseCancelEntries(rest, subId, found)
+        } else Cons(e, filterSseCancelEntries(rest, subId, found)),
+}
+
+def cancelSseEntry(core: TransportCore, subId: Int): Bool = {
+    let cur = mvarTake(core.sseCancelsBox);
+    let found = cell false;
+    let next = filterSseCancelEntries(cur, subId, found);
+    mvarPut(core.sseCancelsBox, next);
+    @found
+}
+
+def parseHexInt(s: String): Int = {
+    let t = strTrim(s);
+    let n = strLen(t);
+    if (n == 0) {
+        -1
+    } else {
+        let acc = cell 0;
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let b = strByteAt(t, @i);
+            let d = if (b >= 48 && b <= 57) b - 48
+                else if (b >= 65 && b <= 70) b - 55
+                else if (b >= 97 && b <= 102) b - 87
+                else -1;
+            if (d < 0) {
+                if (b == 59) { i <- n } else { ok <- false }
+            } else {
+                acc <- (@acc * 16) + d;
+                i <- @i + 1
+            }
+        };
+        if (@ok) @acc else -1
+    }
+}
+
+def decodeChunkedFeed(rawBuf: String): (String, String) = {
+    let out = bytesNew();
+    let cur = cell rawBuf;
+    let more = cell true;
+    while (@more) {
+        let s = @cur;
+        let n = strLen(s);
+        let crlf = cell (-1);
+        let i = cell 0;
+        while (@i + 1 < n && @crlf < 0) {
+            if (strByteAt(s, @i) == 13 && strByteAt(s, @i + 1) == 10) { crlf <- @i } else { i <- @i + 1 }
+        };
+        if (@crlf < 0) {
+            more <- false
+        } else {
+            let sizeHex = strTrim(strSlice(s, 0, @crlf));
+            let sz = parseHexInt(sizeHex);
+            if (sz < 0) {
+                more <- false
+            } else if (sz == 0) {
+                cur <- "";
+                more <- false
+            } else if (@crlf + 2 + sz + 2 <= n) {
+                bytesPushStr(out, strSlice(s, @crlf + 2, @crlf + 2 + sz));
+                cur <- strSlice(s, @crlf + 2 + sz + 2, n)
+            } else {
+                more <- false
+            }
+        }
+    };
+    (bytesToString(out), @cur)
+}
+
+/// Stream Server-Sent Events directly over a dedicated bidirectional QUIC stream.
+def runQuicSseLoop(core: TransportCore, conn: QuicConn, subId: Int, path: String, cancelFlag: MVar Bool): Void = {
+    let hdrs = pairsToHttpHeaders(Cons(("Accept", VStr("text/event-stream")), mergeAuthHeadersPairs(core.cfg, "{}", false)));
+    match quicConnOpenStream(conn) {
+        Err(e) -> {
+            dropFailedQuicConn(core, conn);
+            if (!sseCancelled(cancelFlag)) {
+                enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE open failed: " + e })
+            }
+        },
+        Ok(stream) -> {
+            let reqWire = buildQuicHttpPayload("GET", apiHostHeader(core.cfg.apiBase), path, hdrs, "");
+            match quicStreamWrite(stream, reqWire) {
+                Err(e) -> {
+                    quicStreamClose(stream);
+                    dropFailedQuicConn(core, conn);
+                    if (!sseCancelled(cancelFlag)) {
+                        enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE write failed: " + e })
+                    }
+                },
+                Ok(_) -> {
+                    let _ = quicStreamConclude(stream);
+                    let headersDone = cell false;
+                    let isChunked = cell false;
+                    let buf = cell "";
+                    let evType = cell "message";
+                    let dataLines = cell "";
+                    let hasData = cell false;
+                    let loopDone = cell false;
+
+                    let emitEvent = () -> {
+                        if (@hasData) {
+                            enqueueMainEvent(core, MtSseEvent {
+                                subId: subId,
+                                evType: @evType,
+                                payload: @dataLines,
+                            });
+                            evType <- "message";
+                            dataLines <- "";
+                            hasData <- false
+                        }
+                    };
+
+                    let processSseLine = (rawLine: String) -> {
+                        let line = stripTrailingCr(rawLine);
+                        if (strLen(line) == 0) {
+                            emitEvent()
+                        } else if (strStartsWith(line, ":")) {
+                            ()
+                        } else if (strStartsWith(line, "event:")) {
+                            evType <- strTrim(strSlice(line, 6, strLen(line)))
+                        } else if (strStartsWith(line, "data:")) {
+                            let part = strSlice(line, 5, strLen(line));
+                            let clean = if (strLen(part) > 0 && strByteAt(part, 0) == 32) strSlice(part, 1, strLen(part)) else part;
+                            if (@hasData) {
+                                dataLines <- @dataLines + "\n" + clean
+                            } else {
+                                dataLines <- clean;
+                                hasData <- true
+                            }
+                        } else ()
+                    };
+
+                    let drainSseLines = (text: String) -> {
+                        let cur = cell text;
+                        let keepGoing = cell true;
+                        while (@keepGoing) {
+                            let s = @cur;
+                            let n = strLen(s);
+                            let nl = cell (-1);
+                            let i = cell 0;
+                            while (@i < n && @nl < 0) {
+                                if (strByteAt(s, @i) == 10) { nl <- @i } else { i <- @i + 1 }
+                            };
+                            if (@nl >= 0) {
+                                let line = strSlice(s, 0, @nl);
+                                cur <- strSlice(s, @nl + 1, n);
+                                processSseLine(line)
+                            } else {
+                                keepGoing <- false
+                            }
+                        };
+                        @cur
+                    };
+
+                    let ssePlainBuf = cell "";
+                    while (!@loopDone && !sseCancelled(cancelFlag)) {
+                        match quicStreamRead(stream, 8192) {
+                            Ok(chunk) -> {
+                                if (strLen(chunk) == 0) {
+                                    loopDone <- true
+                                } else {
+                                    buf <- @buf + chunk;
+                                    if (!@headersDone) {
+                                        let bIdx = findHeaderBoundary(@buf);
+                                        if (bIdx >= 0) {
+                                            let hdrBlock = strSlice(@buf, 0, bIdx);
+                                            let rem = strSlice(@buf, bIdx + 4, strLen(@buf));
+                                            headersDone <- true;
+                                            match strSplitChar(hdrBlock, '\n') {
+                                                Cons(_, hdrLines) -> {
+                                                    let respHdrs = parseHeadersList(hdrLines);
+                                                    isChunked <- match httpHeaderGet(respHdrs, "transfer-encoding") {
+                                                        Some(te) -> strContains(asciiLowerStr(te), "chunked"),
+                                                        None -> false,
+                                                    }
+                                                },
+                                                Nil -> (),
+                                            };
+                                            if (@isChunked) {
+                                                let (plain, left) = decodeChunkedFeed(rem);
+                                                buf <- left;
+                                                ssePlainBuf <- drainSseLines(@ssePlainBuf + plain)
+                                            } else {
+                                                buf <- "";
+                                                ssePlainBuf <- drainSseLines(@ssePlainBuf + rem)
+                                            }
+                                        }
+                                    } else if (@isChunked) {
+                                        let (plain, left) = decodeChunkedFeed(@buf);
+                                        buf <- left;
+                                        ssePlainBuf <- drainSseLines(@ssePlainBuf + plain)
+                                    } else {
+                                        let rem = @buf;
+                                        buf <- "";
+                                        ssePlainBuf <- drainSseLines(@ssePlainBuf + rem)
+                                    }
+                                }
+                            },
+                            Err(e) -> {
+                                loopDone <- true;
+                                if (!sseCancelled(cancelFlag)) {
+                                    dropFailedQuicConn(core, conn);
+                                    enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE read failed: " + e })
+                                }
+                            },
+                        }
+                    };
+                    quicStreamClose(stream);
+                    let _ = cancelSseEntry(core, subId);
+                    if (!sseCancelled(cancelFlag)) {
+                        enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE stream closed" })
+                    }
+                },
+            }
+        },
+    }
+}
+
+def sendStunPunchBurst(sock: UdpSocket, ip: String, port: Int, count: Int): Void = {
+    if (strLen(ip) > 0 && port > 0 && port <= 65535) {
+        match stunRandomTxId() {
+            Ok(txId) -> {
+                let pkt = stunBuildDiscoveryRequest(txId);
+                let i = cell 0;
+                while (@i < count) {
+                    let _ = udpSendTo(sock, ip, port, pkt);
+                    if (@i + 1 < count) sleepMs(15);
+                    i <- @i + 1
+                }
+            },
+            Err(_) -> (),
+        }
+    }
+}
+
+def allocateSignalReqId(core: TransportCore): Int = {
+    let cur = mvarTake(core.nextSignalIdBox);
+    let next = cur - 1;
+    mvarPut(core.nextSignalIdBox, next);
+    next
+}
+
+def registerSignalWaiter(core: TransportCore, reqId: Int): MVar (Int, String) = {
+    let box: MVar (Int, String) = mvarNew((0, ""));
+    let _ = mvarTake(box);
+    let cur = mvarTake(core.signalWaitersBox);
+    mvarPut(core.signalWaitersBox, Cons(SignalWaiter { reqId: reqId, replyBox: box }, cur));
+    box
+}
+
+def popSignalWaiter(
+    xs: List SignalWaiter,
+    reqId: Int,
+    target: Cell (Option (MVar (Int, String)))
+): List SignalWaiter = match xs {
+    Nil -> Nil,
+    Cons(w, rest) ->
+        if (w.reqId == reqId) {
+            target <- Some(w.replyBox);
+            rest
+        } else Cons(w, popSignalWaiter(rest, reqId, target)),
+}
+
+/// Intercept internal signaling HTTP responses (negative reqIds) before forwarding
+/// normal UI HTTP responses to Carafe `runtimeOnHttpResponse`.
+pub def transportHandleHostHttpResponse(
+    tr: LoomTransport,
+    rt: Runtime,
+    reqId: Int,
+    status: Int,
+    body: String
+): Void = {
+    if (reqId < 0) {
+        let cur = mvarTake(tr.core.signalWaitersBox);
+        let target: Cell (Option (MVar (Int, String))) = cell None;
+        let next = popSignalWaiter(cur, reqId, target);
+        mvarPut(tr.core.signalWaitersBox, next);
+        match @target {
+            Some(box) -> mvarPut(box, (status, body)),
+            None -> (),
+        }
+    } else {
+        runtimeOnHttpResponse(rt, reqId, status, body)
+    }
+}
+
+def runQuicUpgradeFiber(core: TransportCore): Void = {
+    match udpBindDualStack(0) {
+        Err(_) -> (),
+        Ok(sock) -> {
+            let stunVec = listToStringVec(core.cfg.stunServers);
+            let (myIp, myPort) = match iceGatherSrflx(sock, stunVec, 900) {
+                Some((ip, p)) -> (ip, p),
+                None -> ("", 0),
+            };
+            let reqId = allocateSignalReqId(core);
+            let replyBox = registerSignalWaiter(core, reqId);
+            let sigPayload = jsonStringify(VObj([
+                ("ip", VStr(myIp)),
+                ("port", VInt(myPort)),
+            ]));
+            let sigHeaders = mergeHeadersJsonForFallback(core.cfg, "{\"Content-Type\":\"application/json\"}");
+            enqueueMainEvent(core, MtHostHttpSend {
+                reqId: reqId,
+                method: "POST",
+                url: core.cfg.apiBase + "/api/p2p/quic-signal",
+                headersJson: sigHeaders,
+                body: sigPayload,
+            });
+            let (status, respBody) = mvarTake(replyBox);
+            if (status < 200 || status >= 300) {
+                udpClose(sock)
+            } else {
+                match jsonParse(respBody) {
+                    Err(_) -> udpClose(sock),
+                    Ok(v) -> {
+                        let avail = jsonValBool(v, "available", false);
+                        let fp = strTrim(jsonValStr(v, "fingerprint", ""));
+                        let alpn = {
+                            let a = strTrim(jsonValStr(v, "alpn", ""));
+                            if (strLen(a) > 0) a else core.cfg.alpn
+                        };
+                        let port = jsonValInt(v, "port", 0);
+                        let lanIp = strTrim(jsonValStr(v, "host", ""));
+                        let ipv6 = strTrim(jsonValStr(v, "ipv6", ""));
+                        let srflxIp = strTrim(jsonValStr(v, "srflxIp", ""));
+                        let srflxPort = jsonValInt(v, "srflxPort", 0);
+
+                        if (!avail || strLen(fp) == 0 || port <= 0) {
+                            udpClose(sock)
+                        } else {
+                            let connected: Cell (Option QuicConn) = cell None;
+                            let sockConsumed = cell false;
+
+                            // 1. Fast LAN IPv4 direct attempt (ephemeral socket, leaves punched sock intact)
+                            if (strLen(lanIp) > 0) {
+                                match quicConnect(lanIp, port, alpn, fp, 750) {
+                                    Ok(c) -> connected <- Some(c),
+                                    Err(_) -> (),
+                                }
+                            };
+
+                            // 2. Direct IPv6 attempt
+                            if (match @connected { Some(_) -> false, None -> strLen(ipv6) > 0 }) {
+                                match quicConnect(ipv6, port, alpn, fp, 1000) {
+                                    Ok(c) -> connected <- Some(c),
+                                    Err(_) -> (),
+                                }
+                            };
+
+                            // 3. NAT-traversed STUN reflexive attempt on the exact punched UDP socket
+                            if (match @connected { Some(_) -> false, None -> strLen(srflxIp) > 0 && srflxPort > 0 }) {
+                                sendStunPunchBurst(sock, srflxIp, srflxPort, 4);
+                                sockConsumed <- true;
+                                match quicConnectOnSocket(sock, srflxIp, srflxPort, alpn, fp, 2500) {
+                                    Ok(c) -> connected <- Some(c),
+                                    Err(_) -> (),
+                                }
+                            };
+
+                            if (!@sockConsumed) {
+                                udpClose(sock)
+                            };
+
+                            match @connected {
+                                Some(newConn) -> {
+                                    let prev = mvarTake(core.quicBox);
+                                    mvarPut(core.quicBox, Some(newConn));
+                                    match prev {
+                                        Some(oldC) -> quicConnClose(oldC),
+                                        None -> (),
+                                    }
+                                },
+                                None -> (),
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+def coreScheduleUpgrade(core: TransportCore): Void = {
+    if (coreIsQuicConnected(core)) {
+        ()
+    } else {
+        let already = mvarTake(core.upgradingBox);
+        if (already) {
+            mvarPut(core.upgradingBox, true)
+        } else {
+            mvarPut(core.upgradingBox, true);
+            let _ = spawn(() -> {
+                runQuicUpgradeFiber(core);
+                let _ = mvarTake(core.upgradingBox);
+                mvarPut(core.upgradingBox, false)
+            });
+            ()
+        }
+    }
+}
+
+/// Kick off a background STUN + QUIC upgrade if one is not already connected or in flight.
+pub def transportScheduleUpgrade(tr: LoomTransport): Void =
+    coreScheduleUpgrade(tr.core)
+
+/// Custom `OP_IMAGE` handler for Carafe: intercepts `/api/artifacts/*` image requests,
+/// fetches raw binary bytes directly over the active QUIC connection, base64-encodes
+/// in pure Sidra, and uploads to Carafe's Metal texture cache on the main thread.
+pub def transportHandleImageRequest(tr: LoomTransport, url: String): Void = {
+    let core = tr.core;
+    match extractApiPath(core.cfg.apiBase, url) {
+        Some(path) -> {
+            match getActiveQuicConn(core) {
+                Some(conn) -> {
+                    let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, "{}", false));
+                    let _ = spawn(() -> {
+                        match quicHttpExchange(conn, "GET", apiHostHeader(core.cfg.apiBase), path, hdrs, "") {
+                            Ok((status, rawBody)) if (status >= 200 && status < 300 && strLen(rawBody) > 0) -> {
+                                let b64 = base64EncodeStr(rawBody);
+                                enqueueMainEvent(core, MtImageUpload { url: url, b64: b64 })
+                            },
+                            _ -> (),
+                        }
+                    });
+                    ()
+                },
+                None -> (),
+            }
+        },
+        None -> (),
+    }
+}
+
+def applyMainThreadEvents(tr: LoomTransport, rt: Runtime, evs: List MainThreadEvent): Void = match evs {
+    Nil -> (),
+    Cons(ev, rest) -> {
+        match ev {
+            MtHttpResp { reqId, status, body } -> runtimeOnHttpResponse(rt, reqId, status, body),
+            MtSseEvent { subId, evType, payload } -> runtimeOnSseEvent(rt, subId, evType, payload),
+            MtSseError { subId, err } -> runtimeOnSseError(rt, subId, err),
+            MtImageUpload { url, b64 } -> uploadImage(url, b64),
+            MtHostHttpSend { reqId, method, url, headersJson, body } ->
+                tr.baseHost.asyncHost.httpSend(reqId, method, url, headersJson, body),
+        };
+        applyMainThreadEvents(tr, rt, rest)
+    },
+}
+
+/// Drain all queued background QUIC/STUN events on the UIKit main thread.
+/// Returns `true` if at least one event was processed.
+pub def transportDrainMainThread(tr: LoomTransport, rt: Runtime): Bool = {
+    let raw = mvarTake(tr.core.eventsBox);
+    mvarPut(tr.core.eventsBox, Nil);
+    match raw {
+        Nil -> false,
+        _ -> {
+            applyMainThreadEvents(tr, rt, listRev(raw));
+            true
+        },
+    }
+}
+
+/// Wrap Carafe's native `HostBridge` with transparent QUIC-first + CF-Tunnel-fallback networking.
+pub def transportWrapHost(tr: LoomTransport): HostBridge = {
+    let core = tr.core;
+    let base = tr.baseHost;
+    let baseAsync = base.asyncHost;
+    let wrappedAsync = AsyncHost {
+        httpSend: (reqId, method, url, headersJson, body) -> {
+            let absUrl = resolveAbsoluteUrl(core.cfg.apiBase, url);
+            let fallbackHeaders = mergeHeadersJsonForFallback(core.cfg, headersJson);
+            match extractApiPath(core.cfg.apiBase, url) {
+                Some(path) ->
+                    match getActiveQuicConn(core) {
+                        Some(conn) -> {
+                            let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, headersJson, false));
+                            let _ = spawn(() -> {
+                                match quicHttpExchange(conn, method, apiHostHeader(core.cfg.apiBase), path, hdrs, body) {
+                                    Ok((status, respBody)) ->
+                                        enqueueMainEvent(core, MtHttpResp { reqId: reqId, status: status, body: respBody }),
+                                    Err(_) -> {
+                                        dropFailedQuicConn(core, conn);
+                                        enqueueMainEvent(core, MtHostHttpSend {
+                                            reqId: reqId,
+                                            method: method,
+                                            url: absUrl,
+                                            headersJson: fallbackHeaders,
+                                            body: body,
+                                        })
+                                    },
+                                }
+                            });
+                            ()
+                        },
+                        None -> baseAsync.httpSend(reqId, method, absUrl, fallbackHeaders, body),
+                    },
+                None -> baseAsync.httpSend(reqId, method, absUrl, headersJson, body),
+            }
+        },
+        sseOpen: (subId, url) -> {
+            let absUrl = resolveAbsoluteUrl(core.cfg.apiBase, url);
+            match extractApiPath(core.cfg.apiBase, url) {
+                Some(path) ->
+                    match getActiveQuicConn(core) {
+                        Some(conn) -> {
+                            let cancelFlag = registerSseCancel(core, subId);
+                            let _ = spawn(() -> runQuicSseLoop(core, conn, subId, path, cancelFlag));
+                            ()
+                        },
+                        None -> baseAsync.sseOpen(subId, absUrl),
+                    },
+                None -> baseAsync.sseOpen(subId, absUrl),
+            }
+        },
+        sseClose: subId -> {
+            let wasQuic = cancelSseEntry(core, subId);
+            if (!wasQuic) {
+                baseAsync.sseClose(subId)
+            }
+        },
+        timerStart: baseAsync.timerStart,
+        timerStop: baseAsync.timerStop,
+        clipboardWrite: baseAsync.clipboardWrite,
+        clipboardWriteRich: baseAsync.clipboardWriteRich,
+        clipboardRead: baseAsync.clipboardRead,
+        openUrl: baseAsync.openUrl,
+        requestRedraw: baseAsync.requestRedraw,
+        pickFiles: baseAsync.pickFiles,
+        setFileDrop: baseAsync.setFileDrop,
+        uploadImage: baseAsync.uploadImage,
+    };
+    HostBridge {
+        measureText: base.measureText,
+        present: base.present,
+        presentScroll: base.presentScroll,
+        setCursor: base.setCursor,
+        focusIme: base.focusIme,
+        blurIme: base.blurIme,
+        asyncHost: wrappedAsync,
+        nowMs: base.nowMs,
+        reducedMotion: base.reducedMotion,
+        systemLocale: base.systemLocale,
+    }
+}
