@@ -47,7 +47,7 @@ use runtime.{
     markPersistentTurnEnd, markPersistentTurnStart, peekPendingSteers, persistentWriteLine,
     putPersistentSession, registerChildDeadline, registerSlidingChildDeadline,
     removePendingSteerByReqId, takePendingSteers,
-    takePersistentSession, touchPersistentActivity, unregisterChildDeadline,
+    takePersistentSession, touchPersistentActivity, trySystemNudgePersistentSession, unregisterChildDeadline,
 }
 
 // ---------------------------------------------------------------------------
@@ -63,6 +63,7 @@ pub data PersistentEvent {
     PEvToolResult { callId: String, toolName: String, output: String, isError: Bool, durationMs: Int },
     PEvThought(String),
     PEvTextSegment(String),
+    PEvSystemNote { toolName: String, text: String },
     PEvUsage {
         modelCalls: Int,
         inputTokens: Int,
@@ -1248,6 +1249,8 @@ def spawnPersistentHandleRaw(
         chanClose(lineCh)
     });
     let nowMono = monotonicMs();
+    let effStall = if (spec.stallTimeoutMs > 0) spec.stallTimeoutMs else 480000;
+    let effToolStall = if (effStall >= 60000) effStall * 3 else effStall * 10;
     Ok(PersistentHandle {
         key: spec.sessionKey,
         protocol: spec.protocol,
@@ -1264,8 +1267,10 @@ def spawnPersistentHandleRaw(
         lastActivityMonoMs: lastActAtom,
         lastUsedMonoMs: atomicNew(nowMono),
         idleTtlMs: if (spec.idleTtlMs > 0) spec.idleTtlMs else if (spec.isRouter) 900000 else 300000,
-        stallTimeoutMs: if (spec.stallTimeoutMs > 0) spec.stallTimeoutMs else 480000,
+        stallTimeoutMs: effStall,
+        openToolStallTimeoutMs: effToolStall,
         stalledFlag: atomicNew(0),
+        toolNudged: atomicNew(0),
         nextReqId: atomicNew(1),
         remoteSessionId: mvarNew(strTrim(spec.resumeSessionId)),
         activeTurnId: mvarNew(""),
@@ -1804,6 +1809,7 @@ pub def runTurnOnPersistentHandle(
     let accText = bytesNew();
     let finalTextOverride = cell "";
     let callIdToTool: Cell (List (String, String)) = cell Nil;
+    let openToolStack: Cell (List (String, String)) = cell Nil;
     let unconsumedSteersRev: Cell (List String) = cell Nil;
     let thoughtBufCell = cell bytesNew();
 
@@ -1845,6 +1851,48 @@ pub def runTurnOnPersistentHandle(
     let lastSubEmitMono = cell 0;
     let lastRetryEmitMono = cell 0;
 
+    let removeOpenToolFromStack = (cid: String) -> {
+        let removed = cell false;
+        let keptRev: Cell (List (String, String)) = cell Nil;
+        forEach(@openToolStack, (pair: (String, String)) -> match pair {
+            (k, nm) -> if (!@removed && (cid == "" || k == cid)) {
+                removed <- true
+            } else {
+                keptRev <- Cons((k, nm), @keptRev)
+            },
+        });
+        openToolStack <- listRev(@keptRev)
+    };
+
+    let activeOpenToolName = () -> match @openToolStack {
+        Cons((_, nm), _) if (strTrim(nm) != "") -> strTrim(nm),
+        _ -> "tool",
+    };
+
+    /// When a foreground tool call has been silent for `h.stallTimeoutMs` (default 10m) with no active
+    /// subagents, inject a single non-activity-resetting nudge into the live session (just like `still.fail`
+    /// reminding an agent that has waited too long) so it can inspect, recover, or kill a hung command before
+    /// the hard `openToolStallTimeoutMs` (30m) watchdog terminates the turn.
+    let checkLongOpenToolNudge = (nowMono: Int) -> {
+        let openCnt = atomicLoad(h.openToolCalls);
+        let activeSub = atomicLoad(h.activeSubagents);
+        if (openCnt > 0 && activeSub <= 0 && atomicLoad(h.toolNudged) == 0 && h.stallTimeoutMs > 0) {
+            let lastAct = atomicLoad(h.lastActivityMonoMs);
+            if (lastAct > 0 && (nowMono - lastAct) >= h.stallTimeoutMs) {
+                atomicStore(h.toolNudged, 1);
+                let quietMs = nowMono - lastAct;
+                let mins = if (quietMs / 60000 > 0) quietMs / 60000 else 1;
+                let toolNm = activeOpenToolName();
+                let nudgeText = "[Loom Wait Nudge] Your active tool call (" + toolNm
+                    + ") has produced no output for " + intToStr(mins)
+                    + " minute(s). Check whether it is stuck, waiting on interactive input, or trapped in an event loop; if stuck, stop or kill it and recover. Otherwise report current progress.";
+                onEvent(PEvSystemNote { toolName: "wait_nudge", text: nudgeText });
+                let _ = trySystemNudgePersistentSession(hub, h.key, nudgeText);
+                ()
+            }
+        }
+    };
+
     let probeAgyHeartbeat = (sid: String) -> {
         let nowMono = monotonicMs();
         if (@lastTextMono > 0 && (nowMono - @lastTextMono) >= 2000) {
@@ -1864,12 +1912,17 @@ pub def runTurnOnPersistentHandle(
             }
         } else 0;
         if (@logAdvanced) {
-            touchPersistentActivity(h);
+            // Only count `acp.log` updates as live turn activity when an actual upstream retry/backoff
+            // notice is present — periodic background `fetchAvailableModels` / `loadCodeAssist` / token
+            // refresh lines happen every ~6m even during a deadlocked command and must NOT mask hangs.
             match readFile(h.logFilePath) {
                 Ok(logTxt) -> match detectAgyLogRetryNotice(logTxt) {
-                    Some(retryMsg) -> if (nowMono - @lastRetryEmitMono >= 5000) {
-                        lastRetryEmitMono <- nowMono;
-                        onEvent(PEvPhase { kind: "retrying", text: retryMsg })
+                    Some(retryMsg) -> {
+                        touchPersistentActivity(h);
+                        if (nowMono - @lastRetryEmitMono >= 5000) {
+                            lastRetryEmitMono <- nowMono;
+                            onEvent(PEvPhase { kind: "retrying", text: retryMsg })
+                        }
                     },
                     None -> (),
                 },
@@ -1921,14 +1974,16 @@ pub def runTurnOnPersistentHandle(
                 },
                 Err(_) -> (),
             }
-        }
+        };
+        checkLongOpenToolNudge(nowMono)
     };
 
     let flushQuietTextHeartbeat = () -> {
         let nowMono = monotonicMs();
         if (@lastTextMono > 0 && (nowMono - @lastTextMono) >= 2000) {
             flushTextSegClean()
-        }
+        };
+        checkLongOpenToolNudge(nowMono)
     };
 
     let lookupTool = (cid: String) -> match findMap(@callIdToTool, (pair) -> match pair {
@@ -1964,10 +2019,12 @@ pub def runTurnOnPersistentHandle(
                 if (callId != "" && toolName != "") {
                     callIdToTool <- Cons((callId, toolName), @callIdToTool)
                 };
+                openToolStack <- Cons((callId, toolName), @openToolStack);
                 onEvent(PEvToolCall { callId: callId, toolName: toolName, inputJson: inputJson })
             },
             PEvToolResult { callId, toolName, output, isError, durationMs } -> {
                 decPersistentOpenCalls(h);
+                removeOpenToolFromStack(callId);
                 let effName = if (toolName != "") toolName else lookupTool(callId);
                 if (detectLoomToolsLost(effName, output, isError)) {
                     sawToolsLost <- true;
@@ -2279,7 +2336,8 @@ pub def runTurnOnPersistentHandle(
 
     let makeDisconnectOutcome = (eofDetailOpt: Option String) -> {
         let remSteers = ops.collectRemainingSteers();
-        let wasStalled = atomicLoad(h.stalledFlag) != 0;
+        let stallCode = atomicLoad(h.stalledFlag);
+        let wasStalled = stallCode != 0;
         let wasAborted = atomicLoad(h.aborting) != 0;
         let wasTimedOut = atomicLoad(timedOutFlag) != 0;
         let sidNow = strTrim(mvarRead(h.remoteSessionId));
@@ -2287,7 +2345,8 @@ pub def runTurnOnPersistentHandle(
             PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
         } else {
             let detail = match eofDetailOpt { Some(d) -> strTrim(d), None -> "" };
-            let msg = if (wasStalled) ops.label + " turn stalled (no output)"
+            let msg = if (stallCode == 2) ops.label + " turn stalled while running tool (no output)"
+                else if (wasStalled) ops.label + " turn stalled (no output)"
                 else if (wasTimedOut) ops.label + " turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
                 else match eofDetailOpt {
                     None -> ops.label + " stream closed unexpectedly",

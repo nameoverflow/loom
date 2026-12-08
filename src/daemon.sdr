@@ -1,7 +1,7 @@
 /// Background daemon, async Worker launcher, unified Trigger evaluator, and stale-task watchdog (`daemon`).
 
 use std.control.{forEach, tryFoldl}
-use std.list.{listAppend, listFold, listRev}
+use std.list.{listAny, listAppend, listFold, listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strTrim}
 use std.conc.{Chan, chanSend, chanTryRecv, spawn}
@@ -11,6 +11,7 @@ use sys.time.{nowMs, sleepMs}
 use types.*
 use store.{appendNotification, appendSessionEntry, listOpenTasks, listTasks, loadConfig, loadSession, loadTask, saveTask}
 use handover.{nextSeq}
+use jobs.{queryBgJobs}
 use runtime.{
     QueuedTaskInput, RuntimeHub, bumpHubVersion, clearTaskPendingInputs, enqueueOrClaimTaskActorWithSeq,
     getSpaceRouterLastActivityMs, getTaskLastActivityMs, getTaskPhaseKind, hasLiveTaskWorker, newStandaloneHub,
@@ -36,6 +37,8 @@ pub def formatDaemonEvent(ev: DaemonEvent): String = match ev {
         "[recovery] Task " + taskId + " (" + title + ") was interrupted by restart; auto-resuming (attempt " + intToStr(attempt) + ")",
     EvtWatchdogNudge { taskId, title } ->
         "[watchdog] Task " + taskId + " (" + title + ") has been running without updates",
+    EvtWaitOverdue { taskId, title, waitedSec } ->
+        "[wait] Task " + taskId + " (" + title + ") waited " + intToStr(waitedSec) + "s without wake; nudging agent to check",
 }
 
 def maybeNotifyMacOs(cfg: LoomConfig, title: String, body: String): Void = {
@@ -209,6 +212,91 @@ pub def checkStaleActiveTasksEx(
             let ev = EvtWatchdogNudge { taskId: "router:" + sid, title: "Router (" + sid + ")" };
             let _ = appendNotification(cfg.dataDir, currentMs, "watchdog", formatDaemonEvent(ev));
             acc <- Cons(ev, @acc)
+        }
+    });
+    listRev(@acc)
+}
+
+/// Build the `still.fail`-style overdue wait check-in prompt when a `TaskWaiting` task exceeds its wait timer.
+pub def buildWaitOverduePrompt(reason: String, waitedSec: Int): String = {
+    let what = if (strTrim(reason) != "") strTrim(reason) else "background work";
+    "[Loom Wait Overdue] You said you were waiting on \"" + what + "\" (" + intToStr(waitedSec)
+        + " seconds), and nothing has brought you back yet. Check on it now:\n"
+        + "- If it is done: pick up its results and carry on.\n"
+        + "- If it is still running: confirm something will wake you when it ends or fails (a background job with watch=true, or a led child task), do any other work you can meanwhile, and call `loom_wait` again with a realistic `seconds`.\n"
+        + "- If it has stopped or is stuck: fix or restart it if you can, or report the blocker clearly."
+}
+
+/// Scan open `TaskWaiting` JobTasks whose `waitUntilMs` check-in deadline has elapsed and wake them
+/// with a `still.fail`-style overdue check-in prompt (postponing automatically if an active `watch`
+/// background job is still running for that task).
+pub def checkOverdueWaitingTasksEx(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    currentMs: Int,
+    asyncCh: Option (Chan String)
+): List DaemonEvent = {
+    let openTasks = listOpenTasks(cfg.dataDir);
+    let acc: Cell (List DaemonEvent) = cell Nil;
+    forEach(openTasks, (t: TaskRecord) -> {
+        if (!hasLiveTaskWorker(hub, t.id) && t.waitUntilMs > 0 && currentMs >= t.waitUntilMs) {
+            match (t.kind, t.status) {
+                (JobTask, TaskWaiting(reason)) -> {
+                    let activeJobs = queryBgJobs(cfg.dataDir, t.id, false);
+                    let hasRunningWatch = listAny(activeJobs, (j: BgJobRecord) -> j.watch && j.status == "running");
+                    let waitedSec = if (t.waitSeconds > 0) t.waitSeconds else 600;
+                    if (hasRunningWatch) {
+                        // Mirror still.fail: while a watch job is still actively running, postpone the timer instead of waking spuriously.
+                        let postponed = withTaskWaitDeadline(t, waitedSec, currentMs);
+                        let _ = saveTask(cfg.dataDir, postponed);
+                        ()
+                    } else {
+                        match acceptTaskFollowup(t, currentMs) {
+                            Ok(resumed) -> {
+                                let _ = saveTask(cfg.dataDir, resumed);
+                                let prompt = buildWaitOverduePrompt(reason, waitedSec);
+                                let loggedSeq = withTaskSessionLock(hub, t.id, () -> {
+                                    let sNow = loadSession(cfg.dataDir, "task_" + t.id);
+                                    let seqSys = nextSeq(sNow.entries);
+                                    let sysNote = plainEntry(
+                                        seqSys, currentMs, sNow.generation,
+                                        RoleSystem,
+                                        "Task waited " + intToStr(waitedSec) + "s on \"" + (if (strTrim(reason) != "") strTrim(reason) else "background work") + "\" without waking; reminding agent to check.",
+                                        "wait_overdue", ""
+                                    );
+                                    let _ = appendSessionEntry(cfg.dataDir, sNow, sysNote);
+                                    match asyncCh {
+                                        Some(_) -> {
+                                            let s2 = loadSession(cfg.dataDir, "task_" + t.id);
+                                            let seqUsr = nextSeq(s2.entries);
+                                            let usrEntry = plainEntry(seqUsr, currentMs, s2.generation, RoleUser, prompt, "wait_overdue", "");
+                                            match appendSessionEntry(cfg.dataDir, s2, usrEntry) {
+                                                Ok(_) -> seqUsr,
+                                                Err(_) -> 0,
+                                            }
+                                        },
+                                        None -> 0,
+                                    }
+                                });
+                                setTaskProgress(hub, t.id, "Checking overdue wait…");
+                                let _ = bumpHubVersion(hub);
+                                let ev = EvtWaitOverdue { taskId: t.id, title: t.title, waitedSec: waitedSec };
+                                let _ = appendNotification(cfg.dataDir, currentMs, "wait", formatDaemonEvent(ev));
+                                match asyncCh {
+                                    Some(ch) -> {
+                                        let _ = spawnAsyncWorkerWithSeq(cfg.dataDir, hub, t.id, prompt, currentMs, loggedSeq, ch);
+                                        ()
+                                    },
+                                    None -> (),
+                                };
+                                acc <- Cons(ev, @acc)
+                            },
+                            Err(_) -> (),
+                        }
+                    }
+                },
+                _ -> (),
+            }
         }
     });
     listRev(@acc)
