@@ -12,6 +12,7 @@ use std.str.{intToStr, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use sys.env.{getEnv}
 use sys.fs.{fileExists, fileSize, isDir, mkdirAll, writeFile}
 use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{stringify as jsonStringify}
 use loom_wire.*
 use web_sdr.core.{
     ApiError, BadRequest, Forbidden, FromQuery, FromRequest, Internal, IntoResponse, Layer, NotFound, Path, Query, Request, RequestParts, Response, Router, State,
@@ -40,17 +41,18 @@ use media.{
     parseArtifactName, saveNamedBase64Attachment,
 }
 use runtime.{
-    RuntimeHub, WakeNotice, activeSteerSeqs, advanceSpaceRouterSeenUserSeq, bumpHubVersion,
+    RuntimeHub, VersionWaitEvent, WaitShutdown, WaitTimeout, WaitVersion, WakeNotice,
+    activeSteerSeqs, advanceSpaceRouterSeenUserSeq, bumpHubVersion,
     claimSpaceRouterActor, closeAllPersistentSessions, consumeSpaceRouterWakePending,
     drainWakeNoticesForSpace, enqueueWakeNotice, finishOrContinueSpaceRouterActor,
     finishWakeRunnerForSpace, getSpaceRouterLastActivityMs, getSpaceRouterPhaseKind, getSpaceRouterPhaseSinceMs,
     getSpaceRouterStatus, getSpaceRouterTurnContext, getSpaceRouterTurnStartedAtMs,
     getTaskLastActivityMs, getTaskPhaseKind, getTaskPhaseSinceMs, getTaskProgress, getTaskStartedAtMs,
     hasLiveTaskWorker, hubAccountPool, hubTzOffsetMin, hubVersion, isAnyRouterRunning, isSpaceRouterRunning,
-    liveTaskWorkerCount, markHubExternalReaper, newRuntimeHubWithTz, queuedTaskInputSeqs,
-    reapExpiredChildDeadlines, reapPersistentSessions, requestSpaceRouterAbort,
-    setServerApiEndpoint, setSpaceRouterStatus, shutdownHub, spaceChatLockFor,
-    trySteerPersistentSession, withDraftsLock, withSpaceChatLock,
+    liveTaskWorkerCount, markHubExternalReaper, newRuntimeHubWithTz, notifyVersionWaitersShutdown,
+    queuedTaskInputSeqs, reapExpiredChildDeadlines, reapExpiredVersionWaiters, reapPersistentSessions,
+    requestSpaceRouterAbort, setServerApiEndpoint, setSpaceRouterStatus, shutdownHub, spaceChatLockFor,
+    trySteerPersistentSession, waitForHubVersionChange, withDraftsLock, withSpaceChatLock,
 }
 use dev_supervisor.{
     isUiBuildFresh, readDevReloadStatus, requestForceReload,
@@ -1009,26 +1011,32 @@ def handleUpsertDraft(State(st): State WebState, WireJson(req): WireJson UpsertD
     let ts = nowMs();
     match withDraftsLock(st.hub, () -> upsertDraft(st.dataDir, req.target_key, txt, atts, qa, qt, ts)) {
         Err(e) -> Err(BadRequest(e)),
-        Ok(None) -> Ok(WireJson(UpsertDraftResp {
-            targetKey: strTrim(req.target_key),
-            cleared: true,
-            text: "",
-            attachments: Nil,
-            quoteAuthor: "",
-            quoteText: "",
-            updatedAtMs: ts,
-            version: hubVersion(st.hub),
-        })),
-        Ok(Some(d)) -> Ok(WireJson(UpsertDraftResp {
-            targetKey: d.targetKey,
-            cleared: false,
-            text: d.text,
-            attachments: listMap(d.attachments, attachmentToDto),
-            quoteAuthor: d.quoteAuthor,
-            quoteText: d.quoteText,
-            updatedAtMs: d.updatedAtMs,
-            version: hubVersion(st.hub),
-        })),
+        Ok(None) -> {
+            let ver = bumpVersion(st);
+            Ok(WireJson(UpsertDraftResp {
+                targetKey: strTrim(req.target_key),
+                cleared: true,
+                text: "",
+                attachments: Nil,
+                quoteAuthor: "",
+                quoteText: "",
+                updatedAtMs: ts,
+                version: ver,
+            }))
+        },
+        Ok(Some(d)) -> {
+            let ver = bumpVersion(st);
+            Ok(WireJson(UpsertDraftResp {
+                targetKey: d.targetKey,
+                cleared: false,
+                text: d.text,
+                attachments: listMap(d.attachments, attachmentToDto),
+                quoteAuthor: d.quoteAuthor,
+                quoteText: d.quoteText,
+                updatedAtMs: d.updatedAtMs,
+                version: ver,
+            }))
+        },
     }
 }
 
@@ -1356,10 +1364,11 @@ def handleChat(State(st): State WebState, WireJson(req): WireJson ChatReq): Resu
                         Ok((_, effUserText)) -> {
                             let _ = withDraftsLock(st.hub, () -> deleteDraft(st.dataDir, routerDraftKey(spaceId)));
                             triggerAsyncRouterActorForSpace(st, spaceId, effUserText, useAsync);
+                            let ver = bumpVersion(st);
                             Ok(WireJson(ChatResp {
                                 reply: "",
                                 accepted: true,
-                                version: hubVersion(st.hub),
+                                version: ver,
                             }))
                         },
                     }
@@ -2756,38 +2765,49 @@ def handleTriggerTick(State(st): State WebState): Result (WireJson TriggerTickRe
     }
 }
 
-/// Bounded Server-Sent Events stream pushing `event: state` when `stateVersion` advances.
+/// Default SSE idle heartbeat interval (18s: keeps mobile/proxy connections alive and detects half-open sockets).
+pub def sseHeartbeatIntervalMs(): Int = 18000
+
+/// Encode one SSE `event: state` frame with backward-compatible `{"version": N, "ts": T}` payload.
+pub def formatSseStateFrame(version: Int, tsMs: Int): String =
+    sseEvent("state", jsonStringify(wireToVal(SseStateEventDto { version: version, ts: tsMs })))
+
+/// Encode one SSE `event: ping` keepalive frame (`{"ts": T, "version": N}`).
+pub def formatSsePingFrame(version: Int, tsMs: Int): String =
+    sseEvent("ping", jsonStringify(wireToVal(SsePingEventDto { ts: tsMs, version: version })))
+
+/// Event-driven long-lived Server-Sent Events stream:
+/// - Immediately wakes on `bumpHubVersion` (zero polling latency)
+/// - Emits `event: ping` heartbeats every `sseHeartbeatIntervalMs()` while idle
+/// - Guarantees zero leaked waiters on client disconnect, write failure, or shutdown
 def handleEvents(State(st): State WebState): Response = {
     let lastVer = cell (-1);
-    let ticks = cell 0;
+    let hbMs = sseHeartbeatIntervalMs();
     sseStream(() -> {
         if (atomicLoad(st.shutdownFlag) != 0) {
             None
         } else if (@lastVer == -1) {
-            let v = atomicLoad(st.stateVersion);
+            let v = hubVersion(st.hub);
             lastVer <- v;
-            Some(sseEvent("state", "{\"version\":" + intToStr(v) + "}"))
+            Some(formatSseStateFrame(v, nowMs()))
         } else {
-            let emitted: Cell (Option String) = cell None;
-            let done = cell false;
-            while (!@done) {
-                if (atomicLoad(st.shutdownFlag) != 0 || @ticks >= 1200) {
-                    done <- true
-                } else {
-                    sleepMs(250);
-                    ticks <- @ticks + 1;
-                    let curV = atomicLoad(st.stateVersion);
-                    if (curV != @lastVer) {
+            match waitForHubVersionChange(st.hub, @lastVer, hbMs, st.shutdownFlag) {
+                WaitShutdown -> None,
+                WaitVersion(curV) -> {
+                    lastVer <- curV;
+                    Some(formatSseStateFrame(curV, nowMs()))
+                },
+                WaitTimeout(curV) -> {
+                    if (atomicLoad(st.shutdownFlag) != 0) {
+                        None
+                    } else if (curV != @lastVer) {
                         lastVer <- curV;
-                        emitted <- Some(sseEvent("state", "{\"version\":" + intToStr(curV) + "}"));
-                        done <- true
-                    } else if (@ticks % 100 == 0) {
-                        emitted <- Some(": ping\n\n");
-                        done <- true
+                        Some(formatSseStateFrame(curV, nowMs()))
+                    } else {
+                        Some(formatSsePingFrame(curV, nowMs()))
                     }
-                }
-            };
-            @emitted
+                },
+            }
         }
     })
 }
@@ -3006,7 +3026,6 @@ pub def startWebServerWithHmr(
     let _ = recoverOrphanedBgJobs(cfg.dataDir, st.hub, nowMs());
 
     let evCh = st.eventCh;
-    let verAtom = st.stateVersion;
     let shutAtom = st.shutdownFlag;
     let hubEvRef = st.hub;
     let imHubRef = st.imHub;
@@ -3018,7 +3037,7 @@ pub def startWebServerWithHmr(
                 None -> done <- true,
                 Some(line) -> {
                     printLn(line);
-                    let _ = atomicAdd(verAtom, 1);
+                    let _ = bumpHubVersion(hubEvRef);
                     // Leader interception: if a led child Task (`parentTaskId != ""`) finishes, fails,
                     // or asks a question, wake its parent Task directly instead of waking Router or spamming IM.
                     let intercepted = if (strStartsWith(line, "[bg] Task ")) {
@@ -3040,7 +3059,7 @@ pub def startWebServerWithHmr(
                                                 let notice = "[Subtask Update: " + childT.id + " (" + childT.title + ") -> " + stTag + "]\n" + detail;
                                                 let liveCfg = loadConfig(evDataDir);
                                                 let _ = deliverTaskMessageWithSource(liveCfg, hubEvRef, pTid, notice, Nil, "subtask_update", childT.id, nowMs(), Some(evCh));
-                                                let _ = atomicAdd(verAtom, 1);
+                                                let _ = bumpHubVersion(hubEvRef);
                                                 true
                                             },
                                         },
@@ -3062,7 +3081,7 @@ pub def startWebServerWithHmr(
                                         let notice = "[Job Event]\n" + line;
                                         let liveCfg = loadConfig(evDataDir);
                                         let _ = deliverTaskMessageWithSource(liveCfg, hubEvRef, ownerT.id, notice, Nil, "job_event", "", nowMs(), Some(evCh));
-                                        let _ = atomicAdd(verAtom, 1);
+                                        let _ = bumpHubVersion(hubEvRef);
                                         true
                                     },
                                 },
@@ -3102,7 +3121,6 @@ pub def startWebServerWithHmr(
     markHubExternalReaper(st.hub);
     let schedDataDir = cfg.dataDir;
     let schedHubRef = st.hub;
-    let schedVerAtom = st.stateVersion;
     let schedShutAtom = st.shutdownFlag;
     let schedHmrOpt = hmrHubOpt;
     let initHmrVer = match schedHmrOpt {
@@ -3118,6 +3136,7 @@ pub def startWebServerWithHmr(
         while (!@done) {
             sleepMs(500);
             if (atomicLoad(schedShutAtom) != 0) {
+                notifyVersionWaitersShutdown(schedHubRef);
                 closeAllPersistentSessions(schedHubRef);
                 done <- true
             } else {
@@ -3133,12 +3152,13 @@ pub def startWebServerWithHmr(
                 };
                 let mNow = monotonicMs();
                 let _ = reapExpiredChildDeadlines(schedHubRef, mNow);
+                let _ = reapExpiredVersionWaiters(schedHubRef, mNow);
                 let _ = reapPersistentSessions(schedHubRef, mNow);
 
                 if (mNow >= @nextQuotaMono) {
                     let liveCfg = loadConfig(schedDataDir);
                     let _ = refreshAllAccounts(hubAccountPool(schedHubRef), liveCfg, nowMs());
-                    let _ = atomicAdd(schedVerAtom, 1);
+                    let _ = bumpHubVersion(schedHubRef);
                     nextQuotaMono <- monotonicMs() + 300000
                 };
 
@@ -3159,7 +3179,7 @@ pub def startWebServerWithHmr(
                                         _ -> (),
                                     }
                                 });
-                                let _ = atomicAdd(schedVerAtom, 1);
+                                let _ = bumpHubVersion(schedHubRef);
                                 ()
                             },
                         },
@@ -3208,7 +3228,7 @@ pub def startWebServerWithHmr(
     match recoveredEvs {
         Nil -> (),
         Cons(_, _) -> {
-            let _ = atomicAdd(st.stateVersion, 1);
+            let _ = bumpHubVersion(st.hub);
             ()
         },
     };
@@ -3227,7 +3247,7 @@ pub def startWebServerWithHmr(
                 printLn("[recovery] Space `" + spIdBoot + "` Router has unanswered user message #" + intToStr(uSeq) + "; auto-resuming Router turn...");
                 markRouterAutoRecoveryInSpace(cfg, st.hub, spIdBoot, uSeq, nowMs());
                 triggerAsyncRouterActorForSpace(st, spIdBoot, uPreview, st.asyncTasks);
-                let _ = atomicAdd(st.stateVersion, 1);
+                let _ = bumpHubVersion(st.hub);
                 ()
             },
             None -> (),
@@ -3236,6 +3256,7 @@ pub def startWebServerWithHmr(
     // Block until graceful drain is requested (or process receives OS signal).
     let _ = chanRecv(st.drainCh);
     atomicStore(st.shutdownFlag, 1);
+    notifyVersionWaitersShutdown(st.hub);
     match hmrHubOpt {
         Some(hub) -> hmrStop(hub),
         None -> (),

@@ -12,7 +12,7 @@ use std.codec.{VArr, VInt, VObj, VStr}
 use std.conc.{
     Actor, AtomicInt, Chan, MVar, actorAsk, actorSpawn, actorStop,
     atomicAdd, atomicLoad, atomicNew, atomicStore,
-    chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn,
+    chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn,
 }
 use std.control.{forEach}
 use std.hash.{Hash}
@@ -153,6 +153,19 @@ data TaskRuntimeState {
     lastActivityMs: Cell Int,
 }
 
+/// Outcome returned to a blocked SSE listener waiting for the next `RuntimeHub` version advance.
+pub data VersionWaitEvent : Eq {
+    WaitVersion(Int),
+    WaitTimeout(Int),
+    WaitShutdown,
+}
+
+data VersionWaiter {
+    id: Int,
+    ch: Chan VersionWaitEvent,
+    deadlineMonoMs: Int,
+}
+
 data HubState {
     spaces: Map String SpaceRuntimeState,
     tasks: Map String TaskRuntimeState,
@@ -164,6 +177,8 @@ data HubState {
     imTxCounts: Map String Int,
     watchdogNotified: Map String Int,
     persistentSessions: Map String PersistentHandle,
+    nextWaiterId: Cell Int,
+    versionWaiters: Map Int VersionWaiter,
     serverApiUrl: Cell String,
     workerApiToken: Cell String,
 }
@@ -210,6 +225,8 @@ def newHubState(): HubState = HubState {
     imTxCounts: mapNew(),
     watchdogNotified: mapNew(),
     persistentSessions: mapNew(),
+    nextWaiterId: cell 0,
+    versionWaiters: mapNew(),
     serverApiUrl: cell "",
     workerApiToken: cell "",
 }
@@ -270,14 +287,141 @@ pub def newStandaloneHub(): RuntimeHub = newRuntimeHub(atomicNew(1))
 /// Access the shared `AccountPool` inside `RuntimeHub`.
 pub def hubAccountPool(hub: RuntimeHub): AccountPool = hub.accountPool
 
-/// Bump the shared state version so SSE subscribers refresh immediately.
+/// Bump the shared state version and immediately wake all waiting SSE subscribers.
 pub def bumpHubVersion(hub: RuntimeHub): Int = {
-    let prev = atomicAdd(hub.stateVersion, 1);
-    prev + 1
+    let nextV = atomicAdd(hub.stateVersion, 1) + 1;
+    let waiterChs = actorAsk(hub.stateActor, (st: HubState) -> {
+        if (mapLen(st.versionWaiters) == 0) {
+            Nil
+        } else {
+            let acc: Cell (List (Chan VersionWaitEvent)) = cell Nil;
+            forEach(mapEntries(st.versionWaiters), (pair: (Int, VersionWaiter)) -> match pair {
+                (_, w) -> acc <- Cons(w.ch, @acc),
+            });
+            mapClear(st.versionWaiters);
+            listRev(@acc)
+        }
+    });
+    forEach(waiterChs, (ch: Chan VersionWaitEvent) -> {
+        let _ = chanSend(ch, WaitVersion(nextV));
+        chanClose(ch)
+    });
+    nextV
 }
 
 /// Read the current state version.
 pub def hubVersion(hub: RuntimeHub): Int = atomicLoad(hub.stateVersion)
+
+/// Count currently registered event-driven SSE version waiters (for tests and diagnostics).
+pub def activeVersionWaiterCount(hub: RuntimeHub): Int =
+    actorAsk(hub.stateActor, (st: HubState) -> mapLen(st.versionWaiters))
+
+/// Explicitly unregister a one-shot SSE version waiter by ID (safe if already drained).
+pub def unregisterVersionWaiter(hub: RuntimeHub, waiterId: Int): Void = {
+    let _ = actorAsk(hub.stateActor, (st: HubState) -> mapRemove(st.versionWaiters, waiterId));
+    ()
+}
+
+/// Wake and drain all currently waiting SSE subscribers on server shutdown/reload.
+pub def notifyVersionWaitersShutdown(hub: RuntimeHub): Void = {
+    let waiterChs = actorAsk(hub.stateActor, (st: HubState) -> {
+        if (mapLen(st.versionWaiters) == 0) {
+            Nil
+        } else {
+            let acc: Cell (List (Chan VersionWaitEvent)) = cell Nil;
+            forEach(mapEntries(st.versionWaiters), (pair: (Int, VersionWaiter)) -> match pair {
+                (_, w) -> acc <- Cons(w.ch, @acc),
+            });
+            mapClear(st.versionWaiters);
+            listRev(@acc)
+        }
+    });
+    forEach(waiterChs, (ch: Chan VersionWaitEvent) -> {
+        let _ = chanSend(ch, WaitShutdown);
+        chanClose(ch)
+    })
+}
+
+/// Reap expired one-shot SSE version waiters whose heartbeat timeout has elapsed.
+pub def reapExpiredVersionWaiters(hub: RuntimeHub, currentMonoMs: Int): Int = {
+    let expiredChs = actorAsk(hub.stateActor, (st: HubState) -> {
+        if (mapLen(st.versionWaiters) == 0) {
+            Nil
+        } else {
+            let acc: Cell (List (Chan VersionWaitEvent)) = cell Nil;
+            forEach(mapEntries(st.versionWaiters), (pair: (Int, VersionWaiter)) -> match pair {
+                (wid, w) -> if (currentMonoMs >= w.deadlineMonoMs) {
+                    let _ = mapRemove(st.versionWaiters, wid);
+                    acc <- Cons(w.ch, @acc)
+                },
+            });
+            listRev(@acc)
+        }
+    });
+    let curV = hubVersion(hub);
+    listFold(expiredChs, 0, (count: Int, ch: Chan VersionWaitEvent) -> {
+        let _ = chanSend(ch, WaitTimeout(curV));
+        chanClose(ch);
+        count + 1
+    })
+}
+
+/// Block until `hub.stateVersion != lastVer`, `timeoutMs` elapses (heartbeat), or `shutdownFlag != 0`.
+///
+/// Registers a strictly one-shot waiter inside `stateActor` and guarantees zero leaked waiters
+/// once this function returns (even if the caller's subsequent socket write fails on disconnect).
+pub def waitForHubVersionChange(
+    hub: RuntimeHub,
+    lastVer: Int,
+    timeoutMs: Int,
+    shutdownFlag: AtomicInt
+): VersionWaitEvent = {
+    if (atomicLoad(shutdownFlag) != 0) {
+        WaitShutdown
+    } else {
+        let cur0 = atomicLoad(hub.stateVersion);
+        if (cur0 != lastVer) {
+            WaitVersion(cur0)
+        } else {
+            let effTimeout = if (timeoutMs > 0) timeoutMs else 18000;
+            let reg = actorAsk(hub.stateActor, (st: HubState) -> {
+                if (atomicLoad(shutdownFlag) != 0) {
+                    (0, None, Some(WaitShutdown))
+                } else {
+                    let cur1 = atomicLoad(hub.stateVersion);
+                    if (cur1 != lastVer) {
+                        (0, None, Some(WaitVersion(cur1)))
+                    } else {
+                        let wid = @(st.nextWaiterId) + 1;
+                        st.nextWaiterId <- wid;
+                        let ch: Chan VersionWaitEvent = chanUnbounded();
+                        let deadline = monotonicMs() + effTimeout;
+                        mapInsert(st.versionWaiters, wid, VersionWaiter {
+                            id: wid,
+                            ch: ch,
+                            deadlineMonoMs: deadline,
+                        });
+                        (wid, Some(ch), None)
+                    }
+                }
+            });
+            match reg {
+                (_, _, Some(immediate)) -> immediate,
+                (wid, Some(ch), None) -> {
+                    ensureStandaloneReaperRunning(hub);
+                    match chanRecv(ch) {
+                        Some(ev) -> ev,
+                        None -> {
+                            unregisterVersionWaiter(hub, wid);
+                            WaitShutdown
+                        },
+                    }
+                },
+                _ -> WaitShutdown,
+            }
+        }
+    }
+}
 
 def withMVarLock(mu: MVar Void, f: () -> a): a = {
     let _ = mvarTake(mu);
@@ -603,11 +747,14 @@ def ensureStandaloneReaperRunning(hub: RuntimeHub): Void = {
             let _ = spawn(() -> {
                 let done = cell false;
                 while (!@done) {
-                    sleepMs(250);
-                    let _ = reapExpiredChildDeadlines(hub, monotonicMs());
-                    if (activeChildDeadlineCount(hub) == 0) {
+                    let sleepInterval = if (activeVersionWaiterCount(hub) > 0) 50 else 250;
+                    sleepMs(sleepInterval);
+                    let mNow = monotonicMs();
+                    let _ = reapExpiredChildDeadlines(hub, mNow);
+                    let _ = reapExpiredVersionWaiters(hub, mNow);
+                    if (activeChildDeadlineCount(hub) == 0 && activeVersionWaiterCount(hub) == 0) {
                         let _ = mvarTake(hub.lazyReaperLock);
-                        if (activeChildDeadlineCount(hub) == 0) {
+                        if (activeChildDeadlineCount(hub) == 0 && activeVersionWaiterCount(hub) == 0) {
                             mvarPut(hub.lazyReaperLock, false);
                             done <- true
                         } else {
@@ -1243,6 +1390,7 @@ pub def stopJobChild(hub: RuntimeHub, jobId: String): Bool = {
 
 /// Kill all active task children, persistent CLI sessions, and background job children cleanly on shutdown.
 pub def shutdownHub(hub: RuntimeHub): Void = {
+    notifyVersionWaitersShutdown(hub);
     let (persList, taskChildren, jobChildren) = actorAsk(hub.stateActor, (st: HubState) -> {
         mapClear(st.childDeadlines);
         forEach(mapEntries(st.tasks), (pair: (String, TaskRuntimeState)) -> match pair {
