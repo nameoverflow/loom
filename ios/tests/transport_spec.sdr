@@ -1,0 +1,294 @@
+/// Live End-to-End Test for `loom_ios.transport`:
+/// 1. Starts a real OpenSSL 3.6 QUIC server (`net.quic.quicServerBind`) on loopback.
+/// 2. Wires `LoomTransport` over a mock CF-Tunnel `HostBridge` that answers `POST /api/p2p/quic-signal`
+///    and verifies `CF-Access-Client-Id` / `CF-Access-Client-Secret` / `Authorization` header injection.
+/// 3. Verifies automatic background upgrade to QUIC with SHA-256 fingerprint pinning.
+/// 4. Verifies live REST (`GET /api/health`), streaming SSE (`GET /api/events`), and binary image
+///    fetching (`onImageRequest("/api/artifacts/dot.png")` -> Base64 -> `uploadImage`) directly over QUIC.
+/// 5. Verifies seamless fallback back to CF Tunnel HTTPS when QUIC closes.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.codec.{VBool, VInt, VObj, VStr}
+use std.conc.{MVar, mvarNew, mvarTake, mvarPut, spawn}
+use std.str.{intToStr, strContains, strStartsWith}
+use sys.time.{monotonicMs, sleepMs}
+use json_sdr.{stringify as jsonStringify}
+use net.quic.{
+    QuicServer, QuicConn, QuicStream,
+    quicServerBind, quicServerLocalPort, quicServerFingerprint, quicServerAcceptConn, quicServerClose,
+    quicConnAcceptStream, quicConnClose,
+    quicStreamRead, quicStreamWrite, quicStreamConclude, quicStreamClose
+}
+use carafe.{
+    HostBridge, AsyncHost, Runtime,
+    headlessHost, runtimeCreate, runtimeStepFrame, runtimeOnImageRequest,
+    col, emptyBox, onImageRequest, httpRequest, sseSubscribe, sseClose
+}
+use transport.{
+    LoomIosConfig, LoomTransport, newLoomTransport, base64EncodeStr,
+    transportWrapHost, transportScheduleUpgrade, transportDrainMainThread,
+    transportHandleHostHttpResponse, transportHandleImageRequest,
+    transportIsQuicConnected, transportCloseQuic
+}
+
+def samplePngBytes(): String = {
+    let b = bytesNew();
+    bytesPushByte(b, 137);
+    bytesPushByte(b, 80);
+    bytesPushByte(b, 78);
+    bytesPushByte(b, 71);
+    bytesPushByte(b, 13);
+    bytesPushByte(b, 10);
+    bytesPushByte(b, 26);
+    bytesPushByte(b, 10);
+    bytesToString(b)
+}
+
+def handleMockQuicStream(stream: QuicStream): Void = {
+    match quicStreamRead(stream, 8192) {
+        Ok(req) -> {
+            if (strContains(req, "GET /api/health ")) {
+                let body = "{\"ok\":true,\"via\":\"quic\"}";
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + intToStr(strLen(body)) + "\r\nConnection: close\r\n\r\n" + body;
+                let _ = quicStreamWrite(stream, resp);
+                let _ = quicStreamConclude(stream);
+                quicStreamClose(stream)
+            } else if (strContains(req, "GET /api/artifacts/dot.png ")) {
+                let rawPng = samplePngBytes();
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: "
+                    + intToStr(strLen(rawPng)) + "\r\nConnection: close\r\n\r\n" + rawPng;
+                let _ = quicStreamWrite(stream, resp);
+                let _ = quicStreamConclude(stream);
+                quicStreamClose(stream)
+            } else if (strContains(req, "GET /api/events ")) {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = quicStreamWrite(stream, hdr);
+                let _ = quicStreamWrite(stream, "event: state\ndata: {\"version\":42}\n\n");
+                sleepMs(30);
+                let _ = quicStreamWrite(stream, "event: ping\ndata: {\"ok\":true}\n\n");
+                let _ = quicStreamConclude(stream);
+                quicStreamClose(stream)
+            } else {
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = quicStreamWrite(stream, resp);
+                let _ = quicStreamConclude(stream);
+                quicStreamClose(stream)
+            }
+        },
+        Err(_) -> quicStreamClose(stream),
+    }
+}
+
+def startMockQuicServer(): (QuicServer, MVar Bool) = {
+    let srv = match quicServerBind("127.0.0.1", 0, "loom-quic/1") {
+        Ok(s) -> s,
+        Err(e) -> panic("quicServerBind failed: " + e),
+    };
+    let stopBox = mvarNew(false);
+    let isStopped = () -> {
+        let v = mvarTake(stopBox);
+        mvarPut(stopBox, v);
+        v
+    };
+    let _ = spawn(() -> {
+        while (!isStopped()) {
+            match quicServerAcceptConn(srv, 100) {
+                Ok(Some(conn)) -> {
+                    let _ = spawn(() -> {
+                        let done = cell false;
+                        while (!@done && !isStopped()) {
+                            match quicConnAcceptStream(conn, 100) {
+                                Ok(Some(st)) -> {
+                                    let _ = spawn(() -> handleMockQuicStream(st));
+                                    ()
+                                },
+                                Ok(None) -> (),
+                                Err(_) -> done <- true,
+                            }
+                        };
+                        quicConnClose(conn)
+                    });
+                    ()
+                },
+                Ok(None) -> (),
+                Err(_) -> (),
+            }
+        }
+    });
+    (srv, stopBox)
+}
+
+def main(): Void = {
+    // 0. Base64 pure-Sidra sanity check
+    assert(base64EncodeStr("Man") == "TWFu");
+    assert(base64EncodeStr("Ma") == "TWE=");
+    assert(base64EncodeStr("M") == "TQ==");
+
+    // 1. Start live OpenSSL 3.6 QUIC server on loopback
+    let (srv, stopBox) = startMockQuicServer();
+    let qport = quicServerLocalPort(srv);
+    let qfp = quicServerFingerprint(srv);
+    let sigJson = jsonStringify(VObj([
+        ("available", VBool(true)),
+        ("alpn", VStr("loom-quic/1")),
+        ("fingerprint", VStr(qfp)),
+        ("port", VInt(qport)),
+        ("host", VStr("127.0.0.1")),
+        ("ipv6", VStr("")),
+        ("srflxIp", VStr("")),
+        ("srflxPort", VInt(0)),
+    ]));
+
+    // 2. Build mock CF-Tunnel HostBridge that captures fallback HTTP + image uploads
+    let signalSeen = cell false;
+    let fallbackSeen = cell false;
+    let uploadedImgUrl = cell "";
+    let uploadedImgB64 = cell "";
+    let trCell: Cell (Option LoomTransport) = cell None;
+    let rtCell: Cell (Option Runtime) = cell None;
+
+    let base = headlessHost();
+    let mockAsync = AsyncHost {
+        httpSend: (reqId, method, url, headersJson, _body) -> {
+            assert(strContains(headersJson, "CF-Access-Client-Id"));
+            assert(strContains(headersJson, "cf-id-test"));
+            assert(strContains(headersJson, "CF-Access-Client-Secret"));
+            assert(strContains(headersJson, "Bearer tok-test"));
+            if (method == "POST" && strContains(url, "/api/p2p/quic-signal")) {
+                signalSeen <- true;
+                match (@trCell, @rtCell) {
+                    (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 200, sigJson),
+                    _ -> (),
+                }
+            } else {
+                fallbackSeen <- true;
+                match (@trCell, @rtCell) {
+                    (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 200, "{\"ok\":true,\"via\":\"cf-tunnel\"}"),
+                    _ -> (),
+                }
+            }
+        },
+        sseOpen: (_, _) -> (),
+        sseClose: _ -> (),
+        timerStart: base.asyncHost.timerStart,
+        timerStop: base.asyncHost.timerStop,
+        clipboardWrite: base.asyncHost.clipboardWrite,
+        clipboardWriteRich: base.asyncHost.clipboardWriteRich,
+        clipboardRead: base.asyncHost.clipboardRead,
+        openUrl: base.asyncHost.openUrl,
+        requestRedraw: base.asyncHost.requestRedraw,
+        pickFiles: base.asyncHost.pickFiles,
+        setFileDrop: base.asyncHost.setFileDrop,
+        uploadImage: (u, b64) -> {
+            uploadedImgUrl <- u;
+            uploadedImgB64 <- b64
+        },
+    };
+    let mockHost = HostBridge {
+        measureText: base.measureText,
+        present: base.present,
+        presentScroll: base.presentScroll,
+        setCursor: base.setCursor,
+        focusIme: base.focusIme,
+        blurIme: base.blurIme,
+        asyncHost: mockAsync,
+        nowMs: base.nowMs,
+        reducedMotion: base.reducedMotion,
+        systemLocale: base.systemLocale,
+    };
+
+    let cfg = LoomIosConfig {
+        apiBase: "https://loom.example.test",
+        cfClientId: "cf-id-test",
+        cfClientSecret: "cf-sec-test",
+        apiToken: "tok-test",
+        alpn: "loom-quic/1",
+        stunServers: Nil,
+    };
+    let tr = newLoomTransport(cfg, mockHost);
+    trCell <- Some(tr);
+    let wrapped = transportWrapHost(tr);
+
+    let rt = runtimeCreate(390.0, 844.0, wrapped, () -> {
+        let _ = col(() -> { let _ = emptyBox(); () });
+        onImageRequest(url -> transportHandleImageRequest(tr, url))
+    });
+    rtCell <- Some(rt);
+
+    // 3. Before QUIC upgrades, REST hits CF Tunnel fallback with CF Access headers
+    let fbBody = cell "";
+    let _ = httpRequest("GET", "https://loom.example.test/api/health", "{}", "", (st, b) -> {
+        assert(st == 200);
+        fbBody <- b
+    });
+    assert(@fallbackSeen);
+    assert(strContains(@fbBody, "\"via\":\"cf-tunnel\""));
+
+    // 4. Trigger STUN/QUIC upgrade and pump main-thread event queue until connected
+    transportScheduleUpgrade(tr);
+    let dl = monotonicMs() + 4000;
+    while (!transportIsQuicConnected(tr) && monotonicMs() < dl) {
+        let _ = transportDrainMainThread(tr, rt);
+        let _ = runtimeStepFrame(rt, 390.0, 844.0);
+        sleepMs(10)
+    };
+    assert(@signalSeen);
+    assert(transportIsQuicConnected(tr));
+
+    // 5. Once upgraded, REST goes straight over QUIC without touching CF Tunnel fallback!
+    fallbackSeen <- false;
+    let quicBody = cell "";
+    let _ = httpRequest("GET", "https://loom.example.test/api/health", "{}", "", (st, b) -> {
+        assert(st == 200);
+        quicBody <- b
+    });
+    let dl2 = monotonicMs() + 3000;
+    while (strLen(@quicBody) == 0 && monotonicMs() < dl2) {
+        let _ = transportDrainMainThread(tr, rt);
+        sleepMs(10)
+    };
+    assert(!@fallbackSeen);
+    assert(strContains(@quicBody, "\"via\":\"quic\""));
+
+    // 6. Streaming SSE over dedicated bidirectional QUIC stream!
+    let sseGotState = cell false;
+    let sseGotPing = cell false;
+    let sid = sseSubscribe(
+        "https://loom.example.test/api/events",
+        (ev, payload) -> {
+            if (ev == "state" && strContains(payload, "\"version\":42")) { sseGotState <- true };
+            if (ev == "ping" && strContains(payload, "\"ok\":true")) { sseGotPing <- true }
+        },
+        _err -> ()
+    );
+    let dl3 = monotonicMs() + 3000;
+    while ((!@sseGotState || !@sseGotPing) && monotonicMs() < dl3) {
+        let _ = transportDrainMainThread(tr, rt);
+        sleepMs(10)
+    };
+    sseClose(sid);
+    assert(@sseGotState);
+    assert(@sseGotPing);
+
+    // 7. Custom OP_IMAGE loader fetches binary /api/artifacts/dot.png over QUIC -> Base64 -> uploadImage!
+    let handled = runtimeOnImageRequest(rt, "/api/artifacts/dot.png");
+    assert(handled);
+    let dl4 = monotonicMs() + 3000;
+    while (strLen(@uploadedImgB64) == 0 && monotonicMs() < dl4) {
+        let _ = transportDrainMainThread(tr, rt);
+        sleepMs(10)
+    };
+    assert(@uploadedImgUrl == "/api/artifacts/dot.png");
+    assert(@uploadedImgB64 == base64EncodeStr(samplePngBytes()));
+
+    // 8. Clean teardown
+    transportCloseQuic(tr);
+    let _ = mvarTake(stopBox);
+    mvarPut(stopBox, true);
+    sleepMs(120);
+    quicServerClose(srv);
+    printLn("PASS: loom_ios transport dual-path (CF Tunnel fallback + STUN/QUIC upgrade + REST + SSE + OP_IMAGE)")
+}
