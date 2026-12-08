@@ -68,6 +68,7 @@ def main() -> None:
     glue_mjs_gz_b64 = base64.b64encode(glue_mjs_gz).decode("ascii")
     wasm_gz_b64 = base64.b64encode(wasm_gz).decode("ascii")
     etag_hash = hashlib.sha256()
+    etag_hash.update(html.encode("utf-8"))
     etag_hash.update(host_js.encode("utf-8"))
     etag_hash.update(p2p_js.encode("utf-8"))
     etag_hash.update(glue_mjs.encode("utf-8"))
