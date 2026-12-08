@@ -1,20 +1,26 @@
-/// Pure-Sidra Dual-Path Transport for Loom Native iOS App (`transport`, zero FFI).
+/// Pure-Sidra 4-Tier Local-First + Dual-Path Transport for Loom Native iOS/macOS App (`transport`, zero FFI).
 ///
-/// Architecture:
-/// 1. Instant Cold Start / Fallback Path:
-///    Routes HTTP/SSE through Carafe's native `NSURLSession` (`baseHost.asyncHost`) to
-///    Cloudflare Tunnel (`apiBase`) with optional `CF-Access-Client-Id` / `CF-Access-Client-Secret`
-///    and `Authorization: Bearer` headers, inheriting iOS system root CAs, HTTP/3, and VPN routing.
-/// 2. Direct P2P Upgrade Path (STUN + OpenSSL 3.6 QUIC):
-///    In the background, binds a dual-stack UDP socket, discovers iPhone's STUN reflexive address,
-///    exchanges candidates + Mac's self-signed ECDSA P-256 SHA-256 fingerprint via
-///    `POST <apiBase>/api/p2p/quic-signal`, and upgrades to a direct encrypted QUIC connection
-///    (LAN IPv4 -> Direct IPv6 -> STUN NAT hole-punched IPv4) with strict fingerprint pinning.
-/// 3. Compile-Time Verified Thread Isolation:
-///    All background fibers capture ONLY `TransportCore` (100% `Send`: immutable config + `MVar`s)
-///    and never touch Carafe's main-thread `HostBridge` or `Runtime`. Results enqueue into
-///    `core.eventsBox` and wake UIKit via thread-safe `carafe.requestRedraw()`;
-///    `transportDrainMainThread` replays them on the UIKit main thread inside `carafe_step_frame`.
+/// Probing & Transport Waterfall:
+/// 1. Localhost (macOS, ~1–5ms):
+///    Probes `http://127.0.0.1:<localHttpPort>/api/p2p/quic-status` -> upgrades to loopback QUIC,
+///    never touching the gateway.
+/// 2. LAN Direct (iOS & macOS on same Wi-Fi, ~5–30ms, zero Apple Multicast Entitlement needed):
+///    - Tier 2A: 0-HTTP fast path using persisted `Documents/loom-ios-peer.json` (`lanIp:quicPort` + SHA-256 fp).
+///    - Tier 2B: Unicast HTTP status discovery on cached `lanIp` and mDNS `localHost` (e.g. `QvQ.local`)
+///      to recover immediately if Mac restarted on a new QUIC port or changed LAN IP via DHCP.
+///    - Never sends `CF-Access-Client-Id` / `CF-Access-Client-Secret` to local/LAN HTTP endpoints.
+/// 3. Gateway Signaling + STUN/QUIC Upgrade (5G / remote network, ~150ms):
+///    Binds dual-stack UDP, discovers STUN reflexive address, exchanges candidates + Mac's SHA-256
+///    fingerprint via `POST <apiBase>/api/p2p/quic-signal` (through native `NSURLSession` with
+///    CF Access Service Token + Apple root CAs), then upgrades via LAN IPv4 -> IPv6 -> STUN NAT punch.
+///    Persists discovered LAN metadata so future launches hit Tier 2 directly.
+/// 4. CF Tunnel HTTPS Fallback:
+///    Seamless fallback on `apiBase` if QUIC is unavailable or during Wi-Fi <-> 5G handoff.
+///
+/// Compile-Time Verified Thread Isolation:
+/// All background fibers capture ONLY `TransportCore` (100% `Send`) and never touch Carafe's
+/// main-thread `HostBridge` or `Runtime`. Results enqueue into `core.eventsBox` and replay on
+/// the UIKit/AppKit main thread inside `transportDrainMainThread`.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -25,8 +31,8 @@ use std.list.{listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strStartsWith, strTrim, strSplitChar}
 use std.vec.{Vec, vecNew, vecPush}
-use sys.env.{getEnv}
-use sys.fs.{fileExists, readFile}
+use sys.env.{getEnv, hostOs}
+use sys.fs.{fileExists, mkdirAll, readFile, writeFileAtomic}
 use sys.time.{sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use net.http.{HttpHeader, parseUrl, parseStatusLine, parseHeadersList, httpHeaderGet, decodeChunkedBody}
@@ -48,7 +54,20 @@ pub data LoomIosConfig {
     cfClientSecret: String,
     apiToken: String,
     alpn: String,
+    localHost: String,
+    localHttpPort: Int,
+    probeLocalhost: Bool,
+    peerCachePath: String,
     stunServers: List String,
+}
+
+data CachedPeer {
+    localHost: String,
+    lanIp: String,
+    httpPort: Int,
+    quicPort: Int,
+    fingerprint: String,
+    alpn: String,
 }
 
 data MainThreadEvent {
@@ -61,6 +80,7 @@ data MainThreadEvent {
 
 data SignalWaiter {
     reqId: Int,
+    doneBox: MVar Bool,
     replyBox: MVar (Int, String),
 }
 
@@ -71,6 +91,7 @@ data SseCancelEntry {
 
 data TransportCore {
     cfg: LoomIosConfig,
+    activeBaseBox: MVar String,
     quicBox: MVar (Option QuicConn),
     upgradingBox: MVar Bool,
     nextSignalIdBox: MVar Int,
@@ -89,6 +110,16 @@ def defaultStunServers(): List String = [
     "stun.miwifi.com:3478",
     "stun.l.google.com:19302",
 ]
+
+def emptyCachedPeer(): CachedPeer =
+    CachedPeer {
+        localHost: "",
+        lanIp: "",
+        httpPort: 7420,
+        quicPort: 0,
+        fingerprint: "",
+        alpn: "loom-quic/1",
+    }
 
 def listToStringVec(xs: List String): Vec String = {
     let v: Vec String = vecNew();
@@ -144,16 +175,20 @@ def readEnvTrim(name: String): String = match getEnv(name) {
     None -> "",
 }
 
-/// Load runtime configuration from iOS app sandbox `$HOME/Documents/loom-ios.json`
-/// overridden by `LOOM_API_BASE` / `LOOM_CF_CLIENT_ID` / `LOOM_CF_CLIENT_SECRET` / `LOOM_API_TOKEN`.
+/// Load runtime configuration from `$HOME/Documents/loom-ios.json`
+/// overridden by `LOOM_API_BASE` / `LOOM_CF_CLIENT_ID` / `LOOM_CF_CLIENT_SECRET` /
+/// `LOOM_API_TOKEN` / `LOOM_LOCAL_HOST` / `LOOM_LOCAL_HTTP_PORT`.
 pub def loadLoomIosConfig(): LoomIosConfig = {
     let base = cell "https://loom.hcyue.me";
     let cfId = cell "";
     let cfSec = cell "";
     let tok = cell "";
+    let locHost = cell "";
+    let locPort = cell 7420;
     let home = readEnvTrim("HOME");
-    if (strLen(home) > 0) {
-        let cfgPath = pathJoin(pathJoin(home, "Documents"), "loom-ios.json");
+    let docsDir = if (strLen(home) > 0) pathJoin(home, "Documents") else "";
+    if (strLen(docsDir) > 0) {
+        let cfgPath = pathJoin(docsDir, "loom-ios.json");
         if (fileExists(cfgPath)) {
             match readFile(cfgPath) {
                 Ok(raw) -> match jsonParse(raw) {
@@ -165,7 +200,11 @@ pub def loadLoomIosConfig(): LoomIosConfig = {
                         let s = strTrim(jsonValStr(v, "cfClientSecret", ""));
                         if (strLen(s) > 0) { cfSec <- s };
                         let t = strTrim(jsonValStr(v, "apiToken", ""));
-                        if (strLen(t) > 0) { tok <- t }
+                        if (strLen(t) > 0) { tok <- t };
+                        let lh = strTrim(jsonValStr(v, "localHost", ""));
+                        if (strLen(lh) > 0) { locHost <- lh };
+                        let lp = jsonValInt(v, "localHttpPort", 0);
+                        if (lp > 0 && lp <= 65535) { locPort <- lp }
                     },
                     Err(_) -> (),
                 },
@@ -181,12 +220,26 @@ pub def loadLoomIosConfig(): LoomIosConfig = {
     if (strLen(envCfSec) > 0) { cfSec <- envCfSec };
     let envTok = readEnvTrim("LOOM_API_TOKEN");
     if (strLen(envTok) > 0) { tok <- envTok };
+    let envLocHost = readEnvTrim("LOOM_LOCAL_HOST");
+    if (strLen(envLocHost) > 0) { locHost <- envLocHost };
+    let envLocPortStr = readEnvTrim("LOOM_LOCAL_HTTP_PORT");
+    if (strLen(envLocPortStr) > 0) {
+        match parseInt(envLocPortStr) {
+            Ok(p) if (p > 0 && p <= 65535) -> locPort <- p,
+            _ -> (),
+        }
+    };
+    let cachePath = if (strLen(docsDir) > 0) pathJoin(docsDir, "loom-ios-peer.json") else "";
     LoomIosConfig {
         apiBase: @base,
         cfClientId: @cfId,
         cfClientSecret: @cfSec,
         apiToken: @tok,
         alpn: "loom-quic/1",
+        localHost: @locHost,
+        localHttpPort: @locPort,
+        probeLocalhost: hostOs() == "macos",
+        peerCachePath: cachePath,
         stunServers: defaultStunServers(),
     }
 }
@@ -195,6 +248,7 @@ pub def newLoomTransport(cfg: LoomIosConfig, baseHost: HostBridge): LoomTranspor
     LoomTransport {
         core: TransportCore {
             cfg: cfg,
+            activeBaseBox: mvarNew(cfg.apiBase),
             quicBox: mvarNew(None),
             upgradingBox: mvarNew(false),
             nextSignalIdBox: mvarNew(-1000),
@@ -204,6 +258,23 @@ pub def newLoomTransport(cfg: LoomIosConfig, baseHost: HostBridge): LoomTranspor
         },
         baseHost: baseHost,
     }
+
+def getActiveBase(core: TransportCore): String = {
+    let b = mvarTake(core.activeBaseBox);
+    mvarPut(core.activeBaseBox, b);
+    b
+}
+
+def setActiveBase(core: TransportCore, nextBase: String): Void = {
+    let clean = stripTrailingSlash(nextBase);
+    if (strLen(clean) > 0) {
+        let _ = mvarTake(core.activeBaseBox);
+        mvarPut(core.activeBaseBox, clean)
+    }
+}
+
+pub def transportActiveBase(tr: LoomTransport): String =
+    getActiveBase(tr.core)
 
 def coreIsQuicConnected(core: TransportCore): Bool = {
     let cur = mvarTake(core.quicBox);
@@ -223,6 +294,64 @@ pub def transportCloseQuic(tr: LoomTransport): Void = {
     match prev {
         Some(c) -> quicConnClose(c),
         None -> (),
+    }
+}
+
+def loadCachedPeer(path: String): CachedPeer = {
+    if (strLen(path) == 0 || !fileExists(path)) {
+        emptyCachedPeer()
+    } else {
+        match readFile(path) {
+            Ok(raw) -> match jsonParse(raw) {
+                Ok(v) -> CachedPeer {
+                    localHost: strTrim(jsonValStr(v, "localHost", "")),
+                    lanIp: strTrim(jsonValStr(v, "lanIp", "")),
+                    httpPort: {
+                        let p = jsonValInt(v, "httpPort", 7420);
+                        if (p > 0 && p <= 65535) p else 7420
+                    },
+                    quicPort: jsonValInt(v, "quicPort", 0),
+                    fingerprint: strTrim(jsonValStr(v, "fingerprint", "")),
+                    alpn: {
+                        let a = strTrim(jsonValStr(v, "alpn", ""));
+                        if (strLen(a) > 0) a else "loom-quic/1"
+                    },
+                },
+                Err(_) -> emptyCachedPeer(),
+            },
+            Err(_) -> emptyCachedPeer(),
+        }
+    }
+}
+
+def parentDirOfPath(p: String): String = {
+    let n = strLen(p);
+    let lastSlash = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(p, @i) == 47) { lastSlash <- @i };
+        i <- @i + 1
+    };
+    if (@lastSlash > 0) strSlice(p, 0, @lastSlash) else ""
+}
+
+def saveCachedPeer(path: String, peer: CachedPeer): Void = {
+    if (strLen(path) > 0 && (strLen(peer.lanIp) > 0 || strLen(peer.localHost) > 0)) {
+        let dir = parentDirOfPath(path);
+        if (strLen(dir) > 0) {
+            let _ = mkdirAll(dir);
+            ()
+        };
+        let payload = jsonStringify(VObj([
+            ("localHost", VStr(peer.localHost)),
+            ("lanIp", VStr(peer.lanIp)),
+            ("httpPort", VInt(peer.httpPort)),
+            ("quicPort", VInt(peer.quicPort)),
+            ("fingerprint", VStr(peer.fingerprint)),
+            ("alpn", VStr(peer.alpn)),
+        ]));
+        let _ = writeFileAtomic(path, payload);
+        ()
     }
 }
 
@@ -267,8 +396,10 @@ def mergeAuthHeadersPairs(cfg: LoomIosConfig, headersJson: String, includeCfAcce
     } else p2
 }
 
-def mergeHeadersJsonForFallback(cfg: LoomIosConfig, headersJson: String): String =
-    jsonStringify(VObj(mergeAuthHeadersPairs(cfg, headersJson, true)))
+def mergeHeadersJsonForBase(cfg: LoomIosConfig, targetBase: String, headersJson: String): String = {
+    let isGateway = targetBase == cfg.apiBase;
+    jsonStringify(VObj(mergeAuthHeadersPairs(cfg, headersJson, isGateway)))
+}
 
 def pairsToHttpHeaders(pairs: List (String, Value)): List HttpHeader = match pairs {
     Nil -> Nil,
@@ -276,8 +407,8 @@ def pairsToHttpHeaders(pairs: List (String, Value)): List HttpHeader = match pai
     Cons(_, rest) -> pairsToHttpHeaders(rest),
 }
 
-/// Extract relative `/api/...` path from either a relative URL or an `apiBase`-prefixed URL.
-def extractApiPath(apiBase: String, url: String): Option String = {
+/// Extract relative `/api/...` path from either a relative URL, `apiBase`-prefixed URL, or `activeBase`-prefixed URL.
+def extractApiPathForBases(apiBase: String, activeBase: String, url: String): Option String = {
     let u = strTrim(url);
     if (strStartsWith(u, "/")) {
         Some(u)
@@ -286,16 +417,21 @@ def extractApiPath(apiBase: String, url: String): Option String = {
         if (strLen(tail) == 0) Some("/")
         else if (strStartsWith(tail, "/")) Some(tail)
         else Some("/" + tail)
+    } else if (strLen(activeBase) > 0 && strStartsWith(u, activeBase)) {
+        let tail = strSlice(u, strLen(activeBase), strLen(u));
+        if (strLen(tail) == 0) Some("/")
+        else if (strStartsWith(tail, "/")) Some(tail)
+        else Some("/" + tail)
     } else {
         None
     }
 }
 
-def resolveAbsoluteUrl(apiBase: String, url: String): String = {
+def resolveAbsoluteUrlForBase(base: String, url: String): String = {
     let u = strTrim(url);
     if (strStartsWith(u, "http://") || strStartsWith(u, "https://")) u
-    else if (strStartsWith(u, "/")) apiBase + u
-    else apiBase + "/" + u
+    else if (strStartsWith(u, "/")) base + u
+    else base + "/" + u
 }
 
 def apiHostHeader(apiBase: String): String = match parseUrl(apiBase) {
@@ -457,6 +593,7 @@ def dropFailedQuicConn(core: TransportCore, failedConn: QuicConn): Void = {
         None -> mvarPut(core.quicBox, None),
     };
     let _ = failedConn;
+    setActiveBase(core, core.cfg.apiBase);
     coreScheduleUpgrade(core)
 }
 
@@ -476,6 +613,15 @@ def getActiveQuicConn(core: TransportCore): Option QuicConn = {
             mvarPut(core.quicBox, None);
             None
         },
+    }
+}
+
+def attachQuicConn(core: TransportCore, newConn: QuicConn): Void = {
+    let prev = mvarTake(core.quicBox);
+    mvarPut(core.quicBox, Some(newConn));
+    match prev {
+        Some(oldC) -> quicConnClose(oldC),
+        None -> (),
     }
 }
 
@@ -581,7 +727,7 @@ def runQuicSseLoop(core: TransportCore, conn: QuicConn, subId: Int, path: String
             }
         },
         Ok(stream) -> {
-            let reqWire = buildQuicHttpPayload("GET", apiHostHeader(core.cfg.apiBase), path, hdrs, "");
+            let reqWire = buildQuicHttpPayload("GET", apiHostHeader(getActiveBase(core)), path, hdrs, "");
             match quicStreamWrite(stream, reqWire) {
                 Err(e) -> {
                     quicStreamClose(stream);
@@ -743,28 +889,71 @@ def allocateSignalReqId(core: TransportCore): Int = {
     next
 }
 
-def registerSignalWaiter(core: TransportCore, reqId: Int): MVar (Int, String) = {
-    let box: MVar (Int, String) = mvarNew((0, ""));
-    let _ = mvarTake(box);
-    let cur = mvarTake(core.signalWaitersBox);
-    mvarPut(core.signalWaitersBox, Cons(SignalWaiter { reqId: reqId, replyBox: box }, cur));
-    box
+def resolveWaiterOnce(w: SignalWaiter, status: Int, body: String): Void = {
+    let already = mvarTake(w.doneBox);
+    if (already) {
+        mvarPut(w.doneBox, true)
+    } else {
+        mvarPut(w.doneBox, true);
+        mvarPut(w.replyBox, (status, body))
+    }
 }
 
 def popSignalWaiter(
     xs: List SignalWaiter,
     reqId: Int,
-    target: Cell (Option (MVar (Int, String)))
+    target: Cell (Option SignalWaiter)
 ): List SignalWaiter = match xs {
     Nil -> Nil,
     Cons(w, rest) ->
         if (w.reqId == reqId) {
-            target <- Some(w.replyBox);
+            target <- Some(w);
             rest
         } else Cons(w, popSignalWaiter(rest, reqId, target)),
 }
 
-/// Intercept internal signaling HTTP responses (negative reqIds) before forwarding
+def completeSignalWaiter(core: TransportCore, reqId: Int, status: Int, body: String): Void = {
+    let cur = mvarTake(core.signalWaitersBox);
+    let target: Cell (Option SignalWaiter) = cell None;
+    let next = popSignalWaiter(cur, reqId, target);
+    mvarPut(core.signalWaitersBox, next);
+    match @target {
+        Some(w) -> resolveWaiterOnce(w, status, body),
+        None -> (),
+    }
+}
+
+def sendHostHttpTimed(
+    core: TransportCore,
+    method: String,
+    url: String,
+    headersJson: String,
+    body: String,
+    timeoutMs: Int
+): (Int, String) = {
+    let reqId = allocateSignalReqId(core);
+    let replyBox: MVar (Int, String) = mvarNew((0, ""));
+    let _ = mvarTake(replyBox);
+    let doneBox: MVar Bool = mvarNew(false);
+    let waiter = SignalWaiter { reqId: reqId, doneBox: doneBox, replyBox: replyBox };
+    let cur = mvarTake(core.signalWaitersBox);
+    mvarPut(core.signalWaitersBox, Cons(waiter, cur));
+    enqueueMainEvent(core, MtHostHttpSend {
+        reqId: reqId,
+        method: method,
+        url: url,
+        headersJson: headersJson,
+        body: body,
+    });
+    let effTimeout = if (timeoutMs < 50) 50 else timeoutMs;
+    let _ = spawn(() -> {
+        sleepMs(effTimeout);
+        completeSignalWaiter(core, reqId, 0, "")
+    });
+    mvarTake(replyBox)
+}
+
+/// Intercept internal discovery/signaling HTTP responses (negative reqIds) before forwarding
 /// normal UI HTTP responses to Carafe `runtimeOnHttpResponse`.
 pub def transportHandleHostHttpResponse(
     tr: LoomTransport,
@@ -774,113 +963,259 @@ pub def transportHandleHostHttpResponse(
     body: String
 ): Void = {
     if (reqId < 0) {
-        let cur = mvarTake(tr.core.signalWaitersBox);
-        let target: Cell (Option (MVar (Int, String))) = cell None;
-        let next = popSignalWaiter(cur, reqId, target);
-        mvarPut(tr.core.signalWaitersBox, next);
-        match @target {
-            Some(box) -> mvarPut(box, (status, body)),
-            None -> (),
-        }
+        completeSignalWaiter(tr.core, reqId, status, body)
     } else {
         runtimeOnHttpResponse(rt, reqId, status, body)
     }
 }
 
-def runQuicUpgradeFiber(core: TransportCore): Void = {
-    match udpBindDualStack(0) {
-        Err(_) -> (),
-        Ok(sock) -> {
-            let stunVec = listToStringVec(core.cfg.stunServers);
-            let (myIp, myPort) = match iceGatherSrflx(sock, stunVec, 900) {
-                Some((ip, p)) -> (ip, p),
-                None -> ("", 0),
-            };
-            let reqId = allocateSignalReqId(core);
-            let replyBox = registerSignalWaiter(core, reqId);
-            let sigPayload = jsonStringify(VObj([
-                ("ip", VStr(myIp)),
-                ("port", VInt(myPort)),
-            ]));
-            let sigHeaders = mergeHeadersJsonForFallback(core.cfg, "{\"Content-Type\":\"application/json\"}");
-            enqueueMainEvent(core, MtHostHttpSend {
-                reqId: reqId,
-                method: "POST",
-                url: core.cfg.apiBase + "/api/p2p/quic-signal",
-                headersJson: sigHeaders,
-                body: sigPayload,
-            });
-            let (status, respBody) = mvarTake(replyBox);
-            if (status < 200 || status >= 300) {
-                udpClose(sock)
-            } else {
-                match jsonParse(respBody) {
-                    Err(_) -> udpClose(sock),
-                    Ok(v) -> {
-                        let avail = jsonValBool(v, "available", false);
-                        let fp = strTrim(jsonValStr(v, "fingerprint", ""));
-                        let alpn = {
-                            let a = strTrim(jsonValStr(v, "alpn", ""));
-                            if (strLen(a) > 0) a else core.cfg.alpn
-                        };
-                        let port = jsonValInt(v, "port", 0);
-                        let lanIp = strTrim(jsonValStr(v, "host", ""));
-                        let ipv6 = strTrim(jsonValStr(v, "ipv6", ""));
-                        let srflxIp = strTrim(jsonValStr(v, "srflxIp", ""));
-                        let srflxPort = jsonValInt(v, "srflxPort", 0);
+def buildHttpBase(host: String, port: Int): String =
+    if (strContains(host, ":")) "http://[" + host + "]:" + intToStr(port)
+    else "http://" + host + ":" + intToStr(port)
 
-                        if (!avail || strLen(fp) == 0 || port <= 0) {
-                            udpClose(sock)
-                        } else {
-                            let connected: Cell (Option QuicConn) = cell None;
-                            let sockConsumed = cell false;
+def tryConnectFromStatusPayload(
+    core: TransportCore,
+    prevPeer: CachedPeer,
+    respBody: String,
+    preferIp: String,
+    fallbackHttpPort: Int,
+    quicTimeoutMs: Int
+): Bool = match jsonParse(respBody) {
+    Err(_) -> false,
+    Ok(v) -> {
+        let avail = jsonValBool(v, "available", false);
+        let fp = strTrim(jsonValStr(v, "fingerprint", ""));
+        let alpn = {
+            let a = strTrim(jsonValStr(v, "alpn", ""));
+            if (strLen(a) > 0) a else core.cfg.alpn
+        };
+        let qport = jsonValInt(v, "port", 0);
+        let hport = {
+            let p = jsonValInt(v, "httpPort", 0);
+            if (p > 0 && p <= 65535) p else fallbackHttpPort
+        };
+        let advLocalHost = strTrim(jsonValStr(v, "localHost", ""));
+        let lanIp = strTrim(jsonValStr(v, "host", ""));
+        let ipv6 = strTrim(jsonValStr(v, "ipv6", ""));
 
-                            // 1. Fast LAN IPv4 direct attempt (ephemeral socket, leaves punched sock intact)
-                            if (strLen(lanIp) > 0) {
-                                match quicConnect(lanIp, port, alpn, fp, 750) {
-                                    Ok(c) -> connected <- Some(c),
-                                    Err(_) -> (),
-                                }
-                            };
-
-                            // 2. Direct IPv6 attempt
-                            if (match @connected { Some(_) -> false, None -> strLen(ipv6) > 0 }) {
-                                match quicConnect(ipv6, port, alpn, fp, 1000) {
-                                    Ok(c) -> connected <- Some(c),
-                                    Err(_) -> (),
-                                }
-                            };
-
-                            // 3. NAT-traversed STUN reflexive attempt on the exact punched UDP socket
-                            if (match @connected { Some(_) -> false, None -> strLen(srflxIp) > 0 && srflxPort > 0 }) {
-                                sendStunPunchBurst(sock, srflxIp, srflxPort, 4);
-                                sockConsumed <- true;
-                                match quicConnectOnSocket(sock, srflxIp, srflxPort, alpn, fp, 2500) {
-                                    Ok(c) -> connected <- Some(c),
-                                    Err(_) -> (),
-                                }
-                            };
-
-                            if (!@sockConsumed) {
-                                udpClose(sock)
-                            };
-
-                            match @connected {
-                                Some(newConn) -> {
-                                    let prev = mvarTake(core.quicBox);
-                                    mvarPut(core.quicBox, Some(newConn));
-                                    match prev {
-                                        Some(oldC) -> quicConnClose(oldC),
-                                        None -> (),
-                                    }
-                                },
-                                None -> (),
-                            }
-                        }
-                    },
+        if (!avail || strLen(fp) == 0 || qport <= 0) {
+            false
+        } else {
+            let connected: Cell (Option (QuicConn, String)) = cell None;
+            if (strLen(preferIp) > 0) {
+                match quicConnect(preferIp, qport, alpn, fp, quicTimeoutMs) {
+                    Ok(c) -> connected <- Some((c, preferIp)),
+                    Err(_) -> (),
                 }
+            };
+            if (match @connected { Some(_) -> false, None -> strLen(lanIp) > 0 && lanIp != preferIp }) {
+                match quicConnect(lanIp, qport, alpn, fp, quicTimeoutMs) {
+                    Ok(c) -> connected <- Some((c, lanIp)),
+                    Err(_) -> (),
+                }
+            };
+            if (match @connected { Some(_) -> false, None -> strLen(ipv6) > 0 && ipv6 != preferIp }) {
+                match quicConnect(ipv6, qport, alpn, fp, quicTimeoutMs) {
+                    Ok(c) -> connected <- Some((c, ipv6)),
+                    Err(_) -> (),
+                }
+            };
+            match @connected {
+                Some((newConn, usedHost)) -> {
+                    attachQuicConn(core, newConn);
+                    setActiveBase(core, buildHttpBase(usedHost, hport));
+                    let nextLocalHost = if (strLen(advLocalHost) > 0) advLocalHost
+                        else if (strLen(core.cfg.localHost) > 0) core.cfg.localHost
+                        else prevPeer.localHost;
+                    let nextLanIp = if (strLen(lanIp) > 0) lanIp
+                        else if (usedHost != "127.0.0.1") usedHost
+                        else prevPeer.lanIp;
+                    saveCachedPeer(core.cfg.peerCachePath, CachedPeer {
+                        localHost: nextLocalHost,
+                        lanIp: nextLanIp,
+                        httpPort: hport,
+                        quicPort: qport,
+                        fingerprint: fp,
+                        alpn: alpn,
+                    });
+                    true
+                },
+                None -> false,
             }
-        },
+        }
+    },
+}
+
+def probeLocalHttpEndpoint(
+    core: TransportCore,
+    prevPeer: CachedPeer,
+    probeHost: String,
+    httpPort: Int,
+    preferQuicIp: String,
+    httpTimeoutMs: Int,
+    quicTimeoutMs: Int
+): Bool = {
+    if (strLen(probeHost) == 0 || httpPort <= 0 || httpPort > 65535) {
+        false
+    } else {
+        let base = buildHttpBase(probeHost, httpPort);
+        let hdrs = mergeHeadersJsonForBase(core.cfg, base, "{}");
+        let (status, respBody) = sendHostHttpTimed(
+            core, "GET", base + "/api/p2p/quic-status", hdrs, "", httpTimeoutMs
+        );
+        if (status >= 200 && status < 300) {
+            tryConnectFromStatusPayload(core, prevPeer, respBody, preferQuicIp, httpPort, quicTimeoutMs)
+        } else {
+            false
+        }
+    }
+}
+
+def runQuicUpgradeFiber(core: TransportCore): Void = {
+    let cached = loadCachedPeer(core.cfg.peerCachePath);
+    let effHttpPort = if (core.cfg.localHttpPort > 0 && core.cfg.localHttpPort <= 65535) {
+        core.cfg.localHttpPort
+    } else if (cached.httpPort > 0 && cached.httpPort <= 65535) {
+        cached.httpPort
+    } else 7420;
+
+    let done = cell false;
+
+    // Tier 1: Localhost (macOS ~1–5ms, never touches gateway)
+    if (core.cfg.probeLocalhost) {
+        if (probeLocalHttpEndpoint(core, cached, "127.0.0.1", effHttpPort, "127.0.0.1", 250, 500)) {
+            done <- true
+        }
+    };
+
+    // Tier 2A: Cached LAN QUIC 0-HTTP fast path (~5ms on same Wi-Fi, zero HTTP round-trip)
+    if (!@done && strLen(cached.lanIp) > 0 && cached.quicPort > 0 && strLen(cached.fingerprint) > 0) {
+        match quicConnect(cached.lanIp, cached.quicPort, cached.alpn, cached.fingerprint, 350) {
+            Ok(newConn) -> {
+                attachQuicConn(core, newConn);
+                setActiveBase(core, buildHttpBase(cached.lanIp, cached.httpPort));
+                done <- true
+            },
+            Err(_) -> (),
+        }
+    };
+
+    // Tier 2B: LAN unicast HTTP status discovery (cached LAN IP, then mDNS `.local` hostname)
+    if (!@done && strLen(cached.lanIp) > 0 && cached.lanIp != "127.0.0.1") {
+        if (probeLocalHttpEndpoint(core, cached, cached.lanIp, cached.httpPort, cached.lanIp, 350, 550)) {
+            done <- true
+        }
+    };
+    let mdnsHost = if (strLen(core.cfg.localHost) > 0) core.cfg.localHost else cached.localHost;
+    if (!@done && strLen(mdnsHost) > 0 && mdnsHost != cached.lanIp) {
+        if (probeLocalHttpEndpoint(core, cached, mdnsHost, effHttpPort, "", 450, 600)) {
+            done <- true
+        }
+    };
+
+    // Tier 3: Gateway signaling + STUN NAT hole-punching -> direct QUIC
+    if (!@done) {
+        setActiveBase(core, core.cfg.apiBase);
+        match udpBindDualStack(0) {
+            Err(_) -> (),
+            Ok(sock) -> {
+                let stunVec = listToStringVec(core.cfg.stunServers);
+                let (myIp, myPort) = match iceGatherSrflx(sock, stunVec, 900) {
+                    Some((ip, p)) -> (ip, p),
+                    None -> ("", 0),
+                };
+                let sigPayload = jsonStringify(VObj([
+                    ("ip", VStr(myIp)),
+                    ("port", VInt(myPort)),
+                ]));
+                let sigHeaders = mergeHeadersJsonForBase(
+                    core.cfg, core.cfg.apiBase, "{\"Content-Type\":\"application/json\"}"
+                );
+                let (status, respBody) = sendHostHttpTimed(
+                    core, "POST", core.cfg.apiBase + "/api/p2p/quic-signal", sigHeaders, sigPayload, 4000
+                );
+                if (status < 200 || status >= 300) {
+                    udpClose(sock)
+                } else {
+                    match jsonParse(respBody) {
+                        Err(_) -> udpClose(sock),
+                        Ok(v) -> {
+                            let avail = jsonValBool(v, "available", false);
+                            let fp = strTrim(jsonValStr(v, "fingerprint", ""));
+                            let alpn = {
+                                let a = strTrim(jsonValStr(v, "alpn", ""));
+                                if (strLen(a) > 0) a else core.cfg.alpn
+                            };
+                            let port = jsonValInt(v, "port", 0);
+                            let hport = {
+                                let p = jsonValInt(v, "httpPort", 0);
+                                if (p > 0 && p <= 65535) p else effHttpPort
+                            };
+                            let advLocalHost = strTrim(jsonValStr(v, "localHost", ""));
+                            let lanIp = strTrim(jsonValStr(v, "host", ""));
+                            let ipv6 = strTrim(jsonValStr(v, "ipv6", ""));
+                            let srflxIp = strTrim(jsonValStr(v, "srflxIp", ""));
+                            let srflxPort = jsonValInt(v, "srflxPort", 0);
+
+                            if (!avail || strLen(fp) == 0 || port <= 0) {
+                                udpClose(sock)
+                            } else {
+                                let connected: Cell (Option QuicConn) = cell None;
+                                let sockConsumed = cell false;
+
+                                // 1. Fast LAN IPv4 direct attempt (ephemeral socket, leaves punched sock intact)
+                                if (strLen(lanIp) > 0) {
+                                    match quicConnect(lanIp, port, alpn, fp, 750) {
+                                        Ok(c) -> connected <- Some(c),
+                                        Err(_) -> (),
+                                    }
+                                };
+
+                                // 2. Direct IPv6 attempt
+                                if (match @connected { Some(_) -> false, None -> strLen(ipv6) > 0 }) {
+                                    match quicConnect(ipv6, port, alpn, fp, 1000) {
+                                        Ok(c) -> connected <- Some(c),
+                                        Err(_) -> (),
+                                    }
+                                };
+
+                                // 3. NAT-traversed STUN reflexive attempt on the exact punched UDP socket
+                                if (match @connected { Some(_) -> false, None -> strLen(srflxIp) > 0 && srflxPort > 0 }) {
+                                    sendStunPunchBurst(sock, srflxIp, srflxPort, 4);
+                                    sockConsumed <- true;
+                                    match quicConnectOnSocket(sock, srflxIp, srflxPort, alpn, fp, 2500) {
+                                        Ok(c) -> connected <- Some(c),
+                                        Err(_) -> (),
+                                    }
+                                };
+
+                                if (!@sockConsumed) {
+                                    udpClose(sock)
+                                };
+
+                                match @connected {
+                                    Some(newConn) -> {
+                                        attachQuicConn(core, newConn);
+                                        let nextLocalHost = if (strLen(advLocalHost) > 0) advLocalHost
+                                            else if (strLen(core.cfg.localHost) > 0) core.cfg.localHost
+                                            else cached.localHost;
+                                        saveCachedPeer(core.cfg.peerCachePath, CachedPeer {
+                                            localHost: nextLocalHost,
+                                            lanIp: if (strLen(lanIp) > 0) lanIp else cached.lanIp,
+                                            httpPort: hport,
+                                            quicPort: port,
+                                            fingerprint: fp,
+                                            alpn: alpn,
+                                        })
+                                    },
+                                    None -> (),
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -903,7 +1238,7 @@ def coreScheduleUpgrade(core: TransportCore): Void = {
     }
 }
 
-/// Kick off a background STUN + QUIC upgrade if one is not already connected or in flight.
+/// Kick off a background 4-tier Local -> LAN -> Gateway STUN/QUIC upgrade if not already connected.
 pub def transportScheduleUpgrade(tr: LoomTransport): Void =
     coreScheduleUpgrade(tr.core)
 
@@ -912,13 +1247,14 @@ pub def transportScheduleUpgrade(tr: LoomTransport): Void =
 /// in pure Sidra, and uploads to Carafe's Metal texture cache on the main thread.
 pub def transportHandleImageRequest(tr: LoomTransport, url: String): Void = {
     let core = tr.core;
-    match extractApiPath(core.cfg.apiBase, url) {
+    let activeBase = getActiveBase(core);
+    match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
         Some(path) -> {
             match getActiveQuicConn(core) {
                 Some(conn) -> {
                     let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, "{}", false));
                     let _ = spawn(() -> {
-                        match quicHttpExchange(conn, "GET", apiHostHeader(core.cfg.apiBase), path, hdrs, "") {
+                        match quicHttpExchange(conn, "GET", apiHostHeader(activeBase), path, hdrs, "") {
                             Ok((status, rawBody)) if (status >= 200 && status < 300 && strLen(rawBody) > 0) -> {
                                 let b64 = base64EncodeStr(rawBody);
                                 enqueueMainEvent(core, MtImageUpload { url: url, b64: b64 })
@@ -964,31 +1300,34 @@ pub def transportDrainMainThread(tr: LoomTransport, rt: Runtime): Bool = {
     }
 }
 
-/// Wrap Carafe's native `HostBridge` with transparent QUIC-first + CF-Tunnel-fallback networking.
+/// Wrap Carafe's native `HostBridge` with transparent Local/LAN-first + QUIC + CF-Tunnel-fallback networking.
 pub def transportWrapHost(tr: LoomTransport): HostBridge = {
     let core = tr.core;
     let base = tr.baseHost;
     let baseAsync = base.asyncHost;
     let wrappedAsync = AsyncHost {
         httpSend: (reqId, method, url, headersJson, body) -> {
-            let absUrl = resolveAbsoluteUrl(core.cfg.apiBase, url);
-            let fallbackHeaders = mergeHeadersJsonForFallback(core.cfg, headersJson);
-            match extractApiPath(core.cfg.apiBase, url) {
-                Some(path) ->
+            let activeBase = getActiveBase(core);
+            match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
+                Some(path) -> {
+                    let targetUrl = activeBase + path;
+                    let fallbackHeaders = mergeHeadersJsonForBase(core.cfg, activeBase, headersJson);
                     match getActiveQuicConn(core) {
                         Some(conn) -> {
                             let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, headersJson, false));
                             let _ = spawn(() -> {
-                                match quicHttpExchange(conn, method, apiHostHeader(core.cfg.apiBase), path, hdrs, body) {
+                                match quicHttpExchange(conn, method, apiHostHeader(activeBase), path, hdrs, body) {
                                     Ok((status, respBody)) ->
                                         enqueueMainEvent(core, MtHttpResp { reqId: reqId, status: status, body: respBody }),
                                     Err(_) -> {
                                         dropFailedQuicConn(core, conn);
+                                        let gwUrl = core.cfg.apiBase + path;
+                                        let gwHdrs = mergeHeadersJsonForBase(core.cfg, core.cfg.apiBase, headersJson);
                                         enqueueMainEvent(core, MtHostHttpSend {
                                             reqId: reqId,
                                             method: method,
-                                            url: absUrl,
-                                            headersJson: fallbackHeaders,
+                                            url: gwUrl,
+                                            headersJson: gwHdrs,
                                             body: body,
                                         })
                                     },
@@ -996,14 +1335,15 @@ pub def transportWrapHost(tr: LoomTransport): HostBridge = {
                             });
                             ()
                         },
-                        None -> baseAsync.httpSend(reqId, method, absUrl, fallbackHeaders, body),
-                    },
-                None -> baseAsync.httpSend(reqId, method, absUrl, headersJson, body),
+                        None -> baseAsync.httpSend(reqId, method, targetUrl, fallbackHeaders, body),
+                    }
+                },
+                None -> baseAsync.httpSend(reqId, method, resolveAbsoluteUrlForBase(activeBase, url), headersJson, body),
             }
         },
         sseOpen: (subId, url) -> {
-            let absUrl = resolveAbsoluteUrl(core.cfg.apiBase, url);
-            match extractApiPath(core.cfg.apiBase, url) {
+            let activeBase = getActiveBase(core);
+            match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
                 Some(path) ->
                     match getActiveQuicConn(core) {
                         Some(conn) -> {
@@ -1011,9 +1351,9 @@ pub def transportWrapHost(tr: LoomTransport): HostBridge = {
                             let _ = spawn(() -> runQuicSseLoop(core, conn, subId, path, cancelFlag));
                             ()
                         },
-                        None -> baseAsync.sseOpen(subId, absUrl),
+                        None -> baseAsync.sseOpen(subId, activeBase + path),
                     },
-                None -> baseAsync.sseOpen(subId, absUrl),
+                None -> baseAsync.sseOpen(subId, resolveAbsoluteUrlForBase(activeBase, url)),
             }
         },
         sseClose: subId -> {

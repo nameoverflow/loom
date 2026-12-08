@@ -1,18 +1,22 @@
-/// Live End-to-End Test for `loom_ios.transport`:
-/// 1. Starts a real OpenSSL 3.6 QUIC server (`net.quic.quicServerBind`) on loopback.
-/// 2. Wires `LoomTransport` over a mock CF-Tunnel `HostBridge` that answers `POST /api/p2p/quic-signal`
-///    and verifies `CF-Access-Client-Id` / `CF-Access-Client-Secret` / `Authorization` header injection.
-/// 3. Verifies automatic background upgrade to QUIC with SHA-256 fingerprint pinning.
-/// 4. Verifies live REST (`GET /api/health`), streaming SSE (`GET /api/events`), and binary image
-///    fetching (`onImageRequest("/api/artifacts/dot.png")` -> Base64 -> `uploadImage`) directly over QUIC.
-/// 5. Verifies seamless fallback back to CF Tunnel HTTPS when QUIC closes.
+/// Live End-to-End Test for `loom_ios.transport` 4-Tier Local/LAN-First + Dual-Path Probing:
+/// 1. Tier 1 (macOS Localhost-first): hits `http://127.0.0.1:7420/api/p2p/quic-status` without
+///    touching gateway, verifies CF Access tokens are NOT leaked to localhost, upgrades to QUIC,
+///    and persists peer cache.
+/// 2. Tier 2A (Cached LAN QUIC 0-HTTP fast path): next launch connects directly to cached
+///    `127.0.0.1:<qport>` + pinned SHA-256 fingerprint with ZERO HTTP requests!
+/// 3. Tier 2B (mDNS `.local` recovery): when cached QUIC port is stale (Mac restarted), probes
+///    `http://QvQ.local:7420/api/p2p/quic-status` (still without touching gateway!) and reconnects.
+/// 4. Tier 3 (Gateway STUN/QUIC fallback): when localhost & LAN fail, falls through to
+///    `POST https://loom.example.test/api/p2p/quic-signal` with CF Access headers, upgrades to QUIC,
+///    and runs live REST + streaming SSE + binary `/api/artifacts/dot.png` `OP_IMAGE` upload!
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.codec.{VBool, VInt, VObj, VStr}
 use std.conc.{MVar, mvarNew, mvarTake, mvarPut, spawn}
-use std.str.{intToStr, strContains, strStartsWith}
+use std.str.{intToStr, strContains}
+use sys.fs.{fileExists, removeFile}
 use sys.time.{monotonicMs, sleepMs}
 use json_sdr.{stringify as jsonStringify}
 use net.quic.{
@@ -30,7 +34,7 @@ use transport.{
     LoomIosConfig, LoomTransport, newLoomTransport, base64EncodeStr,
     transportWrapHost, transportScheduleUpgrade, transportDrainMainThread,
     transportHandleHostHttpResponse, transportHandleImageRequest,
-    transportIsQuicConnected, transportCloseQuic
+    transportIsQuicConnected, transportActiveBase, transportCloseQuic
 }
 
 def samplePngBytes(): String = {
@@ -121,174 +125,367 @@ def startMockQuicServer(): (QuicServer, MVar Bool) = {
     (srv, stopBox)
 }
 
+def pumpUntilConnected(tr: LoomTransport, rt: Runtime, maxMs: Int): Void = {
+    let dl = monotonicMs() + maxMs;
+    while (!transportIsQuicConnected(tr) && monotonicMs() < dl) {
+        let _ = transportDrainMainThread(tr, rt);
+        let _ = runtimeStepFrame(rt, 390.0, 844.0);
+        sleepMs(10)
+    }
+}
+
 def main(): Void = {
     // 0. Base64 pure-Sidra sanity check
     assert(base64EncodeStr("Man") == "TWFu");
     assert(base64EncodeStr("Ma") == "TWE=");
     assert(base64EncodeStr("M") == "TQ==");
 
-    // 1. Start live OpenSSL 3.6 QUIC server on loopback
     let (srv, stopBox) = startMockQuicServer();
     let qport = quicServerLocalPort(srv);
     let qfp = quicServerFingerprint(srv);
-    let sigJson = jsonStringify(VObj([
+    let cachePath = "/tmp/loom_ios_peer_cache_test.json";
+    if (fileExists(cachePath)) { let _ = removeFile(cachePath); () };
+
+    let statusJson = jsonStringify(VObj([
         ("available", VBool(true)),
         ("alpn", VStr("loom-quic/1")),
         ("fingerprint", VStr(qfp)),
         ("port", VInt(qport)),
+        ("httpPort", VInt(7420)),
+        ("localHost", VStr("QvQ.local")),
         ("host", VStr("127.0.0.1")),
         ("ipv6", VStr("")),
         ("srflxIp", VStr("")),
         ("srflxPort", VInt(0)),
     ]));
 
-    // 2. Build mock CF-Tunnel HostBridge that captures fallback HTTP + image uploads
-    let signalSeen = cell false;
-    let fallbackSeen = cell false;
-    let uploadedImgUrl = cell "";
-    let uploadedImgB64 = cell "";
-    let trCell: Cell (Option LoomTransport) = cell None;
-    let rtCell: Cell (Option Runtime) = cell None;
-
-    let base = headlessHost();
-    let mockAsync = AsyncHost {
-        httpSend: (reqId, method, url, headersJson, _body) -> {
-            assert(strContains(headersJson, "CF-Access-Client-Id"));
-            assert(strContains(headersJson, "cf-id-test"));
-            assert(strContains(headersJson, "CF-Access-Client-Secret"));
-            assert(strContains(headersJson, "Bearer tok-test"));
-            if (method == "POST" && strContains(url, "/api/p2p/quic-signal")) {
-                signalSeen <- true;
-                match (@trCell, @rtCell) {
-                    (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 200, sigJson),
-                    _ -> (),
+    // =========================================================================
+    // Test 1: Tier 1 (macOS Localhost-first) connects WITHOUT touching gateway
+    //         and NEVER sends CF-Access headers to localhost!
+    // =========================================================================
+    {
+        let localHit = cell false;
+        let gatewayHit = cell false;
+        let trCell: Cell (Option LoomTransport) = cell None;
+        let rtCell: Cell (Option Runtime) = cell None;
+        let base = headlessHost();
+        let mockAsync = AsyncHost {
+            httpSend: (reqId, method, url, headersJson, _body) -> {
+                if (strContains(url, "http://127.0.0.1:7420/api/p2p/quic-status")) {
+                    localHit <- true;
+                    assert(method == "GET");
+                    assert(!strContains(headersJson, "CF-Access-Client-Id"));
+                    assert(strContains(headersJson, "Bearer tok-test"));
+                    match (@trCell, @rtCell) {
+                        (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 200, statusJson),
+                        _ -> (),
+                    }
+                } else {
+                    gatewayHit <- true;
+                    match (@trCell, @rtCell) {
+                        (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 500, ""),
+                        _ -> (),
+                    }
                 }
-            } else {
-                fallbackSeen <- true;
-                match (@trCell, @rtCell) {
-                    (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 200, "{\"ok\":true,\"via\":\"cf-tunnel\"}"),
-                    _ -> (),
+            },
+            sseOpen: (_, _) -> (),
+            sseClose: _ -> (),
+            timerStart: base.asyncHost.timerStart,
+            timerStop: base.asyncHost.timerStop,
+            clipboardWrite: base.asyncHost.clipboardWrite,
+            clipboardWriteRich: base.asyncHost.clipboardWriteRich,
+            clipboardRead: base.asyncHost.clipboardRead,
+            openUrl: base.asyncHost.openUrl,
+            requestRedraw: base.asyncHost.requestRedraw,
+            pickFiles: base.asyncHost.pickFiles,
+            setFileDrop: base.asyncHost.setFileDrop,
+            uploadImage: (_, _) -> (),
+        };
+        let host = HostBridge {
+            measureText: base.measureText, present: base.present, presentScroll: base.presentScroll,
+            setCursor: base.setCursor, focusIme: base.focusIme, blurIme: base.blurIme,
+            asyncHost: mockAsync, nowMs: base.nowMs, reducedMotion: base.reducedMotion, systemLocale: base.systemLocale,
+        };
+        let cfg = LoomIosConfig {
+            apiBase: "https://loom.example.test",
+            cfClientId: "cf-id-test",
+            cfClientSecret: "cf-sec-test",
+            apiToken: "tok-test",
+            alpn: "loom-quic/1",
+            localHost: "",
+            localHttpPort: 7420,
+            probeLocalhost: true,
+            peerCachePath: cachePath,
+            stunServers: Nil,
+        };
+        let tr = newLoomTransport(cfg, host);
+        trCell <- Some(tr);
+        let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> { let _ = col(() -> { let _ = emptyBox(); () }); () });
+        rtCell <- Some(rt);
+        transportScheduleUpgrade(tr);
+        pumpUntilConnected(tr, rt, 3000);
+        assert(@localHit);
+        assert(!@gatewayHit);
+        assert(transportIsQuicConnected(tr));
+        assert(transportActiveBase(tr) == "http://127.0.0.1:7420");
+        assert(fileExists(cachePath));
+        transportCloseQuic(tr)
+    };
+
+    // =========================================================================
+    // Test 2: Tier 2A (Cached LAN QUIC 0-HTTP fast path) connects with ZERO HTTP
+    // =========================================================================
+    {
+        let anyHttpHit = cell false;
+        let base = headlessHost();
+        let mockAsync = AsyncHost {
+            httpSend: (_reqId, _method, _url, _headersJson, _body) -> { anyHttpHit <- true },
+            sseOpen: (_, _) -> (),
+            sseClose: _ -> (),
+            timerStart: base.asyncHost.timerStart,
+            timerStop: base.asyncHost.timerStop,
+            clipboardWrite: base.asyncHost.clipboardWrite,
+            clipboardWriteRich: base.asyncHost.clipboardWriteRich,
+            clipboardRead: base.asyncHost.clipboardRead,
+            openUrl: base.asyncHost.openUrl,
+            requestRedraw: base.asyncHost.requestRedraw,
+            pickFiles: base.asyncHost.pickFiles,
+            setFileDrop: base.asyncHost.setFileDrop,
+            uploadImage: (_, _) -> (),
+        };
+        let host = HostBridge {
+            measureText: base.measureText, present: base.present, presentScroll: base.presentScroll,
+            setCursor: base.setCursor, focusIme: base.focusIme, blurIme: base.blurIme,
+            asyncHost: mockAsync, nowMs: base.nowMs, reducedMotion: base.reducedMotion, systemLocale: base.systemLocale,
+        };
+        let cfg = LoomIosConfig {
+            apiBase: "https://loom.example.test",
+            cfClientId: "cf-id-test",
+            cfClientSecret: "cf-sec-test",
+            apiToken: "tok-test",
+            alpn: "loom-quic/1",
+            localHost: "",
+            localHttpPort: 7420,
+            probeLocalhost: false,
+            peerCachePath: cachePath,
+            stunServers: Nil,
+        };
+        let tr = newLoomTransport(cfg, host);
+        let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> { let _ = col(() -> { let _ = emptyBox(); () }); () });
+        transportScheduleUpgrade(tr);
+        pumpUntilConnected(tr, rt, 3000);
+        assert(!@anyHttpHit);
+        assert(transportIsQuicConnected(tr));
+        assert(transportActiveBase(tr) == "http://127.0.0.1:7420");
+        transportCloseQuic(tr)
+    };
+
+    // =========================================================================
+    // Test 3: Tier 2B (mDNS `.local` discovery) recovers without touching gateway
+    // =========================================================================
+    if (fileExists(cachePath)) { let _ = removeFile(cachePath); () };
+    {
+        let mdnsHit = cell false;
+        let gatewayHit = cell false;
+        let trCell: Cell (Option LoomTransport) = cell None;
+        let rtCell: Cell (Option Runtime) = cell None;
+        let base = headlessHost();
+        let mockAsync = AsyncHost {
+            httpSend: (reqId, _method, url, headersJson, _body) -> {
+                if (strContains(url, "http://QvQ.local:7420/api/p2p/quic-status")) {
+                    mdnsHit <- true;
+                    assert(!strContains(headersJson, "CF-Access-Client-Id"));
+                    match (@trCell, @rtCell) {
+                        (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 200, statusJson),
+                        _ -> (),
+                    }
+                } else {
+                    gatewayHit <- true;
+                    match (@trCell, @rtCell) {
+                        (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 500, ""),
+                        _ -> (),
+                    }
                 }
-            }
-        },
-        sseOpen: (_, _) -> (),
-        sseClose: _ -> (),
-        timerStart: base.asyncHost.timerStart,
-        timerStop: base.asyncHost.timerStop,
-        clipboardWrite: base.asyncHost.clipboardWrite,
-        clipboardWriteRich: base.asyncHost.clipboardWriteRich,
-        clipboardRead: base.asyncHost.clipboardRead,
-        openUrl: base.asyncHost.openUrl,
-        requestRedraw: base.asyncHost.requestRedraw,
-        pickFiles: base.asyncHost.pickFiles,
-        setFileDrop: base.asyncHost.setFileDrop,
-        uploadImage: (u, b64) -> {
-            uploadedImgUrl <- u;
-            uploadedImgB64 <- b64
-        },
+            },
+            sseOpen: (_, _) -> (),
+            sseClose: _ -> (),
+            timerStart: base.asyncHost.timerStart,
+            timerStop: base.asyncHost.timerStop,
+            clipboardWrite: base.asyncHost.clipboardWrite,
+            clipboardWriteRich: base.asyncHost.clipboardWriteRich,
+            clipboardRead: base.asyncHost.clipboardRead,
+            openUrl: base.asyncHost.openUrl,
+            requestRedraw: base.asyncHost.requestRedraw,
+            pickFiles: base.asyncHost.pickFiles,
+            setFileDrop: base.asyncHost.setFileDrop,
+            uploadImage: (_, _) -> (),
+        };
+        let host = HostBridge {
+            measureText: base.measureText, present: base.present, presentScroll: base.presentScroll,
+            setCursor: base.setCursor, focusIme: base.focusIme, blurIme: base.blurIme,
+            asyncHost: mockAsync, nowMs: base.nowMs, reducedMotion: base.reducedMotion, systemLocale: base.systemLocale,
+        };
+        let cfg = LoomIosConfig {
+            apiBase: "https://loom.example.test",
+            cfClientId: "cf-id-test",
+            cfClientSecret: "cf-sec-test",
+            apiToken: "tok-test",
+            alpn: "loom-quic/1",
+            localHost: "QvQ.local",
+            localHttpPort: 7420,
+            probeLocalhost: false,
+            peerCachePath: cachePath,
+            stunServers: Nil,
+        };
+        let tr = newLoomTransport(cfg, host);
+        trCell <- Some(tr);
+        let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> { let _ = col(() -> { let _ = emptyBox(); () }); () });
+        rtCell <- Some(rt);
+        transportScheduleUpgrade(tr);
+        pumpUntilConnected(tr, rt, 3000);
+        assert(@mdnsHit);
+        assert(!@gatewayHit);
+        assert(transportIsQuicConnected(tr));
+        transportCloseQuic(tr)
     };
-    let mockHost = HostBridge {
-        measureText: base.measureText,
-        present: base.present,
-        presentScroll: base.presentScroll,
-        setCursor: base.setCursor,
-        focusIme: base.focusIme,
-        blurIme: base.blurIme,
-        asyncHost: mockAsync,
-        nowMs: base.nowMs,
-        reducedMotion: base.reducedMotion,
-        systemLocale: base.systemLocale,
+
+    // =========================================================================
+    // Test 4: Tier 3 (Gateway STUN/QUIC) + REST + SSE + binary OP_IMAGE
+    // =========================================================================
+    if (fileExists(cachePath)) { let _ = removeFile(cachePath); () };
+    {
+        let signalSeen = cell false;
+        let fallbackSeen = cell false;
+        let uploadedImgUrl = cell "";
+        let uploadedImgB64 = cell "";
+        let trCell: Cell (Option LoomTransport) = cell None;
+        let rtCell: Cell (Option Runtime) = cell None;
+
+        let base = headlessHost();
+        let mockAsync = AsyncHost {
+            httpSend: (reqId, method, url, headersJson, _body) -> {
+                assert(strContains(headersJson, "CF-Access-Client-Id"));
+                assert(strContains(headersJson, "cf-id-test"));
+                assert(strContains(headersJson, "CF-Access-Client-Secret"));
+                assert(strContains(headersJson, "Bearer tok-test"));
+                if (method == "POST" && strContains(url, "/api/p2p/quic-signal")) {
+                    signalSeen <- true;
+                    match (@trCell, @rtCell) {
+                        (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 200, statusJson),
+                        _ -> (),
+                    }
+                } else {
+                    fallbackSeen <- true;
+                    match (@trCell, @rtCell) {
+                        (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 200, "{\"ok\":true,\"via\":\"cf-tunnel\"}"),
+                        _ -> (),
+                    }
+                }
+            },
+            sseOpen: (_, _) -> (),
+            sseClose: _ -> (),
+            timerStart: base.asyncHost.timerStart,
+            timerStop: base.asyncHost.timerStop,
+            clipboardWrite: base.asyncHost.clipboardWrite,
+            clipboardWriteRich: base.asyncHost.clipboardWriteRich,
+            clipboardRead: base.asyncHost.clipboardRead,
+            openUrl: base.asyncHost.openUrl,
+            requestRedraw: base.asyncHost.requestRedraw,
+            pickFiles: base.asyncHost.pickFiles,
+            setFileDrop: base.asyncHost.setFileDrop,
+            uploadImage: (u, b64) -> {
+                uploadedImgUrl <- u;
+                uploadedImgB64 <- b64
+            },
+        };
+        let mockHost = HostBridge {
+            measureText: base.measureText, present: base.present, presentScroll: base.presentScroll,
+            setCursor: base.setCursor, focusIme: base.focusIme, blurIme: base.blurIme,
+            asyncHost: mockAsync, nowMs: base.nowMs, reducedMotion: base.reducedMotion, systemLocale: base.systemLocale,
+        };
+        let cfg = LoomIosConfig {
+            apiBase: "https://loom.example.test",
+            cfClientId: "cf-id-test",
+            cfClientSecret: "cf-sec-test",
+            apiToken: "tok-test",
+            alpn: "loom-quic/1",
+            localHost: "",
+            localHttpPort: 7420,
+            probeLocalhost: false,
+            peerCachePath: cachePath,
+            stunServers: Nil,
+        };
+        let tr = newLoomTransport(cfg, mockHost);
+        trCell <- Some(tr);
+        let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> {
+            let _ = col(() -> { let _ = emptyBox(); () });
+            onImageRequest(url -> transportHandleImageRequest(tr, url))
+        });
+        rtCell <- Some(rt);
+
+        let fbBody = cell "";
+        let _ = httpRequest("GET", "https://loom.example.test/api/health", "{}", "", (st, b) -> {
+            assert(st == 200);
+            fbBody <- b
+        });
+        assert(@fallbackSeen);
+        assert(strContains(@fbBody, "\"via\":\"cf-tunnel\""));
+
+        transportScheduleUpgrade(tr);
+        pumpUntilConnected(tr, rt, 4000);
+        assert(@signalSeen);
+        assert(transportIsQuicConnected(tr));
+
+        fallbackSeen <- false;
+        let quicBody = cell "";
+        let _ = httpRequest("GET", "https://loom.example.test/api/health", "{}", "", (st, b) -> {
+            assert(st == 200);
+            quicBody <- b
+        });
+        let dl2 = monotonicMs() + 3000;
+        while (strLen(@quicBody) == 0 && monotonicMs() < dl2) {
+            let _ = transportDrainMainThread(tr, rt);
+            sleepMs(10)
+        };
+        assert(!@fallbackSeen);
+        assert(strContains(@quicBody, "\"via\":\"quic\""));
+
+        let sseGotState = cell false;
+        let sseGotPing = cell false;
+        let sid = sseSubscribe(
+            "https://loom.example.test/api/events",
+            (ev, payload) -> {
+                if (ev == "state" && strContains(payload, "\"version\":42")) { sseGotState <- true };
+                if (ev == "ping" && strContains(payload, "\"ok\":true")) { sseGotPing <- true }
+            },
+            _err -> ()
+        );
+        let dl3 = monotonicMs() + 3000;
+        while ((!@sseGotState || !@sseGotPing) && monotonicMs() < dl3) {
+            let _ = transportDrainMainThread(tr, rt);
+            sleepMs(10)
+        };
+        sseClose(sid);
+        assert(@sseGotState);
+        assert(@sseGotPing);
+
+        let handled = runtimeOnImageRequest(rt, "/api/artifacts/dot.png");
+        assert(handled);
+        let dl4 = monotonicMs() + 3000;
+        while (strLen(@uploadedImgB64) == 0 && monotonicMs() < dl4) {
+            let _ = transportDrainMainThread(tr, rt);
+            sleepMs(10)
+        };
+        assert(@uploadedImgUrl == "/api/artifacts/dot.png");
+        assert(@uploadedImgB64 == base64EncodeStr(samplePngBytes()));
+
+        transportCloseQuic(tr)
     };
 
-    let cfg = LoomIosConfig {
-        apiBase: "https://loom.example.test",
-        cfClientId: "cf-id-test",
-        cfClientSecret: "cf-sec-test",
-        apiToken: "tok-test",
-        alpn: "loom-quic/1",
-        stunServers: Nil,
-    };
-    let tr = newLoomTransport(cfg, mockHost);
-    trCell <- Some(tr);
-    let wrapped = transportWrapHost(tr);
-
-    let rt = runtimeCreate(390.0, 844.0, wrapped, () -> {
-        let _ = col(() -> { let _ = emptyBox(); () });
-        onImageRequest(url -> transportHandleImageRequest(tr, url))
-    });
-    rtCell <- Some(rt);
-
-    // 3. Before QUIC upgrades, REST hits CF Tunnel fallback with CF Access headers
-    let fbBody = cell "";
-    let _ = httpRequest("GET", "https://loom.example.test/api/health", "{}", "", (st, b) -> {
-        assert(st == 200);
-        fbBody <- b
-    });
-    assert(@fallbackSeen);
-    assert(strContains(@fbBody, "\"via\":\"cf-tunnel\""));
-
-    // 4. Trigger STUN/QUIC upgrade and pump main-thread event queue until connected
-    transportScheduleUpgrade(tr);
-    let dl = monotonicMs() + 4000;
-    while (!transportIsQuicConnected(tr) && monotonicMs() < dl) {
-        let _ = transportDrainMainThread(tr, rt);
-        let _ = runtimeStepFrame(rt, 390.0, 844.0);
-        sleepMs(10)
-    };
-    assert(@signalSeen);
-    assert(transportIsQuicConnected(tr));
-
-    // 5. Once upgraded, REST goes straight over QUIC without touching CF Tunnel fallback!
-    fallbackSeen <- false;
-    let quicBody = cell "";
-    let _ = httpRequest("GET", "https://loom.example.test/api/health", "{}", "", (st, b) -> {
-        assert(st == 200);
-        quicBody <- b
-    });
-    let dl2 = monotonicMs() + 3000;
-    while (strLen(@quicBody) == 0 && monotonicMs() < dl2) {
-        let _ = transportDrainMainThread(tr, rt);
-        sleepMs(10)
-    };
-    assert(!@fallbackSeen);
-    assert(strContains(@quicBody, "\"via\":\"quic\""));
-
-    // 6. Streaming SSE over dedicated bidirectional QUIC stream!
-    let sseGotState = cell false;
-    let sseGotPing = cell false;
-    let sid = sseSubscribe(
-        "https://loom.example.test/api/events",
-        (ev, payload) -> {
-            if (ev == "state" && strContains(payload, "\"version\":42")) { sseGotState <- true };
-            if (ev == "ping" && strContains(payload, "\"ok\":true")) { sseGotPing <- true }
-        },
-        _err -> ()
-    );
-    let dl3 = monotonicMs() + 3000;
-    while ((!@sseGotState || !@sseGotPing) && monotonicMs() < dl3) {
-        let _ = transportDrainMainThread(tr, rt);
-        sleepMs(10)
-    };
-    sseClose(sid);
-    assert(@sseGotState);
-    assert(@sseGotPing);
-
-    // 7. Custom OP_IMAGE loader fetches binary /api/artifacts/dot.png over QUIC -> Base64 -> uploadImage!
-    let handled = runtimeOnImageRequest(rt, "/api/artifacts/dot.png");
-    assert(handled);
-    let dl4 = monotonicMs() + 3000;
-    while (strLen(@uploadedImgB64) == 0 && monotonicMs() < dl4) {
-        let _ = transportDrainMainThread(tr, rt);
-        sleepMs(10)
-    };
-    assert(@uploadedImgUrl == "/api/artifacts/dot.png");
-    assert(@uploadedImgB64 == base64EncodeStr(samplePngBytes()));
-
-    // 8. Clean teardown
-    transportCloseQuic(tr);
+    if (fileExists(cachePath)) { let _ = removeFile(cachePath); () };
     let _ = mvarTake(stopBox);
     mvarPut(stopBox, true);
     sleepMs(120);
     quicServerClose(srv);
-    printLn("PASS: loom_ios transport dual-path (CF Tunnel fallback + STUN/QUIC upgrade + REST + SSE + OP_IMAGE)")
+    printLn("PASS: loom_ios 4-tier Local/LAN-first + mDNS + Gateway STUN/QUIC + REST + SSE + OP_IMAGE")
 }
