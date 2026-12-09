@@ -340,6 +340,27 @@
     }
   }
 
+  function isIdempotentP2pRequest(method, path, bodyBytes) {
+    const m = String(method || "GET").toUpperCase();
+    if (m === "GET" || m === "HEAD" || m === "OPTIONS") return true;
+    const rawPath = String(path || "");
+    const qIdx = rawPath.indexOf("?");
+    const pathname = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath;
+    if (pathname.startsWith("/api/uploads/") && (m === "PUT" || m === "DELETE")) {
+      return true;
+    }
+    if (m === "POST" && (pathname === "/api/chat" || /^\/api\/tasks\/[^/]+\/message$/.test(pathname))) {
+      if (!bodyBytes || bodyBytes.byteLength === 0) return false;
+      try {
+        const parsed = JSON.parse(decoder.decode(bodyBytes));
+        return Boolean(parsed && typeof parsed.client_msg_id === "string" && parsed.client_msg_id.length > 0);
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
   function waitForBufferLow(chan, signal, timeoutMs) {
     if (!chan || chan !== dc || chan.readyState !== "open") {
       return Promise.reject(new Error("p2p not open"));
@@ -466,11 +487,13 @@
 
     const totalLen = bodyBytes ? bodyBytes.byteLength : 0;
     const ttfbMs = totalLen > LARGE_BODY_THRESHOLD ? TTFB_TIMEOUT_LARGE_MS : TTFB_TIMEOUT_SMALL_MS;
+    const canFastFallback = isIdempotentP2pRequest(method, path, bodyBytes);
 
     return new Promise((resolveHeaders, rejectHeaders) => {
       let settled = false;
       let ttfbTimer = null;
       let sentHeader = false;
+      let sentFull = false;
       const clearTtfb = () => {
         if (ttfbTimer) {
           clearTimeout(ttfbTimer);
@@ -487,6 +510,9 @@
         rejectHeaders: (err) => {
           settled = true;
           clearTtfb();
+          if (err && typeof err === "object" && sentFull && !canFastFallback) {
+            err.p2pNoReplay = true;
+          }
           rejectHeaders(err);
         },
         clearTtfb,
@@ -514,7 +540,7 @@
       }
 
       const armTtfbTimer = () => {
-        if (isSse || settled || entry.headersReceived || ttfbTimer) return;
+        if (isSse || !canFastFallback || settled || entry.headersReceived || ttfbTimer) return;
         ttfbTimer = setTimeout(() => {
           ttfbTimer = null;
           if (settled || entry.headersReceived) return;
@@ -541,6 +567,7 @@
             }
             chan.send(encodeFrame({ t: "req", id: reqId, method, path, headers: hdrObj, end: true }, bodyBytes));
             sentHeader = true;
+            sentFull = true;
             armTtfbTimer();
           } else {
             await waitForBufferLow(chan, signal, BUFFER_WAIT_TIMEOUT_MS);
@@ -567,6 +594,7 @@
               throw new Error("p2p closed before req_e");
             }
             chan.send(encodeFrame({ t: "req_e", id: reqId }));
+            sentFull = true;
             armTtfbTimer();
           }
         } catch (err) {
@@ -590,7 +618,7 @@
     if (apiPath && dc && dc.readyState === "open") {
       state.p2pRequests++;
       return p2pFetch(apiPath, init).catch((err) => {
-        if (err && err.name === "AbortError") throw err;
+        if (err && (err.name === "AbortError" || err.p2pNoReplay)) throw err;
         // Seamless automatic fallback to CF Tunnel HTTP!
         state.relayRequests++;
         return nativeFetch(input, init);

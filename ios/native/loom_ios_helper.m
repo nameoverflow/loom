@@ -327,13 +327,10 @@ int32_t loom_net_monitor_wait(int64_t last_gen, int32_t timeout_ms) {
         return 1;
     }
     if (timeout_ms > 0) {
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        int64_t total_us = (int64_t)tv.tv_usec + ((int64_t)timeout_ms * 1000LL);
         struct timespec ts;
-        ts.tv_sec = tv.tv_sec + (time_t)(total_us / 1000000LL);
-        ts.tv_nsec = (long)((total_us % 1000000LL) * 1000LL);
-        pthread_cond_timedwait(&g_net_cond, &g_net_mu, &ts);
+        ts.tv_sec = (time_t)(timeout_ms / 1000);
+        ts.tv_nsec = (long)((timeout_ms % 1000) * 1000000LL);
+        pthread_cond_timedwait_relative_np(&g_net_cond, &g_net_mu, &ts);
     }
     int32_t changed = (!g_net_started) ? -1 : ((g_net_generation != last_gen) ? 1 : 0);
     pthread_mutex_unlock(&g_net_mu);

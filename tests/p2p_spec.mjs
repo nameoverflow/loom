@@ -410,14 +410,14 @@ async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
   dc.emitServerFrame({ t: "pong", ts: 1000000 });
   await h.flushMicrotasks();
 
-  // 3. Large request (> 64 KiB) uses 15000ms TTFB timeout (survives 5000ms without timing out!)
+  // 3. Large idempotent upload chunk (> 64 KiB) uses 15000ms TTFB timeout (survives 6000ms without timing out, times out at 15000ms!)
   h.sentFrames.length = 0;
   const bigBody = new Uint8Array(70 * 1024);
-  const pLarge = h.ctx.window.fetch("/api/large-upload", { method: "POST", body: bigBody });
+  const pLarge = h.ctx.window.fetch("/api/uploads/sessions/sess-1/chunks/0", { method: "PUT", body: bigBody });
   await h.flushMicrotasks();
   const largeId = h.sentFrames[0].frame.meta.id;
   await h.advanceTime(6000);
-  assert.equal(h.nativeCalls.filter((c) => c.url === "/api/large-upload").length, 0, "large body must not timeout at 6s");
+  assert.equal(h.nativeCalls.filter((c) => c.url === "/api/uploads/sessions/sess-1/chunks/0").length, 0, "large body must not timeout at 6s");
   dc.emitServerFrame({ t: "res", id: largeId, status: 201, headers: { "content-type": "application/json" } });
   dc.emitServerFrame({ t: "res_e", id: largeId });
   const largeRes = await pLarge;
@@ -456,8 +456,108 @@ async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
   assert.equal(h.ctx.window.__loomP2P.isReady(), false);
 }
 
+async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
+  const h = createHarness();
+  await h.connectAndOpen();
+  const dc = h.dc;
+
+  // 1. Non-idempotent POST (/api/router/compact) already sent -> MUST NOT fast-timeout/replay at 4500ms or count toward teardown
+  const pCompact = h.ctx.window.fetch("/api/router/compact", {
+    method: "POST",
+    body: JSON.stringify({ space: "main" }),
+  });
+  await h.flushMicrotasks();
+  const compactId = h.sentFrames[0].frame.meta.id;
+  await h.advanceTime(12000);
+  assert.equal(h.nativeCalls.filter((c) => c.url === "/api/router/compact").length, 0, "non-idempotent POST must NOT replay over relay");
+  assert.equal(h.sentFrames.filter((f) => f.frame.meta.t === "abort" && f.frame.meta.id === compactId).length, 0);
+  assert.equal(h.ctx.window.__loomP2P.state.mode, "p2p");
+  dc.emitServerFrame({ t: "res", id: compactId, status: 200, headers: { "content-type": "application/json" } });
+  dc.emitServerFrame({ t: "res_e", id: compactId });
+  const compactRes = await pCompact;
+  assert.equal(compactRes.status, 200);
+
+  // 2. Idempotent POST /api/chat WITH client_msg_id DOES fast fallback after 4500ms;
+  //    POST /api/chat WITHOUT client_msg_id does NOT!
+  h.sentFrames.length = 0;
+  h.nativeCalls.length = 0;
+  const pChatSafe = h.ctx.window.fetch("/api/chat", {
+    method: "POST",
+    body: JSON.stringify({ content: "hi", client_msg_id: "cmsg-1" }),
+  });
+  await h.flushMicrotasks();
+  await h.advanceTime(4600);
+  const rChatSafe = await pChatSafe;
+  assert.equal((await rChatSafe.json()).via, "relay", "chat with client_msg_id must fast-fallback");
+  assert.equal(h.nativeCalls.filter((c) => c.url === "/api/chat").length, 1);
+
+  h.sentFrames.length = 0;
+  h.nativeCalls.length = 0;
+  const pChatUnsafe = h.ctx.window.fetch("/api/chat", {
+    method: "POST",
+    body: JSON.stringify({ content: "hi" }),
+  });
+  await h.flushMicrotasks();
+  const unsafeId = h.sentFrames[0].frame.meta.id;
+  await h.advanceTime(6000);
+  assert.equal(h.nativeCalls.filter((c) => c.url === "/api/chat").length, 0, "chat without client_msg_id must NOT fast-fallback");
+  dc.emitServerFrame({ t: "res", id: unsafeId, status: 200, headers: {} });
+  dc.emitServerFrame({ t: "res_e", id: unsafeId });
+  assert.equal((await pChatUnsafe).status, 200);
+
+  // 3. Non-idempotent POST failing in waitForBufferLow BEFORE send DOES fall back cleanly to relay
+  dc.bufferedAmount = 1048576;
+  h.sentFrames.length = 0;
+  h.nativeCalls.length = 0;
+  const pTaskPreFail = h.ctx.window.fetch("/api/tasks", {
+    method: "POST",
+    body: JSON.stringify({ title: "T" }),
+  });
+  await h.flushMicrotasks();
+  assert.equal(h.sentFrames.length, 0);
+  dc.close();
+  const rTaskPreFail = await pTaskPreFail;
+  assert.equal((await rTaskPreFail.json()).via, "relay", "unsent non-idempotent POST can fall back to relay");
+
+  // 4. Two concurrent large uploads both blocked in waitForBufferLow both resume cleanly on bufferedamountlow!
+  const h2 = createHarness();
+  await h2.connectAndOpen();
+  const dc2 = h2.dc;
+  dc2.bufferedAmount = 1048576;
+  const body1 = new Uint8Array(70 * 1024);
+  const body2 = new Uint8Array(70 * 1024);
+  const pUp1 = h2.ctx.window.fetch("/api/uploads/sessions/s1/chunks/0", { method: "PUT", body: body1 });
+  const pUp2 = h2.ctx.window.fetch("/api/uploads/sessions/s1/chunks/1", { method: "PUT", body: body2 });
+  await h2.flushMicrotasks();
+  assert.equal(h2.sentFrames.length, 0, "both concurrent uploads must wait while bufferedAmount >= 1 MiB");
+
+  dc2.emitLow(0);
+  await h2.flushMicrotasks();
+  const endFrames = h2.sentFrames.filter((f) => f.frame.meta.t === "req_e");
+  assert.equal(endFrames.length, 2, "both concurrent paused uploads must complete sending on bufferedamountlow");
+  for (const ef of endFrames) {
+    dc2.emitServerFrame({ t: "res", id: ef.frame.meta.id, status: 200, headers: {} });
+    dc2.emitServerFrame({ t: "res_e", id: ef.frame.meta.id });
+  }
+  const [resUp1, resUp2] = await Promise.all([pUp1, pUp2]);
+  assert.equal(resUp1.status, 200);
+  assert.equal(resUp2.status, 200);
+
+  // 5. Non-idempotent POST that already sent full body (sentFull) must NOT replay if channel closes mid-response!
+  const pTaskSent = h2.ctx.window.fetch("/api/tasks", {
+    method: "POST",
+    body: JSON.stringify({ title: "NoDup" }),
+  });
+  await h2.flushMicrotasks();
+  h2.nativeCalls.length = 0;
+  dc2.close();
+  await assert.rejects(pTaskSent);
+  assert.equal(h2.nativeCalls.filter((c) => c.url === "/api/tasks").length, 0, "already-sent non-idempotent POST must not replay on channel close");
+}
+
 await testBackpressurePauseAndResume();
 await testAbortDuringBackpressure();
 await testTeardownDuringBackpressureFallback();
 await testTtfbSmallLargeSseAndConsecutiveTeardown();
-console.log("PASS: ui/web/p2p.js backpressure flow control + TTFB fast fallback + consecutive teardown");
+await testNonIdempotentPostSafetyAndConcurrentBackpressure();
+console.log("PASS: ui/web/p2p.js backpressure flow control + TTFB fast fallback + consecutive teardown + non-idempotent guard");
