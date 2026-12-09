@@ -14,9 +14,9 @@ use handover.{nextSeq}
 use jobs.{queryBgJobs}
 use runtime.{
     QueuedTaskInput, RuntimeHub, bumpHubVersion, clearTaskPendingInputs, enqueueOrClaimTaskActorWithSeq,
-    getSpaceRouterLastActivityMs, getTaskLastActivityMs, getTaskPhaseKind, hasLiveTaskWorker, newStandaloneHub,
-    popNextTaskInputOrRelease, runningSpaceIds, setTaskProgress, shouldEmitWatchdogNudge,
-    withTaskSessionLock,
+    getSpaceRouterLastActivityMs, getTaskLastActivityMs, getTaskPhaseKind, hasLiveTaskWorker, isHubDraining,
+    newStandaloneHub, popNextTaskInputOrRelease, runningSpaceIds, setTaskProgress,
+    shouldEmitWatchdogNudge, withTaskSessionLock,
 }
 use dev_tools.{cleanupGitWorktree, isGitWorktreeClean, sendWebhookNotification}
 use worker.{runTaskByIdWithSeq, runTriggerTickEx}
@@ -55,6 +55,94 @@ def maybeNotifyAll(cfg: LoomConfig, title: String, kind: String, body: String): 
     sendWebhookNotification(cfg.notifyWebhook, title, kind, body)
 }
 
+/// Emit final task completion/failure notification and eventCh wake notice (unless hub is draining for reload).
+pub def emitAsyncTaskCompletion(
+    dataDir: String,
+    hub: RuntimeHub,
+    taskId: String,
+    turnRes: Result TaskRecord String,
+    eventCh: Chan String
+): Void =
+    if (!isHubDraining(hub)) {
+        match turnRes {
+            Ok(doneTask) -> match doneTask.status {
+                TaskWaiting(_) -> {
+                    // Intentional waiting/watching state: update SSE quietly without waking Router or spamming IM.
+                    let _ = bumpHubVersion(hub);
+                    ()
+                },
+                _ -> {
+                    let stLabel = taskStatusLabel(doneTask.status);
+                    let line = "[bg] Task " + doneTask.id + " -> " + stLabel + ": " + doneTask.lastResult;
+                    let _ = appendNotification(dataDir, nowMs(), "task", line);
+                    let cfg = loadConfig(dataDir);
+                    maybeNotifyAll(cfg, "Loom Task " + doneTask.id + " (" + stLabel + ")", "task", doneTask.lastResult);
+                    let _ = chanSend(eventCh, line);
+                    ()
+                },
+            },
+            Err(err) -> {
+                let line = "[bg] Task " + taskId + " failed: " + err;
+                let _ = appendNotification(dataDir, nowMs(), "error", line);
+                let cfg = loadConfig(dataDir);
+                maybeNotifyAll(cfg, "Loom Task " + taskId + " failed", "error", err);
+                let _ = chanSend(eventCh, line);
+                ()
+            },
+        }
+    }
+
+/// Drain any queued follow-up inputs on the current Task actor thread, or emit completion when empty.
+pub def drainOrFinishTaskActorLoop(
+    dataDir: String,
+    hub: RuntimeHub,
+    taskId: String,
+    initialTurnRes: Result TaskRecord String,
+    eventCh: Chan String
+): Void = {
+    let curTurnRes = cell initialTurnRes;
+    let running = cell true;
+    while (@running) {
+        if (isHubDraining(hub)) {
+            running <- false
+        } else match popNextTaskInputOrRelease(hub, taskId) {
+            Some(QueuedTaskInput { message: nextMsg, tsMs: nextTs, entrySeq: nextSeqVal }) -> {
+                match @curTurnRes {
+                    Err(err) -> {
+                        let errLine = "[bg] Task " + taskId + " failed: " + err;
+                        let _ = appendNotification(dataDir, nowMs(), "error", errLine);
+                        ()
+                    },
+                    Ok(_) -> (),
+                };
+                match loadTask(dataDir, taskId) {
+                    Ok(latestTask) -> match acceptTaskFollowup(latestTask, nextTs) {
+                        Ok(resumed) -> {
+                            let _ = saveTask(dataDir, resumed);
+                            curTurnRes <- runTaskByIdWithSeq(dataDir, hub, taskId, nextMsg, nextTs, nextSeqVal)
+                        },
+                        Err(_) -> {
+                            clearTaskPendingInputs(hub, taskId);
+                            let _ = popNextTaskInputOrRelease(hub, taskId);
+                            emitAsyncTaskCompletion(dataDir, hub, taskId, @curTurnRes, eventCh);
+                            running <- false
+                        },
+                    },
+                    Err(_) -> {
+                        clearTaskPendingInputs(hub, taskId);
+                        let _ = popNextTaskInputOrRelease(hub, taskId);
+                        running <- false
+                    },
+                }
+            },
+            None -> {
+                emitAsyncTaskCompletion(dataDir, hub, taskId, @curTurnRes, eventCh);
+                running <- false
+            },
+        }
+    }
+}
+
 /// Dispatch a Task Worker turn asynchronously using a 1-thread-per-Task actor loop (`enqueueOrClaimTaskActorWithSeq`).
 /// If the Task already has an active actor thread, `(inputMessage, tsMs, entrySeq)` is queued in memory with ZERO extra
 /// threads and drained in FIFO order on the existing actor thread once the current turn finishes.
@@ -73,87 +161,8 @@ pub def spawnAsyncWorkerWithSeq(
         false
     } else {
         let _ = spawn(() -> {
-            let curMsg = cell inputMessage;
-            let curTs = cell tsMs;
-            let curSeq = cell entrySeq;
-            let running = cell true;
-            while (@running) {
-                let turnRes = runTaskByIdWithSeq(dataDir, hub, taskId, @curMsg, @curTs, @curSeq);
-                match popNextTaskInputOrRelease(hub, taskId) {
-                    Some(QueuedTaskInput { message: nextMsg, tsMs: nextTs, entrySeq: nextSeqVal }) -> {
-                        // Record any intermediate error without dropping visibility, then prepare the
-                        // task cleanly for the queued follow-up on this same actor thread.
-                        match turnRes {
-                            Err(err) -> {
-                                let errLine = "[bg] Task " + taskId + " failed: " + err;
-                                let _ = appendNotification(dataDir, nowMs(), "error", errLine);
-                                ()
-                            },
-                            Ok(_) -> (),
-                        };
-                        match loadTask(dataDir, taskId) {
-                            Ok(latestTask) -> match acceptTaskFollowup(latestTask, nextTs) {
-                                Ok(resumed) -> {
-                                    let _ = saveTask(dataDir, resumed);
-                                    curMsg <- nextMsg;
-                                    curTs <- nextTs;
-                                    curSeq <- nextSeqVal
-                                },
-                                Err(_) -> {
-                                    // Task was cancelled while queued follow-up waited; release actor slot and emit final state.
-                                    clearTaskPendingInputs(hub, taskId);
-                                    let _ = popNextTaskInputOrRelease(hub, taskId);
-                                    match turnRes {
-                                        Ok(doneTask) -> {
-                                            let stLabel = taskStatusLabel(doneTask.status);
-                                            let line = "[bg] Task " + doneTask.id + " -> " + stLabel + ": " + doneTask.lastResult;
-                                            let _ = appendNotification(dataDir, nowMs(), "task", line);
-                                            let _ = chanSend(eventCh, line);
-                                            ()
-                                        },
-                                        Err(_) -> (),
-                                    };
-                                    running <- false
-                                },
-                            },
-                            Err(_) -> {
-                                clearTaskPendingInputs(hub, taskId);
-                                let _ = popNextTaskInputOrRelease(hub, taskId);
-                                running <- false
-                            },
-                        }
-                    },
-                    None -> {
-                        match turnRes {
-                            Ok(doneTask) -> match doneTask.status {
-                                TaskWaiting(_) -> {
-                                    // Intentional waiting/watching state: update SSE quietly without waking Router or spamming IM.
-                                    let _ = bumpHubVersion(hub);
-                                    ()
-                                },
-                                _ -> {
-                                    let stLabel = taskStatusLabel(doneTask.status);
-                                    let line = "[bg] Task " + doneTask.id + " -> " + stLabel + ": " + doneTask.lastResult;
-                                    let _ = appendNotification(dataDir, nowMs(), "task", line);
-                                    let cfg = loadConfig(dataDir);
-                                    maybeNotifyAll(cfg, "Loom Task " + doneTask.id + " (" + stLabel + ")", "task", doneTask.lastResult);
-                                    let _ = chanSend(eventCh, line);
-                                    ()
-                                },
-                            },
-                            Err(err) -> {
-                                let line = "[bg] Task " + taskId + " failed: " + err;
-                                let _ = appendNotification(dataDir, nowMs(), "error", line);
-                                let cfg = loadConfig(dataDir);
-                                maybeNotifyAll(cfg, "Loom Task " + taskId + " failed", "error", err);
-                                let _ = chanSend(eventCh, line);
-                                ()
-                            },
-                        };
-                        running <- false
-                    },
-                }
-            }
+            let firstRes = runTaskByIdWithSeq(dataDir, hub, taskId, inputMessage, tsMs, entrySeq);
+            drainOrFinishTaskActorLoop(dataDir, hub, taskId, firstRes, eventCh)
         });
         true
     }

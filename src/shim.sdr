@@ -1,0 +1,1645 @@
+/// Process-isolated CLI runner shim (`loom shim`) and Unix Domain Socket control client (`shim`).
+///
+/// Architecture:
+/// - `loom serve` spawns active CLI Workers & persistent Router CLIs inside `loom shim`
+///   with `cmdOwnGroup(..., true)` using `<dataDir>/dev-bin/loom-shim`.
+/// - `loom shim` owns the real CLI child's `stdin`/`stdout`/`stderr`, persists every line
+///   with a strictly increasing `offset` to `<dataDir>/runners/<id>.log` (JSONL),
+///   maintains `<dataDir>/runners/<id>.meta.json`, and serves an `AF_UNIX` control socket
+///   at `<dataDir>/runners/<id>.sock`.
+/// - Control plane (`loom serve`) can disconnect cleanly during hot-reload/restart and
+///   re-attach (`attach(from_offset)`) to replay any missed events gap-free and resume
+///   live streaming, in-flight `write_stdin` steering, and process-group `cancel`.
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
+use std.conc.{
+    AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore,
+    chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarTake, spawn,
+}
+use std.control.{contains, findMap, forEach}
+use std.list.{listAppend, listFilter, listFold, listLen, listMap, listRev}
+use std.path.{pathDirname, pathJoin}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.env.{exePath, getEnv, hostOs}
+use sys.ffi.{
+    allocBytes, copyFromStr, readI32Le, setByte, sliceToString,
+    withStack, writeI32Le, writeI64Le, writeU16Le,
+}
+use sys.fs.{
+    chmod, fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, readDir, readFile,
+    readFileBytes, removeFile, renameFile, writeFile, writeFileAtomic, writeFileBytes,
+}
+use sys.proc.{
+    Child, Command, EnvMode, Exited, InheritEnv, Null, OverrideEnv, Pipe, Piped, ReplaceEnv,
+    SigKill, SigTerm, Signaled, childPid, childSignal, childStderr, childStdin, childStdout,
+    childWait, childWaitTimeout, cmdCwd, cmdEnv, cmdEnvMode, cmdOwnGroup, cmdStdio, command,
+    pipeClose, pipeRead, pipeWrite, spawn as procSpawn,
+}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use store.{ensureLayout, valBool, valField, valInt, valStr}
+
+// ---------------------------------------------------------------------------
+// POSIX Unix Domain Socket, File & Process FFI Primitives (GC-blocking-safe)
+// ---------------------------------------------------------------------------
+
+extern "socket" def c_socket(domain: Int32, sockType: Int32, proto: Int32): Int32
+extern "bind" def c_bind(fd: Int32, addr: ScopedPtr, addrLen: Int32): Int32
+extern "listen" def c_listen(fd: Int32, backlog: Int32): Int32
+extern "accept" def c_accept(fd: Int32, addr: Option Ptr, addrLen: Option Ptr): Int32
+extern "connect" def c_connect(fd: Int32, addr: ScopedPtr, addrLen: Int32): Int32
+extern "read" def c_read(fd: Int32, buf: Ptr, count: Int): Int
+extern "write" def c_write_str(fd: Int32, buf: String, count: Int): Int
+extern "close" def c_close(fd: Int32): Int32
+extern "shutdown" def c_shutdown(fd: Int32, how: Int32): Int32
+extern "setsockopt" def c_setsockopt(fd: Int32, level: Int32, optName: Int32, optVal: ScopedPtr, optLen: Int32): Int32
+extern "fcntl" def c_fcntl(fd: Int32, cmd: Int32, arg: Int32): Int32
+extern "poll" def c_poll(fds: ScopedPtr, nfds: Int32, timeoutMs: Int32): Int32
+extern "unlink" def c_unlink(path: String): Int32
+extern "getpid" def c_getpid(): Int32
+extern "kill" def c_kill(pid: Int32, sig: Int32): Int32
+extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
+extern "fileno" def c_fileno(fp: Ptr): Int32
+extern "fclose" def c_fclose(fp: Ptr): Int32
+extern "fsync" def c_fsync(fd: Int32): Int32
+extern "__error" def c_macos_errno(): Ptr
+
+def lastErrno(): Int =
+    if (hostOs() == "macos") readI32Le(c_macos_errno(), 0) else 0
+
+def isEintr(): Bool = lastErrno() == 4
+
+def solSocketConst(): Int32 =
+    if (hostOs() == "macos") 65535i32 else 1i32
+
+def soRcvTimeoConst(): Int32 =
+    if (hostOs() == "macos") 4102i32 else 20i32
+
+def soSndTimeoConst(): Int32 =
+    if (hostOs() == "macos") 4101i32 else 21i32
+
+def setFdCloexec(fd: Int32): Void = {
+    let _ = c_fcntl(fd, 2i32, 1i32);
+    ()
+}
+
+def setNoSigpipe(fd: Int32): Void = {
+    if (hostOs() == "macos") {
+        let _ = withStack(8, (p: ScopedPtr) -> {
+            writeI32Le(p, 0, 1);
+            c_setsockopt(fd, 65535i32, 4130i32, p, 4i32)
+        });
+        ()
+    }
+}
+
+def setSocketTimeout(fd: Int32, optName: Int32, ms: Int): Result Void String = {
+    let effMs = if (ms <= 0) 0 else ms;
+    let sec = effMs / 1000;
+    let usec = (effMs % 1000) * 1000;
+    let rc = withStack(16, (p: ScopedPtr) -> {
+        writeI64Le(p, 0, sec);
+        if (hostOs() == "macos") {
+            writeI32Le(p, 8, usec);
+            writeI32Le(p, 12, 0)
+        } else {
+            writeI64Le(p, 8, usec)
+        };
+        c_setsockopt(fd, solSocketConst(), optName, p, 16i32)
+    });
+    if (rc == 0i32) Ok(()) else Err("setsockopt timeout failed (errno=" + intToStr(lastErrno()) + ")")
+}
+
+def maxUnixPathBytes(): Int =
+    if (hostOs() == "macos") 103 else 107
+
+def callWithSockaddrUn(path: String, f: (ScopedPtr, Int32) -> Int32): Result Int String = {
+    let n = strLen(path);
+    let cap = maxUnixPathBytes();
+    if (n == 0 || n > cap) {
+        Err("unix socket path length " + intToStr(n) + " out of range (1.." + intToStr(cap) + "): " + path)
+    } else {
+        let rc = withStack(128, (p: ScopedPtr) -> {
+            let i = cell 0;
+            while (@i < 128) {
+                setByte(p, @i, 0);
+                i <- @i + 1
+            };
+            if (hostOs() == "macos") {
+                setByte(p, 0, 106);
+                setByte(p, 1, 1);
+                copyFromStr(p, 2, path, n);
+                setByte(p, 2 + n, 0);
+                f(p, 106i32)
+            } else {
+                writeU16Le(p, 0, 1);
+                copyFromStr(p, 2, path, n);
+                setByte(p, 2 + n, 0);
+                f(p, 110i32)
+            }
+        });
+        Ok(i32ToInt(rc))
+    }
+}
+
+/// Bound Unix Domain Socket listener (`AF_UNIX`, `SOCK_STREAM`).
+pub opaque data UnixListener(Int)
+
+/// Connected Unix Domain Socket stream (`AF_UNIX`, `SOCK_STREAM`).
+pub opaque data UnixStream(Int)
+
+pub def unixListen(path: String): Result UnixListener String = {
+    let dir = pathDirname(path);
+    if (dir != "" && dir != ".") {
+        let _ = mkdirAll(dir)?;
+        ()
+    };
+    let _ = c_unlink(path);
+    let fd = c_socket(1i32, 1i32, 0i32);
+    if (fd < 0i32) {
+        Err("unix socket() failed (errno=" + intToStr(lastErrno()) + ")")
+    } else {
+        setFdCloexec(fd);
+        setNoSigpipe(fd);
+        match callWithSockaddrUn(path, (p, len) -> c_bind(fd, p, len)) {
+            Err(e) -> {
+                let _ = c_close(fd);
+                Err(e)
+            },
+            Ok(rc) if (rc != 0) -> {
+                let err = lastErrno();
+                let _ = c_close(fd);
+                Err("unix bind(" + path + ") failed (errno=" + intToStr(err) + ")")
+            },
+            Ok(_) -> {
+                if (c_listen(fd, 32i32) != 0i32) {
+                    let err = lastErrno();
+                    let _ = c_close(fd);
+                    Err("unix listen(" + path + ") failed (errno=" + intToStr(err) + ")")
+                } else {
+                    Ok(UnixListener(i32ToInt(fd)))
+                }
+            },
+        }
+    }
+}
+
+/// Wait up to `timeoutMs` for `listener` to have a pending client (`Ok(true)` = ready, `Ok(false)` = timeout).
+pub def unixPollAccept(listener: UnixListener, timeoutMs: Int): Result Bool String = match listener {
+    UnixListener(rawFd) -> {
+        let rc = i32ToInt(withStack(16, (p: ScopedPtr) -> {
+            writeI32Le(p, 0, rawFd);
+            writeU16Le(p, 4, 1);
+            writeU16Le(p, 6, 0);
+            c_poll(p, 1i32, intToI32(timeoutMs))
+        }));
+        if (rc > 0) Ok(true)
+        else if (rc == 0 || isEintr()) Ok(false)
+        else Err("unix poll failed (errno=" + intToStr(lastErrno()) + ")")
+    },
+}
+
+pub def unixAccept(listener: UnixListener): Result UnixStream String = match listener {
+    UnixListener(rawFd) -> {
+        let fd = intToI32(rawFd);
+        let client = cell (-1);
+        let errCode = cell 0;
+        let done = cell false;
+        while (!@done) {
+            let cfd = i32ToInt(c_accept(fd, None, None));
+            if (cfd >= 0) {
+                client <- cfd;
+                done <- true
+            } else if (!isEintr()) {
+                errCode <- lastErrno();
+                done <- true
+            }
+        };
+        if (@client < 0) {
+            Err("unix accept failed (errno=" + intToStr(@errCode) + ")")
+        } else {
+            let cf = intToI32(@client);
+            setFdCloexec(cf);
+            setNoSigpipe(cf);
+            Ok(UnixStream(@client))
+        }
+    },
+}
+
+pub def unixConnect(path: String): Result UnixStream String = {
+    let fd = c_socket(1i32, 1i32, 0i32);
+    if (fd < 0i32) {
+        Err("unix socket() failed (errno=" + intToStr(lastErrno()) + ")")
+    } else {
+        setFdCloexec(fd);
+        setNoSigpipe(fd);
+        match callWithSockaddrUn(path, (p, len) -> c_connect(fd, p, len)) {
+            Err(e) -> {
+                let _ = c_close(fd);
+                Err(e)
+            },
+            Ok(rc) if (rc == 0) -> Ok(UnixStream(i32ToInt(fd))),
+            Ok(_) -> {
+                let err = lastErrno();
+                let _ = c_close(fd);
+                Err("unix connect(" + path + ") failed (errno=" + intToStr(err) + ")")
+            },
+        }
+    }
+}
+
+pub def unixSetReadTimeout(s: UnixStream, ms: Int): Result Void String = match s {
+    UnixStream(fd) -> setSocketTimeout(intToI32(fd), soRcvTimeoConst(), ms),
+}
+
+pub def unixSetWriteTimeout(s: UnixStream, ms: Int): Result Void String = match s {
+    UnixStream(fd) -> setSocketTimeout(intToI32(fd), soSndTimeoConst(), ms),
+}
+
+pub def unixRead(s: UnixStream, maxBytes: Int): Result String String = match s {
+    UnixStream(rawFd) -> {
+        let cap = if (maxBytes <= 0) 4096 else maxBytes;
+        let buf = allocBytes(cap);
+        let fd = intToI32(rawFd);
+        let got = cell (-1);
+        let errCode = cell 0;
+        let done = cell false;
+        while (!@done) {
+            let n = c_read(fd, buf, cap);
+            if (n >= 0) {
+                got <- n;
+                done <- true
+            } else if (!isEintr()) {
+                errCode <- lastErrno();
+                done <- true
+            }
+        };
+        if (@got < 0) Err("unix read failed (errno=" + intToStr(@errCode) + ")")
+        else if (@got == 0) Ok("")
+        else Ok(sliceToString(buf, @got))
+    },
+}
+
+/// Read one `\n`-terminated line from `s` using `remBuf` as carry-over state.
+/// Returns `Ok(None)` on clean EOF with empty remainder.
+pub def unixReadLine(s: UnixStream, remBuf: Cell String): Result (Option String) String = {
+    let res: Cell (Result (Option String) String) = cell Ok(None);
+    let done = cell false;
+    while (!@done) {
+        let cur = @remBuf;
+        match strIndexOfByte(cur, 10, 0) {
+            Some(nlIdx) -> {
+                let ln = strSlice(cur, 0, nlIdx);
+                remBuf <- strSlice(cur, nlIdx + 1, strLen(cur));
+                res <- Ok(Some(ln));
+                done <- true
+            },
+            None -> match unixRead(s, 16384) {
+                Err(e) -> {
+                    res <- Err(e);
+                    done <- true
+                },
+                Ok("") -> {
+                    if (cur != "") {
+                        remBuf <- "";
+                        res <- Ok(Some(cur))
+                    } else {
+                        res <- Ok(None)
+                    };
+                    done <- true
+                },
+                Ok(chunk) -> {
+                    remBuf <- cur + chunk
+                },
+            },
+        }
+    };
+    @res
+}
+
+pub def unixWrite(s: UnixStream, payload: String): Result Void String = match s {
+    UnixStream(rawFd) -> {
+        let total = strLen(payload);
+        if (total == 0) {
+            Ok(())
+        } else {
+            let fd = intToI32(rawFd);
+            let sent = cell 0;
+            let errMsg = cell "";
+            while (@sent < total && @errMsg == "") {
+                let off = @sent;
+                let slice = if (off == 0) payload else strSlice(payload, off, total);
+                let n = c_write_str(fd, slice, total - off);
+                if (n > 0) {
+                    sent <- off + n
+                } else if (n == 0) {
+                    errMsg <- "unix write returned 0"
+                } else if (!isEintr()) {
+                    errMsg <- "unix write failed (errno=" + intToStr(lastErrno()) + ")"
+                }
+            };
+            if (@errMsg != "") Err(@errMsg) else Ok(())
+        }
+    },
+}
+
+pub def unixShutdown(s: UnixStream): Void = match s {
+    UnixStream(fd) -> {
+        let _ = c_shutdown(intToI32(fd), 2i32);
+        ()
+    },
+}
+
+pub def unixClose(s: UnixStream): Void = match s {
+    UnixStream(fd) -> {
+        let _ = c_close(intToI32(fd));
+        ()
+    },
+}
+
+pub def unixCloseListener(l: UnixListener): Void = match l {
+    UnixListener(fd) -> {
+        let _ = c_shutdown(intToI32(fd), 2i32);
+        let _ = c_close(intToI32(fd));
+        ()
+    },
+}
+
+pub def currentPid(): Int = i32ToInt(c_getpid())
+
+/// Return `true` if OS process `pid` currently exists (`kill(pid, 0) == 0` or `EPERM`).
+pub def isOsPidAlive(pid: Int): Bool =
+    if (pid <= 0) {
+        false
+    } else {
+        let rc = c_kill(intToI32(pid), 0i32);
+        if (rc == 0i32) true else lastErrno() == 1
+    }
+
+// ---------------------------------------------------------------------------
+// Runner Paths, Data Types & Serialization
+// ---------------------------------------------------------------------------
+
+pub def sanitizeRunnerId(raw: String): String = {
+    let s = strTrim(raw);
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i);
+        let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 45 || ch == 95;
+        if (ok) {
+            let _ = bytesPushStr(b, strSlice(s, @i, @i + 1));
+            ()
+        } else {
+            let _ = bytesPushStr(b, "_");
+            ()
+        };
+        i <- @i + 1
+    };
+    let out = bytesToString(b);
+    if (out == "") "runner" else out
+}
+
+pub def runnersDir(dataDir: String): String =
+    pathJoin(dataDir, "runners")
+
+pub def runnerSockPath(dataDir: String, runnerId: String): String =
+    pathJoin(runnersDir(dataDir), sanitizeRunnerId(runnerId) + ".sock")
+
+pub def runnerLogPath(dataDir: String, runnerId: String): String =
+    pathJoin(runnersDir(dataDir), sanitizeRunnerId(runnerId) + ".log")
+
+pub def runnerMetaPath(dataDir: String, runnerId: String): String =
+    pathJoin(runnersDir(dataDir), sanitizeRunnerId(runnerId) + ".meta.json")
+
+pub def runnerCtxPath(dataDir: String, runnerId: String): String =
+    pathJoin(runnersDir(dataDir), sanitizeRunnerId(runnerId) + ".ctx.json")
+
+pub data ShimServerOpts {
+    id: String,
+    sockPath: String,
+    logPath: String,
+    metaPath: String,
+    cwd: String,
+    orphanTtlMs: Int,
+    program: String,
+    args: List String,
+}
+
+pub data ShimMeta : Eq {
+    id: String,
+    shimPid: Int,
+    childPid: Int,
+    alive: Bool,
+    exitCode: Int,
+    signal: Int,
+    latestOffset: Int,
+    startedAtMs: Int,
+    endedAtMs: Int,
+    lastActivityMs: Int,
+    sockPath: String,
+    logPath: String,
+}
+
+pub data ShimSteerEntry : Eq {
+    reqId: String,
+    text: String,
+    entrySeq: Int,
+}
+
+pub data ShimCtx {
+    id: String,
+    sessionKey: String,
+    kind: String,
+    taskId: String,
+    spaceId: String,
+    cliName: String,
+    protocol: String,
+    accountId: String,
+    model: String,
+    thinkingLevel: String,
+    fingerprint: String,
+    remoteSessionId: String,
+    activeTurnId: String,
+    initOwnerId: String,
+    startReqId: String,
+    currentModelId: String,
+    logFilePath: String,
+    stateDirPath: String,
+    geminiDirPath: String,
+    inTurn: Bool,
+    turnStartOffset: Int,
+    savedOffset: Int,
+    nextReqId: Int,
+    turnStartedAtMs: Int,
+    promptText: String,
+    preloggedUserSeq: Int,
+    sourceJson: String,
+    seenUserSeq: Int,
+    sentMaxSeq: Int,
+    generation: Int,
+    promptVersion: String,
+    contextHash: String,
+    allowLocalImageRead: Bool,
+    useFallbackDef: Bool,
+    idleTtlMs: Int,
+    stallTimeoutMs: Int,
+    lastProgress: String,
+    pendingSteers: List ShimSteerEntry,
+}
+
+pub data ShimEvent : Eq {
+    ShimEvStarted { offset: Int, tsMs: Int, pid: Int, shimPid: Int },
+    ShimEvStdout { offset: Int, tsMs: Int, line: String },
+    ShimEvStderr { offset: Int, tsMs: Int, line: String },
+    ShimEvExit { offset: Int, tsMs: Int, exitCode: Int, signal: Int },
+    ShimEvReplayDone { latestOffset: Int, alive: Bool, exitCode: Int, signal: Int },
+}
+
+pub data ShimStatus : Eq {
+    id: String,
+    shimPid: Int,
+    childPid: Int,
+    alive: Bool,
+    exitCode: Int,
+    signal: Int,
+    latestOffset: Int,
+    lastActivityMs: Int,
+}
+
+pub def encodeShimMeta(m: ShimMeta): String =
+    jsonStringify(VObj([
+        ("id", VStr(m.id)),
+        ("shim_pid", VInt(m.shimPid)),
+        ("child_pid", VInt(m.childPid)),
+        ("alive", VBool(m.alive)),
+        ("exit_code", VInt(m.exitCode)),
+        ("signal", VInt(m.signal)),
+        ("latest_offset", VInt(m.latestOffset)),
+        ("started_at_ms", VInt(m.startedAtMs)),
+        ("ended_at_ms", VInt(m.endedAtMs)),
+        ("last_activity_ms", VInt(m.lastActivityMs)),
+        ("sock_path", VStr(m.sockPath)),
+        ("log_path", VStr(m.logPath)),
+    ]))
+
+pub def parseShimMeta(raw: String): Option ShimMeta =
+    match jsonParse(raw) {
+        Err(_) -> None,
+        Ok(v) -> Some(ShimMeta {
+            id: valStr(v, "id", ""),
+            shimPid: valInt(v, "shim_pid", 0),
+            childPid: valInt(v, "child_pid", 0),
+            alive: valBool(v, "alive", false),
+            exitCode: valInt(v, "exit_code", 0),
+            signal: valInt(v, "signal", 0),
+            latestOffset: valInt(v, "latest_offset", 0),
+            startedAtMs: valInt(v, "started_at_ms", 0),
+            endedAtMs: valInt(v, "ended_at_ms", 0),
+            lastActivityMs: valInt(v, "last_activity_ms", 0),
+            sockPath: valStr(v, "sock_path", ""),
+            logPath: valStr(v, "log_path", ""),
+        }),
+    }
+
+pub def loadShimMeta(metaPath: String): Option ShimMeta =
+    if (!fileExists(metaPath)) {
+        None
+    } else match readFile(metaPath) {
+        Ok(raw) -> parseShimMeta(raw),
+        Err(_) -> None,
+    }
+
+pub def encodeShimCtx(c: ShimCtx): String =
+    jsonStringify(VObj([
+        ("id", VStr(c.id)),
+        ("session_key", VStr(c.sessionKey)),
+        ("kind", VStr(c.kind)),
+        ("task_id", VStr(c.taskId)),
+        ("space_id", VStr(c.spaceId)),
+        ("cli_name", VStr(c.cliName)),
+        ("protocol", VStr(c.protocol)),
+        ("account_id", VStr(c.accountId)),
+        ("model", VStr(c.model)),
+        ("thinking_level", VStr(c.thinkingLevel)),
+        ("fingerprint", VStr(c.fingerprint)),
+        ("remote_session_id", VStr(c.remoteSessionId)),
+        ("active_turn_id", VStr(c.activeTurnId)),
+        ("init_owner_id", VStr(c.initOwnerId)),
+        ("start_req_id", VStr(c.startReqId)),
+        ("current_model_id", VStr(c.currentModelId)),
+        ("log_file_path", VStr(c.logFilePath)),
+        ("state_dir_path", VStr(c.stateDirPath)),
+        ("gemini_dir_path", VStr(c.geminiDirPath)),
+        ("in_turn", VBool(c.inTurn)),
+        ("turn_start_offset", VInt(c.turnStartOffset)),
+        ("saved_offset", VInt(c.savedOffset)),
+        ("next_req_id", VInt(c.nextReqId)),
+        ("turn_started_at_ms", VInt(c.turnStartedAtMs)),
+        ("prompt_text", VStr(c.promptText)),
+        ("prelogged_user_seq", VInt(c.preloggedUserSeq)),
+        ("source_json", VStr(c.sourceJson)),
+        ("seen_user_seq", VInt(c.seenUserSeq)),
+        ("sent_max_seq", VInt(c.sentMaxSeq)),
+        ("generation", VInt(c.generation)),
+        ("prompt_version", VStr(c.promptVersion)),
+        ("context_hash", VStr(c.contextHash)),
+        ("allow_local_image_read", VBool(c.allowLocalImageRead)),
+        ("use_fallback_def", VBool(c.useFallbackDef)),
+        ("idle_ttl_ms", VInt(c.idleTtlMs)),
+        ("stall_timeout_ms", VInt(c.stallTimeoutMs)),
+        ("last_progress", VStr(c.lastProgress)),
+        ("pending_steers", VArr(listMap(c.pendingSteers, (sr: ShimSteerEntry) -> VObj([
+            ("req_id", VStr(sr.reqId)),
+            ("text", VStr(sr.text)),
+            ("entry_seq", VInt(sr.entrySeq)),
+        ])))),
+    ]))
+
+pub def parseShimCtx(raw: String): Option ShimCtx =
+    match jsonParse(raw) {
+        Err(_) -> None,
+        Ok(v) -> {
+            let steers = match valField(v, "pending_steers") {
+                Some(VArr(items)) -> listMap(items, (it: Value) -> ShimSteerEntry {
+                    reqId: valStr(it, "req_id", ""),
+                    text: valStr(it, "text", ""),
+                    entrySeq: valInt(it, "entry_seq", 0),
+                }),
+                _ -> Nil,
+            };
+            Some(ShimCtx {
+                id: valStr(v, "id", ""),
+                sessionKey: valStr(v, "session_key", ""),
+                kind: valStr(v, "kind", ""),
+                taskId: valStr(v, "task_id", ""),
+                spaceId: valStr(v, "space_id", ""),
+                cliName: valStr(v, "cli_name", ""),
+                protocol: valStr(v, "protocol", ""),
+                accountId: valStr(v, "account_id", ""),
+                model: valStr(v, "model", ""),
+                thinkingLevel: valStr(v, "thinking_level", ""),
+                fingerprint: valStr(v, "fingerprint", ""),
+                remoteSessionId: valStr(v, "remote_session_id", ""),
+                activeTurnId: valStr(v, "active_turn_id", ""),
+                initOwnerId: valStr(v, "init_owner_id", ""),
+                startReqId: valStr(v, "start_req_id", ""),
+                currentModelId: valStr(v, "current_model_id", ""),
+                logFilePath: valStr(v, "log_file_path", ""),
+                stateDirPath: valStr(v, "state_dir_path", ""),
+                geminiDirPath: valStr(v, "gemini_dir_path", ""),
+                inTurn: valBool(v, "in_turn", false),
+                turnStartOffset: valInt(v, "turn_start_offset", 0),
+                savedOffset: valInt(v, "saved_offset", 0),
+                nextReqId: valInt(v, "next_req_id", 1),
+                turnStartedAtMs: valInt(v, "turn_started_at_ms", 0),
+                promptText: valStr(v, "prompt_text", ""),
+                preloggedUserSeq: valInt(v, "prelogged_user_seq", 0),
+                sourceJson: valStr(v, "source_json", ""),
+                seenUserSeq: valInt(v, "seen_user_seq", 0),
+                sentMaxSeq: valInt(v, "sent_max_seq", 0),
+                generation: valInt(v, "generation", 1),
+                promptVersion: valStr(v, "prompt_version", ""),
+                contextHash: valStr(v, "context_hash", ""),
+                allowLocalImageRead: valBool(v, "allow_local_image_read", true),
+                useFallbackDef: valBool(v, "use_fallback_def", false),
+                idleTtlMs: valInt(v, "idle_ttl_ms", 300000),
+                stallTimeoutMs: valInt(v, "stall_timeout_ms", 600000),
+                lastProgress: valStr(v, "last_progress", ""),
+                pendingSteers: steers,
+            })
+        },
+    }
+
+pub def loadShimCtx(ctxPath: String): Option ShimCtx =
+    if (!fileExists(ctxPath)) {
+        None
+    } else match readFile(ctxPath) {
+        Ok(raw) -> parseShimCtx(raw),
+        Err(_) -> None,
+    }
+
+pub def saveShimCtx(ctxPath: String, ctx: ShimCtx): Result Void String = {
+    let dir = pathDirname(ctxPath);
+    if (dir != "" && dir != ".") {
+        let _ = mkdirAll(dir)?;
+        ()
+    };
+    writeFileAtomic(ctxPath, encodeShimCtx(ctx))
+}
+
+pub def parseShimEventLine(rawLine: String): Option ShimEvent = {
+    let trimmed = strTrim(rawLine);
+    if (trimmed == "" || !strStartsWith(trimmed, "{")) {
+        None
+    } else match jsonParse(trimmed) {
+        Err(_) -> None,
+        Ok(v) -> {
+            let kind = valStr(v, "type", "");
+            let off = valInt(v, "offset", 0);
+            let ts = valInt(v, "ts_ms", 0);
+            if (kind == "stdout") {
+                Some(ShimEvStdout { offset: off, tsMs: ts, line: valStr(v, "line", "") })
+            } else if (kind == "stderr") {
+                Some(ShimEvStderr { offset: off, tsMs: ts, line: valStr(v, "line", "") })
+            } else if (kind == "started") {
+                Some(ShimEvStarted { offset: off, tsMs: ts, pid: valInt(v, "pid", 0), shimPid: valInt(v, "shim_pid", 0) })
+            } else if (kind == "exit") {
+                Some(ShimEvExit { offset: off, tsMs: ts, exitCode: valInt(v, "exit_code", 0), signal: valInt(v, "signal", 0) })
+            } else if (kind == "replay_done") {
+                Some(ShimEvReplayDone {
+                    latestOffset: valInt(v, "latest_offset", 0),
+                    alive: valBool(v, "alive", false),
+                    exitCode: valInt(v, "exit_code", 0),
+                    signal: valInt(v, "signal", 0),
+                })
+            } else {
+                None
+            }
+        },
+    }
+}
+
+pub def readShimEventsFromLog(logPath: String, fromOffset: Int): List ShimEvent =
+    if (!fileExists(logPath)) {
+        Nil
+    } else match readFile(logPath) {
+        Err(_) -> Nil,
+        Ok(raw) -> {
+            let rev: Cell (List ShimEvent) = cell Nil;
+            forEach(strSplitChar(raw, '\n'), (ln: String) -> match parseShimEventLine(ln) {
+                Some(ev) -> {
+                    let evOff = match ev {
+                        ShimEvStarted { offset, tsMs: _, pid: _, shimPid: _ } -> offset,
+                        ShimEvStdout { offset, tsMs: _, line: _ } -> offset,
+                        ShimEvStderr { offset, tsMs: _, line: _ } -> offset,
+                        ShimEvExit { offset, tsMs: _, exitCode: _, signal: _ } -> offset,
+                        ShimEvReplayDone { latestOffset: _, alive: _, exitCode: _, signal: _ } -> 0,
+                    };
+                    if (evOff > fromOffset) {
+                        rev <- Cons(ev, @rev)
+                    }
+                },
+                None -> (),
+            });
+            listRev(@rev)
+        },
+    }
+
+// ---------------------------------------------------------------------------
+// `loom shim` CLI Argument Parser & Server Implementation
+// ---------------------------------------------------------------------------
+
+pub def parseShimArgs(rawArgs: List String): Result ShimServerOpts String = {
+    let id = cell "";
+    let sock = cell "";
+    let log = cell "";
+    let meta = cell "";
+    let cwd = cell "";
+    let orphanTtl = cell 1800000;
+    let prog = cell "";
+    let cmdArgs: Cell (List String) = cell Nil;
+    let cur = cell rawArgs;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons("--", Cons(p, rest)) -> {
+                prog <- p;
+                cmdArgs <- rest;
+                done <- true
+            },
+            Cons("--id", Cons(v, rest)) -> { id <- strTrim(v); cur <- rest },
+            Cons("--sock", Cons(v, rest)) -> { sock <- strTrim(v); cur <- rest },
+            Cons("--log", Cons(v, rest)) -> { log <- strTrim(v); cur <- rest },
+            Cons("--meta", Cons(v, rest)) -> { meta <- strTrim(v); cur <- rest },
+            Cons("--cwd", Cons(v, rest)) -> { cwd <- strTrim(v); cur <- rest },
+            Cons("--orphan-ttl-ms", Cons(v, rest)) -> {
+                match parseInt(strTrim(v)) {
+                    Ok(ms) if (ms >= 0) -> orphanTtl <- ms,
+                    _ -> (),
+                };
+                cur <- rest
+            },
+            Cons(other, rest) ->
+                if (!strStartsWith(other, "-")) {
+                    prog <- other;
+                    cmdArgs <- rest;
+                    done <- true
+                } else {
+                    cur <- rest
+                },
+        }
+    };
+    if (@sock == "" || @log == "" || @meta == "" || @prog == "") {
+        Err("usage: loom shim --id <key> --sock <sockPath> --log <eventLogPath> --meta <metaPath> [--cwd <dir>] -- <cmd...>")
+    } else {
+        let effId = if (@id != "") @id else "shim_" + intToStr(nowMs());
+        Ok(ShimServerOpts {
+            id: effId,
+            sockPath: @sock,
+            logPath: @log,
+            metaPath: @meta,
+            cwd: @cwd,
+            orphanTtlMs: @orphanTtl,
+            program: @prog,
+            args: @cmdArgs,
+        })
+    }
+}
+
+data ShimSubscriber {
+    stream: UnixStream,
+    txCh: Chan String,
+}
+
+data ShimServerState {
+    opts: ShimServerOpts,
+    shimPid: Int,
+    startedAtMs: Int,
+    logLock: MVar Void,
+    logFd: Int,
+    nextOffsetAtom: AtomicInt,
+    recentRingBox: MVar (List (Int, String)),
+    activeSubBox: MVar (Option ShimSubscriber),
+    aliveAtom: AtomicInt,
+    childPidAtom: AtomicInt,
+    exitCodeAtom: AtomicInt,
+    signalAtom: AtomicInt,
+    endedAtMsAtom: AtomicInt,
+    lastActivityMsAtom: AtomicInt,
+    ackedAtom: AtomicInt,
+    childBox: MVar (Option Child),
+    stdinLock: MVar Void,
+    stdinBox: MVar (Option Pipe),
+    stdinClosedAtom: AtomicInt,
+}
+
+def writeLogFdAll(fd: Int, payload: String): Void = {
+    let rawFd = intToI32(fd);
+    let total = strLen(payload);
+    let sent = cell 0;
+    let stop = cell false;
+    while (@sent < total && !@stop) {
+        let off = @sent;
+        let slice = if (off == 0) payload else strSlice(payload, off, total);
+        let n = c_write_str(rawFd, slice, total - off);
+        if (n > 0) {
+            sent <- off + n
+        } else if (!isEintr()) {
+            stop <- true
+        }
+    }
+}
+
+def mvarReadLocal(mv: MVar a): a = {
+    let v = mvarTake(mv);
+    mvarPut(mv, v);
+    v
+}
+
+def mvarSetLocal(mv: MVar a, v: a): Void = {
+    let _ = mvarTake(mv);
+    mvarPut(mv, v)
+}
+
+def snapshotMetaLocked(st: ShimServerState): ShimMeta = ShimMeta {
+    id: st.opts.id,
+    shimPid: st.shimPid,
+    childPid: atomicLoad(st.childPidAtom),
+    alive: atomicLoad(st.aliveAtom) != 0,
+    exitCode: atomicLoad(st.exitCodeAtom),
+    signal: atomicLoad(st.signalAtom),
+    latestOffset: atomicLoad(st.nextOffsetAtom),
+    startedAtMs: st.startedAtMs,
+    endedAtMs: atomicLoad(st.endedAtMsAtom),
+    lastActivityMs: atomicLoad(st.lastActivityMsAtom),
+    sockPath: st.opts.sockPath,
+    logPath: st.opts.logPath,
+}
+
+def persistMetaSnapshot(metaPath: String, meta: ShimMeta): Void = {
+    let _ = writeFileAtomic(metaPath, encodeShimMeta(meta));
+    ()
+}
+
+def emitShimEvent(st: ShimServerState, evType: String, extraFields: List (String, Value), syncDisk: Bool): Int = {
+    let _ = mvarTake(st.logLock);
+    let off = atomicAdd(st.nextOffsetAtom, 1) + 1;
+    let ts = nowMs();
+    atomicStore(st.lastActivityMsAtom, ts);
+    let line = jsonStringify(VObj(
+        Cons(("offset", VInt(off)), Cons(("ts_ms", VInt(ts)), Cons(("type", VStr(evType)), extraFields)))
+    )) + "\n";
+    writeLogFdAll(st.logFd, line);
+    if (syncDisk) {
+        let _ = c_fsync(intToI32(st.logFd));
+        ()
+    };
+    let prevRingRev = mvarTake(st.recentRingBox);
+    let updatedRingRev = Cons((off, line), prevRingRev);
+    let cappedRev = if (listLen(updatedRingRev) > 512) {
+        let revOut: Cell (List (Int, String)) = cell Nil;
+        let cur = cell updatedRingRev;
+        let cnt = cell 0;
+        while (@cnt < 512 && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(x, r) -> {
+                    revOut <- Cons(x, @revOut);
+                    cnt <- @cnt + 1;
+                    cur <- r
+                },
+                Nil -> (),
+            }
+        };
+        listRev(@revOut)
+    } else {
+        updatedRingRev
+    };
+    mvarPut(st.recentRingBox, cappedRev);
+    match mvarReadLocal(st.activeSubBox) {
+        Some(sub) -> {
+            let _ = chanSend(sub.txCh, line);
+            ()
+        },
+        None -> (),
+    };
+    mvarPut(st.logLock, ());
+    off
+}
+
+def readLogLinesAfter(logPath: String, fromOffset: Int): (Int, List String) =
+    if (!fileExists(logPath)) {
+        (fromOffset, Nil)
+    } else match readFile(logPath) {
+        Err(_) -> (fromOffset, Nil),
+        Ok(raw) -> {
+            let maxOff = cell fromOffset;
+            let rev: Cell (List String) = cell Nil;
+            forEach(strSplitChar(raw, '\n'), (ln: String) -> {
+                let t = strTrim(ln);
+                if (t != "" && strStartsWith(t, "{")) {
+                    match jsonParse(t) {
+                        Ok(v) -> {
+                            let off = valInt(v, "offset", 0);
+                            if (off > fromOffset) {
+                                if (off > @maxOff) { maxOff <- off };
+                                rev <- Cons(t + "\n", @rev)
+                            }
+                        },
+                        Err(_) -> (),
+                    }
+                }
+            });
+            (@maxOff, listRev(@rev))
+        },
+    }
+
+def closeShimChildStdin(st: ShimServerState): Void = {
+    let _ = mvarTake(st.stdinLock);
+    if (atomicLoad(st.stdinClosedAtom) == 0) {
+        atomicStore(st.stdinClosedAtom, 1);
+        match mvarReadLocal(st.stdinBox) {
+            Some(p) -> pipeClose(p),
+            None -> (),
+        }
+    };
+    mvarPut(st.stdinLock, ())
+}
+
+def writeShimChildStdin(st: ShimServerState, payload: String): Result Void String = {
+    let _ = mvarTake(st.stdinLock);
+    let res = if (atomicLoad(st.stdinClosedAtom) != 0) {
+        Err("child stdin is closed")
+    } else match mvarReadLocal(st.stdinBox) {
+        None -> Err("child stdin pipe unavailable"),
+        Some(p) -> pipeWrite(p, payload),
+    };
+    mvarPut(st.stdinLock, ());
+    res
+}
+
+def cancelShimChild(st: ShimServerState): Bool = {
+    closeShimChildStdin(st);
+    let chOpt = mvarReadLocal(st.childBox);
+    let isAlive = atomicLoad(st.aliveAtom) != 0;
+    match chOpt {
+        None -> false,
+        Some(ch) -> {
+            if (isAlive) {
+                let _ = childSignal(ch, SigTerm);
+                match childWaitTimeout(ch, 1200) {
+                    Ok(Some(_)) -> (),
+                    _ -> {
+                        let _ = childSignal(ch, SigKill);
+                        let _ = childWaitTimeout(ch, 500);
+                        ()
+                    },
+                }
+            };
+            true
+        },
+    }
+}
+
+def cleanupShimFiles(opts: ShimServerOpts): Void = {
+    if (fileExists(opts.sockPath)) {
+        let _ = removeFile(opts.sockPath);
+        ()
+    };
+    if (fileExists(opts.logPath)) {
+        let _ = removeFile(opts.logPath);
+        ()
+    };
+    if (fileExists(opts.metaPath)) {
+        let _ = removeFile(opts.metaPath);
+        ()
+    }
+}
+
+def startSubscriberWriter(sub: ShimSubscriber): Void = {
+    let _ = spawn(() -> {
+        let _ = unixSetWriteTimeout(sub.stream, 2000);
+        let done = cell false;
+        while (!@done) {
+            match chanRecv(sub.txCh) {
+                None -> done <- true,
+                Some(line) -> match unixWrite(sub.stream, line) {
+                    Ok(()) -> (),
+                    Err(_) -> done <- true,
+                },
+            }
+        };
+        unixShutdown(sub.stream);
+        unixClose(sub.stream)
+    });
+    ()
+}
+
+def handleShimAttach(st: ShimServerState, client: UnixStream, fromOffset: Int): Void = {
+    // Phase 1: stream persisted events strictly after `fromOffset` without blocking child stdout ingestion.
+    let (diskMaxOff, diskLines) = readLogLinesAfter(st.opts.logPath, fromOffset);
+    let writeOk = cell true;
+    let _ = unixSetWriteTimeout(client, 3000);
+    forEach(diskLines, (ln: String) -> {
+        if (@writeOk) {
+            match unixWrite(client, ln) {
+                Ok(()) -> (),
+                Err(_) -> writeOk <- false,
+            }
+        }
+    });
+    if (!@writeOk) {
+        unixClose(client)
+    } else {
+        // Phase 2: atomically catch up any events emitted during Phase 1 and swap `activeSub`.
+        let _ = mvarTake(st.logLock);
+        let curMax = atomicLoad(st.nextOffsetAtom);
+        let ringAsc = listRev(mvarReadLocal(st.recentRingBox));
+        let oldestRingOff = match ringAsc {
+            Cons((off0, _), _) -> off0,
+            Nil -> curMax + 1,
+        };
+        let effTargetFrom = if (diskMaxOff > fromOffset) diskMaxOff else fromOffset;
+        let tailLines = if (oldestRingOff <= effTargetFrom + 1) {
+            let accRev: Cell (List String) = cell Nil;
+            forEach(ringAsc, (pair: (Int, String)) -> match pair {
+                (off, ln) -> if (off > effTargetFrom) {
+                    accRev <- Cons(ln, @accRev)
+                },
+            });
+            listRev(@accRev)
+        } else {
+            let (_, more) = readLogLinesAfter(st.opts.logPath, effTargetFrom);
+            more
+        };
+        match mvarTake(st.activeSubBox) {
+            Some(oldSub) -> chanClose(oldSub.txCh),
+            None -> (),
+        };
+        let newTx: Chan String = chanUnbounded();
+        forEach(tailLines, (ln: String) -> {
+            let _ = chanSend(newTx, ln);
+            ()
+        });
+        let replayDoneLine = jsonStringify(VObj([
+            ("type", VStr("replay_done")),
+            ("latest_offset", VInt(curMax)),
+            ("alive", VBool(atomicLoad(st.aliveAtom) != 0)),
+            ("exit_code", VInt(atomicLoad(st.exitCodeAtom))),
+            ("signal", VInt(atomicLoad(st.signalAtom))),
+        ])) + "\n";
+        let _ = chanSend(newTx, replayDoneLine);
+        let newSub = ShimSubscriber { stream: client, txCh: newTx };
+        mvarPut(st.activeSubBox, Some(newSub));
+        mvarPut(st.logLock, ());
+        startSubscriberWriter(newSub)
+    }
+}
+
+def handleShimClient(st: ShimServerState, client: UnixStream): Void = {
+    let _ = unixSetReadTimeout(client, 5000);
+    let rem = cell "";
+    match unixReadLine(client, rem) {
+        Err(_) -> unixClose(client),
+        Ok(None) -> unixClose(client),
+        Ok(Some(rawLine)) -> match jsonParse(strTrim(rawLine)) {
+            Err(e) -> {
+                let _ = unixWrite(client, jsonStringify(VObj([("ok", VBool(false)), ("error", VStr("invalid json: " + e))])) + "\n");
+                unixClose(client)
+            },
+            Ok(v) -> {
+                let cmd = strTrim(valStr(v, "cmd", ""));
+                if (cmd == "attach") {
+                    let fromOff = valInt(v, "from_offset", 0);
+                    handleShimAttach(st, client, fromOff)
+                } else if (cmd == "write_stdin") {
+                    let payload = valStr(v, "data", valStr(v, "payload", ""));
+                    let resp = match writeShimChildStdin(st, payload) {
+                        Ok(()) -> VObj([("ok", VBool(true))]),
+                        Err(e) -> VObj([("ok", VBool(false)), ("error", VStr(e))]),
+                    };
+                    let _ = unixWrite(client, jsonStringify(resp) + "\n");
+                    unixClose(client)
+                } else if (cmd == "cancel") {
+                    let ackToo = valBool(v, "ack", false);
+                    let _ = cancelShimChild(st);
+                    if (ackToo) {
+                        atomicStore(st.ackedAtom, 1)
+                    };
+                    let ec = atomicLoad(st.exitCodeAtom);
+                    let sig = atomicLoad(st.signalAtom);
+                    let _ = unixWrite(client, jsonStringify(VObj([
+                        ("ok", VBool(true)),
+                        ("exit_code", VInt(ec)),
+                        ("signal", VInt(sig)),
+                    ])) + "\n");
+                    unixClose(client)
+                } else if (cmd == "status") {
+                    let meta = snapshotMetaLocked(st);
+                    let _ = unixWrite(client, jsonStringify(VObj([
+                        ("ok", VBool(true)),
+                        ("id", VStr(meta.id)),
+                        ("shim_pid", VInt(meta.shimPid)),
+                        ("child_pid", VInt(meta.childPid)),
+                        ("alive", VBool(meta.alive)),
+                        ("exit_code", VInt(meta.exitCode)),
+                        ("signal", VInt(meta.signal)),
+                        ("latest_offset", VInt(meta.latestOffset)),
+                        ("last_activity_ms", VInt(meta.lastActivityMs)),
+                    ])) + "\n");
+                    unixClose(client)
+                } else if (cmd == "ack_done") {
+                    let force = valBool(v, "force", false);
+                    let isAlive = atomicLoad(st.aliveAtom) != 0;
+                    if (isAlive && !force) {
+                        let _ = unixWrite(client, jsonStringify(VObj([("ok", VBool(false)), ("error", VStr("child still alive"))])) + "\n");
+                        unixClose(client)
+                    } else {
+                        atomicStore(st.ackedAtom, 1);
+                        let _ = unixWrite(client, jsonStringify(VObj([("ok", VBool(true))])) + "\n");
+                        unixClose(client)
+                    }
+                } else {
+                    let _ = unixWrite(client, jsonStringify(VObj([("ok", VBool(false)), ("error", VStr("unknown cmd: " + cmd))])) + "\n");
+                    unixClose(client)
+                }
+            },
+        },
+    }
+}
+
+def drainPipeToShimLog(st: ShimServerState, pipeOpt: Option Pipe, evType: String, doneBox: MVar Void): Void = {
+    let _ = spawn(() -> {
+        match pipeOpt {
+            None -> (),
+            Some(pipe) -> {
+                let rem = cell "";
+                let reading = cell true;
+                while (@reading) {
+                    match pipeRead(pipe, 8192) {
+                        Ok(chunk) if (strLen(chunk) > 0) -> {
+                            rem <- @rem + chunk;
+                            let draining = cell true;
+                            while (@draining) {
+                                let cur = @rem;
+                                match strIndexOfByte(cur, 10, 0) {
+                                    Some(nlIdx) -> {
+                                        let ln = strSlice(cur, 0, nlIdx);
+                                        rem <- strSlice(cur, nlIdx + 1, strLen(cur));
+                                        let _ = emitShimEvent(st, evType, [("line", VStr(ln))], false);
+                                        ()
+                                    },
+                                    None -> draining <- false,
+                                }
+                            }
+                        },
+                        _ -> reading <- false,
+                    }
+                };
+                if (@rem != "") {
+                    let _ = emitShimEvent(st, evType, [("line", VStr(@rem))], false);
+                    ()
+                };
+                pipeClose(pipe)
+            },
+        };
+        mvarPut(doneBox, ())
+    });
+    ()
+}
+
+/// Run the persistent `loom shim` server hosting one CLI child process in its own process group.
+pub def runShimServer(opts: ShimServerOpts): Result Void String = {
+    let logDir = pathDirname(opts.logPath);
+    if (logDir != "" && logDir != ".") {
+        let _ = mkdirAll(logDir)?;
+        ()
+    };
+    let metaDir = pathDirname(opts.metaPath);
+    if (metaDir != "" && metaDir != ".") {
+        let _ = mkdirAll(metaDir)?;
+        ()
+    };
+    let listener = unixListen(opts.sockPath)?;
+    let logFp = match c_fopen(opts.logPath, "w") {
+        Some(fp) -> fp,
+        None -> {
+            unixCloseListener(listener);
+            let _ = removeFile(opts.sockPath);
+            Err("failed to open shim event log: " + opts.logPath)?
+        },
+    };
+    let logFd = c_fileno(logFp);
+    setFdCloexec(logFd);
+
+    let startTs = nowMs();
+    let st = ShimServerState {
+        opts: opts,
+        shimPid: currentPid(),
+        startedAtMs: startTs,
+        logLock: mvarNew(()),
+        logFd: i32ToInt(logFd),
+        nextOffsetAtom: atomicNew(0),
+        recentRingBox: mvarNew(Nil),
+        activeSubBox: mvarNew(None),
+        aliveAtom: atomicNew(1),
+        childPidAtom: atomicNew(0),
+        exitCodeAtom: atomicNew(0),
+        signalAtom: atomicNew(0),
+        endedAtMsAtom: atomicNew(0),
+        lastActivityMsAtom: atomicNew(startTs),
+        ackedAtom: atomicNew(0),
+        childBox: mvarNew(None),
+        stdinLock: mvarNew(()),
+        stdinBox: mvarNew(None),
+        stdinClosedAtom: atomicNew(0),
+    };
+
+    let baseCmd = cmdStdio(cmdOwnGroup(command(opts.program, opts.args), true), Piped, Piped, Piped);
+    let childCmd = if (opts.cwd != "") cmdCwd(baseCmd, opts.cwd) else baseCmd;
+
+    match procSpawn(childCmd) {
+        Err(spawnErr) -> {
+            atomicStore(st.aliveAtom, 0);
+            atomicStore(st.exitCodeAtom, 127);
+            atomicStore(st.endedAtMsAtom, nowMs());
+            let _ = emitShimEvent(st, "stderr", [("line", VStr("shim spawn failed: " + spawnErr))], false);
+            let _ = emitShimEvent(st, "exit", [("exit_code", VInt(127)), ("signal", VInt(0))], true);
+            let meta = snapshotMetaLocked(st);
+            persistMetaSnapshot(opts.metaPath, meta)
+        },
+        Ok(child) -> {
+            let cPid = childPid(child);
+            mvarSetLocal(st.childBox, Some(child));
+            atomicStore(st.childPidAtom, cPid);
+            mvarSetLocal(st.stdinBox, childStdin(child));
+            let _ = emitShimEvent(st, "started", [("pid", VInt(cPid)), ("shim_pid", VInt(st.shimPid))], true);
+            let initMeta = snapshotMetaLocked(st);
+            persistMetaSnapshot(opts.metaPath, initMeta);
+
+            let outDone: MVar Void = mvarNew(());
+            let errDone: MVar Void = mvarNew(());
+            let _ = mvarTake(outDone);
+            let _ = mvarTake(errDone);
+            drainPipeToShimLog(st, childStdout(child), "stdout", outDone);
+            drainPipeToShimLog(st, childStderr(child), "stderr", errDone);
+
+            let _ = spawn(() -> {
+                let waitRes = childWait(child);
+                let _ = mvarTake(outDone);
+                let _ = mvarTake(errDone);
+                closeShimChildStdin(st);
+                let (ec, sig) = match waitRes {
+                    Ok(Exited(c)) -> (c, 0),
+                    Ok(Signaled(s)) -> (128 + s, s),
+                    Err(_) -> (1, 0),
+                };
+                let endTs = nowMs();
+                atomicStore(st.aliveAtom, 0);
+                atomicStore(st.exitCodeAtom, ec);
+                atomicStore(st.signalAtom, sig);
+                atomicStore(st.endedAtMsAtom, endTs);
+                let _ = emitShimEvent(st, "exit", [("exit_code", VInt(ec)), ("signal", VInt(sig))], true);
+                let finalMeta = snapshotMetaLocked(st);
+                persistMetaSnapshot(opts.metaPath, finalMeta)
+            });
+            ()
+        },
+    };
+
+    let lastMetaSyncMono = cell monotonicMs();
+    let looping = cell true;
+    while (@looping) {
+        if (atomicLoad(st.ackedAtom) != 0) {
+            looping <- false
+        } else {
+            let isAlive = atomicLoad(st.aliveAtom) != 0;
+            let endTs = atomicLoad(st.endedAtMsAtom);
+            let expired = opts.orphanTtlMs > 0 && !isAlive && endTs > 0 && (nowMs() - endTs) >= opts.orphanTtlMs;
+            if (expired) {
+                looping <- false
+            } else {
+                match unixPollAccept(listener, 200) {
+                    Err(_) -> looping <- false,
+                    Ok(true) -> match unixAccept(listener) {
+                        Ok(client) -> {
+                            let _ = spawn(() -> handleShimClient(st, client));
+                            ()
+                        },
+                        Err(_) -> (),
+                    },
+                    Ok(false) -> {
+                        let nowMono = monotonicMs();
+                        if (nowMono - @lastMetaSyncMono >= 15000) {
+                            lastMetaSyncMono <- nowMono;
+                            let meta = snapshotMetaLocked(st);
+                            if (meta.alive) {
+                                persistMetaSnapshot(opts.metaPath, meta)
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    };
+
+    let _ = mvarTake(st.logLock);
+    match mvarTake(st.activeSubBox) {
+        Some(sub) -> chanClose(sub.txCh),
+        None -> (),
+    };
+    mvarPut(st.activeSubBox, None);
+    mvarPut(st.logLock, ());
+    unixCloseListener(listener);
+    let _ = c_fclose(logFp);
+    cleanupShimFiles(opts);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Control-Plane Shim Client, Binary Isolation & Orphan GC
+// ---------------------------------------------------------------------------
+
+def shimRpcRequest(sockPath: String, reqObj: Value, timeoutMs: Int): Result Value String = {
+    let s = unixConnect(sockPath)?;
+    let effTimeout = if (timeoutMs > 0) timeoutMs else 5000;
+    let _ = unixSetReadTimeout(s, effTimeout);
+    let _ = unixSetWriteTimeout(s, effTimeout);
+    let writeRes = unixWrite(s, jsonStringify(reqObj) + "\n");
+    match writeRes {
+        Err(e) -> {
+            unixClose(s);
+            Err(e)
+        },
+        Ok(()) -> {
+            let rem = cell "";
+            let readRes = unixReadLine(s, rem);
+            unixClose(s);
+            match readRes {
+                Err(e) -> Err(e),
+                Ok(None) -> Err("shim closed connection without reply"),
+                Ok(Some(line)) -> match jsonParse(strTrim(line)) {
+                    Err(pe) -> Err("invalid shim reply JSON: " + pe),
+                    Ok(v) ->
+                        if (valBool(v, "ok", false)) Ok(v)
+                        else Err(valStr(v, "error", "shim RPC failed")),
+                },
+            }
+        },
+    }
+}
+
+/// Connect to a running shim socket and request event replay from `offset > fromOffset` + live stream.
+pub def shimAttachStream(sockPath: String, fromOffset: Int): Result UnixStream String = {
+    let s = unixConnect(sockPath)?;
+    let _ = unixSetWriteTimeout(s, 5000);
+    let req = jsonStringify(VObj([
+        ("cmd", VStr("attach")),
+        ("from_offset", VInt(fromOffset)),
+    ])) + "\n";
+    match unixWrite(s, req) {
+        Ok(()) -> Ok(s),
+        Err(e) -> {
+            unixClose(s);
+            Err(e)
+        },
+    }
+}
+
+pub def shimWriteStdin(sockPath: String, payload: String): Result Void String = {
+    let _ = shimRpcRequest(sockPath, VObj([
+        ("cmd", VStr("write_stdin")),
+        ("data", VStr(payload)),
+    ]), 5000)?;
+    Ok(())
+}
+
+pub def shimCancel(sockPath: String, ack: Bool): Result Void String = {
+    let _ = shimRpcRequest(sockPath, VObj([
+        ("cmd", VStr("cancel")),
+        ("ack", VBool(ack)),
+    ]), 5000)?;
+    Ok(())
+}
+
+pub def shimAckDone(sockPath: String, force: Bool): Result Void String = {
+    let _ = shimRpcRequest(sockPath, VObj([
+        ("cmd", VStr("ack_done")),
+        ("force", VBool(force)),
+    ]), 3000)?;
+    Ok(())
+}
+
+pub def shimStatus(sockPath: String): Result ShimStatus String = {
+    let v = shimRpcRequest(sockPath, VObj([("cmd", VStr("status"))]), 3000)?;
+    Ok(ShimStatus {
+        id: valStr(v, "id", ""),
+        shimPid: valInt(v, "shim_pid", 0),
+        childPid: valInt(v, "child_pid", 0),
+        alive: valBool(v, "alive", false),
+        exitCode: valInt(v, "exit_code", 0),
+        signal: valInt(v, "signal", 0),
+        latestOffset: valInt(v, "latest_offset", 0),
+        lastActivityMs: valInt(v, "last_activity_ms", 0),
+    })
+}
+
+pub def removeRunnerFiles(dataDir: String, runnerId: String): Void = {
+    forEach([
+        runnerSockPath(dataDir, runnerId),
+        runnerLogPath(dataDir, runnerId),
+        runnerMetaPath(dataDir, runnerId),
+        runnerCtxPath(dataDir, runnerId),
+    ], (p: String) -> {
+        if (fileExists(p)) {
+            let _ = removeFile(p);
+            ()
+        }
+    })
+}
+
+/// List all unique runner IDs currently present in `<dataDir>/runners/`.
+pub def listRunnerIds(dataDir: String): List String = {
+    let rDir = runnersDir(dataDir);
+    if (!isDir(rDir)) {
+        Nil
+    } else match readDir(rDir) {
+        Err(_) -> Nil,
+        Ok(entries) -> {
+            let idsRev: Cell (List String) = cell Nil;
+            let addId = (rid: String) -> {
+                if (rid != "" && !contains(@idsRev, rid)) {
+                    idsRev <- Cons(rid, @idsRev)
+                }
+            };
+            forEach(entries, (name: String) -> {
+                if (strEndsWith(name, ".meta.json")) {
+                    addId(strSlice(name, 0, strLen(name) - 10))
+                } else if (strEndsWith(name, ".ctx.json")) {
+                    addId(strSlice(name, 0, strLen(name) - 9))
+                } else if (strEndsWith(name, ".sock")) {
+                    addId(strSlice(name, 0, strLen(name) - 5))
+                } else if (strEndsWith(name, ".log")) {
+                    addId(strSlice(name, 0, strLen(name) - 4))
+                }
+            });
+            listRev(@idsRev)
+        },
+    }
+}
+
+/// Clean up stale runner `.sock` / `.log` / `.meta.json` / `.ctx.json` artifacts whose shim OS process
+/// is no longer alive (and not awaiting active turn recovery).
+pub def cleanupStaleRunners(dataDir: String): Int = {
+    let rDir = runnersDir(dataDir);
+    if (!isDir(rDir)) {
+        0
+    } else {
+        let now = nowMs();
+        let cleaned = cell 0;
+        forEach(listRunnerIds(dataDir), (rid: String) -> {
+            let metaP = runnerMetaPath(dataDir, rid);
+            let ctxP = runnerCtxPath(dataDir, rid);
+            let sockP = runnerSockPath(dataDir, rid);
+            let logP = runnerLogPath(dataDir, rid);
+            match loadShimMeta(metaP) {
+                Some(m) -> {
+                    let shimAlive = m.shimPid > 0 && isOsPidAlive(m.shimPid);
+                    let exitedExpired = !m.alive && m.endedAtMs > 0 && (now - m.endedAtMs) > 300000;
+                    if (!shimAlive) {
+                        let inTurnPending = match loadShimCtx(ctxP) {
+                            Some(c) -> c.inTurn,
+                            None -> false,
+                        };
+                        let keepForHarvest = !m.alive && inTurnPending && !exitedExpired;
+                        if (!keepForHarvest) {
+                            removeRunnerFiles(dataDir, rid);
+                            cleaned <- @cleaned + 1
+                        }
+                    } else if (exitedExpired) {
+                        let _ = shimAckDone(sockP, true);
+                        removeRunnerFiles(dataDir, rid);
+                        cleaned <- @cleaned + 1
+                    }
+                },
+                None -> {
+                    // Orphan `.sock`/`.log`/`.ctx.json` without `.meta.json` older than 60s.
+                    let inTurn = match loadShimCtx(ctxP) {
+                        Some(c) -> c.inTurn,
+                        None -> false,
+                    };
+                    if (!inTurn) {
+                        let refPath = if (fileExists(sockP)) sockP else if (fileExists(logP)) logP else ctxP;
+                        let mt = match fileMtimeMs(refPath) { Ok(v) -> v, Err(_) -> 0 };
+                        if (mt == 0 || (now - mt) > 60000) {
+                            removeRunnerFiles(dataDir, rid);
+                            cleaned <- @cleaned + 1
+                        }
+                    }
+                },
+            }
+        });
+        @cleaned
+    }
+}
+
+/// Ensure `<dataDir>/dev-bin/loom-shim` exists as an isolated binary copy so `loom dev` binary swaps
+/// never disrupt running shim processes.
+pub def ensureShimBinary(dataDir: String): String = {
+    let envBin = match getEnv("LOOM_SHIM_BIN") {
+        Some(p) if (strTrim(p) != "" && fileExists(strTrim(p))) -> strTrim(p),
+        _ -> "",
+    };
+    if (envBin != "") {
+        envBin
+    } else if (strTrim(dataDir) == "") {
+        match exePath() {
+            Some(p) if (fileExists(p)) -> p,
+            _ -> "",
+        }
+    } else {
+        let devBinDir = pathJoin(dataDir, "dev-bin");
+        let shimBin = pathJoin(devBinDir, "loom-shim");
+        match exePath() {
+            Some(curExe) if (fileExists(curExe)) -> {
+                let needCopy = if (!fileExists(shimBin)) {
+                    true
+                } else {
+                    let s1 = fileSize(curExe);
+                    let s2 = fileSize(shimBin);
+                    match (s1, s2) {
+                        (Some(a), Some(b)) -> a != b,
+                        _ -> true,
+                    }
+                };
+                if (needCopy) {
+                    let _ = mkdirAll(devBinDir);
+                    match readFileBytes(curExe) {
+                        Ok(raw) -> {
+                            let tmp = shimBin + ".tmp." + intToStr(nowMs());
+                            match writeFileBytes(tmp, raw) {
+                                Ok(()) -> {
+                                    let _ = chmod(tmp, 493);
+                                    let _ = renameFile(tmp, shimBin);
+                                    ()
+                                },
+                                Err(_) -> (),
+                            }
+                        },
+                        Err(_) -> (),
+                    }
+                };
+                if (fileExists(shimBin)) shimBin else curExe
+            },
+            _ -> if (fileExists(shimBin)) shimBin else "",
+        }
+    }
+}
+
+/// Spawn `childCmd` wrapped inside `<shimBin> shim ...`, detached in its own process group (`cmdOwnGroup(true)`),
+/// and wait until its Unix socket is accepting connections.
+pub def spawnShimWrappedCommand(
+    shimBin: String,
+    dataDir: String,
+    runnerId: String,
+    childCmd: Command
+): Result (Child, String, String, String) String = {
+    let _ = ensureLayout(dataDir)?;
+    let _ = mkdirAll(runnersDir(dataDir))?;
+    let safeId = sanitizeRunnerId(runnerId);
+    let sockP = runnerSockPath(dataDir, safeId);
+    let logP = runnerLogPath(dataDir, safeId);
+    let metaP = runnerMetaPath(dataDir, safeId);
+    let _ = removeFile(sockP);
+    let cwdArgs = match childCmd.cwd {
+        Some(d) if (strTrim(d) != "") -> ["--cwd", strTrim(d)],
+        _ -> Nil,
+    };
+    let headArgs = listAppend(
+        ["shim", "--id", safeId, "--sock", sockP, "--log", logP, "--meta", metaP],
+        cwdArgs
+    );
+    let fullArgs = listAppend(headArgs, listAppend(["--", childCmd.program], childCmd.args));
+    let baseShim = cmdStdio(
+        cmdOwnGroup(cmdEnvMode(command(shimBin, fullArgs), childCmd.env), true),
+        Null,
+        Null,
+        Null
+    );
+    let shimChild = procSpawn(baseShim)?;
+    // Reap shimChild in background only if it exits while this `loom serve` instance is still alive;
+    // when `loom serve` drains and exits, `loom shim` keeps running and gets reparented to PID 1.
+    let _ = spawn(() -> {
+        let _ = childWait(shimChild);
+        ()
+    });
+    // Wait up to 5s for the shim Unix socket to become connectable.
+    let deadline = monotonicMs() + 5000;
+    let ready = cell false;
+    let lastErr = cell "shim socket did not become ready";
+    while (!@ready && monotonicMs() < deadline) {
+        if (fileExists(sockP)) {
+            match unixConnect(sockP) {
+                Ok(probe) -> {
+                    unixClose(probe);
+                    ready <- true
+                },
+                Err(e) -> {
+                    lastErr <- e;
+                    sleepMs(15)
+                },
+            }
+        } else {
+            sleepMs(15)
+        }
+    };
+    if (@ready) {
+        Ok((shimChild, sockP, logP, metaP))
+    } else {
+        let _ = childSignal(shimChild, SigKill);
+        Err(@lastErr)
+    }
+}

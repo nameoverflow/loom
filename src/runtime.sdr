@@ -16,15 +16,19 @@ use std.conc.{
 }
 use std.control.{forEach}
 use std.hash.{Hash}
-use std.list.{listAppend, listFold, listLen, listRev}
+use std.list.{listAppend, listFold, listLen, listMap, listRev}
 use std.map.{Map, mapClear, mapContains, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove}
 use std.str.{intToStr, strContains, strStartsWith, strTrim}
-use sys.fs.{removeDirAll, removeFile}
-use sys.proc.{Child, Pipe, SigKill, SigTerm, childSignal, childWaitTimeout, pipeClose, pipeWrite}
+use sys.fs.{fileExists, removeDirAll, removeFile}
+use sys.proc.{Child, Pipe, SigKill, SigTerm, childPid, childSignal, childWaitTimeout, pipeClose, pipeWrite}
 use sys.time.{monotonicMs, nowMs, sleepMs}
 use json_sdr.{stringify as jsonStringify}
 use accounts.{AccountPool, newAccountPool}
 use types.{normalizeSpaceId, routerSessionIdForSpace}
+use shim.{
+    ShimCtx, ShimSteerEntry, UnixStream, saveShimCtx, shimCancel, shimWriteStdin, unixClose,
+    unixShutdown,
+}
 
 /// Request-reply message dispatched over a `Send`-safe channel to a live IM sink (e.g. WeCom WS).
 pub data ImSinkReq {
@@ -51,12 +55,18 @@ pub data QueuedTaskInput {
     entrySeq: Int,
 }
 
+/// Target of a supervised subprocess deadline (`Child` or `loom shim` Unix socket).
+pub data DeadlineTarget {
+    DeadlineChild(Child),
+    DeadlineShim(String),
+}
+
 /// Subprocess timeout deadline monitored by the single shared timeout reaper (0 per-child timer threads).
 /// Supports both fixed deadlines (`activityMonoMs = None`) and lock-free sliding inactivity deadlines
 /// (`activityMonoMs = Some(lastActivityAtom)` with `inactivityTimeoutMs > 0`).
 pub data ChildDeadline {
     key: String,
-    child: Child,
+    target: DeadlineTarget,
     deadlineMonoMs: AtomicInt,
     activityMonoMs: Option AtomicInt,
     inactivityTimeoutMs: Int,
@@ -71,9 +81,11 @@ pub data PersistentProtocol : Eq {
     ProtoCodexAppServer,
 }
 
-/// Message pushed by a persistent CLI session's dedicated stdout reader thread (or turn liveness ticker).
+/// Message pushed by a persistent CLI session's dedicated stdout/shim reader thread (or turn liveness ticker).
 pub data PersistentReadMsg {
     ReadLine(String),
+    ReadShimLine { offset: Int, line: String },
+    ReadReplayDone { latestOffset: Int, alive: Bool, exitCode: Int, signal: Int },
     ReadEof(String),
     ReadHeartbeat,
 }
@@ -85,24 +97,44 @@ pub data SteerRecord {
     entrySeq: Int,
 }
 
+/// Connection details for a `PersistentHandle` hosted inside an external `loom shim` process.
+pub data ShimTransportInfo {
+    runnerId: String,
+    sockPath: String,
+    logPath: String,
+    metaPath: String,
+    ctxPath: String,
+    childPid: Int,
+    sockStream: MVar (Option UnixStream),
+}
+
+/// Underlying transport for a `PersistentHandle` (direct child pipes vs `loom shim` Unix socket).
+pub data PersistentTransport {
+    DirectTransport { child: Child, stdinPipe: Pipe },
+    ShimTransport(ShimTransportInfo),
+}
+
 /// Live bidirectional persistent CLI session handle stored in `RuntimeHub`.
 /// Supports multi-turn reuse, thread-safe stdin writes, real-time in-flight steering,
-/// protocol-level cancellation, idle TTL reaping, and silent-hang stall watchdog detection.
+/// protocol-level cancellation, idle TTL reaping, silent-hang stall watchdog detection,
+/// and zero-downtime `loom shim` detach/re-attach.
 pub data PersistentHandle {
     key: String,
     protocol: PersistentProtocol,
     fingerprint: String,
-    child: Child,
-    stdinPipe: Pipe,
+    transport: PersistentTransport,
     stdinLock: MVar Void,
     stderrBox: MVar String,
     lineCh: Chan PersistentReadMsg,
     closed: AtomicInt,
+    detached: AtomicInt,
     busy: AtomicInt,
     aborting: AtomicInt,
     openToolCalls: AtomicInt,
     lastActivityMonoMs: AtomicInt,
     lastUsedMonoMs: AtomicInt,
+    latestOffset: AtomicInt,
+    savedOffset: AtomicInt,
     idleTtlMs: Int,
     stallTimeoutMs: Int,
     openToolStallTimeoutMs: Int,
@@ -118,6 +150,7 @@ pub data PersistentHandle {
     subagentsLaunchedInTurn: AtomicInt,
     activeSubagents: AtomicInt,
     pendingSteers: MVar (List SteerRecord),
+    shimCtxBox: MVar (Option ShimCtx),
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +172,7 @@ data SpaceRuntimeState {
     wakeQueue: Cell (List WakeNotice),
     wakeRunnerActive: Cell Bool,
     turnCtx: Cell (Option (String, Int)),
+    shimHosted: Cell Bool,
 }
 
 data TaskRuntimeState {
@@ -148,6 +182,7 @@ data TaskRuntimeState {
     pendingInputs: Cell (List QueuedTaskInput),
     steerSeqs: Cell (List (String, Int)),
     liveWorker: Cell Bool,
+    shimHosted: Cell Bool,
     progress: Cell String,
     phaseKind: Cell String,
     phaseSinceMs: Cell Int,
@@ -202,6 +237,9 @@ data HubState {
     inFlightIdempotency: Map String Bool,
     serverApiUrl: Cell String,
     workerApiToken: Cell String,
+    shimBinPath: Cell String,
+    shimTaskCancels: Map String String,
+    draining: Cell Bool,
 }
 
 def newSpaceRuntimeState(): SpaceRuntimeState = SpaceRuntimeState {
@@ -219,6 +257,7 @@ def newSpaceRuntimeState(): SpaceRuntimeState = SpaceRuntimeState {
     wakeQueue: cell Nil,
     wakeRunnerActive: cell false,
     turnCtx: cell None,
+    shimHosted: cell false,
 }
 
 def newTaskRuntimeState(): TaskRuntimeState = TaskRuntimeState {
@@ -228,6 +267,7 @@ def newTaskRuntimeState(): TaskRuntimeState = TaskRuntimeState {
     pendingInputs: cell Nil,
     steerSeqs: cell Nil,
     liveWorker: cell false,
+    shimHosted: cell false,
     progress: cell "",
     phaseKind: cell "",
     phaseSinceMs: cell 0,
@@ -253,6 +293,9 @@ def newHubState(): HubState = HubState {
     inFlightIdempotency: mapNew(),
     serverApiUrl: cell "",
     workerApiToken: cell "",
+    shimBinPath: cell "",
+    shimTaskCancels: mapNew(),
+    draining: cell false,
 }
 
 def getOrCreateSpace(st: HubState, sid: String): SpaceRuntimeState =
@@ -820,8 +863,8 @@ pub def markHubExternalReaper(hub: RuntimeHub): Void =
 /// Non-blocking sweep of registered subprocess deadlines.
 pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
     let (toTerm, toKill) = actorAsk(hub.stateActor, (st: HubState) -> {
-        let termRev: Cell (List (Child, AtomicInt)) = cell Nil;
-        let killRev: Cell (List Child) = cell Nil;
+        let termRev: Cell (List (DeadlineTarget, AtomicInt)) = cell Nil;
+        let killRev: Cell (List DeadlineTarget) = cell Nil;
         forEach(mapEntries(st.childDeadlines), (pair: (String, ChildDeadline)) -> match pair {
             (k, d) ->
                 if (d.sigTermSentAtMs == 0) {
@@ -834,10 +877,10 @@ pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
                         _ -> atomicLoad(d.deadlineMonoMs),
                     };
                     if (currentMonoMs >= effDeadline) {
-                        termRev <- Cons((d.child, d.timedOutFlag), @termRev);
+                        termRev <- Cons((d.target, d.timedOutFlag), @termRev);
                         mapInsert(st.childDeadlines, k, ChildDeadline {
                             key: d.key,
-                            child: d.child,
+                            target: d.target,
                             deadlineMonoMs: d.deadlineMonoMs,
                             activityMonoMs: d.activityMonoMs,
                             inactivityTimeoutMs: d.inactivityTimeoutMs,
@@ -846,7 +889,7 @@ pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
                         })
                     }
                 } else if (currentMonoMs - d.sigTermSentAtMs >= 1000) {
-                    killRev <- Cons(d.child, @killRev);
+                    killRev <- Cons(d.target, @killRev);
                     let _ = mapRemove(st.childDeadlines, k);
                     ()
                 },
@@ -854,16 +897,31 @@ pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
         (listRev(@termRev), listRev(@killRev))
     });
     let signaled = cell 0;
-    forEach(toTerm, (pair: (Child, AtomicInt)) -> match pair {
-        (ch, flag) -> {
+    forEach(toTerm, (pair: (DeadlineTarget, AtomicInt)) -> match pair {
+        (tgt, flag) -> {
             atomicStore(flag, 1);
-            let _ = childSignal(ch, SigTerm);
+            match tgt {
+                DeadlineChild(ch) -> {
+                    let _ = childSignal(ch, SigTerm);
+                    ()
+                },
+                DeadlineShim(sockP) -> {
+                    let _ = spawn(() -> {
+                        let _ = shimCancel(sockP, false);
+                        ()
+                    });
+                    ()
+                },
+            };
             signaled <- @signaled + 1
         },
     });
-    forEach(toKill, (ch: Child) -> {
-        let _ = childSignal(ch, SigKill);
-        signaled <- @signaled + 1
+    forEach(toKill, (tgt: DeadlineTarget) -> match tgt {
+        DeadlineChild(ch) -> {
+            let _ = childSignal(ch, SigKill);
+            signaled <- @signaled + 1
+        },
+        DeadlineShim(_) -> (),
     });
     @signaled
 }
@@ -903,17 +961,16 @@ def ensureStandaloneReaperRunning(hub: RuntimeHub): Void = {
     }
 }
 
-/// Register a fixed subprocess timeout deadline under `key` with zero per-subprocess watchdog threads.
-pub def registerChildDeadline(
+def registerTargetDeadline(
     hub: RuntimeHub,
     key: String,
-    child: Child,
+    target: DeadlineTarget,
     deadlineMonoMs: Int,
     timedOutFlag: AtomicInt
 ): Void = {
     actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.childDeadlines, key, ChildDeadline {
         key: key,
-        child: child,
+        target: target,
         deadlineMonoMs: atomicNew(deadlineMonoMs),
         activityMonoMs: None,
         inactivityTimeoutMs: 0,
@@ -923,11 +980,10 @@ pub def registerChildDeadline(
     ensureStandaloneReaperRunning(hub)
 }
 
-/// Register a sliding inactivity timeout deadline under `key` backed by `activityMonoMs`.
-pub def registerSlidingChildDeadline(
+def registerSlidingTargetDeadline(
     hub: RuntimeHub,
     key: String,
-    child: Child,
+    target: DeadlineTarget,
     activityMonoMs: AtomicInt,
     inactivityTimeoutMs: Int,
     timedOutFlag: AtomicInt
@@ -938,7 +994,7 @@ pub def registerSlidingChildDeadline(
         let initBase = if (act > 0) act + inactivityTimeoutMs else now + inactivityTimeoutMs;
         actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.childDeadlines, key, ChildDeadline {
             key: key,
-            child: child,
+            target: target,
             deadlineMonoMs: atomicNew(initBase),
             activityMonoMs: Some(activityMonoMs),
             inactivityTimeoutMs: inactivityTimeoutMs,
@@ -948,6 +1004,60 @@ pub def registerSlidingChildDeadline(
         ensureStandaloneReaperRunning(hub)
     }
 }
+
+/// Register a fixed subprocess timeout deadline under `key` with zero per-subprocess watchdog threads.
+pub def registerChildDeadline(
+    hub: RuntimeHub,
+    key: String,
+    child: Child,
+    deadlineMonoMs: Int,
+    timedOutFlag: AtomicInt
+): Void = registerTargetDeadline(hub, key, DeadlineChild(child), deadlineMonoMs, timedOutFlag)
+
+/// Register a sliding inactivity timeout deadline under `key` backed by `activityMonoMs`.
+pub def registerSlidingChildDeadline(
+    hub: RuntimeHub,
+    key: String,
+    child: Child,
+    activityMonoMs: AtomicInt,
+    inactivityTimeoutMs: Int,
+    timedOutFlag: AtomicInt
+): Void = registerSlidingTargetDeadline(hub, key, DeadlineChild(child), activityMonoMs, inactivityTimeoutMs, timedOutFlag)
+
+/// Register a fixed timeout deadline for a `PersistentHandle` (supports both direct child and `loom shim`).
+pub def registerPersistentDeadline(
+    hub: RuntimeHub,
+    key: String,
+    h: PersistentHandle,
+    deadlineMonoMs: Int,
+    timedOutFlag: AtomicInt
+): Void = match h.transport {
+    DirectTransport { child, stdinPipe: _ } -> registerTargetDeadline(hub, key, DeadlineChild(child), deadlineMonoMs, timedOutFlag),
+    ShimTransport(info) -> registerTargetDeadline(hub, key, DeadlineShim(info.sockPath), deadlineMonoMs, timedOutFlag),
+}
+
+/// Register a sliding inactivity timeout deadline for a `PersistentHandle` (direct or `loom shim`).
+pub def registerSlidingPersistentDeadline(
+    hub: RuntimeHub,
+    key: String,
+    h: PersistentHandle,
+    activityMonoMs: AtomicInt,
+    inactivityTimeoutMs: Int,
+    timedOutFlag: AtomicInt
+): Void = match h.transport {
+    DirectTransport { child, stdinPipe: _ } -> registerSlidingTargetDeadline(hub, key, DeadlineChild(child), activityMonoMs, inactivityTimeoutMs, timedOutFlag),
+    ShimTransport(info) -> registerSlidingTargetDeadline(hub, key, DeadlineShim(info.sockPath), activityMonoMs, inactivityTimeoutMs, timedOutFlag),
+}
+
+/// Register a sliding inactivity timeout deadline for a `loom shim` socket path.
+pub def registerSlidingShimDeadline(
+    hub: RuntimeHub,
+    key: String,
+    sockPath: String,
+    activityMonoMs: AtomicInt,
+    inactivityTimeoutMs: Int,
+    timedOutFlag: AtomicInt
+): Void = registerSlidingTargetDeadline(hub, key, DeadlineShim(sockPath), activityMonoMs, inactivityTimeoutMs, timedOutFlag)
 
 /// Slide an existing registered deadline forward to `newDeadlineMonoMs` (no-op if already past `SigTerm`).
 pub def refreshChildDeadline(hub: RuntimeHub, key: String, newDeadlineMonoMs: Int): Bool =
@@ -993,20 +1103,36 @@ pub def unregisterTaskChild(hub: RuntimeHub, taskId: String): Void = {
     ()
 }
 
+/// Register a `loom shim` socket path for custom CLI Task cancellation.
+pub def registerShimTaskCancel(hub: RuntimeHub, taskId: String, sockPath: String): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.shimTaskCancels, taskId, sockPath))
+
+/// Remove a `loom shim` task cancel registration once the task finishes.
+pub def unregisterShimTaskCancel(hub: RuntimeHub, taskId: String): Void = {
+    let _ = actorAsk(hub.stateActor, (st: HubState) -> mapRemove(st.shimTaskCancels, taskId));
+    ()
+}
+
 /// Terminate a running task's process group (`SigTerm`, grace wait, then `SigKill`).
 pub def cancelTaskChild(hub: RuntimeHub, taskId: String): Bool = {
     clearTaskPendingInputs(hub, taskId);
-    let childOpt = actorAsk(hub.stateActor, (st: HubState) -> {
+    let (childOpt, shimSockOpt) = actorAsk(hub.stateActor, (st: HubState) -> {
         let _ = mapRemove(st.childDeadlines, taskId);
         let _ = mapRemove(st.childDeadlines, "turn:" + taskId);
         let _ = mapRemove(st.childDeadlines, "turn:task:" + taskId);
         let ch = mapGet(st.activeChildren, taskId);
         let _ = mapRemove(st.activeChildren, taskId);
-        ch
+        let ss = mapGet(st.shimTaskCancels, taskId);
+        let _ = mapRemove(st.shimTaskCancels, taskId);
+        (ch, ss)
     });
     let stoppedPers = disposePersistentSession(hub, taskId) || disposePersistentSession(hub, "task:" + taskId);
+    let stoppedShim = match shimSockOpt {
+        Some(sp) -> match shimCancel(sp, true) { Ok(()) -> true, Err(_) -> false },
+        None -> false,
+    };
     match childOpt {
-        None -> stoppedPers,
+        None -> stoppedPers || stoppedShim,
         Some(child) -> {
             terminateChildGracefully(child);
             let _ = bumpHubVersion(hub);
@@ -1461,6 +1587,67 @@ pub def finishWakeRunnerForSpace(hub: RuntimeHub, spaceId: String): Bool = {
     })
 }
 
+/// Configure the isolated `loom-shim` binary path for zero-downtime subprocess hosting.
+pub def setHubShimBin(hub: RuntimeHub, shimBin: String): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> st.shimBinPath <- strTrim(shimBin))
+
+/// Return the configured `loom-shim` binary path (`""` when shim hosting is disabled/unset).
+pub def getHubShimBin(hub: RuntimeHub): String =
+    actorAsk(hub.stateActor, (st: HubState) -> @(st.shimBinPath))
+
+/// Mark `taskId`'s active worker as hosted inside an external `loom-shim` process.
+pub def markTaskShimHosted(hub: RuntimeHub, taskId: String, hosted: Bool): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let ts = getOrCreateTask(st, taskId);
+        ts.shimHosted <- hosted
+    })
+
+/// Mark `spaceId`'s active Router turn as hosted inside an external `loom-shim` process.
+pub def markSpaceRouterShimHosted(hub: RuntimeHub, spaceId: String, hosted: Bool): Void = {
+    let sid = normalizeSpaceId(spaceId);
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        sp.shimHosted <- hosted
+    })
+}
+
+/// Return `true` when `hub` is draining for a zero-downtime `loom dev` server reload.
+pub def isHubDraining(hub: RuntimeHub): Bool =
+    actorAsk(hub.stateActor, (st: HubState) -> @(st.draining))
+
+/// Snapshot `(routerRunning, liveWorkers, shimActive, nonShimBusy)` for `/api/dev/busy`.
+/// When only `loom-shim`-hosted agents are running, `nonShimBusy` is `false` so `loom dev`
+/// can hot-swap `loom serve` immediately without waiting in `pending_reload`.
+pub def hubDevBusySnapshot(hub: RuntimeHub): (Bool, Int, Int, Bool) =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let rRunning = cell false;
+        let nonShimR = cell false;
+        let shimAct = cell 0;
+        forEach(mapEntries(st.spaces), (pair: (String, SpaceRuntimeState)) -> match pair {
+            (_, sp) -> if (@(sp.running)) {
+                rRunning <- true;
+                if (@(sp.shimHosted)) {
+                    shimAct <- @shimAct + 1
+                } else {
+                    nonShimR <- true
+                }
+            },
+        });
+        let wCount = cell 0;
+        let nonShimW = cell false;
+        forEach(mapEntries(st.tasks), (pair: (String, TaskRuntimeState)) -> match pair {
+            (_, ts) -> if (@(ts.liveWorker)) {
+                wCount <- @wCount + 1;
+                if (@(ts.shimHosted)) {
+                    shimAct <- @shimAct + 1
+                } else {
+                    nonShimW <- true
+                }
+            },
+        });
+        (@rRunning, @wCount, @shimAct, @nonShimR || @nonShimW)
+    })
+
 /// Register the live Loom WebUI loopback API URL and internal worker MCP token.
 pub def setServerApiEndpoint(hub: RuntimeHub, apiUrl: String, workerToken: String): Void =
     actorAsk(hub.stateActor, (st: HubState) -> {
@@ -1493,6 +1680,7 @@ pub def clearTaskWorkerLive(hub: RuntimeHub, taskId: String): Void =
         match mapGet(st.tasks, taskId) {
             Some(ts) -> {
                 ts.liveWorker <- false;
+                ts.shimHosted <- false;
                 ts.startedAtMs <- 0;
                 ts.lastActivityMs <- 0
             },
@@ -1559,11 +1747,29 @@ pub def stopJobChild(hub: RuntimeHub, jobId: String): Bool = {
     }
 }
 
+/// Detach all shim-hosted sessions cleanly during `/api/dev/drain` WITHOUT killing any running shim or CLI child.
+pub def detachHubOnDrain(hub: RuntimeHub): Void = {
+    let persList = actorAsk(hub.stateActor, (st: HubState) -> {
+        st.draining <- true;
+        mapClear(st.shimTaskCancels);
+        let ps: Cell (List PersistentHandle) = cell Nil;
+        forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
+            (_, h) -> ps <- Cons(h, @ps),
+        });
+        mapClear(st.persistentSessions);
+        listRev(@ps)
+    });
+    forEach(persList, detachPersistentHandle)
+}
+
 /// Kill all active task children, persistent CLI sessions, and background job children cleanly on shutdown.
+/// When `isHubDraining(hub)` is `true`, shim-hosted handles are detached rather than killed.
 pub def shutdownHub(hub: RuntimeHub): Void = {
     notifyVersionWaitersShutdown(hub);
-    let (persList, taskChildren, jobChildren) = actorAsk(hub.stateActor, (st: HubState) -> {
+    let (draining, persList, taskChildren, jobChildren) = actorAsk(hub.stateActor, (st: HubState) -> {
+        let isDr = @(st.draining);
         mapClear(st.childDeadlines);
+        mapClear(st.shimTaskCancels);
         forEach(mapEntries(st.tasks), (pair: (String, TaskRuntimeState)) -> match pair {
             (_, ts) -> ts.pendingInputs <- Nil,
         });
@@ -1582,9 +1788,13 @@ pub def shutdownHub(hub: RuntimeHub): Void = {
             (_, ch) -> jc <- Cons(ch, @jc),
         });
         mapClear(st.jobChildren);
-        (listRev(@ps), listRev(@tc), listRev(@jc))
+        (isDr, listRev(@ps), listRev(@tc), listRev(@jc))
     });
-    forEach(persList, disposePersistentHandle);
+    if (draining) {
+        forEach(persList, detachPersistentHandle)
+    } else {
+        forEach(persList, disposePersistentHandle)
+    };
     forEach(taskChildren, (ch: Child) -> { let _ = childSignal(ch, SigTerm); () });
     forEach(jobChildren, (ch: Child) -> { let _ = childSignal(ch, SigTerm); () });
     actorStop(hub.stateActor)
@@ -1634,7 +1844,61 @@ pub def clearSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String): Void = {
 // Bidirectional Persistent CLI Session Pool, In-Flight Steering & Watchdog
 // ---------------------------------------------------------------------------
 
-/// Write one NDJSON line atomically to a persistent CLI subprocess's stdin.
+/// Return the OS child PID of a `PersistentHandle` (works for both direct and shim-attached sessions).
+pub def persistentHandlePid(h: PersistentHandle): Int = match h.transport {
+    DirectTransport { child, stdinPipe: _ } -> childPid(child),
+    ShimTransport(info) -> info.childPid,
+}
+
+/// Return `true` if `h` is hosted inside an external `loom-shim` process.
+pub def isShimBackedPersistentHandle(h: PersistentHandle): Bool = match h.transport {
+    DirectTransport { child: _, stdinPipe: _ } -> false,
+    ShimTransport(_) -> true,
+}
+
+def toShimSteerEntries(steers: List SteerRecord): List ShimSteerEntry =
+    listMap(steers, (sr: SteerRecord) -> ShimSteerEntry {
+        reqId: sr.reqId,
+        text: sr.text,
+        entrySeq: sr.entrySeq,
+    })
+
+/// Atomically transform and persist `h.shimCtxBox` to `<id>.ctx.json` when `h` is shim-backed.
+pub def updatePersistentShimCtx(h: PersistentHandle, f: (ShimCtx) -> ShimCtx): Void = match h.transport {
+    DirectTransport { child: _, stdinPipe: _ } -> (),
+    ShimTransport(info) -> {
+        let curOpt = mvarTake(h.shimCtxBox);
+        match curOpt {
+            None -> mvarPut(h.shimCtxBox, None),
+            Some(c) -> {
+                let next = f(c);
+                mvarPut(h.shimCtxBox, Some(next));
+                let _ = saveShimCtx(info.ctxPath, next);
+                ()
+            },
+        }
+    },
+}
+
+/// Record that events up through `h.latestOffset` have been persisted to disk (`sessions/*.jsonl`).
+pub def markPersistentOffsetPersisted(h: PersistentHandle): Void = {
+    let curLatest = atomicLoad(h.latestOffset);
+    let prevSaved = atomicLoad(h.savedOffset);
+    if (curLatest > prevSaved) {
+        atomicStore(h.savedOffset, curLatest);
+        updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx {
+            ..c,
+            savedOffset: curLatest,
+            nextReqId: atomicLoad(h.nextReqId),
+            remoteSessionId: strTrim(mvarRead(h.remoteSessionId)),
+            activeTurnId: strTrim(mvarRead(h.activeTurnId)),
+            currentModelId: strTrim(mvarRead(h.currentModelId)),
+            pendingSteers: toShimSteerEntries(mvarRead(h.pendingSteers)),
+        })
+    }
+}
+
+/// Write one NDJSON line atomically to a persistent CLI subprocess's stdin (pipe or `loom shim` socket).
 pub def persistentWriteLine(h: PersistentHandle, jsonLine: String): Result Void String = {
     if (atomicLoad(h.closed) != 0) {
         Err("persistent CLI session is closed")
@@ -1642,8 +1906,9 @@ pub def persistentWriteLine(h: PersistentHandle, jsonLine: String): Result Void 
         let _ = mvarTake(h.stdinLock);
         let res = if (atomicLoad(h.closed) != 0) {
             Err("persistent CLI session is closed")
-        } else {
-            pipeWrite(h.stdinPipe, jsonLine + "\n")
+        } else match h.transport {
+            DirectTransport { child: _, stdinPipe } -> pipeWrite(stdinPipe, jsonLine + "\n"),
+            ShimTransport(info) -> shimWriteStdin(info.sockPath, jsonLine + "\n"),
         };
         mvarPut(h.stdinLock, ());
         match res {
@@ -1685,32 +1950,88 @@ pub def takePersistentSession(hub: RuntimeHub, key: String): Option PersistentHa
 pub def persistentSessionCount(hub: RuntimeHub): Int =
     actorAsk(hub.stateActor, (st: HubState) -> mapLen(st.persistentSessions))
 
-/// Terminate a persistent CLI subprocess cleanly, close stdin, reap process group, and remove temp files.
+def closeShimTransportSocket(info: ShimTransportInfo): Void = {
+    let sockOpt = mvarTake(info.sockStream);
+    mvarPut(info.sockStream, None);
+    match sockOpt {
+        Some(s) -> {
+            unixShutdown(s);
+            unixClose(s)
+        },
+        None -> (),
+    }
+}
+
+/// Detach a shim-backed `PersistentHandle` during `/api/dev/drain` without killing the running shim or CLI child.
+/// Saves current `savedOffset` / request state and closes only the control-plane Unix socket subscription.
+pub def detachPersistentHandle(h: PersistentHandle): Void = match h.transport {
+    DirectTransport { child: _, stdinPipe: _ } -> disposePersistentHandle(h),
+    ShimTransport(info) -> {
+        atomicStore(h.detached, 1);
+        atomicStore(h.closed, 1);
+        atomicStore(h.busy, 0);
+        updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx {
+            ..c,
+            savedOffset: atomicLoad(h.savedOffset),
+            nextReqId: atomicLoad(h.nextReqId),
+            remoteSessionId: strTrim(mvarRead(h.remoteSessionId)),
+            activeTurnId: strTrim(mvarRead(h.activeTurnId)),
+            currentModelId: strTrim(mvarRead(h.currentModelId)),
+            pendingSteers: toShimSteerEntries(mvarRead(h.pendingSteers)),
+        });
+        closeShimTransportSocket(info)
+    },
+}
+
+/// Terminate a persistent CLI subprocess cleanly, close stdin/shim, reap process group, and remove temp files.
 pub def disposePersistentHandle(h: PersistentHandle): Void = {
+    let wasDetached = atomicLoad(h.detached) != 0;
     let wasClosed = atomicLoad(h.closed);
     atomicStore(h.closed, 1);
     atomicStore(h.busy, 0);
-    if (wasClosed == 0) {
-        let _ = mvarTake(h.stdinLock);
-        pipeClose(h.stdinPipe);
-        mvarPut(h.stdinLock, ());
-        let _ = childSignal(h.child, SigTerm);
-        match childWaitTimeout(h.child, 1200) {
-            Ok(Some(_)) -> (),
-            _ -> {
-                let _ = childSignal(h.child, SigKill);
-                let _ = childWaitTimeout(h.child, 500);
+    match h.transport {
+        DirectTransport { child, stdinPipe } -> {
+            if (wasClosed == 0) {
+                let _ = mvarTake(h.stdinLock);
+                pipeClose(stdinPipe);
+                mvarPut(h.stdinLock, ());
+                let _ = childSignal(child, SigTerm);
+                match childWaitTimeout(child, 1200) {
+                    Ok(Some(_)) -> (),
+                    _ -> {
+                        let _ = childSignal(child, SigKill);
+                        let _ = childWaitTimeout(child, 500);
+                        ()
+                    },
+                }
+            };
+            if (strTrim(h.logFilePath) != "") {
+                let _ = removeFile(h.logFilePath);
                 ()
-            },
-        }
-    };
-    if (strTrim(h.logFilePath) != "") {
-        let _ = removeFile(h.logFilePath);
-        ()
-    };
-    if (strTrim(h.stateDirPath) != "") {
-        let _ = removeDirAll(h.stateDirPath);
-        ()
+            };
+            if (strTrim(h.stateDirPath) != "") {
+                let _ = removeDirAll(h.stateDirPath);
+                ()
+            }
+        },
+        ShimTransport(info) -> if (wasDetached) {
+            closeShimTransportSocket(info)
+        } else {
+            let _ = shimCancel(info.sockPath, true);
+            closeShimTransportSocket(info);
+            if (strTrim(info.ctxPath) != "" && fileExists(info.ctxPath)) {
+                let _ = removeFile(info.ctxPath);
+                ()
+            };
+            if (strTrim(h.logFilePath) != "") {
+                let _ = removeFile(h.logFilePath);
+                ()
+            };
+            if (strTrim(h.stateDirPath) != "") {
+                let _ = removeDirAll(h.stateDirPath);
+                ()
+            }
+        },
     }
 }
 
@@ -1792,6 +2113,7 @@ pub def decPersistentOpenCalls(h: PersistentHandle): Void = {
 pub def takePendingSteers(h: PersistentHandle): List SteerRecord = {
     let xs = mvarTake(h.pendingSteers);
     mvarPut(h.pendingSteers, Nil);
+    updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx { ..c, pendingSteers: Nil });
     xs
 }
 
@@ -1810,7 +2132,12 @@ pub def removePendingSteerByReqId(h: PersistentHandle, reqId: String): Option St
             keptRev <- Cons(sr, @keptRev)
         }
     });
-    mvarPut(h.pendingSteers, listRev(@keptRev));
+    let kept = listRev(@keptRev);
+    mvarPut(h.pendingSteers, kept);
+    match @found {
+        Some(_) -> updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx { ..c, pendingSteers: toShimSteerEntries(kept) }),
+        None -> (),
+    };
     @found
 }
 
@@ -1825,9 +2152,15 @@ def commitSteerWriteEx(
     touchActivity: Bool
 ): Bool = {
     let prevSteers = mvarTake(h.pendingSteers);
-    mvarPut(h.pendingSteers, listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text, entrySeq: entrySeq }]));
+    let nextSteers = listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text, entrySeq: entrySeq }]);
+    mvarPut(h.pendingSteers, nextSteers);
     match persistentWriteLine(h, payload) {
         Ok(()) -> {
+            updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx {
+                ..c,
+                nextReqId: atomicLoad(h.nextReqId),
+                pendingSteers: toShimSteerEntries(nextSteers),
+            });
             if (entrySeq > 0) {
                 recordTaskSteerSeq(hub, key, text, entrySeq)
             };

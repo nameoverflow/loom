@@ -21,7 +21,7 @@ use std.conc.{AtomicInt, Chan, atomicAdd, atomicLoad, atomicNew, atomicStore, ch
 use std.control.{contains, findMap, forEach}
 use std.list.{listAny, listAppend, listFilter, listFold, listLen, listMap, listRev}
 use std.path.{pathJoin}
-use std.str.{intToStr, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use util.{toLowerAscii}
 use sys.env.{getEnv}
 use sys.fs.{fileExists, fileMtimeMs, mkdirAll, readFile}
@@ -41,13 +41,21 @@ use accounts.{
 }
 use provider.{detectCliNoticeError}
 use runtime.{
-    PersistentHandle, PersistentProtocol, PersistentReadMsg, ProtoAgyAcp, ProtoClaudeStream,
-    ProtoCodexAppServer, ReadEof, ReadHeartbeat, ReadLine, RuntimeHub, SteerRecord, decPersistentOpenCalls,
-    disposePersistentHandle, disposePersistentSession, getPersistentSession, incPersistentOpenCalls,
-    markPersistentTurnEnd, markPersistentTurnStart, peekPendingSteers, persistentWriteLine,
-    putPersistentSession, registerChildDeadline, registerSlidingChildDeadline,
-    removePendingSteerByReqId, takePendingSteers,
-    takePersistentSession, touchPersistentActivity, trySystemNudgePersistentSession, unregisterChildDeadline,
+    DirectTransport, PersistentHandle, PersistentProtocol, PersistentReadMsg, PersistentTransport,
+    ProtoAgyAcp, ProtoClaudeStream, ProtoCodexAppServer, ReadEof, ReadHeartbeat, ReadLine,
+    ReadReplayDone, ReadShimLine, RuntimeHub, ShimTransport, ShimTransportInfo, SteerRecord,
+    decPersistentOpenCalls, disposePersistentHandle, disposePersistentSession, getHubShimBin,
+    getPersistentSession, incPersistentOpenCalls, markPersistentTurnEnd, markPersistentTurnStart,
+    peekPendingSteers, persistentWriteLine, putPersistentSession, registerPersistentDeadline,
+    registerSlidingPersistentDeadline, removePendingSteerByReqId, takePendingSteers,
+    takePersistentSession, touchPersistentActivity, trySystemNudgePersistentSession,
+    unregisterChildDeadline, updatePersistentShimCtx,
+}
+use shim.{
+    ShimCtx, ShimEvExit, ShimEvReplayDone, ShimEvStarted, ShimEvStderr, ShimEvStdout,
+    ShimMeta, ShimSteerEntry, UnixStream, parseShimEventLine, readShimEventsFromLog,
+    runnerCtxPath, sanitizeRunnerId, saveShimCtx, shimAttachStream, spawnShimWrappedCommand,
+    unixClose, unixReadLine, unixShutdown,
 }
 
 // ---------------------------------------------------------------------------
@@ -100,6 +108,7 @@ pub data PersistentTurnResult {
         sessionId: String,
         hadSideEffects: Bool,
     },
+    PTurnDetached,
     PTurnErr {
         err: String,
         sessionId: String,
@@ -1173,7 +1182,146 @@ def buildPersistentSpawnCommand(
     if (strTrim(spec.workdir) != "") cmdCwd(piped, strTrim(spec.workdir)) else piped
 }
 
+def protoLabel(proto: PersistentProtocol): String = match proto {
+    ProtoAgyAcp -> "agy_acp",
+    ProtoClaudeStream -> "claude_stream",
+    ProtoCodexAppServer -> "codex_app",
+}
+
+def appendCappedStderr(stderrBox: MVar String, line: String): Void = {
+    let prev = mvarTake(stderrBox);
+    let next0 = if (prev == "") line else prev + "\n" + line;
+    let n = strLen(next0);
+    let next = if (n > 32768) strSlice(next0, n - 32768, n) else next0;
+    mvarPut(stderrBox, next)
+}
+
+def startShimStreamReader(
+    sock: UnixStream,
+    sockBox: MVar (Option UnixStream),
+    lineCh: Chan PersistentReadMsg,
+    stderrBox: MVar String,
+    closedAtom: AtomicInt,
+    detachedAtom: AtomicInt,
+    lastActAtom: AtomicInt,
+    latestOffsetAtom: AtomicInt
+): Void = {
+    let _ = spawn(() -> {
+        let rem = cell "";
+        let reading = cell true;
+        while (@reading) {
+            match unixReadLine(sock, rem) {
+                Err(_) -> reading <- false,
+                Ok(None) -> reading <- false,
+                Ok(Some(rawLn)) -> match parseShimEventLine(rawLn) {
+                    None -> (),
+                    Some(ShimEvStarted { offset, tsMs: _, pid: _, shimPid: _ }) -> {
+                        if (offset > atomicLoad(latestOffsetAtom)) {
+                            atomicStore(latestOffsetAtom, offset)
+                        }
+                    },
+                    Some(ShimEvStdout { offset, tsMs: _, line }) -> {
+                        if (offset > atomicLoad(latestOffsetAtom)) {
+                            atomicStore(latestOffsetAtom, offset)
+                        };
+                        atomicStore(lastActAtom, monotonicMs());
+                        if (strTrim(line) != "") {
+                            let _ = chanSend(lineCh, ReadShimLine { offset: offset, line: line });
+                            ()
+                        }
+                    },
+                    Some(ShimEvStderr { offset, tsMs: _, line }) -> {
+                        if (offset > atomicLoad(latestOffsetAtom)) {
+                            atomicStore(latestOffsetAtom, offset)
+                        };
+                        appendCappedStderr(stderrBox, line)
+                    },
+                    Some(ShimEvReplayDone { latestOffset, alive, exitCode, signal }) -> {
+                        if (latestOffset > atomicLoad(latestOffsetAtom)) {
+                            atomicStore(latestOffsetAtom, latestOffset)
+                        };
+                        let _ = chanSend(lineCh, ReadReplayDone {
+                            latestOffset: latestOffset,
+                            alive: alive,
+                            exitCode: exitCode,
+                            signal: signal,
+                        });
+                        ()
+                    },
+                    Some(ShimEvExit { offset, tsMs: _, exitCode: _, signal: _ }) -> {
+                        if (offset > atomicLoad(latestOffsetAtom)) {
+                            atomicStore(latestOffsetAtom, offset)
+                        };
+                        reading <- false
+                    },
+                },
+            }
+        };
+        atomicStore(closedAtom, 1);
+        let curSockOpt = mvarTake(sockBox);
+        mvarPut(sockBox, None);
+        match curSockOpt {
+            Some(s) -> {
+                unixShutdown(s);
+                unixClose(s)
+            },
+            None -> (),
+        };
+        let errTxt = if (atomicLoad(detachedAtom) != 0) "" else mvarRead(stderrBox);
+        let _ = chanSend(lineCh, ReadEof(errTxt));
+        chanClose(lineCh)
+    });
+    ()
+}
+
+def startOfflineShimLogFeeder(
+    logPath: String,
+    fromOffset: Int,
+    meta: ShimMeta,
+    lineCh: Chan PersistentReadMsg,
+    stderrBox: MVar String,
+    closedAtom: AtomicInt,
+    latestOffsetAtom: AtomicInt
+): Void = {
+    let _ = spawn(() -> {
+        let evs = readShimEventsFromLog(logPath, fromOffset);
+        let maxOff = cell fromOffset;
+        forEach(evs, (ev) -> match ev {
+            ShimEvStarted { offset, tsMs: _, pid: _, shimPid: _ } ->
+                if (offset > @maxOff) { maxOff <- offset },
+            ShimEvStdout { offset, tsMs: _, line } -> {
+                if (offset > @maxOff) { maxOff <- offset };
+                if (strTrim(line) != "") {
+                    let _ = chanSend(lineCh, ReadShimLine { offset: offset, line: line });
+                    ()
+                }
+            },
+            ShimEvStderr { offset, tsMs: _, line } -> {
+                if (offset > @maxOff) { maxOff <- offset };
+                appendCappedStderr(stderrBox, line)
+            },
+            ShimEvExit { offset, tsMs: _, exitCode: _, signal: _ } ->
+                if (offset > @maxOff) { maxOff <- offset },
+            ShimEvReplayDone { latestOffset: _, alive: _, exitCode: _, signal: _ } -> (),
+        });
+        if (@maxOff > atomicLoad(latestOffsetAtom)) {
+            atomicStore(latestOffsetAtom, @maxOff)
+        };
+        let _ = chanSend(lineCh, ReadReplayDone {
+            latestOffset: @maxOff,
+            alive: false,
+            exitCode: meta.exitCode,
+            signal: meta.signal,
+        });
+        atomicStore(closedAtom, 1);
+        let _ = chanSend(lineCh, ReadEof(mvarRead(stderrBox)));
+        chanClose(lineCh)
+    });
+    ()
+}
+
 def spawnPersistentHandleRaw(
+    hub: RuntimeHub,
     spec: PersistentOpenSpec,
     cmdOverride: Option Command,
     logFilePath: String,
@@ -1186,112 +1334,311 @@ def spawnPersistentHandleRaw(
         },
         None -> buildPersistentSpawnCommand(spec, logFilePath),
     };
-    let child = procSpawn(cmd)?;
-    let stdinPipe = match childStdin(child) {
-        Some(p) -> p,
-        None -> Err("persistent CLI missing stdin pipe")?,
-    };
-    let stdoutPipe = match childStdout(child) {
-        Some(p) -> p,
-        None -> Err("persistent CLI missing stdout pipe")?,
-    };
-    let stderrBox = mvarNew("");
-    match childStderr(child) {
-        Some(errPipe) -> {
-            let _ = spawn(() -> {
-                let eb = bytesNew();
-                let reading = cell true;
-                while (@reading) {
-                    match pipeRead(errPipe, 4096) {
-                        Ok(chunk) if (strLen(chunk) > 0) -> {
-                            let _ = bytesPushStr(eb, chunk);
-                            ()
-                        },
-                        _ -> reading <- false,
-                    }
-                };
-                pipeClose(errPipe);
-                let _ = mvarTake(stderrBox);
-                mvarPut(stderrBox, bytesToString(eb))
-            });
-            ()
-        },
-        None -> (),
-    };
-    let lineCh: Chan PersistentReadMsg = chanUnbounded();
-    let closedAtom = atomicNew(0);
-    let lastActAtom = atomicNew(monotonicMs());
-    let _ = spawn(() -> {
-        let rem = cell "";
-        let reading = cell true;
-        while (@reading) {
-            match pipeRead(stdoutPipe, 8192) {
-                Ok(chunk) if (strLen(chunk) > 0) -> {
-                    atomicStore(lastActAtom, monotonicMs());
-                    rem <- @rem + chunk;
-                    let draining = cell true;
-                    while (@draining) {
-                        let cur = @rem;
-                        match strIndexOfByte(cur, 10, 0) {
-                            Some(nlIdx) -> {
-                                let line = strSlice(cur, 0, nlIdx);
-                                rem <- strSlice(cur, nlIdx + 1, strLen(cur));
-                                if (strTrim(line) != "") {
-                                    let _ = chanSend(lineCh, ReadLine(line));
-                                    ()
-                                }
-                            },
-                            None -> draining <- false,
-                        }
-                    }
-                },
-                _ -> reading <- false,
-            }
-        };
-        if (strTrim(@rem) != "") {
-            let _ = chanSend(lineCh, ReadLine(@rem));
-            ()
-        };
-        pipeClose(stdoutPipe);
-        atomicStore(closedAtom, 1);
-        sleepMs(15);
-        let errTxt = mvarRead(stderrBox);
-        let _ = chanSend(lineCh, ReadEof(errTxt));
-        chanClose(lineCh)
-    });
+    let shimBin = strTrim(getHubShimBin(hub));
     let nowMono = monotonicMs();
     let effStall = if (spec.stallTimeoutMs > 0) spec.stallTimeoutMs else 480000;
     let effToolStall = if (effStall >= 60000) effStall * 3 else effStall * 10;
+    let lineCh: Chan PersistentReadMsg = chanUnbounded();
+    let closedAtom = atomicNew(0);
+    let detachedAtom = atomicNew(0);
+    let lastActAtom = atomicNew(nowMono);
+    let latestOffsetAtom = atomicNew(0);
+    let stderrBox = mvarNew("");
+
+    if (shimBin != "" && strTrim(spec.dataDir) != "") {
+        let runnerId = sanitizeRunnerId(spec.sessionKey);
+        let (_, sockP, logP, metaP) = spawnShimWrappedCommand(shimBin, spec.dataDir, runnerId, cmd)?;
+        let ctxP = runnerCtxPath(spec.dataDir, runnerId);
+        let attachSock = shimAttachStream(sockP, 0)?;
+        let sockBox: MVar (Option UnixStream) = mvarNew(Some(attachSock));
+        let shimPidChild = match shim.loadShimMeta(metaP) {
+            Some(m) -> m.childPid,
+            None -> 0,
+        };
+        let (kindTag, taskIdVal, spaceIdVal) = if (spec.isRouter) {
+            let spId = if (spec.sessionKey == "router") "main"
+                else if (strStartsWith(spec.sessionKey, "router_")) strSlice(spec.sessionKey, 7, strLen(spec.sessionKey))
+                else "main";
+            ("router", "", spId)
+        } else {
+            let tid = if (strStartsWith(spec.sessionKey, "task:")) strSlice(spec.sessionKey, 5, strLen(spec.sessionKey))
+                else spec.sessionKey;
+            ("worker", tid, "")
+        };
+        let initCtx = ShimCtx {
+            id: runnerId,
+            sessionKey: spec.sessionKey,
+            kind: kindTag,
+            taskId: taskIdVal,
+            spaceId: spaceIdVal,
+            cliName: "",
+            protocol: protoLabel(spec.protocol),
+            accountId: spec.account.id,
+            model: spec.model,
+            thinkingLevel: spec.thinkingLevel,
+            fingerprint: buildPersistentFingerprint(spec),
+            remoteSessionId: strTrim(spec.resumeSessionId),
+            activeTurnId: "",
+            initOwnerId: "",
+            startReqId: "",
+            currentModelId: "",
+            logFilePath: logFilePath,
+            stateDirPath: stateDirPath,
+            geminiDirPath: resolveAgyGeminiDirForSpec(spec),
+            inTurn: false,
+            turnStartOffset: 0,
+            savedOffset: 0,
+            nextReqId: 1,
+            turnStartedAtMs: 0,
+            promptText: "",
+            preloggedUserSeq: 0,
+            sourceJson: "",
+            seenUserSeq: 0,
+            sentMaxSeq: 0,
+            generation: 1,
+            promptVersion: spec.promptVersion,
+            contextHash: "",
+            allowLocalImageRead: true,
+            useFallbackDef: false,
+            idleTtlMs: if (spec.idleTtlMs > 0) spec.idleTtlMs else if (spec.isRouter) 900000 else 300000,
+            stallTimeoutMs: effStall,
+            lastProgress: "",
+            pendingSteers: Nil,
+        };
+        let _ = saveShimCtx(ctxP, initCtx);
+        startShimStreamReader(attachSock, sockBox, lineCh, stderrBox, closedAtom, detachedAtom, lastActAtom, latestOffsetAtom);
+        Ok(PersistentHandle {
+            key: spec.sessionKey,
+            protocol: spec.protocol,
+            fingerprint: buildPersistentFingerprint(spec),
+            transport: ShimTransport(ShimTransportInfo {
+                runnerId: runnerId,
+                sockPath: sockP,
+                logPath: logP,
+                metaPath: metaP,
+                ctxPath: ctxP,
+                childPid: shimPidChild,
+                sockStream: sockBox,
+            }),
+            stdinLock: mvarNew(()),
+            stderrBox: stderrBox,
+            lineCh: lineCh,
+            closed: closedAtom,
+            detached: detachedAtom,
+            busy: atomicNew(0),
+            aborting: atomicNew(0),
+            openToolCalls: atomicNew(0),
+            lastActivityMonoMs: lastActAtom,
+            lastUsedMonoMs: atomicNew(nowMono),
+            latestOffset: latestOffsetAtom,
+            savedOffset: atomicNew(0),
+            idleTtlMs: initCtx.idleTtlMs,
+            stallTimeoutMs: effStall,
+            openToolStallTimeoutMs: effToolStall,
+            stalledFlag: atomicNew(0),
+            toolNudged: atomicNew(0),
+            nextReqId: atomicNew(1),
+            remoteSessionId: mvarNew(strTrim(spec.resumeSessionId)),
+            activeTurnId: mvarNew(""),
+            currentModelId: mvarNew(""),
+            logFilePath: logFilePath,
+            stateDirPath: stateDirPath,
+            geminiDirPath: initCtx.geminiDirPath,
+            subagentsLaunchedInTurn: atomicNew(0),
+            activeSubagents: atomicNew(0),
+            pendingSteers: mvarNew(Nil),
+            shimCtxBox: mvarNew(Some(initCtx)),
+        })
+    } else {
+        let child = procSpawn(cmd)?;
+        let stdinPipe = match childStdin(child) {
+            Some(p) -> p,
+            None -> Err("persistent CLI missing stdin pipe")?,
+        };
+        let stdoutPipe = match childStdout(child) {
+            Some(p) -> p,
+            None -> Err("persistent CLI missing stdout pipe")?,
+        };
+        match childStderr(child) {
+            Some(errPipe) -> {
+                let _ = spawn(() -> {
+                    let eb = bytesNew();
+                    let reading = cell true;
+                    while (@reading) {
+                        match pipeRead(errPipe, 4096) {
+                            Ok(chunk) if (strLen(chunk) > 0) -> {
+                                let _ = bytesPushStr(eb, chunk);
+                                ()
+                            },
+                            _ -> reading <- false,
+                        }
+                    };
+                    pipeClose(errPipe);
+                    let _ = mvarTake(stderrBox);
+                    mvarPut(stderrBox, bytesToString(eb))
+                });
+                ()
+            },
+            None -> (),
+        };
+        let _ = spawn(() -> {
+            let rem = cell "";
+            let reading = cell true;
+            while (@reading) {
+                match pipeRead(stdoutPipe, 8192) {
+                    Ok(chunk) if (strLen(chunk) > 0) -> {
+                        atomicStore(lastActAtom, monotonicMs());
+                        rem <- @rem + chunk;
+                        let draining = cell true;
+                        while (@draining) {
+                            let cur = @rem;
+                            match strIndexOfByte(cur, 10, 0) {
+                                Some(nlIdx) -> {
+                                    let line = strSlice(cur, 0, nlIdx);
+                                    rem <- strSlice(cur, nlIdx + 1, strLen(cur));
+                                    if (strTrim(line) != "") {
+                                        let _ = chanSend(lineCh, ReadLine(line));
+                                        ()
+                                    }
+                                },
+                                None -> draining <- false,
+                            }
+                        }
+                    },
+                    _ -> reading <- false,
+                }
+            };
+            if (strTrim(@rem) != "") {
+                let _ = chanSend(lineCh, ReadLine(@rem));
+                ()
+            };
+            pipeClose(stdoutPipe);
+            atomicStore(closedAtom, 1);
+            sleepMs(15);
+            let errTxt = mvarRead(stderrBox);
+            let _ = chanSend(lineCh, ReadEof(errTxt));
+            chanClose(lineCh)
+        });
+        Ok(PersistentHandle {
+            key: spec.sessionKey,
+            protocol: spec.protocol,
+            fingerprint: buildPersistentFingerprint(spec),
+            transport: DirectTransport { child: child, stdinPipe: stdinPipe },
+            stdinLock: mvarNew(()),
+            stderrBox: stderrBox,
+            lineCh: lineCh,
+            closed: closedAtom,
+            detached: detachedAtom,
+            busy: atomicNew(0),
+            aborting: atomicNew(0),
+            openToolCalls: atomicNew(0),
+            lastActivityMonoMs: lastActAtom,
+            lastUsedMonoMs: atomicNew(nowMono),
+            latestOffset: latestOffsetAtom,
+            savedOffset: atomicNew(0),
+            idleTtlMs: if (spec.idleTtlMs > 0) spec.idleTtlMs else if (spec.isRouter) 900000 else 300000,
+            stallTimeoutMs: effStall,
+            openToolStallTimeoutMs: effToolStall,
+            stalledFlag: atomicNew(0),
+            toolNudged: atomicNew(0),
+            nextReqId: atomicNew(1),
+            remoteSessionId: mvarNew(strTrim(spec.resumeSessionId)),
+            activeTurnId: mvarNew(""),
+            currentModelId: mvarNew(""),
+            logFilePath: logFilePath,
+            stateDirPath: stateDirPath,
+            geminiDirPath: resolveAgyGeminiDirForSpec(spec),
+            subagentsLaunchedInTurn: atomicNew(0),
+            activeSubagents: atomicNew(0),
+            pendingSteers: mvarNew(Nil),
+            shimCtxBox: mvarNew(None),
+        })
+    }
+}
+
+/// Re-attach to an existing `loom shim` runner (live socket or offline log tail) and reconstruct `PersistentHandle`.
+pub def reattachPersistentHandleFromShim(
+    dataDir: String,
+    meta: ShimMeta,
+    ctx: ShimCtx,
+    fromOffset: Int
+): Result PersistentHandle String = {
+    let proto = if (ctx.protocol == "claude_stream") ProtoClaudeStream
+        else if (ctx.protocol == "codex_app") ProtoCodexAppServer
+        else ProtoAgyAcp;
+    let nowMono = monotonicMs();
+    let effStall = if (ctx.stallTimeoutMs > 0) ctx.stallTimeoutMs else 480000;
+    let effToolStall = if (effStall >= 60000) effStall * 3 else effStall * 10;
+    let lineCh: Chan PersistentReadMsg = chanUnbounded();
+    let closedAtom = atomicNew(0);
+    let detachedAtom = atomicNew(0);
+    let lastActAtom = atomicNew(nowMono);
+    let latestOffsetAtom = atomicNew(if (meta.latestOffset > fromOffset) meta.latestOffset else fromOffset);
+    let stderrBox = mvarNew("");
+    let sockBox: MVar (Option UnixStream) = mvarNew(None);
+    let ctxP = runnerCtxPath(dataDir, ctx.id);
+
+    match shimAttachStream(meta.sockPath, fromOffset) {
+        Ok(sock) -> {
+            let _ = mvarTake(sockBox);
+            mvarPut(sockBox, Some(sock));
+            startShimStreamReader(sock, sockBox, lineCh, stderrBox, closedAtom, detachedAtom, lastActAtom, latestOffsetAtom)
+        },
+        Err(connErr) ->
+            if (meta.alive && shim.isOsPidAlive(meta.shimPid)) {
+                Err("failed to attach live shim socket " + meta.sockPath + ": " + connErr)?
+            } else {
+                startOfflineShimLogFeeder(meta.logPath, fromOffset, meta, lineCh, stderrBox, closedAtom, latestOffsetAtom)
+            },
+    };
+
+    let restoredSteers = listMap(ctx.pendingSteers, (se: ShimSteerEntry) -> SteerRecord {
+        reqId: se.reqId,
+        text: se.text,
+        entrySeq: se.entrySeq,
+    });
+    let safeNextReq = if (ctx.nextReqId >= 1000) ctx.nextReqId + 100 else 1000 + ctx.nextReqId;
     Ok(PersistentHandle {
-        key: spec.sessionKey,
-        protocol: spec.protocol,
-        fingerprint: buildPersistentFingerprint(spec),
-        child: child,
-        stdinPipe: stdinPipe,
+        key: ctx.sessionKey,
+        protocol: proto,
+        fingerprint: ctx.fingerprint,
+        transport: ShimTransport(ShimTransportInfo {
+            runnerId: ctx.id,
+            sockPath: meta.sockPath,
+            logPath: meta.logPath,
+            metaPath: shim.runnerMetaPath(dataDir, ctx.id),
+            ctxPath: ctxP,
+            childPid: meta.childPid,
+            sockStream: sockBox,
+        }),
         stdinLock: mvarNew(()),
         stderrBox: stderrBox,
         lineCh: lineCh,
         closed: closedAtom,
-        busy: atomicNew(0),
+        detached: detachedAtom,
+        busy: atomicNew(if (ctx.inTurn) 1 else 0),
         aborting: atomicNew(0),
         openToolCalls: atomicNew(0),
         lastActivityMonoMs: lastActAtom,
         lastUsedMonoMs: atomicNew(nowMono),
-        idleTtlMs: if (spec.idleTtlMs > 0) spec.idleTtlMs else if (spec.isRouter) 900000 else 300000,
+        latestOffset: latestOffsetAtom,
+        savedOffset: atomicNew(ctx.savedOffset),
+        idleTtlMs: if (ctx.idleTtlMs > 0) ctx.idleTtlMs else 300000,
         stallTimeoutMs: effStall,
         openToolStallTimeoutMs: effToolStall,
         stalledFlag: atomicNew(0),
         toolNudged: atomicNew(0),
-        nextReqId: atomicNew(1),
-        remoteSessionId: mvarNew(strTrim(spec.resumeSessionId)),
-        activeTurnId: mvarNew(""),
-        currentModelId: mvarNew(""),
-        logFilePath: logFilePath,
-        stateDirPath: stateDirPath,
-        geminiDirPath: resolveAgyGeminiDirForSpec(spec),
+        nextReqId: atomicNew(safeNextReq),
+        remoteSessionId: mvarNew(ctx.remoteSessionId),
+        activeTurnId: mvarNew(ctx.activeTurnId),
+        currentModelId: mvarNew(ctx.currentModelId),
+        logFilePath: ctx.logFilePath,
+        stateDirPath: ctx.stateDirPath,
+        geminiDirPath: ctx.geminiDirPath,
         subagentsLaunchedInTurn: atomicNew(0),
         activeSubagents: atomicNew(0),
-        pendingSteers: mvarNew(Nil),
+        pendingSteers: mvarNew(restoredSteers),
+        shimCtxBox: mvarNew(Some(ctx)),
     })
 }
 
@@ -1308,9 +1655,37 @@ def waitForJsonRpcResponse(
 ): Result Value String = {
     let deadlineKey = "rpc:" + h.key + ":" + expectedId;
     let timedOut = atomicNew(0);
-    registerChildDeadline(hub, deadlineKey, h.child, monotonicMs() + timeoutMs, timedOut);
+    registerPersistentDeadline(hub, deadlineKey, h, monotonicMs() + timeoutMs, timedOut);
     let result: Cell (Result Value String) = cell Err("JSON-RPC response ended unexpectedly");
     let done = cell false;
+    let handleRpcLine = (rawLine: String) -> {
+        touchPersistentActivity(h);
+        match jsonParse(strTrim(rawLine)) {
+            Err(_) -> (),
+            Ok(v) -> {
+                let respId = jsonRpcIdToStr(v);
+                let meth = strTrim(valStr(v, "method", ""));
+                if (meth != "" && respId != "" && autoAnswerRequests) {
+                    let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(respId) };
+                    if (meth == "session/request_permission") {
+                        let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
+                        let _ = persistentWriteLine(h, buildAcpPermissionResponse(idVal, params));
+                        ()
+                    } else {
+                        let _ = persistentWriteLine(h, jsonStringify(VObj([
+                            ("jsonrpc", VStr("2.0")),
+                            ("id", idVal),
+                            ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
+                        ])));
+                        ()
+                    }
+                } else if (respId == expectedId && meth == "") {
+                    result <- Ok(v);
+                    done <- true
+                }
+            },
+        }
+    };
     while (!@done) {
         match chanRecv(h.lineCh) {
             None -> {
@@ -1329,34 +1704,9 @@ def waitForJsonRpcResponse(
                 done <- true
             },
             Some(ReadHeartbeat) -> (),
-            Some(ReadLine(rawLine)) -> {
-                touchPersistentActivity(h);
-                match jsonParse(strTrim(rawLine)) {
-                    Err(_) -> (),
-                    Ok(v) -> {
-                        let respId = jsonRpcIdToStr(v);
-                        let meth = strTrim(valStr(v, "method", ""));
-                        if (meth != "" && respId != "" && autoAnswerRequests) {
-                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(respId) };
-                            if (meth == "session/request_permission") {
-                                let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
-                                let _ = persistentWriteLine(h, buildAcpPermissionResponse(idVal, params));
-                                ()
-                            } else {
-                                let _ = persistentWriteLine(h, jsonStringify(VObj([
-                                    ("jsonrpc", VStr("2.0")),
-                                    ("id", idVal),
-                                    ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
-                                ])));
-                                ()
-                            }
-                        } else if (respId == expectedId && meth == "") {
-                            result <- Ok(v);
-                            done <- true
-                        }
-                    },
-                }
-            },
+            Some(ReadReplayDone { latestOffset: _, alive: _, exitCode: _, signal: _ }) -> (),
+            Some(ReadLine(rawLine)) -> handleRpcLine(rawLine),
+            Some(ReadShimLine { offset: _, line }) -> handleRpcLine(line),
         }
     };
     unregisterChildDeadline(hub, deadlineKey);
@@ -1722,7 +2072,7 @@ pub def acquireOrOpenPersistentSessionWithCmd(
                         },
                         _ -> ("", ""),
                     };
-                    match spawnPersistentHandleRaw(spec, cmdOverride, logFilePath, stateDirPath) {
+                    match spawnPersistentHandleRaw(hub, spec, cmdOverride, logFilePath, stateDirPath) {
                         Err(e) -> {
                             out <- POpenFatal("failed to spawn persistent CLI: " + e);
                             done <- true
@@ -1740,6 +2090,12 @@ pub def acquireOrOpenPersistentSessionWithCmd(
                             };
                             match hsRes {
                                 POpenReady { handle: readyH, resumedOk, sessionId, reused } -> {
+                                    updatePersistentShimCtx(readyH, (c: ShimCtx) -> ShimCtx {
+                                        ..c,
+                                        remoteSessionId: if (sessionId != "") sessionId else strTrim(mvarRead(readyH.remoteSessionId)),
+                                        currentModelId: strTrim(mvarRead(readyH.currentModelId)),
+                                        nextReqId: atomicLoad(readyH.nextReqId),
+                                    });
                                     putPersistentSession(hub, spec.sessionKey, readyH);
                                     out <- POpenReady { handle: readyH, resumedOk: resumedOk, sessionId: sessionId, reused: reused };
                                     done <- true
@@ -1803,23 +2159,35 @@ data CliProtoOps {
     collectRemainingSteers: () -> List String,
 }
 
-/// Execute one streaming turn on an already-open `PersistentHandle`.
-/// Uses a single shared event loop parameterized by `CliProtoOps` (ACP / Claude / Codex) for
-/// live event delivery, in-flight steering, `toolsLost` detection, stall/inactivity timeout, and abort.
-pub def runTurnOnPersistentHandle(
+/// Execute one streaming turn (fresh or re-attached) on an already-open `PersistentHandle`.
+pub def runTurnOnPersistentHandleWithAttach(
     hub: RuntimeHub,
     h: PersistentHandle,
     promptText: String,
     imagePaths: List String,
     timeoutMs: Int,
+    isReattach: Bool,
+    replayUntilOffset: Int,
+    reattachInitOwnerId: String,
+    reattachActiveOwnerId: String,
+    reattachStartReqId: String,
+    onBeforeSendPrompt: (Int, String, String) -> Void,
     onEvent: (PersistentEvent) -> Void
 ): PersistentTurnResult = {
-    markPersistentTurnStart(h);
+    if (isReattach) {
+        atomicStore(h.aborting, 0);
+        atomicStore(h.stalledFlag, 0);
+        atomicStore(h.toolNudged, 0);
+        atomicStore(h.lastActivityMonoMs, monotonicMs());
+        atomicStore(h.busy, 1)
+    } else {
+        markPersistentTurnStart(h)
+    };
     let effTimeout = if (timeoutMs > 0) timeoutMs else 0;
     let deadlineKey = "turn:" + h.key;
     let timedOutFlag = atomicNew(0);
     if (effTimeout > 0) {
-        registerSlidingChildDeadline(hub, deadlineKey, h.child, h.lastActivityMonoMs, effTimeout, timedOutFlag)
+        registerSlidingPersistentDeadline(hub, deadlineKey, h, h.lastActivityMonoMs, effTimeout, timedOutFlag)
     };
 
     let hadSideEffects = cell false;
@@ -1831,12 +2199,16 @@ pub def runTurnOnPersistentHandle(
     let openToolStack: Cell (List (String, String)) = cell Nil;
     let unconsumedSteersRev: Cell (List String) = cell Nil;
     let thoughtBufCell = cell bytesNew();
+    let isReplayingCell = cell (isReattach && replayUntilOffset > 0);
+    let lastReplayedPhase: Cell (Option (String, String)) = cell None;
 
     let flushThoughtClean = () -> {
         let th = strTrim(bytesToString(@thoughtBufCell));
         if (th != "") {
             thoughtBufCell <- bytesNew();
-            onEvent(PEvThought(th))
+            if (!@isReplayingCell) {
+                onEvent(PEvThought(th))
+            }
         }
     };
     let textSegBufCell = cell bytesNew();
@@ -1845,7 +2217,9 @@ pub def runTurnOnPersistentHandle(
         let seg = strTrim(bytesToString(@textSegBufCell));
         if (seg != "") {
             textSegBufCell <- bytesNew();
-            onEvent(PEvTextSegment(seg))
+            if (!@isReplayingCell) {
+                onEvent(PEvTextSegment(seg))
+            }
         }
     };
 
@@ -1888,10 +2262,6 @@ pub def runTurnOnPersistentHandle(
         _ -> "tool",
     };
 
-    /// When a foreground tool call has been silent for `h.stallTimeoutMs` (default 10m) with no active
-    /// subagents, inject a single non-activity-resetting nudge into the live session (just like `still.fail`
-    /// reminding an agent that has waited too long) so it can inspect, recover, or kill a hung command before
-    /// the hard `openToolStallTimeoutMs` (30m) watchdog terminates the turn.
     let checkLongOpenToolNudge = (nowMono: Int) -> {
         let openCnt = atomicLoad(h.openToolCalls);
         let activeSub = atomicLoad(h.activeSubagents);
@@ -1931,9 +2301,6 @@ pub def runTurnOnPersistentHandle(
             }
         } else 0;
         if (@logAdvanced) {
-            // Only count `acp.log` updates as live turn activity when an actual upstream retry/backoff
-            // notice is present — periodic background `fetchAvailableModels` / `loadCodeAssist` / token
-            // refresh lines happen every ~6m even during a deadlocked command and must NOT mask hangs.
             match readFile(h.logFilePath) {
                 Ok(logTxt) -> match detectAgyLogRetryNotice(logTxt) {
                     Some(retryMsg) -> {
@@ -2013,6 +2380,7 @@ pub def runTurnOnPersistentHandle(
     };
 
     let emitEvent = (ev: PersistentEvent) -> {
+        let replaying = @isReplayingCell;
         match ev {
             PEvThought(delta) -> {
                 flushTextSegClean();
@@ -2024,7 +2392,9 @@ pub def runTurnOnPersistentHandle(
                 let _ = bytesPushStr(accText, delta);
                 let _ = bytesPushStr(@textSegBufCell, delta);
                 lastTextMono <- monotonicMs();
-                onEvent(ev)
+                if (!replaying) {
+                    onEvent(ev)
+                }
             },
             PEvToolCall { callId, toolName, inputJson } -> {
                 flushThoughtClean();
@@ -2039,7 +2409,10 @@ pub def runTurnOnPersistentHandle(
                     callIdToTool <- Cons((callId, toolName), @callIdToTool)
                 };
                 openToolStack <- Cons((callId, toolName), @openToolStack);
-                onEvent(PEvToolCall { callId: callId, toolName: toolName, inputJson: inputJson })
+                lastReplayedPhase <- Some(("tool", "Running " + toolName + "…"));
+                if (!replaying) {
+                    onEvent(PEvToolCall { callId: callId, toolName: toolName, inputJson: inputJson })
+                }
             },
             PEvToolResult { callId, toolName, output, isError, durationMs } -> {
                 decPersistentOpenCalls(h);
@@ -2051,37 +2424,55 @@ pub def runTurnOnPersistentHandle(
                         toolsLostDetail <- if (strLen(output) > 300) strSlice(output, 0, 300) else output
                     }
                 };
-                onEvent(PEvToolResult {
-                    callId: callId,
-                    toolName: effName,
-                    output: output,
-                    isError: isError,
-                    durationMs: durationMs,
-                })
+                if (replaying) {
+                    // During replay, notify handler for call-level tracking without persisting duplicate entries:
+                    // wait — `onEvent` persists to disk, so skip `onEvent` here; `sawSentVisible` for Router
+                    // `send_message` is detected directly below if needed, or checked via `loadSession`.
+                    ()
+                } else {
+                    onEvent(PEvToolResult {
+                        callId: callId,
+                        toolName: effName,
+                        output: output,
+                        isError: isError,
+                        durationMs: durationMs,
+                    })
+                }
             },
             PEvPhase { kind, text } -> {
-                // While foreground tool calls are still in flight, do not overwrite tool status with generic "requesting".
                 if (kind == "requesting" && atomicLoad(h.openToolCalls) > 0) {
                     ()
                 } else {
-                    onEvent(PEvPhase { kind: kind, text: text })
+                    lastReplayedPhase <- Some((kind, text));
+                    if (!replaying) {
+                        onEvent(PEvPhase { kind: kind, text: text })
+                    }
                 }
             },
             PEvSessionId(sid) -> {
                 if (strTrim(sid) != "") {
                     let _ = mvarTake(h.remoteSessionId);
-                    mvarPut(h.remoteSessionId, strTrim(sid))
+                    mvarPut(h.remoteSessionId, strTrim(sid));
+                    if (!replaying) {
+                        updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx { ..c, remoteSessionId: strTrim(sid) })
+                    }
                 };
-                onEvent(ev)
+                if (!replaying) {
+                    onEvent(ev)
+                }
             },
             PEvModel(mdl) -> {
                 if (strTrim(mdl) != "") {
                     let _ = mvarTake(h.currentModelId);
                     mvarPut(h.currentModelId, strTrim(mdl))
                 };
+                if (!replaying) {
+                    onEvent(ev)
+                }
+            },
+            _ -> if (!replaying) {
                 onEvent(ev)
             },
-            _ -> onEvent(ev),
         }
     };
     let emitEventList = (evs: List PersistentEvent) -> forEach(evs, (ev: PersistentEvent) -> emitEvent(ev));
@@ -2111,23 +2502,35 @@ pub def runTurnOnPersistentHandle(
             },
         };
 
-    let ops = match h.protocol {
+    let (initOwnerIdMeta, startReqIdMeta, ops) = match h.protocol {
         ProtoAgyAcp -> {
             let sid = strTrim(mvarRead(h.remoteSessionId));
-            let initOwnerId = "prompt:" + intToStr(atomicAdd(h.nextReqId, 1) + 1);
-            let activeOwnerId = cell initOwnerId;
-            let supersededIds: Cell (List String) = cell Nil;
+            let initOwnerId = if (isReattach && strTrim(reattachInitOwnerId) != "") {
+                strTrim(reattachInitOwnerId)
+            } else {
+                "prompt:" + intToStr(atomicAdd(h.nextReqId, 1) + 1)
+            };
+            let effActiveInit = if (isReattach && strTrim(reattachActiveOwnerId) != "") {
+                strTrim(reattachActiveOwnerId)
+            } else {
+                initOwnerId
+            };
+            let activeOwnerId = cell effActiveInit;
+            let supersededIds: Cell (List String) = cell (
+                if (isReattach && effActiveInit != initOwnerId) [initOwnerId] else Nil
+            );
             let _ = mvarTake(h.activeTurnId);
-            mvarPut(h.activeTurnId, initOwnerId);
+            mvarPut(h.activeTurnId, effActiveInit);
             let syncOwnerFromSteers = () -> forEach(peekPendingSteers(h), (sr: SteerRecord) -> {
                 if (sr.reqId != @activeOwnerId && !contains(@supersededIds, sr.reqId)) {
                     supersededIds <- Cons(@activeOwnerId, @supersededIds);
                     activeOwnerId <- sr.reqId;
                     let _ = mvarTake(h.activeTurnId);
-                    mvarPut(h.activeTurnId, sr.reqId)
+                    mvarPut(h.activeTurnId, sr.reqId);
+                    updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx { ..c, activeTurnId: sr.reqId })
                 }
             });
-            CliProtoOps {
+            (initOwnerId, "", CliProtoOps {
                 label: "agy acp",
                 onHeartbeat: () -> probeAgyHeartbeat(sid),
                 sendPrompt: () -> persistentWriteLine(h, jsonStringify(VObj([
@@ -2145,9 +2548,12 @@ pub def runTurnOnPersistentHandle(
                     let meth = strTrim(valStr(v, "method", ""));
                     let rid = jsonRpcIdToStr(v);
                     if (meth == "session/request_permission" && rid != "") {
-                        let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
-                        let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
-                        let _ = persistentWriteLine(h, buildAcpPermissionResponse(idVal, params));
+                        if (!@isReplayingCell) {
+                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                            let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
+                            let _ = persistentWriteLine(h, buildAcpPermissionResponse(idVal, params));
+                            ()
+                        };
                         None
                     } else if (meth == "session/update") {
                         match valField(v, "params") {
@@ -2159,12 +2565,15 @@ pub def runTurnOnPersistentHandle(
                         };
                         None
                     } else if (meth != "" && rid != "") {
-                        let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
-                        let _ = persistentWriteLine(h, jsonStringify(VObj([
-                            ("jsonrpc", VStr("2.0")),
-                            ("id", idVal),
-                            ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
-                        ])));
+                        if (!@isReplayingCell) {
+                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                            let _ = persistentWriteLine(h, jsonStringify(VObj([
+                                ("jsonrpc", VStr("2.0")),
+                                ("id", idVal),
+                                ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))])),
+                            ])));
+                            ()
+                        };
                         None
                     } else if (rid != "" && meth == "") {
                         syncOwnerFromSteers();
@@ -2200,9 +2609,9 @@ pub def runTurnOnPersistentHandle(
                         None
                     }
                 },
-            }
+            })
         },
-        ProtoClaudeStream -> CliProtoOps {
+        ProtoClaudeStream -> ("", "", CliProtoOps {
             label: "claude",
             onHeartbeat: flushQuietTextHeartbeat,
             sendPrompt: () -> persistentWriteLine(h, buildClaudeUserMessageJson(promptText)),
@@ -2243,7 +2652,7 @@ pub def runTurnOnPersistentHandle(
                     },
                 }
             },
-        },
+        }),
         ProtoCodexAppServer -> {
             let tid = strTrim(mvarRead(h.remoteSessionId));
             let imgItems = listMap(
@@ -2251,10 +2660,17 @@ pub def runTurnOnPersistentHandle(
                 (p: String) -> VObj([("type", VStr("localImage")), ("path", VStr(strTrim(p)))])
             );
             let inputItems = Cons(VObj([("type", VStr("text")), ("text", VStr(promptText))]), imgItems);
-            let startReqNum = atomicAdd(h.nextReqId, 1) + 1;
+            let startReqNum = if (isReattach && strTrim(reattachStartReqId) != "") {
+                match parseInt(strTrim(reattachStartReqId)) {
+                    Ok(n) -> n,
+                    Err(_) -> atomicAdd(h.nextReqId, 1) + 1,
+                }
+            } else {
+                atomicAdd(h.nextReqId, 1) + 1
+            };
             let startReqId = intToStr(startReqNum);
             let collectCodexSteers = () -> listAppend(listRev(@unconsumedSteersRev), collectSteerTexts(takePendingSteers(h)));
-            CliProtoOps {
+            ("", startReqId, CliProtoOps {
                 label: "codex app-server",
                 onHeartbeat: flushQuietTextHeartbeat,
                 sendPrompt: () -> persistentWriteLine(h, jsonStringify(VObj([
@@ -2277,7 +2693,10 @@ pub def runTurnOnPersistentHandle(
                                         let turnId = strTrim(valStr(tObj, "id", ""));
                                         if (turnId != "") {
                                             let _ = mvarTake(h.activeTurnId);
-                                            mvarPut(h.activeTurnId, turnId)
+                                            mvarPut(h.activeTurnId, turnId);
+                                            if (!@isReplayingCell) {
+                                                updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx { ..c, activeTurnId: turnId })
+                                            }
                                         }
                                     },
                                     None -> (),
@@ -2295,13 +2714,16 @@ pub def runTurnOnPersistentHandle(
                         };
                         None
                     } else if (meth != "" && rid != "") {
-                        let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
-                        let reply = if (strContains(toLowerAscii(meth), "approval")) {
-                            VObj([("id", idVal), ("result", VObj([("decision", VStr("accept"))]))])
-                        } else {
-                            VObj([("id", idVal), ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))]))])
+                        if (!@isReplayingCell) {
+                            let idVal = match valField(v, "id") { Some(iv) -> iv, None -> VStr(rid) };
+                            let reply = if (strContains(toLowerAscii(meth), "approval")) {
+                                VObj([("id", idVal), ("result", VObj([("decision", VStr("accept"))]))])
+                            } else {
+                                VObj([("id", idVal), ("error", VObj([("code", VInt(-32601)), ("message", VStr(meth + " is not supported"))]))])
+                            };
+                            let _ = persistentWriteLine(h, jsonStringify(reply));
+                            ()
                         };
-                        let _ = persistentWriteLine(h, jsonStringify(reply));
                         None
                     } else if (meth != "") {
                         let params = match valField(v, "params") { Some(p) -> p, None -> VObj([]) };
@@ -2311,7 +2733,10 @@ pub def runTurnOnPersistentHandle(
                                     let turnId = strTrim(valStr(tObj, "id", ""));
                                     if (turnId != "") {
                                         let _ = mvarTake(h.activeTurnId);
-                                        mvarPut(h.activeTurnId, turnId)
+                                        mvarPut(h.activeTurnId, turnId);
+                                        if (!@isReplayingCell) {
+                                            updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx { ..c, activeTurnId: turnId })
+                                        }
                                     }
                                 },
                                 None -> (),
@@ -2356,33 +2781,44 @@ pub def runTurnOnPersistentHandle(
                         None
                     }
                 },
-            }
+            })
         },
     };
 
     let makeDisconnectOutcome = (eofDetailOpt: Option String) -> {
-        let remSteers = ops.collectRemainingSteers();
-        let stallCode = atomicLoad(h.stalledFlag);
-        let wasStalled = stallCode != 0;
-        let wasAborted = atomicLoad(h.aborting) != 0;
-        let wasTimedOut = atomicLoad(timedOutFlag) != 0;
-        let sidNow = strTrim(mvarRead(h.remoteSessionId));
-        if (wasAborted) {
-            PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
+        if (atomicLoad(h.detached) != 0) {
+            PTurnDetached
         } else {
-            let detail = match eofDetailOpt { Some(d) -> strTrim(d), None -> "" };
-            let msg = if (stallCode == 2) ops.label + " turn stalled while running tool (no output)"
-                else if (wasStalled) ops.label + " turn stalled (no output)"
-                else if (wasTimedOut) ops.label + " turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
-                else match eofDetailOpt {
-                    None -> ops.label + " stream closed unexpectedly",
-                    Some(_) -> if (detail != "") ops.label + " exited mid-turn: " + detail else ops.label + " exited unexpectedly mid-turn",
-                };
-            mkTurnErr(msg, sidNow, wasStalled, detail != "" && shouldResetPersistentResumeError(detail), remSteers)
+            let remSteers = ops.collectRemainingSteers();
+            let stallCode = atomicLoad(h.stalledFlag);
+            let wasStalled = stallCode != 0;
+            let wasAborted = atomicLoad(h.aborting) != 0;
+            let wasTimedOut = atomicLoad(timedOutFlag) != 0;
+            let sidNow = strTrim(mvarRead(h.remoteSessionId));
+            if (wasAborted) {
+                PTurnAborted { sessionId: sidNow, hadSideEffects: @hadSideEffects }
+            } else {
+                let detail = match eofDetailOpt { Some(d) -> strTrim(d), None -> "" };
+                let msg = if (stallCode == 2) ops.label + " turn stalled while running tool (no output)"
+                    else if (wasStalled) ops.label + " turn stalled (no output)"
+                    else if (wasTimedOut) ops.label + " turn inactivity timed out after " + intToStr(effTimeout) + "ms without output"
+                    else match eofDetailOpt {
+                        None -> ops.label + " stream closed unexpectedly",
+                        Some(_) -> if (detail != "") ops.label + " exited mid-turn: " + detail else ops.label + " exited unexpectedly mid-turn",
+                    };
+                mkTurnErr(msg, sidNow, wasStalled, detail != "" && shouldResetPersistentResumeError(detail), remSteers)
+            }
         }
     };
 
-    let outcome: Cell PersistentTurnResult = cell (match ops.sendPrompt() {
+    let sendRes = if (isReattach) {
+        Ok(())
+    } else {
+        onBeforeSendPrompt(atomicLoad(h.latestOffset), initOwnerIdMeta, startReqIdMeta);
+        ops.sendPrompt()
+    };
+
+    let outcome: Cell PersistentTurnResult = cell (match sendRes {
         Err(we) -> PTurnErr {
             err: ops.label + " prompt write failed: " + we,
             sessionId: strTrim(mvarRead(h.remoteSessionId)),
@@ -2393,23 +2829,43 @@ pub def runTurnOnPersistentHandle(
             unconsumedSteers: Nil,
         },
         Ok(()) -> {
-            onEvent(PEvPhase { kind: "requesting", text: "Waiting for model…" });
+            if (!isReattach) {
+                onEvent(PEvPhase { kind: "requesting", text: "Waiting for model…" })
+            };
             let res: Cell (Option PersistentTurnResult) = cell None;
+            let handleLineMsg = (rawLine: String, off: Int) -> {
+                if (off > 0) {
+                    isReplayingCell <- (replayUntilOffset > 0 && off <= replayUntilOffset)
+                };
+                if (!@isReplayingCell) {
+                    touchPersistentActivity(h)
+                };
+                match jsonParse(strTrim(rawLine)) {
+                    Err(_) -> (),
+                    Ok(v) -> match ops.onJsonLine(v) {
+                        Some(finalRes) -> res <- Some(finalRes),
+                        None -> (),
+                    },
+                }
+            };
             while (match @res { None -> true, Some(_) -> false }) {
                 match chanRecv(h.lineCh) {
                     None -> res <- Some(makeDisconnectOutcome(None)),
                     Some(ReadEof(errTxt)) -> res <- Some(makeDisconnectOutcome(Some(errTxt))),
                     Some(ReadHeartbeat) -> ops.onHeartbeat(),
-                    Some(ReadLine(rawLine)) -> {
-                        touchPersistentActivity(h);
-                        match jsonParse(strTrim(rawLine)) {
-                            Err(_) -> (),
-                            Ok(v) -> match ops.onJsonLine(v) {
-                                Some(finalRes) -> res <- Some(finalRes),
-                                None -> (),
+                    Some(ReadReplayDone { latestOffset: _, alive: _, exitCode: _, signal: _ }) -> {
+                        isReplayingCell <- false;
+                        match @openToolStack {
+                            Cons((_, nm), _) if (strTrim(nm) != "") ->
+                                onEvent(PEvPhase { kind: "tool", text: "Running " + strTrim(nm) + "…" }),
+                            _ -> match @lastReplayedPhase {
+                                Some((k, txt)) -> onEvent(PEvPhase { kind: k, text: txt }),
+                                None -> onEvent(PEvPhase { kind: "thinking", text: "Thinking…" }),
                             },
                         }
                     },
+                    Some(ReadLine(rawLine)) -> handleLineMsg(rawLine, 0),
+                    Some(ReadShimLine { offset, line }) -> handleLineMsg(line, offset),
                 }
             };
             match @res {
@@ -2423,25 +2879,56 @@ pub def runTurnOnPersistentHandle(
     if (effTimeout > 0) {
         unregisterChildDeadline(hub, deadlineKey)
     };
-    markPersistentTurnEnd(h);
-
-    // Dispose dead/corrupted/toolsLost/stalled handles immediately; keep healthy handles warm in hub.
     match @outcome {
-        PTurnOk { sessionId: _, text: _, hadSideEffects: _, toolsLost, toolsLostDetail: _, unconsumedSteers: _, logFilePath: _ } ->
-            if (toolsLost || atomicLoad(h.closed) != 0) {
-                let _ = disposePersistentSession(hub, h.key);
-                ()
-            },
-        PTurnAborted { sessionId: _, hadSideEffects: _ } ->
-            if (atomicLoad(h.closed) != 0) {
-                let _ = disposePersistentSession(hub, h.key);
-                ()
-            },
-        PTurnErr { err: _, sessionId: _, hadSideEffects: _, toolsLost: _, stalled: _, resumeCorrupted: _, unconsumedSteers: _ } -> {
-            let _ = disposePersistentSession(hub, h.key);
-            ()
+        PTurnDetached -> (),
+        _ -> {
+            markPersistentTurnEnd(h);
+            updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx {
+                ..c,
+                inTurn: false,
+                activeTurnId: "",
+                savedOffset: atomicLoad(h.latestOffset),
+                nextReqId: atomicLoad(h.nextReqId),
+                remoteSessionId: strTrim(mvarRead(h.remoteSessionId)),
+                currentModelId: strTrim(mvarRead(h.currentModelId)),
+                pendingSteers: Nil,
+            });
+            // Dispose dead/corrupted/toolsLost/stalled handles immediately; keep healthy handles warm in hub.
+            match @outcome {
+                PTurnOk { sessionId: _, text: _, hadSideEffects: _, toolsLost, toolsLostDetail: _, unconsumedSteers: _, logFilePath: _ } ->
+                    if (toolsLost || atomicLoad(h.closed) != 0) {
+                        let _ = disposePersistentSession(hub, h.key);
+                        ()
+                    },
+                PTurnAborted { sessionId: _, hadSideEffects: _ } ->
+                    if (atomicLoad(h.closed) != 0) {
+                        let _ = disposePersistentSession(hub, h.key);
+                        ()
+                    },
+                PTurnErr { err: _, sessionId: _, hadSideEffects: _, toolsLost: _, stalled: _, resumeCorrupted: _, unconsumedSteers: _ } -> {
+                    let _ = disposePersistentSession(hub, h.key);
+                    ()
+                },
+                PTurnDetached -> (),
+            }
         },
     };
 
     @outcome
 }
+
+/// Execute one streaming turn on an already-open `PersistentHandle`.
+pub def runTurnOnPersistentHandle(
+    hub: RuntimeHub,
+    h: PersistentHandle,
+    promptText: String,
+    imagePaths: List String,
+    timeoutMs: Int,
+    onEvent: (PersistentEvent) -> Void
+): PersistentTurnResult =
+    runTurnOnPersistentHandleWithAttach(
+        hub, h, promptText, imagePaths, timeoutMs,
+        false, 0, "", "", "",
+        (_off, _initId, _reqId) -> (),
+        onEvent
+    )
