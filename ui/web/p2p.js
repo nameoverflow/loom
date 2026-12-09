@@ -15,6 +15,13 @@
     { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.miwifi.com:3478", "stun:stun.l.google.com:19302"] },
   ];
   const CHUNK_SIZE = 32768;
+  const BUFFER_LOW_WATER = 262144;
+  const BUFFER_HIGH_WATER = 1048576;
+  const BUFFER_WAIT_TIMEOUT_MS = 10000;
+  const LARGE_BODY_THRESHOLD = 65536;
+  const TTFB_TIMEOUT_SMALL_MS = 4500;
+  const TTFB_TIMEOUT_LARGE_MS = 15000;
+  const MAX_CONSECUTIVE_TTFB_TIMEOUTS = 2;
 
   function isLocalHost(host) {
     if (!host) return true;
@@ -81,8 +88,10 @@
   let reconnectTimer = null;
   let reconnectDelayMs = 2000;
   let lastPongAt = 0;
+  let consecutiveTtfbTimeouts = 0;
 
   const pendingReqs = new Map();
+  const pendingSendWaiters = new Set();
   const state = {
     enabled: resolveEnabled(),
     mode: "local", // "local" | "relay" | "connecting" | "p2p"
@@ -95,8 +104,14 @@
   };
 
   function failAllPending(reason) {
+    for (const abortWaiter of Array.from(pendingSendWaiters)) {
+      try { abortWaiter(new Error(reason)); } catch (_) {}
+    }
+    pendingSendWaiters.clear();
     for (const [id, entry] of pendingReqs.entries()) {
       pendingReqs.delete(id);
+      if (entry.clearTtfb) entry.clearTtfb();
+      if (entry.cleanupAbort) entry.cleanupAbort();
       if (!entry.headersReceived) {
         entry.rejectHeaders(new Error(reason));
       } else if (entry.controller) {
@@ -131,6 +146,7 @@
       pc = null;
     }
     connecting = false;
+    consecutiveTtfbTimeouts = 0;
     state.mode = state.enabled ? "relay" : "local";
     state.rttMs = null;
     if (reason) state.lastError = reason;
@@ -155,6 +171,7 @@
     const { meta, payload } = parsed;
     if (meta.t === "pong") {
       lastPongAt = Date.now();
+      consecutiveTtfbTimeouts = 0;
       if (typeof meta.ts === "number") state.rttMs = Math.max(0, lastPongAt - meta.ts);
       notifyStatus();
       return;
@@ -162,6 +179,8 @@
     const entry = pendingReqs.get(meta.id);
     if (!entry) return;
     if (meta.t === "res") {
+      if (entry.clearTtfb) entry.clearTtfb();
+      consecutiveTtfbTimeouts = 0;
       entry.headersReceived = true;
       const hdrs = new Headers();
       if (meta.headers && typeof meta.headers === "object") {
@@ -189,6 +208,7 @@
           },
           cancel() {
             pendingReqs.delete(meta.id);
+            if (entry.cleanupAbort) entry.cleanupAbort();
             if (dc && dc.readyState === "open") {
               try { dc.send(encodeFrame({ t: "abort", id: meta.id })); } catch (_) {}
             }
@@ -203,11 +223,14 @@
       }
     } else if (meta.t === "res_e") {
       pendingReqs.delete(meta.id);
+      if (entry.cleanupAbort) entry.cleanupAbort();
       if (entry.controller) {
         try { entry.controller.close(); } catch (_) {}
       }
     } else if (meta.t === "err") {
       pendingReqs.delete(meta.id);
+      if (entry.clearTtfb) entry.clearTtfb();
+      if (entry.cleanupAbort) entry.cleanupAbort();
       const err = new Error(meta.message || "p2p upstream error");
       if (!entry.headersReceived) entry.rejectHeaders(err);
       else if (entry.controller) {
@@ -252,6 +275,7 @@
       pc = conn;
       const chan = conn.createDataChannel("loom-http", { ordered: true });
       chan.binaryType = "arraybuffer";
+      try { chan.bufferedAmountLowThreshold = BUFFER_LOW_WATER; } catch (_) {}
       dc = chan;
 
       conn.oniceconnectionstatechange = () => {
@@ -266,6 +290,8 @@
         if (chan !== dc) return;
         connecting = false;
         reconnectDelayMs = 2000;
+        consecutiveTtfbTimeouts = 0;
+        try { chan.bufferedAmountLowThreshold = BUFFER_LOW_WATER; } catch (_) {}
         state.mode = "p2p";
         state.lastError = "";
         lastPongAt = Date.now();
@@ -314,6 +340,91 @@
     }
   }
 
+  function waitForBufferLow(chan, signal, timeoutMs) {
+    if (!chan || chan !== dc || chan.readyState !== "open") {
+      return Promise.reject(new Error("p2p not open"));
+    }
+    if (signal && signal.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+    if (typeof chan.bufferedAmount !== "number" || chan.bufferedAmount < BUFFER_HIGH_WATER) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let timer = null;
+      let poll = null;
+      const useListeners = typeof chan.addEventListener === "function" && typeof chan.removeEventListener === "function";
+      const prevOnLow = !useListeners ? chan.onbufferedamountlow : null;
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (poll) { clearInterval(poll); poll = null; }
+        pendingSendWaiters.delete(onTeardown);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        if (useListeners) {
+          chan.removeEventListener("bufferedamountlow", onLow);
+          chan.removeEventListener("close", onClosed);
+          chan.removeEventListener("error", onClosed);
+        } else if (chan.onbufferedamountlow === onLow) {
+          chan.onbufferedamountlow = prevOnLow || null;
+        }
+      };
+      const finishOk = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve();
+      };
+      const finishErr = (err) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(err);
+      };
+      const onLow = () => {
+        if (!useListeners && typeof prevOnLow === "function") {
+          try { prevOnLow.call(chan); } catch (_) {}
+        }
+        if (chan !== dc || chan.readyState !== "open") {
+          finishErr(new Error("p2p closed during backpressure"));
+        } else if (typeof chan.bufferedAmount !== "number" || chan.bufferedAmount < BUFFER_HIGH_WATER) {
+          finishOk();
+        }
+      };
+      const onClosed = () => finishErr(new Error("p2p closed during backpressure"));
+      const onAbort = () => finishErr(new DOMException("Aborted", "AbortError"));
+      const onTeardown = (err) => finishErr(err || new Error("p2p closed"));
+
+      pendingSendWaiters.add(onTeardown);
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (useListeners) {
+        chan.addEventListener("bufferedamountlow", onLow);
+        chan.addEventListener("close", onClosed);
+        chan.addEventListener("error", onClosed);
+      } else {
+        chan.onbufferedamountlow = onLow;
+      }
+      poll = setInterval(() => {
+        if (chan !== dc || chan.readyState !== "open") {
+          finishErr(new Error("p2p closed during backpressure"));
+        } else if (typeof chan.bufferedAmount !== "number" || chan.bufferedAmount < BUFFER_HIGH_WATER) {
+          finishOk();
+        }
+      }, 250);
+      timer = setTimeout(() => {
+        if (chan === dc && chan.readyState === "open" && typeof chan.bufferedAmount === "number" && chan.bufferedAmount < BUFFER_HIGH_WATER) {
+          finishOk();
+        } else {
+          finishErr(new Error("p2p send buffer timeout"));
+        }
+      }, Math.max(500, timeoutMs || BUFFER_WAIT_TIMEOUT_MS));
+    });
+  }
+
   async function p2pFetch(path, init) {
     const method = ((init && init.method) || "GET").toUpperCase();
     const hdrObj = {};
@@ -322,7 +433,8 @@
       h.forEach((v, k) => { hdrObj[k] = v; });
     }
     const acceptHdr = String(hdrObj["accept"] || "").toLowerCase();
-    if (typeof DecompressionStream === "function" && !hdrObj["accept-encoding"] && !acceptHdr.includes("text/event-stream")) {
+    const isSse = acceptHdr.includes("text/event-stream");
+    if (typeof DecompressionStream === "function" && !hdrObj["accept-encoding"] && !isSse) {
       hdrObj["accept-encoding"] = "gzip";
     }
     let bodyBytes = null;
@@ -340,9 +452,11 @@
       }
     }
 
-    if (!dc || dc.readyState !== "open") {
+    const chan = dc;
+    if (!chan || chan.readyState !== "open") {
       throw new Error("p2p not open");
     }
+    try { chan.bufferedAmountLowThreshold = BUFFER_LOW_WATER; } catch (_) {}
 
     const reqId = nextReqId++;
     const signal = init && init.signal;
@@ -350,44 +464,123 @@
       throw new DOMException("Aborted", "AbortError");
     }
 
+    const totalLen = bodyBytes ? bodyBytes.byteLength : 0;
+    const ttfbMs = totalLen > LARGE_BODY_THRESHOLD ? TTFB_TIMEOUT_LARGE_MS : TTFB_TIMEOUT_SMALL_MS;
+
     return new Promise((resolveHeaders, rejectHeaders) => {
-      const entry = { headersReceived: false, resolveHeaders, rejectHeaders, controller: null };
+      let settled = false;
+      let ttfbTimer = null;
+      let sentHeader = false;
+      const clearTtfb = () => {
+        if (ttfbTimer) {
+          clearTimeout(ttfbTimer);
+          ttfbTimer = null;
+        }
+      };
+      const entry = {
+        headersReceived: false,
+        resolveHeaders: (res) => {
+          settled = true;
+          clearTtfb();
+          resolveHeaders(res);
+        },
+        rejectHeaders: (err) => {
+          settled = true;
+          clearTtfb();
+          rejectHeaders(err);
+        },
+        clearTtfb,
+        cleanupAbort: null,
+        controller: null,
+      };
       pendingReqs.set(reqId, entry);
 
       const onAbort = () => {
         pendingReqs.delete(reqId);
-        if (dc && dc.readyState === "open") {
-          try { dc.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+        clearTtfb();
+        if (chan === dc && chan.readyState === "open") {
+          try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
         }
-        if (!entry.headersReceived) rejectHeaders(new DOMException("Aborted", "AbortError"));
+        if (!entry.headersReceived && !settled) entry.rejectHeaders(new DOMException("Aborted", "AbortError"));
         else if (entry.controller) {
           try { entry.controller.error(new DOMException("Aborted", "AbortError")); } catch (_) {}
         }
       };
-      if (signal) signal.addEventListener("abort", onAbort, { once: true });
-
-      try {
-        const totalLen = bodyBytes ? bodyBytes.byteLength : 0;
-        if (totalLen <= CHUNK_SIZE) {
-          dc.send(encodeFrame({ t: "req", id: reqId, method, path, headers: hdrObj, end: true }, bodyBytes));
-        } else {
-          let off = 0;
-          dc.send(encodeFrame(
-            { t: "req", id: reqId, method, path, headers: hdrObj, end: false },
-            bodyBytes.subarray(0, CHUNK_SIZE)
-          ));
-          off = CHUNK_SIZE;
-          while (off < totalLen) {
-            const end = Math.min(totalLen, off + CHUNK_SIZE);
-            dc.send(encodeFrame({ t: "req_c", id: reqId }, bodyBytes.subarray(off, end)));
-            off = end;
-          }
-          dc.send(encodeFrame({ t: "req_e", id: reqId }));
-        }
-      } catch (err) {
-        pendingReqs.delete(reqId);
-        rejectHeaders(err);
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+        entry.cleanupAbort = () => {
+          try { signal.removeEventListener("abort", onAbort); } catch (_) {}
+        };
       }
+
+      const armTtfbTimer = () => {
+        if (isSse || settled || entry.headersReceived || ttfbTimer) return;
+        ttfbTimer = setTimeout(() => {
+          ttfbTimer = null;
+          if (settled || entry.headersReceived) return;
+          pendingReqs.delete(reqId);
+          if (entry.cleanupAbort) entry.cleanupAbort();
+          if (chan === dc && chan.readyState === "open") {
+            try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+          }
+          consecutiveTtfbTimeouts++;
+          entry.rejectHeaders(new Error("p2p ttfb timeout"));
+          if (consecutiveTtfbTimeouts >= MAX_CONSECUTIVE_TTFB_TIMEOUTS) {
+            consecutiveTtfbTimeouts = 0;
+            teardown("p2p ttfb timeout", true);
+          }
+        }, ttfbMs);
+      };
+
+      (async () => {
+        try {
+          if (totalLen <= CHUNK_SIZE) {
+            await waitForBufferLow(chan, signal, BUFFER_WAIT_TIMEOUT_MS);
+            if (settled || chan !== dc || chan.readyState !== "open") {
+              throw new Error("p2p closed before send");
+            }
+            chan.send(encodeFrame({ t: "req", id: reqId, method, path, headers: hdrObj, end: true }, bodyBytes));
+            sentHeader = true;
+            armTtfbTimer();
+          } else {
+            await waitForBufferLow(chan, signal, BUFFER_WAIT_TIMEOUT_MS);
+            if (settled || chan !== dc || chan.readyState !== "open") {
+              throw new Error("p2p closed before send");
+            }
+            chan.send(encodeFrame(
+              { t: "req", id: reqId, method, path, headers: hdrObj, end: false },
+              bodyBytes.subarray(0, CHUNK_SIZE)
+            ));
+            sentHeader = true;
+            let off = CHUNK_SIZE;
+            while (off < totalLen) {
+              await waitForBufferLow(chan, signal, BUFFER_WAIT_TIMEOUT_MS);
+              if (settled || chan !== dc || chan.readyState !== "open") {
+                throw new Error("p2p closed while sending chunks");
+              }
+              const end = Math.min(totalLen, off + CHUNK_SIZE);
+              chan.send(encodeFrame({ t: "req_c", id: reqId }, bodyBytes.subarray(off, end)));
+              off = end;
+            }
+            await waitForBufferLow(chan, signal, BUFFER_WAIT_TIMEOUT_MS);
+            if (settled || chan !== dc || chan.readyState !== "open") {
+              throw new Error("p2p closed before req_e");
+            }
+            chan.send(encodeFrame({ t: "req_e", id: reqId }));
+            armTtfbTimer();
+          }
+        } catch (err) {
+          pendingReqs.delete(reqId);
+          clearTtfb();
+          if (entry.cleanupAbort) entry.cleanupAbort();
+          if (sentHeader && chan === dc && chan.readyState === "open") {
+            try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+          }
+          if (!settled && !entry.headersReceived) {
+            entry.rejectHeaders(err);
+          }
+        }
+      })();
     });
   }
 

@@ -35,15 +35,18 @@ use carafe.{
     col, emptyBox, onImageRequest, httpRequest, sseSubscribe, sseClose
 }
 use transport.{
-    CacheDiskEntry, LoomIosConfig, LoomTransport, artifactCacheFileName, base64EncodeStr,
-    byteStringToImmChars, gzipDecompress, gzipDecompressWithLimit, immCharsToByteString,
-    isLikelyImageBytes, loadOutboxJsonAt, newLoomTransport,
-    parseQuicHttpResponse, readFileSliceToByteString, saveOutboxJsonAtomicAt,
-    sortCacheEntriesOldestFirst, transportAbortedReqCount, transportActiveBase, transportCloseQuic,
-    transportDispatchedBaseCount, transportDrainMainThread, transportHandleHostHttpResponse,
-    transportHandleImageRequest, transportIsQuicConnected, transportScheduleUpgrade,
-    transportSetArtifactCache, transportStartBootstrap, transportStatus, transportWaitForWake,
-    transportWakeHandle, transportWrapHost, generateHighEntropyIosNonce
+    CacheDiskEntry, LoomIosConfig, LoomTransport, NetworkPathSnapshot, artifactCacheFileName, base64EncodeStr,
+    byteStringToImmChars, computeQuicBackoffMsWithJitter, gzipDecompress, gzipDecompressWithLimit,
+    immCharsToByteString, isLikelyImageBytes, loadOutboxJsonAt, loadSnapCacheJsonAt, newLoomTransport,
+    parseNetworkPathSnapshot, parseQuicHttpResponse, readFileSliceToByteString, readNativeNetworkPathSnapshot,
+    saveOutboxJsonAtomicAt, saveSnapCacheJsonAtomicAt, sortCacheEntriesOldestFirst,
+    transportAbortedReqCount, transportActiveBase, transportApplyNetworkPath, transportBackoffAttemptCount,
+    transportCloseQuic, transportDispatchedBaseCount, transportDrainMainThread, transportDropActiveQuicForTest,
+    transportHandleHostHttpResponse, transportHandleImageRequest, transportIsQuicConnected,
+    transportNetworkPath, transportOnNetworkPathChange, transportScheduleUpgrade, transportSetArtifactCache,
+    transportSetBackoffTimingForTest, transportSetForeground, transportStartBootstrap,
+    transportStartNetworkMonitor, transportStatus, transportStopNetworkMonitor,
+    transportWaitForWake, transportWakeHandle, transportWrapHost, generateHighEntropyIosNonce
 }
 
 def bytesFromIntListStr(xs: List Int): String = {
@@ -1386,6 +1389,209 @@ def main(): Void = {
         transportHandleHostHttpResponse(trAb, rtAb, 902, 200, "late");
         assert(transportAbortedReqCount(trAb) == 0);
         transportCloseQuic(trAb);
+        ()
+    };
+
+    // Wave 3 (P2): NWPathMonitor + path switch self-healing + QUIC backoff + cold-start snapshot persistence
+    {
+        // 1) Pure backoff math & jitter cap
+        assert(computeQuicBackoffMsWithJitter(0, 3000, 30000, 0) == 3000);
+        assert(computeQuicBackoffMsWithJitter(1, 3000, 30000, 0) == 6000);
+        assert(computeQuicBackoffMsWithJitter(2, 3000, 30000, 0) == 12000);
+        assert(computeQuicBackoffMsWithJitter(3, 3000, 30000, 0) == 24000);
+        assert(computeQuicBackoffMsWithJitter(4, 3000, 30000, 0) == 30000);
+        assert(computeQuicBackoffMsWithJitter(0, 3000, 30000, 25) == 3750);
+        assert(computeQuicBackoffMsWithJitter(3, 3000, 30000, 25) == 30000);
+
+        // 2) parseNetworkPathSnapshot + live native NWPathMonitor start/snapshot/stop
+        match parseNetworkPathSnapshot("{\"generation\":5,\"satisfied\":true,\"interfaceKind\":\"cellular\",\"isExpensive\":true,\"isConstrained\":true}") {
+            Ok(np) -> {
+                assert(np.generation == 5 && np.satisfied && np.interfaceKind == "cellular");
+                assert(np.isExpensive && np.isConstrained)
+            },
+            Err(e) -> panic("parseNetworkPathSnapshot failed: " + e),
+        };
+        match parseNetworkPathSnapshot("{\"generation\":6,\"satisfied\":false,\"interfaceKind\":\"wifi\",\"isExpensive\":false,\"isConstrained\":false}") {
+            Ok(npOff) -> assert(!npOff.satisfied && npOff.interfaceKind == "none"),
+            Err(e) -> panic("parseNetworkPathSnapshot unsatisfied failed: " + e),
+        };
+        assert(match parseNetworkPathSnapshot("{bad") { Err(_) -> true, Ok(_) -> false });
+
+        let w3PeerCache = "/tmp/loom_ios_wave3_peer.json";
+        let _ = writeFileAtomic(w3PeerCache, "{\"localHost\":\"\",\"lanIp\":\"127.0.0.1\",\"httpPort\":7420,\"quicPort\":" + intToStr(qport) + ",\"fingerprint\":\"" + qfp + "\",\"alpn\":\"loom-quic/1\"}");
+        let trW3 = newLoomTransport(LoomIosConfig {
+            apiBase: "https://loom.example.test",
+            cfClientId: "", cfClientSecret: "", apiToken: "tok-w3",
+            alpn: "loom-quic/1", localHost: "", localHttpPort: 0, probeLocalhost: false,
+            peerCachePath: w3PeerCache, stunServers: Nil,
+        }, headlessHost());
+        let w3Events = cell Nil;
+        transportOnNetworkPathChange(trW3, (sat, kind, exp, con, switched) -> {
+            w3Events <- Cons((sat, kind, exp, con, switched), @w3Events)
+        });
+        transportStartNetworkMonitor(trW3);
+        let monDl = monotonicMs() + 1000;
+        let sawNativePath = cell false;
+        while (!@sawNativePath && monotonicMs() < monDl) {
+            match readNativeNetworkPathSnapshot() {
+                Some(ns) if (ns.generation >= 1) -> {
+                    assert(ns.interfaceKind == "wifi" || ns.interfaceKind == "cellular" || ns.interfaceKind == "wired" || ns.interfaceKind == "other" || ns.interfaceKind == "none");
+                    sawNativePath <- true
+                },
+                _ -> sleepMs(15),
+            }
+        };
+        assert(@sawNativePath);
+        transportStopNetworkMonitor(trW3);
+
+        // 3) Path switch + offline pause + recovery self-healing + QUIC backoff
+        let pBase = headlessHost();
+        let pTrCell: Cell (Option LoomTransport) = cell None;
+        let pRtCell: Cell (Option Runtime) = cell None;
+        let pAsync = AsyncHost {
+            httpSend: (reqId, _method, _url, _headersJson, _body) -> match (@pTrCell, @pRtCell) {
+                (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, reqId, 500, ""),
+                _ -> (),
+            },
+            httpSendBytes: pBase.asyncHost.httpSendBytes,
+            httpSendFileSlice: pBase.asyncHost.httpSendFileSlice,
+            httpAbort: pBase.asyncHost.httpAbort,
+            fileClose: pBase.asyncHost.fileClose,
+            filePath: pBase.asyncHost.filePath,
+            sseOpen: (_, _) -> (),
+            sseClose: _ -> (),
+            timerStart: pBase.asyncHost.timerStart,
+            timerStop: pBase.asyncHost.timerStop,
+            clipboardWrite: pBase.asyncHost.clipboardWrite,
+            clipboardWriteRich: pBase.asyncHost.clipboardWriteRich,
+            clipboardRead: pBase.asyncHost.clipboardRead,
+            openUrl: pBase.asyncHost.openUrl,
+            requestRedraw: pBase.asyncHost.requestRedraw,
+            pickFiles: pBase.asyncHost.pickFiles,
+            setFileDrop: pBase.asyncHost.setFileDrop,
+            uploadImage: (_, _) -> (),
+        };
+        let pHost = HostBridge {
+            measureText: pBase.measureText, present: pBase.present, presentScroll: pBase.presentScroll,
+            setCursor: pBase.setCursor, focusIme: pBase.focusIme, blurIme: pBase.blurIme,
+            asyncHost: pAsync, nowMs: pBase.nowMs, reducedMotion: pBase.reducedMotion, systemLocale: pBase.systemLocale,
+        };
+        let trPath = newLoomTransport(LoomIosConfig {
+            apiBase: "https://loom.example.test",
+            cfClientId: "", cfClientSecret: "", apiToken: "tok-path",
+            alpn: "loom-quic/1", localHost: "", localHttpPort: 0, probeLocalhost: false,
+            peerCachePath: w3PeerCache, stunServers: Nil,
+        }, pHost);
+        pTrCell <- Some(trPath);
+        let wrappedPath = transportWrapHost(trPath);
+        let rtPath = runtimeCreate(390.0, 844.0, wrappedPath, () -> { let _ = col(() -> { let _ = emptyBox(); () }); () });
+        pRtCell <- Some(rtPath);
+        let pathChanges: Cell (List (Bool, String, Bool, Bool, Bool)) = cell Nil;
+        transportOnNetworkPathChange(trPath, (sat, kind, exp, con, switched) -> {
+            pathChanges <- Cons((sat, kind, exp, con, switched), @pathChanges)
+        });
+        transportScheduleUpgrade(trPath);
+        pumpUntilConnected(trPath, rtPath, 3000);
+        assert(transportIsQuicConnected(trPath));
+
+        // Open QUIC SSE stream and verify baseline path (gen=1) does NOT drop QUIC
+        let sseErrCount = cell 0;
+        let _ = sseSubscribe("/api/events", (_ev, _pl) -> (), _err -> {
+            sseErrCount <- @sseErrCount + 1
+        });
+        let _ = transportDrainMainThread(trPath, rtPath);
+        transportApplyNetworkPath(trPath, NetworkPathSnapshot {
+            generation: 1, satisfied: true, interfaceKind: "wifi", isExpensive: false, isConstrained: false,
+        });
+        let _ = transportDrainMainThread(trPath, rtPath);
+        assert(transportIsQuicConnected(trPath));
+        assert(@sseErrCount == 0);
+
+        // Path switch Wi-Fi -> Cellular (gen=2): tears down old QUIC + SSE, reports metadata, immediately re-upgrades!
+        transportApplyNetworkPath(trPath, NetworkPathSnapshot {
+            generation: 2, satisfied: true, interfaceKind: "cellular", isExpensive: true, isConstrained: true,
+        });
+        let _ = transportDrainMainThread(trPath, rtPath);
+        assert(@sseErrCount >= 1);
+        let np2 = transportNetworkPath(trPath);
+        assert(np2.interfaceKind == "cellular" && np2.isExpensive && np2.isConstrained);
+        pumpUntilConnected(trPath, rtPath, 3000);
+        assert(transportIsQuicConnected(trPath));
+
+        // Unsatisfied (gen=3): closes QUIC, prevents upgrade while offline
+        transportApplyNetworkPath(trPath, NetworkPathSnapshot {
+            generation: 3, satisfied: false, interfaceKind: "none", isExpensive: false, isConstrained: false,
+        });
+        let _ = transportDrainMainThread(trPath, rtPath);
+        assert(!transportIsQuicConnected(trPath));
+        transportScheduleUpgrade(trPath);
+        sleepMs(50);
+        assert(!transportIsQuicConnected(trPath));
+
+        // Recovery (gen=4): immediately triggers upgrade and reconnects QUIC!
+        transportApplyNetworkPath(trPath, NetworkPathSnapshot {
+            generation: 4, satisfied: true, interfaceKind: "wifi", isExpensive: false, isConstrained: false,
+        });
+        pumpUntilConnected(trPath, rtPath, 3000);
+        assert(transportIsQuicConnected(trPath));
+
+        // Exponential backoff re-upgrade after dropFailedQuicConn (and reset to 0 on recovery)
+        transportSetBackoffTimingForTest(trPath, 40, 160, 5);
+        let _ = removeFile(w3PeerCache); // Temporarily fail 1st backoff attempt
+        assert(transportDropActiveQuicForTest(trPath));
+        let _ = transportDrainMainThread(trPath, rtPath);
+        assert(!transportIsQuicConnected(trPath));
+        let (fbCh, _) = transportStatus(trPath);
+        assert(fbCh == "relay");
+        sleepMs(25);
+        // Restore peer cache before 2nd backoff fires
+        let _ = writeFileAtomic(w3PeerCache, "{\"localHost\":\"\",\"lanIp\":\"127.0.0.1\",\"httpPort\":7420,\"quicPort\":" + intToStr(qport) + ",\"fingerprint\":\"" + qfp + "\",\"alpn\":\"loom-quic/1\"}");
+        pumpUntilConnected(trPath, rtPath, 3000);
+        assert(transportIsQuicConnected(trPath));
+        assert(transportBackoffAttemptCount(trPath) == 0);
+
+        // Background pause & foreground resume
+        transportSetForeground(trPath, false);
+        let _ = removeFile(w3PeerCache);
+        assert(transportDropActiveQuicForTest(trPath));
+        sleepMs(80);
+        assert(transportBackoffAttemptCount(trPath) == 0); // Paused while backgrounded
+        let _ = writeFileAtomic(w3PeerCache, "{\"localHost\":\"\",\"lanIp\":\"127.0.0.1\",\"httpPort\":7420,\"quicPort\":" + intToStr(qport) + ",\"fingerprint\":\"" + qfp + "\",\"alpn\":\"loom-quic/1\"}");
+        transportSetForeground(trPath, true);
+        pumpUntilConnected(trPath, rtPath, 3000);
+        assert(transportIsQuicConnected(trPath));
+
+        transportCloseQuic(trPath);
+        let _ = removeFile(w3PeerCache);
+
+        // 4) Cold-start snapshot atomic persistence & corrupt file auto-cleanup
+        let snapDir = "/tmp/loom_ios_wave3_snap_test";
+        let snapPath = pathJoin(snapDir, "loom-snapshot-cache.json");
+        let _ = removeDirAll(snapDir);
+        assert(loadSnapCacheJsonAt(snapPath) == "");
+        let validSnapCache = "{\"schemaVersion\":1,\"activeSpaceId\":\"main\",\"savedAtMs\":1797000000000,\"spaces\":[{\"spaceId\":\"main\",\"snapshot\":{\"version\":1,\"activeSpaceId\":\"main\",\"spaces\":[{\"id\":\"main\",\"name\":\"Main\"}],\"router\":{\"entries\":[]}},\"scrollY\":0.0,\"atBottom\":true}]}";
+        saveSnapCacheJsonAtomicAt(snapPath, validSnapCache);
+        assert(fileExists(snapPath));
+        assert(loadSnapCacheJsonAt(snapPath) == validSnapCache);
+
+        // Corrupt JSON -> returns "" and deletes corrupt file
+        let _ = writeFileAtomic(snapPath, "{broken_json");
+        assert(fileExists(snapPath));
+        assert(loadSnapCacheJsonAt(snapPath) == "");
+        assert(!fileExists(snapPath));
+
+        // Wrong schemaVersion -> returns "" and deletes invalid file
+        let _ = writeFileAtomic(snapPath, "{\"schemaVersion\":99,\"spaces\":[]}");
+        assert(fileExists(snapPath));
+        assert(loadSnapCacheJsonAt(snapPath) == "");
+        assert(!fileExists(snapPath));
+
+        // Explicit clear deletes file
+        saveSnapCacheJsonAtomicAt(snapPath, validSnapCache);
+        assert(fileExists(snapPath));
+        saveSnapCacheJsonAtomicAt(snapPath, "");
+        assert(!fileExists(snapPath));
+        let _ = removeDirAll(snapDir);
         ()
     };
 

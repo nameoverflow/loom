@@ -2,9 +2,13 @@
 // 1. Streaming zlib gzip decompression with 32 MiB zip-bomb protection (`loom_zlib_gunzip`)
 // 2. Binary-safe NSURLSession HTTP GET fallback for `/api/artifacts/*` (`loom_ios_http_get_binary`)
 // 3. Lightweight file mtime touch for disk LRU cache (`loom_ios_touch_file`)
+// 4. Thread-safe Network.framework path monitor (`loom_net_monitor_*`)
 
 #import <Foundation/Foundation.h>
+#import <Network/Network.h>
+#include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -191,4 +195,147 @@ int32_t loom_ios_http_get_binary(
         }
         return status;
     }
+}
+
+static pthread_mutex_t g_net_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_net_cond = PTHREAD_COND_INITIALIZER;
+static nw_path_monitor_t g_net_monitor = nil;
+static dispatch_queue_t g_net_queue = nil;
+static int32_t g_net_started = 0;
+static int64_t g_net_generation = 0;
+static int32_t g_net_satisfied = 1;
+static char g_net_kind[16] = "other";
+static int32_t g_net_expensive = 0;
+static int32_t g_net_constrained = 0;
+
+int32_t loom_net_monitor_start(void) {
+    pthread_mutex_lock(&g_net_mu);
+    if (g_net_started) {
+        pthread_mutex_unlock(&g_net_mu);
+        return 0;
+    }
+    nw_path_monitor_t mon = nw_path_monitor_create();
+    dispatch_queue_t q = dispatch_queue_create("com.hcyue.loom.netmon", DISPATCH_QUEUE_SERIAL);
+    if (!mon || !q) {
+        if (mon) {
+            nw_path_monitor_cancel(mon);
+        }
+        pthread_mutex_unlock(&g_net_mu);
+        return -1;
+    }
+    g_net_monitor = mon;
+    g_net_queue = q;
+    g_net_started = 1;
+
+    nw_path_monitor_set_update_handler(mon, ^(nw_path_t path) {
+        nw_path_status_t st = nw_path_get_status(path);
+        int32_t sat = (st == nw_path_status_satisfied) ? 1 : 0;
+        const char *kind = "none";
+        if (sat) {
+            if (nw_path_uses_interface_type(path, nw_interface_type_wifi)) {
+                kind = "wifi";
+            } else if (nw_path_uses_interface_type(path, nw_interface_type_cellular)) {
+                kind = "cellular";
+            } else if (nw_path_uses_interface_type(path, nw_interface_type_wired)) {
+                kind = "wired";
+            } else {
+                kind = "other";
+            }
+        }
+        int32_t exp = nw_path_is_expensive(path) ? 1 : 0;
+        int32_t con = nw_path_is_constrained(path) ? 1 : 0;
+
+        pthread_mutex_lock(&g_net_mu);
+        if (g_net_started && g_net_monitor == mon) {
+            g_net_generation += 1;
+            g_net_satisfied = sat;
+            snprintf(g_net_kind, sizeof(g_net_kind), "%s", kind);
+            g_net_expensive = exp;
+            g_net_constrained = con;
+            pthread_cond_broadcast(&g_net_cond);
+        }
+        pthread_mutex_unlock(&g_net_mu);
+    });
+    nw_path_monitor_set_queue(mon, q);
+    nw_path_monitor_start(mon);
+    pthread_mutex_unlock(&g_net_mu);
+    return 0;
+}
+
+void loom_net_monitor_stop(void) {
+    pthread_mutex_lock(&g_net_mu);
+    nw_path_monitor_t mon = g_net_monitor;
+    g_net_started = 0;
+    g_net_monitor = nil;
+    g_net_queue = nil;
+    pthread_cond_broadcast(&g_net_cond);
+    pthread_mutex_unlock(&g_net_mu);
+
+    if (mon) {
+        nw_path_monitor_cancel(mon);
+    }
+}
+
+int32_t loom_net_monitor_snapshot(uint8_t **out_buf, int32_t *out_len) {
+    if (!out_buf || !out_len) {
+        return -1;
+    }
+    *out_buf = NULL;
+    *out_len = 0;
+
+    pthread_mutex_lock(&g_net_mu);
+    int64_t gen = g_net_generation;
+    int32_t sat = g_net_satisfied;
+    char kind[16];
+    snprintf(kind, sizeof(kind), "%s", g_net_kind);
+    int32_t exp = g_net_expensive;
+    int32_t con = g_net_constrained;
+    pthread_mutex_unlock(&g_net_mu);
+
+    char tmp[256];
+    int n = snprintf(
+        tmp,
+        sizeof(tmp),
+        "{\"generation\":%lld,\"satisfied\":%s,\"interfaceKind\":\"%s\",\"isExpensive\":%s,\"isConstrained\":%s}",
+        (long long)gen,
+        sat ? "true" : "false",
+        kind,
+        exp ? "true" : "false",
+        con ? "true" : "false"
+    );
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        return -1;
+    }
+    uint8_t *copy = (uint8_t *)malloc((size_t)n);
+    if (!copy) {
+        return -1;
+    }
+    memcpy(copy, tmp, (size_t)n);
+    *out_buf = copy;
+    *out_len = (int32_t)n;
+    return 0;
+}
+
+int32_t loom_net_monitor_wait(int64_t last_gen, int32_t timeout_ms) {
+    pthread_mutex_lock(&g_net_mu);
+    if (!g_net_started) {
+        pthread_mutex_unlock(&g_net_mu);
+        return -1;
+    }
+    if (g_net_generation != last_gen) {
+        pthread_mutex_unlock(&g_net_mu);
+        return 1;
+    }
+    if (timeout_ms > 0) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        int64_t total_us = (int64_t)tv.tv_usec + ((int64_t)timeout_ms * 1000LL);
+        struct timespec ts;
+        ts.tv_sec = tv.tv_sec + (time_t)(total_us / 1000000LL);
+        ts.tv_nsec = (long)((total_us % 1000000LL) * 1000LL);
+        pthread_cond_timedwait(&g_net_cond, &g_net_mu, &ts);
+    }
+    int32_t changed = (!g_net_started) ? -1 : ((g_net_generation != last_gen) ? 1 : 0);
+    pthread_mutex_unlock(&g_net_mu);
+    return changed;
 }
