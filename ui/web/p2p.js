@@ -105,6 +105,21 @@
     }
   }
 
+  const statusListeners = new Set();
+
+  function mappedChannel() {
+    if (state.mode === "p2p") return "p2p-webrtc";
+    return state.mode || "local";
+  }
+
+  function notifyStatus() {
+    const channel = mappedChannel();
+    const rttMs = typeof state.rttMs === "number" && isFinite(state.rttMs) ? Math.round(state.rttMs) : -1;
+    for (const fn of statusListeners) {
+      try { fn(channel, rttMs); } catch (_) {}
+    }
+  }
+
   function teardown(reason, scheduleRetry) {
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     if (dc) {
@@ -119,6 +134,7 @@
     state.mode = state.enabled ? "relay" : "local";
     state.rttMs = null;
     if (reason) state.lastError = reason;
+    notifyStatus();
     failAllPending(reason || "p2p closed");
     if (scheduleRetry && state.enabled && !document.hidden) {
       if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -140,6 +156,7 @@
     if (meta.t === "pong") {
       lastPongAt = Date.now();
       if (typeof meta.ts === "number") state.rttMs = Math.max(0, lastPongAt - meta.ts);
+      notifyStatus();
       return;
     }
     const entry = pendingReqs.get(meta.id);
@@ -229,6 +246,7 @@
     if (dc && dc.readyState === "open") return;
     connecting = true;
     state.mode = "connecting";
+    notifyStatus();
     try {
       const conn = new RTCPeerConnection({ iceServers: ICE_SERVERS });
       pc = conn;
@@ -251,6 +269,7 @@
         state.mode = "p2p";
         state.lastError = "";
         lastPongAt = Date.now();
+        notifyStatus();
         try { chan.send(encodeFrame({ t: "ping", ts: Date.now() })); } catch (_) {}
         if (pingTimer) clearInterval(pingTimer);
         pingTimer = setInterval(() => {
@@ -374,6 +393,7 @@
 
   window.fetch = function (input, init) {
     const apiPath = state.enabled ? parseSameOriginApiPath(input) : null;
+    const isLightProbe = apiPath && (apiPath.startsWith("/api/state") || apiPath.startsWith("/api/version") || apiPath.startsWith("/api/health"));
     if (apiPath && dc && dc.readyState === "open") {
       state.p2pRequests++;
       return p2pFetch(apiPath, init).catch((err) => {
@@ -384,12 +404,32 @@
       });
     }
     if (apiPath) state.relayRequests++;
+    if (isLightProbe || (!state.enabled && typeof input === "string" && (input.startsWith("/api/state") || input.startsWith("/api/version") || input.startsWith("/api/health")))) {
+      const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      return nativeFetch(input, init).then((res) => {
+        if (res && (res.ok || res.status === 304) && state.mode !== "p2p") {
+          const dt = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+          state.rttMs = Math.max(0, Math.round(dt));
+          notifyStatus();
+        }
+        return res;
+      });
+    }
     return nativeFetch(input, init);
   };
 
   window.__loomP2P = {
     state,
     isReady: () => !!(dc && dc.readyState === "open"),
+    getStatus: () => ({
+      channel: mappedChannel(),
+      rttMs: typeof state.rttMs === "number" && isFinite(state.rttMs) ? Math.round(state.rttMs) : -1,
+    }),
+    onStatus: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      statusListeners.add(fn);
+      return () => statusListeners.delete(fn);
+    },
     reconnect: () => { teardown("manual reconnect", false); reconnectDelayMs = 2000; connect(); },
     disable: () => { state.enabled = false; teardown("disabled", false); },
     nativeFetch,
@@ -397,6 +437,7 @@
 
   if (state.enabled) {
     state.mode = "relay";
+    notifyStatus();
     // Start P2P handshake in background immediately after first paint/boot tick
     setTimeout(connect, 150);
     document.addEventListener("visibilitychange", () => {

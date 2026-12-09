@@ -24,16 +24,18 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushByte, bytesPushStr, bytesToString, bytesWithPtr}
 use std.codec.{Value, VBool, VInt, VObj, VStr}
 use std.conc.{MVar, mvarNew, mvarTake, mvarPut, spawn}
-use std.list.{listRev}
+use std.control.{forEach}
+use std.list.{listLen, listRev}
 use std.path.{pathJoin}
-use std.str.{intToStr, parseInt, strContains, strStartsWith, strTrim, strSplitChar}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strStartsWith, strTrim, strSplitChar}
 use std.vec.{Vec, vecNew, vecPush}
 use sys.env.{getEnv, hostOs}
-use sys.fs.{fileExists, mkdirAll, readFile, writeFileAtomic}
-use sys.time.{sleepMs}
+use sys.ffi.{allocBytes, offset, ptrFromInt, readI32Le, readI64Le, sliceToString, withStack}
+use sys.fs.{fileExists, fileMtimeMs, fileSize, mkdirAll, readDir, readFile, readFileBytes, removeFile, renameFile, writeFileAtomic, writeFileBytes}
+use sys.time.{monotonicMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use net.http.{HttpHeader, parseUrl, parseStatusLine, parseHeadersList, httpHeaderGet}
 use net.udp.{UdpSocket, udpBindDualStack, udpSendTo, udpClose}
@@ -48,6 +50,23 @@ use carafe.{
     SseParser, sseParserNew, sseParserFeed,
     runtimeOnHttpResponse, runtimeOnSseEvent, runtimeOnSseError, uploadImage
 }
+
+extern "loom_zlib_gunzip" def c_loom_zlib_gunzip(
+    inBuf: ScopedPtr,
+    inLen: Int32,
+    maxOutLen: Int32,
+    outBufOut: ScopedPtr,
+    outLenOut: ScopedPtr,
+): Int32
+extern "loom_zlib_free" def c_loom_zlib_free(ptr: Ptr): Void
+extern "loom_ios_touch_file" def c_loom_ios_touch_file(path: String): Int32
+extern "loom_ios_http_get_binary" def c_loom_ios_http_get_binary(
+    url: String,
+    headersJson: String,
+    timeoutMs: Int32,
+    outBufOut: ScopedPtr,
+    outLenOut: ScopedPtr,
+): Int32
 
 pub data LoomIosConfig {
     apiBase: String,
@@ -84,6 +103,18 @@ data MainThreadEvent {
     MtHostHttpSend { reqId: Int, method: String, url: String, headersJson: String, body: String },
     MtFlushBootstrap,
     MtQuicConnected,
+    MtTransportStatus { channel: String, rttMs: Int },
+}
+
+data ArtifactCacheCfg {
+    cacheDir: String,
+    maxBytes: Int,
+}
+
+data CacheDiskEntry {
+    filePath: String,
+    size: Int,
+    mtimeMs: Int,
 }
 
 data SignalWaiter {
@@ -111,6 +142,10 @@ data TransportCore {
     signalWaitersBox: MVar (List SignalWaiter),
     sseCancelsBox: MVar (List SseCancelEntry),
     eventsBox: MVar (List MainThreadEvent),
+    artifactCacheBox: MVar ArtifactCacheCfg,
+    artifactCacheLock: MVar Void,
+    channelKindBox: MVar String,
+    rttMsBox: MVar Int,
 }
 
 pub data TransportWakeHandle {
@@ -121,6 +156,7 @@ pub data LoomTransport {
     core: TransportCore,
     baseHost: HostBridge,
     onQuicReady: Cell (() -> Void),
+    onStatusChange: Cell ((String, Int) -> Void),
 }
 
 def defaultStunServers(): List String = [
@@ -262,9 +298,33 @@ pub def loadLoomIosConfig(): LoomIosConfig = {
     }
 }
 
+def defaultArtifactCacheDir(cfg: LoomIosConfig): String = {
+    let envDir = readEnvTrim("LOOM_ARTIFACT_CACHE_DIR");
+    if (strLen(envDir) > 0) {
+        envDir
+    } else {
+        let home = readEnvTrim("HOME");
+        if (strLen(home) > 0) {
+            pathJoin(pathJoin(pathJoin(home, "Library"), "Caches"), "loom-artifacts")
+        } else if (strLen(cfg.peerCachePath) > 0) {
+            let p = parentDirOfPath(cfg.peerCachePath);
+            if (strLen(p) > 0) pathJoin(p, "loom-artifacts") else ""
+        } else {
+            ""
+        }
+    }
+}
+
+def defaultArtifactCacheMaxBytes(): Int = 134217728 // 128 MiB
+
 pub def newLoomTransport(cfg: LoomIosConfig, baseHost: HostBridge): LoomTransport = {
     let wakeSig = mvarNew(false);
     let _ = mvarTake(wakeSig);
+    let initChan = if (cfg.probeLocalhost || strContains(cfg.apiBase, "127.0.0.1") || strContains(cfg.apiBase, "localhost")) {
+        "local"
+    } else {
+        "relay"
+    };
     LoomTransport {
         core: TransportCore {
             cfg: cfg,
@@ -280,10 +340,41 @@ pub def newLoomTransport(cfg: LoomIosConfig, baseHost: HostBridge): LoomTranspor
             signalWaitersBox: mvarNew(Nil),
             sseCancelsBox: mvarNew(Nil),
             eventsBox: mvarNew(Nil),
+            artifactCacheBox: mvarNew(ArtifactCacheCfg {
+                cacheDir: defaultArtifactCacheDir(cfg),
+                maxBytes: defaultArtifactCacheMaxBytes(),
+            }),
+            artifactCacheLock: mvarNew(()),
+            channelKindBox: mvarNew(initChan),
+            rttMsBox: mvarNew(-1),
         },
         baseHost: baseHost,
         onQuicReady: cell (() -> ()),
+        onStatusChange: cell ((_, _) -> ()),
     }
+}
+
+/// Override disk artifact LRU cache directory and max byte capacity (primarily for tests).
+pub def transportSetArtifactCache(tr: LoomTransport, dir: String, maxBytes: Int): Void = {
+    let _ = mvarTake(tr.core.artifactCacheBox);
+    mvarPut(tr.core.artifactCacheBox, ArtifactCacheCfg {
+        cacheDir: strTrim(dir),
+        maxBytes: if (maxBytes < 0) 0 else maxBytes,
+    })
+}
+
+/// Register a main-thread callback invoked whenever active transport channel or RTT changes.
+pub def transportOnStatusChange(tr: LoomTransport, cb: (String, Int) -> Void): Void = {
+    tr.onStatusChange <- cb
+}
+
+/// Read current transport channel (`local`, `lan-quic`, `p2p-quic`, `relay`) and last RTT (`ms`, or `-1`).
+pub def transportStatus(tr: LoomTransport): (String, Int) = {
+    let ch = mvarTake(tr.core.channelKindBox);
+    mvarPut(tr.core.channelKindBox, ch);
+    let rtt = mvarTake(tr.core.rttMsBox);
+    mvarPut(tr.core.rttMsBox, rtt);
+    (ch, rtt)
 }
 
 pub def transportWakeHandle(tr: LoomTransport): TransportWakeHandle = {
@@ -416,6 +507,27 @@ def enqueueMainEvent(core: TransportCore, ev: MainThreadEvent): Void = {
     let cur = mvarTake(core.eventsBox);
     mvarPut(core.eventsBox, Cons(ev, cur));
     signalMainWake(core)
+}
+
+def updateTransportStatus(core: TransportCore, channel: String, rttMs: Int): Void = {
+    let prevCh = mvarTake(core.channelKindBox);
+    let nextCh = if (strLen(strTrim(channel)) > 0) strTrim(channel) else prevCh;
+    mvarPut(core.channelKindBox, nextCh);
+    let prevRtt = mvarTake(core.rttMsBox);
+    mvarPut(core.rttMsBox, rttMs);
+    if (prevCh != nextCh || prevRtt != rttMs) {
+        enqueueMainEvent(core, MtTransportStatus { channel: nextCh, rttMs: rttMs })
+    }
+}
+
+def updateTransportRttOnly(core: TransportCore, rttMs: Int): Void = {
+    let ch = mvarTake(core.channelKindBox);
+    mvarPut(core.channelKindBox, ch);
+    let prevRtt = mvarTake(core.rttMsBox);
+    mvarPut(core.rttMsBox, rttMs);
+    if (prevRtt != rttMs) {
+        enqueueMainEvent(core, MtTransportStatus { channel: ch, rttMs: rttMs })
+    }
 }
 
 def isBootstrapActive(core: TransportCore): Bool = {
@@ -552,7 +664,7 @@ def writeQuicHeaders(out: Bytes, hs: List HttpHeader): Void = match hs {
     Nil -> (),
     Cons(HttpHeader(k, v), rest) -> {
         let kl = asciiLowerStr(k);
-        if (kl != "host" && kl != "connection" && kl != "content-length" && kl != "accept-encoding") {
+        if (kl != "host" && kl != "connection" && kl != "content-length") {
             bytesPushStr(out, k + ": " + v + "\r\n")
         };
         writeQuicHeaders(out, rest)
@@ -662,12 +774,60 @@ def decodeChunkedBodyStrict(raw: String): Result String String = {
     }
 }
 
+/// Default 32 MiB zip-bomb protection cap for gzip HTTP decompression.
+pub def defaultMaxGzipOutputBytes(): Int = 33554432
+
+/// Binary-safe streaming gzip decompression backed by `zlib` with an explicit `maxOutBytes` cap.
+pub def gzipDecompressWithLimit(rawBytes: String, maxOutBytes: Int): Result String String = {
+    let inLen = strLen(rawBytes);
+    if (inLen <= 0) {
+        Err("empty gzip payload")
+    } else if (maxOutBytes <= 0) {
+        Err("invalid gzip max output limit")
+    } else {
+        let b = bytesNew();
+        bytesPushStr(b, rawBytes);
+        withStack(16, (outBox: ScopedPtr) -> {
+            let outLenPtr = offset(outBox, 8);
+            let rc = bytesWithPtr(b, (inPtr: ScopedPtr, n: Int) ->
+                c_loom_zlib_gunzip(inPtr, intToI32(n), intToI32(maxOutBytes), outBox, outLenPtr)
+            );
+            if (rc == 0i32) {
+                let addr = readI64Le(outBox, 0);
+                let outLen = readI32Le(outBox, 8);
+                match ptrFromInt(addr) {
+                    None -> if (outLen == 0) Ok("") else Err("zlib returned null output buffer"),
+                    Some(p) -> {
+                        let s = if (outLen > 0) sliceToString(p, outLen) else "";
+                        c_loom_zlib_free(p);
+                        Ok(s)
+                    },
+                }
+            } else if (rc == (-3i32)) {
+                Err("gzip decompressed payload exceeded max limit (" + intToStr(maxOutBytes) + " bytes)")
+            } else if (rc == (-1i32)) {
+                Err("invalid gzip input")
+            } else if (rc == (-2i32)) {
+                Err("zlib inflateInit2 failed")
+            } else if (rc == (-5i32)) {
+                Err("zlib out of memory")
+            } else {
+                Err("corrupt or truncated gzip stream (code " + intToStr(i32ToInt(rc)) + ")")
+            }
+        })
+    }
+}
+
+/// Binary-safe streaming gzip decompression backed by `zlib` (enforces 32 MiB zip-bomb limit).
+pub def gzipDecompress(rawBytes: String): Result String String =
+    gzipDecompressWithLimit(rawBytes, defaultMaxGzipOutputBytes())
+
 /// Parse and validate an HTTP/1.1 response received over a QUIC stream:
 /// - Rejects missing header/body delimiter or invalid status line.
-/// - Rejects unsupported `Content-Encoding` (e.g. raw `gzip` bytes).
 /// - Validates `Transfer-Encoding: chunked` strictly (must end with `0`-size chunk).
 /// - Validates `Content-Length` strictly (rejects empty/truncated bodies on mid-stream EOF/devReload).
-/// - Rejects empty `application/json` 2xx bodies lacking `Content-Length: 0`.
+/// - Transparently decompresses `Content-Encoding: gzip` / `x-gzip` (including chunked + gzip).
+/// - Rejects unsupported `Content-Encoding` (e.g. `br`) and empty `application/json` 2xx bodies.
 pub def parseQuicHttpResponse(method: String, raw: String): Result (Int, String) String = {
     let boundary = findHeaderBoundary(raw);
     if (boundary < 0) {
@@ -682,25 +842,16 @@ pub def parseQuicHttpResponse(method: String, raw: String): Result (Int, String)
                     Err(e) -> Err(e),
                     Ok(code) -> {
                         let respHdrs = parseHeadersList(hdrLines);
-                        let badEncoding = match httpHeaderGet(respHdrs, "content-encoding") {
-                            Some(ce) -> {
-                                let lowCe = asciiLowerStr(strTrim(ce));
-                                strLen(lowCe) > 0 && lowCe != "identity"
-                            },
-                            None -> false,
-                        };
-                        if (badEncoding) {
-                            Err("unsupported Content-Encoding in HTTP response over QUIC")
-                        } else if (asciiLowerStr(strTrim(method)) == "head" || code == 204 || code == 304 || (code >= 100 && code < 200)) {
+                        if (asciiLowerStr(strTrim(method)) == "head" || code == 204 || code == 304 || (code >= 100 && code < 200)) {
                             Ok((code, ""))
                         } else {
                             let isChunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
                                 Some(te) -> strContains(asciiLowerStr(te), "chunked"),
                                 None -> false,
                             };
-                            if (isChunked) {
+                            let extractedRes: Result (String, Bool) String = if (isChunked) {
                                 match decodeChunkedBodyStrict(rawBody) {
-                                    Ok(decoded) -> Ok((code, decoded)),
+                                    Ok(decoded) -> Ok((decoded, true)),
                                     Err(e) -> Err(e),
                                 }
                             } else {
@@ -715,23 +866,46 @@ pub def parseQuicHttpResponse(method: String, raw: String): Result (Int, String)
                                                     + intToStr(expectedLen) + " bytes, got "
                                                     + intToStr(strLen(rawBody)) + ")")
                                             } else if (strLen(rawBody) > expectedLen) {
-                                                Ok((code, strSlice(rawBody, 0, expectedLen)))
+                                                Ok((strSlice(rawBody, 0, expectedLen), true))
                                             } else {
-                                                Ok((code, rawBody))
+                                                Ok((rawBody, true))
                                             },
                                     },
-                                    None -> {
-                                        let isJson = match httpHeaderGet(respHdrs, "content-type") {
-                                            Some(ct) -> strContains(asciiLowerStr(ct), "json"),
-                                            None -> false,
-                                        };
-                                        if (code >= 200 && code < 300 && isJson && strLen(strTrim(rawBody)) == 0) {
-                                            Err("empty JSON HTTP response over QUIC")
-                                        } else {
-                                            Ok((code, rawBody))
-                                        }
-                                    },
+                                    None -> Ok((rawBody, false)),
                                 }
+                            };
+                            match extractedRes {
+                                Err(e) -> Err(e),
+                                Ok((bodyWire, hasLenOrChunk)) -> {
+                                    let ce = match httpHeaderGet(respHdrs, "content-encoding") {
+                                        Some(v) -> asciiLowerStr(strTrim(v)),
+                                        None -> "",
+                                    };
+                                    let plainRes = if (strLen(ce) == 0 || ce == "identity") {
+                                        Ok(bodyWire)
+                                    } else if (ce == "gzip" || ce == "x-gzip") {
+                                        match gzipDecompress(bodyWire) {
+                                            Ok(plain) -> Ok(plain),
+                                            Err(ge) -> Err("gzip decompress failed over QUIC: " + ge),
+                                        }
+                                    } else {
+                                        Err("unsupported Content-Encoding in HTTP response over QUIC: " + ce)
+                                    };
+                                    match plainRes {
+                                        Err(e) -> Err(e),
+                                        Ok(plainBody) -> {
+                                            let isJson = match httpHeaderGet(respHdrs, "content-type") {
+                                                Some(ct) -> strContains(asciiLowerStr(ct), "json"),
+                                                None -> false,
+                                            };
+                                            if (!hasLenOrChunk && code >= 200 && code < 300 && isJson && strLen(strTrim(plainBody)) == 0) {
+                                                Err("empty JSON HTTP response over QUIC")
+                                            } else {
+                                                Ok((code, plainBody))
+                                            }
+                                        },
+                                    }
+                                },
                             }
                         }
                     },
@@ -740,8 +914,21 @@ pub def parseQuicHttpResponse(method: String, raw: String): Result (Int, String)
     }
 }
 
+def hasHttpHeaderCi(hdrs: List HttpHeader, targetLower: String): Bool = match hdrs {
+    Nil -> false,
+    Cons(HttpHeader(k, _), rest) -> if (asciiLowerStr(k) == targetLower) true else hasHttpHeaderCi(rest, targetLower),
+}
+
+def isSseHeaders(hdrs: List HttpHeader): Bool = match hdrs {
+    Nil -> false,
+    Cons(HttpHeader(k, v), rest) ->
+        if (asciiLowerStr(k) == "accept" && strContains(asciiLowerStr(v), "text/event-stream")) true
+        else isSseHeaders(rest),
+}
+
 /// Execute a single HTTP/1.1 request/response over a dedicated bidirectional QUIC stream.
-/// Binary-safe: returns raw response body bytes intact (including PNG/JPEG artifacts).
+/// Automatically negotiates `Accept-Encoding: gzip` for non-SSE, non-artifact requests when not explicitly set.
+/// Binary-safe: returns decoded raw response body bytes intact (including PNG/JPEG artifacts).
 def quicHttpExchange(
     conn: QuicConn,
     method: String,
@@ -750,8 +937,15 @@ def quicHttpExchange(
     headers: List HttpHeader,
     body: String
 ): Result (Int, String) String = {
+    let effHeaders = if (!strStartsWith(path, "/api/artifacts/")
+        && !isSseHeaders(headers)
+        && !hasHttpHeaderCi(headers, "accept-encoding")) {
+        Cons(HttpHeader("Accept-Encoding", "gzip"), headers)
+    } else {
+        headers
+    };
     let stream = quicConnOpenStream(conn)?;
-    let headWire = buildQuicHttpHead(method, host, path, headers, strLen(body));
+    let headWire = buildQuicHttpHead(method, host, path, effHeaders, strLen(body));
     let writeRes = match quicStreamWrite(stream, headWire) {
         Err(e) -> Err(e),
         Ok(_) -> if (strLen(body) > 0) quicStreamWriteChunked(stream, body) else Ok(()),
@@ -822,6 +1016,12 @@ def dropFailedQuicConn(core: TransportCore, failedConn: QuicConn): Void = {
     };
     let _ = failedConn;
     setActiveBase(core, core.cfg.apiBase);
+    let fbChan = if (strContains(core.cfg.apiBase, "127.0.0.1") || strContains(core.cfg.apiBase, "localhost")) {
+        "local"
+    } else {
+        "relay"
+    };
+    updateTransportStatus(core, fbChan, -1);
     coreScheduleUpgrade(core)
 }
 
@@ -844,19 +1044,23 @@ def getActiveQuicConn(core: TransportCore): Option QuicConn = {
     }
 }
 
-def attachQuicConn(core: TransportCore, newConn: QuicConn): Void = {
+def attachQuicConnWithStatus(core: TransportCore, newConn: QuicConn, channel: String, rttMs: Int): Void = {
     let prev = mvarTake(core.quicBox);
     mvarPut(core.quicBox, Some(newConn));
     match prev {
         Some(oldC) -> quicConnClose(oldC),
         None -> (),
     };
+    updateTransportStatus(core, channel, rttMs);
     if (releaseBootstrapRaw(core)) {
         enqueueMainEvent(core, MtFlushBootstrap)
     } else {
         enqueueMainEvent(core, MtQuicConnected)
     }
 }
+
+def attachQuicConn(core: TransportCore, newConn: QuicConn): Void =
+    attachQuicConnWithStatus(core, newConn, "lan-quic", -1)
 
 def sseCancelled(flagBox: MVar Bool): Bool = {
     let v = mvarTake(flagBox);
@@ -1181,28 +1385,41 @@ def tryConnectFromStatusPayload(
         if (!avail || strLen(fp) == 0 || qport <= 0) {
             false
         } else {
-            let connected: Cell (Option (QuicConn, String)) = cell None;
+            let connected: Cell (Option (QuicConn, String, Int)) = cell None;
             if (strLen(preferIp) > 0) {
+                let t0 = monotonicMs();
                 match quicConnect(preferIp, qport, alpn, fp, quicTimeoutMs) {
-                    Ok(c) -> connected <- Some((c, preferIp)),
+                    Ok(c) -> {
+                        let dt = monotonicMs() - t0;
+                        connected <- Some((c, preferIp, if (dt >= 0) dt else 0))
+                    },
                     Err(_) -> (),
                 }
             };
             if (match @connected { Some(_) -> false, None -> strLen(lanIp) > 0 && lanIp != preferIp }) {
+                let t0 = monotonicMs();
                 match quicConnect(lanIp, qport, alpn, fp, quicTimeoutMs) {
-                    Ok(c) -> connected <- Some((c, lanIp)),
+                    Ok(c) -> {
+                        let dt = monotonicMs() - t0;
+                        connected <- Some((c, lanIp, if (dt >= 0) dt else 0))
+                    },
                     Err(_) -> (),
                 }
             };
             if (match @connected { Some(_) -> false, None -> strLen(ipv6) > 0 && ipv6 != preferIp }) {
+                let t0 = monotonicMs();
                 match quicConnect(ipv6, qport, alpn, fp, quicTimeoutMs) {
-                    Ok(c) -> connected <- Some((c, ipv6)),
+                    Ok(c) -> {
+                        let dt = monotonicMs() - t0;
+                        connected <- Some((c, ipv6, if (dt >= 0) dt else 0))
+                    },
                     Err(_) -> (),
                 }
             };
             match @connected {
-                Some((newConn, usedHost)) -> {
-                    attachQuicConn(core, newConn);
+                Some((newConn, usedHost, rttMs)) -> {
+                    let ch = if (usedHost == "127.0.0.1" || usedHost == "::1" || usedHost == "localhost") "local" else "lan-quic";
+                    attachQuicConnWithStatus(core, newConn, ch, rttMs);
                     setActiveBase(core, buildHttpBase(usedHost, hport));
                     let nextLocalHost = if (strLen(advLocalHost) > 0) advLocalHost
                         else if (strLen(core.cfg.localHost) > 0) core.cfg.localHost
@@ -1270,9 +1487,12 @@ def runQuicUpgradeFiber(core: TransportCore): Void = {
 
     // Tier 2A: Cached LAN QUIC 0-HTTP fast path (~5-15ms on same Wi-Fi, zero HTTP round-trip)
     if (!@done && strLen(cached.lanIp) > 0 && cached.quicPort > 0 && strLen(cached.fingerprint) > 0) {
+        let t0 = monotonicMs();
         match quicConnect(cached.lanIp, cached.quicPort, cached.alpn, cached.fingerprint, 240) {
             Ok(newConn) -> {
-                attachQuicConn(core, newConn);
+                let dt = monotonicMs() - t0;
+                let ch = if (cached.lanIp == "127.0.0.1" || cached.lanIp == "::1") "local" else "lan-quic";
+                attachQuicConnWithStatus(core, newConn, ch, if (dt >= 0) dt else 0);
                 setActiveBase(core, buildHttpBase(cached.lanIp, cached.httpPort));
                 done <- true
             },
@@ -1343,21 +1563,29 @@ def runQuicUpgradeFiber(core: TransportCore): Void = {
                             if (!avail || strLen(fp) == 0 || port <= 0) {
                                 udpClose(sock)
                             } else {
-                                let connected: Cell (Option QuicConn) = cell None;
+                                let connected: Cell (Option (QuicConn, String, Int)) = cell None;
                                 let sockConsumed = cell false;
 
                                 // 1. Fast LAN IPv4 direct attempt (ephemeral socket, leaves punched sock intact)
                                 if (strLen(lanIp) > 0) {
+                                    let t0 = monotonicMs();
                                     match quicConnect(lanIp, port, alpn, fp, 750) {
-                                        Ok(c) -> connected <- Some(c),
+                                        Ok(c) -> {
+                                            let dt = monotonicMs() - t0;
+                                            connected <- Some((c, "lan-quic", if (dt >= 0) dt else 0))
+                                        },
                                         Err(_) -> (),
                                     }
                                 };
 
                                 // 2. Direct IPv6 attempt
                                 if (match @connected { Some(_) -> false, None -> strLen(ipv6) > 0 }) {
+                                    let t0 = monotonicMs();
                                     match quicConnect(ipv6, port, alpn, fp, 1000) {
-                                        Ok(c) -> connected <- Some(c),
+                                        Ok(c) -> {
+                                            let dt = monotonicMs() - t0;
+                                            connected <- Some((c, "p2p-quic", if (dt >= 0) dt else 0))
+                                        },
                                         Err(_) -> (),
                                     }
                                 };
@@ -1366,8 +1594,12 @@ def runQuicUpgradeFiber(core: TransportCore): Void = {
                                 if (match @connected { Some(_) -> false, None -> strLen(srflxIp) > 0 && srflxPort > 0 }) {
                                     sendStunPunchBurst(sock, srflxIp, srflxPort, 4);
                                     sockConsumed <- true;
+                                    let t0 = monotonicMs();
                                     match quicConnectOnSocket(sock, srflxIp, srflxPort, alpn, fp, 2500) {
-                                        Ok(c) -> connected <- Some(c),
+                                        Ok(c) -> {
+                                            let dt = monotonicMs() - t0;
+                                            connected <- Some((c, "p2p-quic", if (dt >= 0) dt else 0))
+                                        },
                                         Err(_) -> (),
                                     }
                                 };
@@ -1377,8 +1609,8 @@ def runQuicUpgradeFiber(core: TransportCore): Void = {
                                 };
 
                                 match @connected {
-                                    Some(newConn) -> {
-                                        attachQuicConn(core, newConn);
+                                    Some((newConn, chKind, rttMs)) -> {
+                                        attachQuicConnWithStatus(core, newConn, chKind, rttMs);
                                         let nextLocalHost = if (strLen(advLocalHost) > 0) advLocalHost
                                             else if (strLen(core.cfg.localHost) > 0) core.cfg.localHost
                                             else cached.localHost;
@@ -1447,32 +1679,274 @@ pub def transportStartBootstrap(tr: LoomTransport): Void = {
     coreScheduleUpgrade(core)
 }
 
-/// Custom `OP_IMAGE` handler for Carafe: intercepts `/api/artifacts/*` image requests,
-/// fetches raw binary bytes directly over the active QUIC connection, base64-encodes
-/// in pure Sidra, and uploads to Carafe's Metal texture cache on the main thread.
+def hexNibLower(n: Int): Int = {
+    let d = n & 15;
+    if (d < 10) 48 + d else 87 + d
+}
+
+def fnv64HexLocal(s: String): String = {
+    let n = strLen(s);
+    let h = cell (-3750763034362895579);
+    let prime = 1099511628211;
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i) & 255;
+        h <- (@h ^ b) * prime;
+        i <- @i + 1
+    };
+    let out = bytesNew();
+    let k = cell 15;
+    let val = @h;
+    while (@k >= 0) {
+        bytesPushByte(out, hexNibLower((val >>> (@k * 4)) & 15));
+        k <- @k - 1
+    };
+    bytesToString(out)
+}
+
+def stripRetryParamLocal(url: String): String = {
+    let n = strLen(url);
+    let i = cell (n - 1);
+    let foundIdx = cell (-1);
+    while (@i >= 0 && @foundIdx < 0) {
+        let ch = strByteAt(url, @i) & 255;
+        if ((ch == 63 || ch == 38) && @i + 4 <= n && strSlice(url, @i + 1, @i + 4) == "_r=") {
+            foundIdx <- @i
+        };
+        i <- @i - 1
+    };
+    if (@foundIdx >= 0) strSlice(url, 0, @foundIdx) else url
+}
+
+def artifactCacheFileName(rawPath: String): String = {
+    let key = stripRetryParamLocal(strTrim(rawPath));
+    fnv64HexLocal(key) + fnv64HexLocal("v2:" + key) + ".bin"
+}
+
+def sortCacheEntriesOldestFirst(xs: List CacheDiskEntry): List CacheDiskEntry = match xs {
+    Nil -> Nil,
+    Cons(pivot, rest) -> {
+        let before: Cell (List CacheDiskEntry) = cell Nil;
+        let after: Cell (List CacheDiskEntry) = cell Nil;
+        forEach(rest, (item: CacheDiskEntry) -> {
+            if (item.mtimeMs <= pivot.mtimeMs) {
+                before <- Cons(item, @before)
+            } else {
+                after <- Cons(item, @after)
+            }
+        });
+        let left = sortCacheEntriesOldestFirst(listRev(@before));
+        let right = sortCacheEntriesOldestFirst(listRev(@after));
+        let accRev: Cell (List CacheDiskEntry) = cell Nil;
+        forEach(left, (x: CacheDiskEntry) -> accRev <- Cons(x, @accRev));
+        accRev <- Cons(pivot, @accRev);
+        forEach(right, (x: CacheDiskEntry) -> accRev <- Cons(x, @accRev));
+        listRev(@accRev)
+    },
+}
+
+def getArtifactCacheCfg(core: TransportCore): ArtifactCacheCfg = {
+    let cfg = mvarTake(core.artifactCacheBox);
+    mvarPut(core.artifactCacheBox, cfg);
+    cfg
+}
+
+def withArtifactCacheLock(core: TransportCore, f: () -> a): a = {
+    let _ = mvarTake(core.artifactCacheLock);
+    let res = f();
+    mvarPut(core.artifactCacheLock, ());
+    res
+}
+
+def evictArtifactCacheLru(dir: String, maxBytes: Int): Void = {
+    match readDir(dir) {
+        Err(_) -> (),
+        Ok(names) -> {
+            let entriesRev: Cell (List CacheDiskEntry) = cell Nil;
+            let total = cell 0;
+            forEach(names, (nm: String) -> {
+                if (strEndsWith(nm, ".bin")) {
+                    let fp = pathJoin(dir, nm);
+                    match fileSize(fp) {
+                        Some(sz) if (sz >= 0) -> {
+                            let mt = match fileMtimeMs(fp) { Ok(m) -> m, Err(_) -> 0 };
+                            total <- @total + sz;
+                            entriesRev <- Cons(CacheDiskEntry { filePath: fp, size: sz, mtimeMs: mt }, @entriesRev)
+                        },
+                        _ -> (),
+                    }
+                }
+            });
+            if (@total > maxBytes) {
+                let sorted = sortCacheEntriesOldestFirst(listRev(@entriesRev));
+                let curTotal = cell @total;
+                forEach(sorted, (e: CacheDiskEntry) -> {
+                    if (@curTotal > maxBytes) {
+                        match removeFile(e.filePath) {
+                            Ok(_) -> curTotal <- @curTotal - e.size,
+                            Err(_) -> (),
+                        }
+                    }
+                })
+            }
+        },
+    }
+}
+
+def readArtifactFromDiskCache(core: TransportCore, pathKey: String): Option String = {
+    let cfg = getArtifactCacheCfg(core);
+    if (strLen(cfg.cacheDir) == 0 || cfg.maxBytes <= 0) {
+        None
+    } else {
+        withArtifactCacheLock(core, () -> {
+            let fp = pathJoin(cfg.cacheDir, artifactCacheFileName(pathKey));
+            if (!fileExists(fp)) {
+                None
+            } else {
+                match readFileBytes(fp) {
+                    Ok(bs) if (bytesLen(bs) > 0) -> {
+                        let _ = c_loom_ios_touch_file(fp);
+                        Some(bytesToString(bs))
+                    },
+                    _ -> None,
+                }
+            }
+        })
+    }
+}
+
+def writeArtifactToDiskCache(core: TransportCore, pathKey: String, rawBody: String): Void = {
+    let cfg = getArtifactCacheCfg(core);
+    let n = strLen(rawBody);
+    if (strLen(cfg.cacheDir) > 0 && cfg.maxBytes > 0 && n > 0 && n <= cfg.maxBytes && n <= 33554432) {
+        withArtifactCacheLock(core, () -> {
+            match mkdirAll(cfg.cacheDir) {
+                Err(_) -> (),
+                Ok(_) -> {
+                    let finalPath = pathJoin(cfg.cacheDir, artifactCacheFileName(pathKey));
+                    let tmpPath = finalPath + ".tmp";
+                    let b = bytesNew();
+                    bytesPushStr(b, rawBody);
+                    match writeFileBytes(tmpPath, b) {
+                        Ok(_) -> match renameFile(tmpPath, finalPath) {
+                            Ok(_) -> evictArtifactCacheLru(cfg.cacheDir, cfg.maxBytes),
+                            Err(_) -> { let _ = removeFile(tmpPath); () },
+                        },
+                        Err(_) -> { let _ = removeFile(tmpPath); () },
+                    }
+                },
+            }
+        })
+    }
+}
+
+def nativeBinaryHttpGet(url: String, headersJson: String, timeoutMs: Int): (Int, String) =
+    withStack(16, (outBox: ScopedPtr) -> {
+        let outLenPtr = offset(outBox, 8);
+        let status = c_loom_ios_http_get_binary(url, headersJson, intToI32(timeoutMs), outBox, outLenPtr);
+        let addr = readI64Le(outBox, 0);
+        let outLen = readI32Le(outBox, 8);
+        let body = match ptrFromInt(addr) {
+            None -> "",
+            Some(p) -> {
+                let s = if (outLen > 0) sliceToString(p, outLen) else "";
+                c_loom_zlib_free(p);
+                s
+            },
+        };
+        (i32ToInt(status), body)
+    })
+
+def fetchBinaryHttpWithFallbackAndRetry(core: TransportCore, activeBase: String, path: String): (Int, String) = {
+    let hasActive = strLen(activeBase) > 0 && activeBase != core.cfg.apiBase;
+    let firstRes = if (hasActive) {
+        let hdrs = mergeHeadersJsonForBase(core.cfg, activeBase, "{}");
+        nativeBinaryHttpGet(activeBase + path, hdrs, 6000)
+    } else {
+        let hdrs = mergeHeadersJsonForBase(core.cfg, core.cfg.apiBase, "{}");
+        nativeBinaryHttpGet(core.cfg.apiBase + path, hdrs, 10000)
+    };
+    let (st1, b1) = firstRes;
+    if (st1 >= 200 && st1 < 300 && strLen(b1) > 0) {
+        (st1, b1)
+    } else if (st1 >= 400 && st1 < 500) {
+        firstRes
+    } else {
+        if (!hasActive) { sleepMs(120) };
+        let gwHdrs = mergeHeadersJsonForBase(core.cfg, core.cfg.apiBase, "{}");
+        nativeBinaryHttpGet(core.cfg.apiBase + path, gwHdrs, 12000)
+    }
+}
+
+/// Custom `OP_IMAGE` handler for Carafe: checks disk LRU cache (`Caches/loom-artifacts`),
+/// fetches over active QUIC when available, and automatically falls back to authenticated
+/// binary-safe host HTTP (with retry) whenever QUIC is unavailable or fails.
 pub def transportHandleImageRequest(tr: LoomTransport, url: String): Void = {
     let core = tr.core;
     let activeBase = getActiveBase(core);
-    match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
-        Some(path) -> {
-            match getActiveQuicConn(core) {
-                Some(conn) -> {
-                    let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, "{}", false));
-                    let _ = spawn(() -> {
-                        match quicHttpExchange(conn, "GET", apiHostHeader(activeBase), path, hdrs, "") {
-                            Ok((status, rawBody)) if (status >= 200 && status < 300 && strLen(rawBody) > 0) -> {
-                                let b64 = base64EncodeStr(rawBody);
-                                enqueueMainEvent(core, MtImageUpload { url: url, b64: b64 })
-                            },
-                            _ -> (),
-                        }
-                    });
-                    ()
+    let pathKey = match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
+        Some(p) -> p,
+        None -> strTrim(url),
+    };
+    if (strLen(pathKey) == 0) {
+        ()
+    } else {
+        let _ = spawn(() -> {
+            match readArtifactFromDiskCache(core, pathKey) {
+                Some(cachedRaw) -> {
+                    let b64 = base64EncodeStr(cachedRaw);
+                    enqueueMainEvent(core, MtImageUpload { url: url, b64: b64 })
                 },
-                None -> (),
+                None -> {
+                    let quicRes: Option (Int, String) = if (strStartsWith(pathKey, "/")) {
+                        match getActiveQuicConn(core) {
+                            Some(conn) -> {
+                                let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, "{}", false));
+                                match quicHttpExchange(conn, "GET", apiHostHeader(activeBase), pathKey, hdrs, "") {
+                                    Ok((st, rawBody)) if (st >= 200 && st < 300 && strLen(rawBody) > 0) ->
+                                        Some((st, rawBody)),
+                                    Ok((st, _)) if (st >= 400 && st < 500) ->
+                                        Some((st, "")),
+                                    Ok(_) -> None,
+                                    Err(_) -> {
+                                        dropFailedQuicConn(core, conn);
+                                        None
+                                    },
+                                }
+                            },
+                            None -> None,
+                        }
+                    } else {
+                        None
+                    };
+                    match quicRes {
+                        Some((st, rawBody)) if (st >= 200 && st < 300 && strLen(rawBody) > 0) -> {
+                            writeArtifactToDiskCache(core, pathKey, rawBody);
+                            let b64 = base64EncodeStr(rawBody);
+                            enqueueMainEvent(core, MtImageUpload { url: url, b64: b64 })
+                        },
+                        Some(_) -> {
+                            enqueueMainEvent(core, MtImageUpload { url: url, b64: "" })
+                        },
+                        None -> {
+                            let (fbSt, fbBody) = if (strStartsWith(pathKey, "/")) {
+                                fetchBinaryHttpWithFallbackAndRetry(core, activeBase, pathKey)
+                            } else {
+                                nativeBinaryHttpGet(pathKey, "{}", 10000)
+                            };
+                            if (fbSt >= 200 && fbSt < 300 && strLen(fbBody) > 0) {
+                                writeArtifactToDiskCache(core, pathKey, fbBody);
+                                let b64 = base64EncodeStr(fbBody);
+                                enqueueMainEvent(core, MtImageUpload { url: url, b64: b64 })
+                            } else {
+                                enqueueMainEvent(core, MtImageUpload { url: url, b64: "" })
+                            }
+                        },
+                    }
+                },
             }
-        },
-        None -> (),
+        });
+        ()
     }
 }
 
@@ -1495,9 +1969,13 @@ def dispatchUiHttp(
                 Some(conn) -> {
                     let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, headersJson, false));
                     let _ = spawn(() -> {
+                        let t0 = monotonicMs();
                         match quicHttpExchange(conn, method, apiHostHeader(activeBase), path, hdrs, body) {
-                            Ok((status, respBody)) ->
-                                enqueueMainEvent(core, MtHttpResp { reqId: reqId, status: status, body: respBody }),
+                            Ok((status, respBody)) -> {
+                                let dt = monotonicMs() - t0;
+                                updateTransportRttOnly(core, if (dt >= 0) dt else 0);
+                                enqueueMainEvent(core, MtHttpResp { reqId: reqId, status: status, body: respBody })
+                            },
                             Err(_) -> {
                                 dropFailedQuicConn(core, conn);
                                 let gwUrl = core.cfg.apiBase + path;
@@ -1573,6 +2051,7 @@ def applyMainThreadEvents(tr: LoomTransport, rt: Runtime, evs: List MainThreadEv
                 tr.baseHost.asyncHost.httpSend(reqId, method, url, headersJson, body),
             MtFlushBootstrap -> flushBootstrapQueue(tr),
             MtQuicConnected -> (@tr.onQuicReady)(),
+            MtTransportStatus { channel, rttMs } -> (@tr.onStatusChange)(channel, rttMs),
         };
         applyMainThreadEvents(tr, rt, rest)
     },
