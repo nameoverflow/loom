@@ -35,7 +35,7 @@ use sys.env.{getEnv, hostOs}
 use sys.fs.{fileExists, mkdirAll, readFile, writeFileAtomic}
 use sys.time.{sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
-use net.http.{HttpHeader, parseUrl, parseStatusLine, parseHeadersList, httpHeaderGet, decodeChunkedBody}
+use net.http.{HttpHeader, parseUrl, parseStatusLine, parseHeadersList, httpHeaderGet}
 use net.udp.{UdpSocket, udpBindDualStack, udpSendTo, udpClose}
 use net.ice.{iceGatherSrflx, stunRandomTxId, stunBuildDiscoveryRequest}
 use net.quic.{
@@ -552,7 +552,7 @@ def writeQuicHeaders(out: Bytes, hs: List HttpHeader): Void = match hs {
     Nil -> (),
     Cons(HttpHeader(k, v), rest) -> {
         let kl = asciiLowerStr(k);
-        if (kl != "host" && kl != "connection" && kl != "content-length") {
+        if (kl != "host" && kl != "connection" && kl != "content-length" && kl != "accept-encoding") {
             bytesPushStr(out, k + ": " + v + "\r\n")
         };
         writeQuicHeaders(out, rest)
@@ -601,6 +601,145 @@ def quicStreamWriteChunked(stream: QuicStream, payload: String): Result Void Str
     }
 }
 
+/// Strict RFC 9112 chunked transfer decoder: requires a valid terminating `0\r\n` chunk
+/// and rejects empty or truncated chunked streams (e.g. server disconnect/devReload mid-response).
+def decodeChunkedBodyStrict(raw: String): Result String String = {
+    let n = strLen(raw);
+    if (n == 0) {
+        Err("truncated chunked HTTP response over QUIC (empty body)")
+    } else {
+        let out = bytesNew();
+        let pos = cell 0;
+        let sawZero = cell false;
+        let failed = cell false;
+        let errMsg = cell "";
+        while (!@sawZero && !@failed && @pos < n) {
+            let start = @pos;
+            let nl = cell (-1);
+            let i = cell start;
+            while (@i < n && @nl < 0) {
+                if (strByteAt(raw, @i) == 10) { nl <- @i } else { i <- @i + 1 }
+            };
+            if (@nl < 0) {
+                errMsg <- "truncated chunked HTTP response over QUIC (unterminated size line)";
+                failed <- true
+            } else {
+                let sizeLine = stripTrailingCr(strSlice(raw, start, @nl));
+                let sz = parseHexInt(sizeLine);
+                if (sz < 0) {
+                    errMsg <- "invalid chunk size in HTTP response over QUIC";
+                    failed <- true
+                } else if (sz == 0) {
+                    sawZero <- true;
+                    pos <- n
+                } else {
+                    let dataStart = @nl + 1;
+                    if (sz > n - dataStart) {
+                        errMsg <- "truncated chunked HTTP response over QUIC";
+                        failed <- true
+                    } else {
+                        let dataEnd = dataStart + sz;
+                        bytesPushStr(out, strSlice(raw, dataStart, dataEnd));
+                        if (dataEnd + 1 < n && strByteAt(raw, dataEnd) == 13 && strByteAt(raw, dataEnd + 1) == 10) {
+                            pos <- dataEnd + 2
+                        } else if (dataEnd < n && strByteAt(raw, dataEnd) == 10) {
+                            pos <- dataEnd + 1
+                        } else {
+                            errMsg <- "truncated chunked HTTP response over QUIC (missing chunk CRLF)";
+                            failed <- true
+                        }
+                    }
+                }
+            }
+        };
+        if (@failed) {
+            Err(@errMsg)
+        } else if (!@sawZero) {
+            Err("truncated chunked HTTP response over QUIC (missing terminating zero chunk)")
+        } else {
+            Ok(bytesToString(out))
+        }
+    }
+}
+
+/// Parse and validate an HTTP/1.1 response received over a QUIC stream:
+/// - Rejects missing header/body delimiter or invalid status line.
+/// - Rejects unsupported `Content-Encoding` (e.g. raw `gzip` bytes).
+/// - Validates `Transfer-Encoding: chunked` strictly (must end with `0`-size chunk).
+/// - Validates `Content-Length` strictly (rejects empty/truncated bodies on mid-stream EOF/devReload).
+/// - Rejects empty `application/json` 2xx bodies lacking `Content-Length: 0`.
+pub def parseQuicHttpResponse(method: String, raw: String): Result (Int, String) String = {
+    let boundary = findHeaderBoundary(raw);
+    if (boundary < 0) {
+        Err("malformed HTTP response over QUIC (missing CRLFCRLF)")
+    } else {
+        let hdrBlock = strSlice(raw, 0, boundary);
+        let rawBody = strSlice(raw, boundary + 4, strLen(raw));
+        match strSplitChar(hdrBlock, '\n') {
+            Nil -> Err("empty HTTP status line over QUIC"),
+            Cons(statusLine, hdrLines) ->
+                match parseStatusLine(stripTrailingCr(statusLine)) {
+                    Err(e) -> Err(e),
+                    Ok(code) -> {
+                        let respHdrs = parseHeadersList(hdrLines);
+                        let badEncoding = match httpHeaderGet(respHdrs, "content-encoding") {
+                            Some(ce) -> {
+                                let lowCe = asciiLowerStr(strTrim(ce));
+                                strLen(lowCe) > 0 && lowCe != "identity"
+                            },
+                            None -> false,
+                        };
+                        if (badEncoding) {
+                            Err("unsupported Content-Encoding in HTTP response over QUIC")
+                        } else if (asciiLowerStr(strTrim(method)) == "head" || code == 204 || code == 304 || (code >= 100 && code < 200)) {
+                            Ok((code, ""))
+                        } else {
+                            let isChunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
+                                Some(te) -> strContains(asciiLowerStr(te), "chunked"),
+                                None -> false,
+                            };
+                            if (isChunked) {
+                                match decodeChunkedBodyStrict(rawBody) {
+                                    Ok(decoded) -> Ok((code, decoded)),
+                                    Err(e) -> Err(e),
+                                }
+                            } else {
+                                match httpHeaderGet(respHdrs, "content-length") {
+                                    Some(clRaw) -> match parseInt(strTrim(clRaw)) {
+                                        Err(_) -> Err("invalid Content-Length over QUIC: " + clRaw),
+                                        Ok(expectedLen) ->
+                                            if (expectedLen < 0) {
+                                                Err("negative Content-Length over QUIC: " + clRaw)
+                                            } else if (strLen(rawBody) < expectedLen) {
+                                                Err("truncated HTTP response over QUIC (expected "
+                                                    + intToStr(expectedLen) + " bytes, got "
+                                                    + intToStr(strLen(rawBody)) + ")")
+                                            } else if (strLen(rawBody) > expectedLen) {
+                                                Ok((code, strSlice(rawBody, 0, expectedLen)))
+                                            } else {
+                                                Ok((code, rawBody))
+                                            },
+                                    },
+                                    None -> {
+                                        let isJson = match httpHeaderGet(respHdrs, "content-type") {
+                                            Some(ct) -> strContains(asciiLowerStr(ct), "json"),
+                                            None -> false,
+                                        };
+                                        if (code >= 200 && code < 300 && isJson && strLen(strTrim(rawBody)) == 0) {
+                                            Err("empty JSON HTTP response over QUIC")
+                                        } else {
+                                            Ok((code, rawBody))
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    },
+                },
+        }
+    }
+}
+
 /// Execute a single HTTP/1.1 request/response over a dedicated bidirectional QUIC stream.
 /// Binary-safe: returns raw response body bytes intact (including PNG/JPEG artifacts).
 def quicHttpExchange(
@@ -638,36 +777,7 @@ def quicHttpExchange(
             if (@failed) {
                 Err(@errMsg)
             } else {
-                let raw = bytesToString(out);
-                let boundary = findHeaderBoundary(raw);
-                if (boundary < 0) {
-                    Err("malformed HTTP response over QUIC (missing CRLFCRLF)")
-                } else {
-                    let hdrBlock = strSlice(raw, 0, boundary);
-                    let rawBody = strSlice(raw, boundary + 4, strLen(raw));
-                    match strSplitChar(hdrBlock, '\n') {
-                        Nil -> Err("empty HTTP status line over QUIC"),
-                        Cons(statusLine, hdrLines) ->
-                            match parseStatusLine(stripTrailingCr(statusLine)) {
-                                Err(e) -> Err(e),
-                                Ok(code) -> {
-                                    let respHdrs = parseHeadersList(hdrLines);
-                                    let isChunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
-                                        Some(te) -> strContains(asciiLowerStr(te), "chunked"),
-                                        None -> false,
-                                    };
-                                    if (isChunked) {
-                                        match decodeChunkedBody(rawBody) {
-                                            Ok(decoded) -> Ok((code, decoded)),
-                                            Err(e) -> Err(e),
-                                        }
-                                    } else {
-                                        Ok((code, rawBody))
-                                    }
-                                },
-                            },
-                    }
-                }
+                parseQuicHttpResponse(method, bytesToString(out))
             }
         },
     }
