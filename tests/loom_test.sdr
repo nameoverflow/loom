@@ -2,7 +2,7 @@ use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.codec.{DecodeErr, VArr, VInt, VObj, VStr, Value}
 use std.conc.{AtomicInt, Chan, MVar, atomicLoad, atomicNew, atomicStore, chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarTake, spawn}
 use std.control.{forEach}
-use std.list.{listAny, listLen, listRev}
+use std.list.{listAny, listFilter, listLen, listRev}
 use std.map.{Map, mapGet, mapInsert, mapNew}
 use std.path.{pathJoin}
 use std.str.{intToStr, strContains, strJoin, strStartsWith, strTrim}
@@ -20,6 +20,7 @@ use store.{
     findPendingCardForSpaceScope, findSpace, formatCardForImText, formatExternalMemoriesSection, listBgJobs, listChildTasks, listOpenTasksForSpace, listTasks,
     listRecentDoneTasksForSpace, listRecentFailedTasksForSpace, loadBgJob, loadCards, loadConfig, loadDrafts, loadExternalMemories, loadImBindings, loadMemory, loadRouterCliSession,
     loadRouterHandledSeqForSession, loadSession, loadSpaceMemory, loadSpaces, loadTask, lookupCardOptionByNumber,
+    loadIdempotencyRecords, maxIdempotencyEntries, recordIdempotencyRecord,
     newSessionAppendCursor, parseAccountBaseUrl, partitionSpaceTasks, readRecentNotifications, redactApiKeyPreview, removeImBinding, resolveCardById, saveBgJob, saveCards, saveEditableConfig, saveMemory, saveRouterCliSession,
     saveRouterHandledSeqForSession, saveSessionMeta, saveSpaceMemory, saveSpaces, saveTask, sanitizeTaskSlug, truncateOrSpill, updateImChannelDefaultSpaceInToml,
     upsertDraft, upsertImBinding, upsertSpace, valStr, validateParentTaskDepth,
@@ -30,7 +31,7 @@ use provider.{
     collectRecentImagePaths, encodeAnthropicMessage, encodeOpenAiMessages, mediaWindowCutoff,
 }
 use media.{
-    MediaPreviewInfo, artifactNameStr, base64DecodeBytes, base64EncodeBytes, ensureArtifactThumbPreview, ensureModelMediaPreview,
+    MediaPreviewInfo, artifactNameStr, base64DecodeBytes, base64EncodeBytes, cleanupOrphanUploadSessions, ensureArtifactThumbPreview, ensureModelMediaPreview,
     extFromMime, formatEntryContentForPrompt, importLocalFilesAttachments, isCompressibleImage, isOfficeDocPath, isVideoMime,
     isVideoPath, loadAttachmentBytes, lookupExistingMediaPreview, mediaPreviewFileName, mediaPreviewTempFileName, mediaThumbFileName,
     mimeTypeFromName, parseArtifactName, readBinaryFile, saveBase64Attachment,
@@ -134,10 +135,10 @@ use loom_wire.{
     DeleteTaskResp, DevReloadStatus, DraftsResp, EntryDto, HandoverDto, HealthResp,
     HistorySearchResp, ImOverviewDto, ImWebhookResp, MemoryDto, SessionDto, SpaceSummaryDto,
     SpacesResp, SsePingEventDto, SseStateEventDto, StateSnapshotDto, StopChatResp, TaskDetailDto, TaskDiffDto, TaskDto, TasksListResp, ExecutionDetailDto,
-    TriggerTickResp, UpdateConfigReq, UploadResp, UpsertDraftResp, VersionResp, WireFromVal, WireToVal,
+    TriggerTickResp, UpdateConfigReq, UploadChunkAckDto, UploadResp, UploadSessionDto, UpsertDraftResp, VersionResp, WireFromVal, WireToVal,
     inactiveDevReloadStatus, wireFromVal, wireLenient, wireToVal,
 }
-use web_sdr.core.{BodyStream, Get, Response, call, headersEmpty, headersSet, requestNew}
+use web_sdr.core.{BodyStream, BodyText, Delete, Get, Put, Response, call, headersEmpty, headersSet, requestNew}
 use web_sdr.hmr.{HmrConfig, hmrConfig, hmrHubNew, hmrStop}
 use web_sdr.server.{ServerConfig, serverConfig}
 use web_sdr.quic.{startQuicServer, runningQuicServerPort, runningQuicServerFingerprint}
@@ -8514,12 +8515,13 @@ def testLoomWireGoldenJsonCompatibility(): Void = {
     // 3. Request DTO snake_case keys + Option missing -> None + missing required -> Err
     match jsonParse("{\"message\":\"hello\"}") {
         Ok(v) -> match wireFromVal(v) {
-            Ok(ChatReq { message, space_id, async_mode, background, attachments }) -> {
+            Ok(ChatReq { message, space_id, async_mode, background, attachments, client_msg_id }) -> {
                 assert(message == "hello");
                 assert(match space_id { None -> true, Some(_) -> false });
                 assert(match async_mode { None -> true, Some(_) -> false });
                 assert(match background { None -> true, Some(_) -> false });
-                assert(match attachments { None -> true, Some(_) -> false })
+                assert(match attachments { None -> true, Some(_) -> false });
+                assert(match client_msg_id { None -> true, Some(_) -> false })
             },
             Err(_) -> panic("ChatReq optional decode failed"),
         },
@@ -10422,6 +10424,259 @@ def testWave1BandwidthAndSyncCore(): Void = {
     printLn("PASS: testWave1BandwidthAndSyncCore")
 }
 
+def testWave2ChunkedUploadsAndIdempotency(): Void = {
+    let dir = freshDir("wave2_chunk_idem");
+    let _ = ensureLayout(dir);
+
+    let st = newWebState(dir, false);
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+
+    // 1. Validation & traversal defenses
+    let rBadLen = testPostJson(cli, "/api/uploads/sessions", "{\"filename\":\"empty.bin\",\"total_bytes\":0}");
+    assert(rBadLen.status == 400);
+    let rTooBig = testPostJson(cli, "/api/uploads/sessions", "{\"filename\":\"huge.bin\",\"total_bytes\":80000000}");
+    assert(rTooBig.status == 413 || rTooBig.status == 400);
+    let rTrav: Response = call(router, requestNew(Get, "/api/uploads/sessions/..%2F..%2Fetc", "", headersEmpty(), ""));
+    assert(rTrav.status == 400 || rTrav.status == 404);
+
+    // 2. Construct binary 2-chunk payload with arbitrary NUL (0x00) and high (0xFF) bytes (65536 + 137 = 65673)
+    let mkPattern = (len: Int, seed: Int) -> {
+        let b = bytesNew();
+        let i = cell 0;
+        while (@i < len) {
+            let v = if (@i % 17 == 0) 0 else if (@i % 23 == 0) 255 else ((@i + seed) % 251);
+            std.bytes.bytesPushByte(b, v);
+            i <- @i + 1
+        };
+        bytesToString(b)
+    };
+    let chunk0 = mkPattern(65536, 7);
+    let chunk1 = mkPattern(137, 41);
+    let expectedTotal = chunk0 + chunk1;
+    assert(strLen(expectedTotal) == 65673);
+
+    // Init upload session with client_upload_id
+    let rInit = testPostJson(
+        cli,
+        "/api/uploads/sessions",
+        "{\"filename\":\"raw_blob.bin\",\"mime_type\":\"application/octet-stream\",\"total_bytes\":65673,\"chunk_size\":65536,\"client_upload_id\":\"cup-test-1\"}"
+    );
+    assert(rInit.status == 200);
+    let sess0: UploadSessionDto = match testRespJson(rInit) {
+        Ok(s) -> s,
+        Err(e) -> panic("decode UploadSessionDto failed: " + e.message),
+    };
+    assert(strLen(sess0.uploadId) > 0);
+    assert(sess0.chunkSize == 65536);
+    assert(sess0.totalChunks == 2);
+    assert(listLen(sess0.receivedChunks) == 0);
+    assert(!sess0.completed);
+
+    // Premature complete before chunks arrive MUST fail (409 or 400)
+    let rEarlyComp = testPostJson(cli, "/api/uploads/sessions/" + sess0.uploadId + "/complete", "{}");
+    assert(rEarlyComp.status == 409 || rEarlyComp.status == 400);
+
+    // Out-of-order PUT chunk 1 first (binary octet-stream, NO base64!)
+    let binHdrs = headersSet(headersEmpty(), "content-type", "application/octet-stream");
+    let rPut1: Response = call(
+        router,
+        requestNew(Put, "/api/uploads/sessions/" + sess0.uploadId + "/chunks/1", "", binHdrs, chunk1)
+    );
+    assert(rPut1.status == 200);
+    let rPut1Body = match rPut1.body { BodyText(s) -> s, _ -> "" };
+    match jsonParse(rPut1Body) {
+        Ok(v) -> {
+            let ack: UploadChunkAckDto = wireLenient(v);
+            assert(ack.chunkIndex == 1);
+            assert(ack.receivedBytes == 137);
+            assert(listLen(ack.receivedChunks) == 1)
+        },
+        Err(e) -> panic("decode chunk 1 ack failed: " + e),
+    };
+
+    // GET session reports [1] received (resume check)
+    let rGetMid = testGet(cli, "/api/uploads/sessions/" + sess0.uploadId);
+    assert(rGetMid.status == 200);
+    let midSess: UploadSessionDto = match testRespJson(rGetMid) {
+        Ok(s) -> s,
+        Err(e) -> panic("decode GET session failed: " + e.message),
+    };
+    assert(listLen(midSess.receivedChunks) == 1);
+    assert(listAny(midSess.receivedChunks, (x: Int) -> x == 1));
+
+    // Wrong chunk length for chunk 0 MUST be rejected (400)
+    let rBadSize: Response = call(
+        router,
+        requestNew(Put, "/api/uploads/sessions/" + sess0.uploadId + "/chunks/0", "", binHdrs, "too-short")
+    );
+    assert(rBadSize.status == 400);
+
+    // Put chunk 0 twice (idempotent duplicate PUT)
+    let rPut0a: Response = call(
+        router,
+        requestNew(Put, "/api/uploads/sessions/" + sess0.uploadId + "/chunks/0", "", binHdrs, chunk0)
+    );
+    assert(rPut0a.status == 200);
+    let rPut0b: Response = call(
+        router,
+        requestNew(Put, "/api/uploads/sessions/" + sess0.uploadId + "/chunks/0", "", binHdrs, chunk0)
+    );
+    assert(rPut0b.status == 200);
+
+    // Complete -> verifies byte-for-byte artifact content including 0x00 and 0xFF
+    let rComp1 = testPostJson(cli, "/api/uploads/sessions/" + sess0.uploadId + "/complete", "{}");
+    assert(rComp1.status == 200);
+    let up1: UploadResp = match testRespJson(rComp1) {
+        Ok(u) -> u,
+        Err(e) -> panic("decode complete UploadResp failed: " + e.message),
+    };
+    assert(up1.attachment.sizeBytes == 65673);
+    assert(up1.attachment.displayName == "raw_blob.bin");
+    let artBytes = match readBinaryFile(pathJoin(pathJoin(dir, "artifacts"), up1.attachment.name)) {
+        Ok(raw) -> {
+            let b = bytesNew();
+            let bi = cell 0;
+            while (@bi < immArrayLen(raw)) {
+                std.bytes.bytesPushByte(b, immArrayGet(raw, @bi));
+                bi <- @bi + 1
+            };
+            bytesToString(b)
+        },
+        Err(e) -> panic("read stitched artifact failed: " + e),
+    };
+    assert(artBytes == expectedTotal);
+
+    // Idempotent repeat POST .../complete returns exact same UploadResp
+    let rComp2 = testPostJson(cli, "/api/uploads/sessions/" + sess0.uploadId + "/complete", "{}");
+    assert(rComp2.status == 200);
+    let up2: UploadResp = match testRespJson(rComp2) {
+        Ok(u) -> u,
+        Err(e) -> panic("decode idempotent complete failed: " + e.message),
+    };
+    assert(up2.attachment.name == up1.attachment.name);
+    assert(up2.attachment.sizeBytes == up1.attachment.sizeBytes);
+
+    // 3. DELETE cancel + orphan session cleanup (> 24h)
+    let rInitDel = testPostJson(
+        cli,
+        "/api/uploads/sessions",
+        "{\"filename\":\"cancel.bin\",\"mime_type\":\"application/octet-stream\",\"total_bytes\":1024,\"chunk_size\":65536}"
+    );
+    assert(rInitDel.status == 200);
+    let sessDel: UploadSessionDto = match testRespJson(rInitDel) {
+        Ok(s) -> s,
+        Err(_) -> panic("decode sessDel failed"),
+    };
+    let rDel1 = testDelete(cli, "/api/uploads/sessions/" + sessDel.uploadId);
+    assert(rDel1.status == 200);
+    let tmpDirDel = pathJoin(pathJoin(dir, "uploads_tmp"), sessDel.uploadId);
+    assert(!isDir(tmpDirDel));
+    let rDel2 = testDelete(cli, "/api/uploads/sessions/" + sessDel.uploadId);
+    assert(rDel2.status == 200);
+
+    let rInitOrph = testPostJson(
+        cli,
+        "/api/uploads/sessions",
+        "{\"filename\":\"orphan.bin\",\"total_bytes\":1024}"
+    );
+    assert(rInitOrph.status == 200);
+    let sessOrph: UploadSessionDto = match testRespJson(rInitOrph) {
+        Ok(s) -> s,
+        Err(_) -> panic("decode sessOrph failed"),
+    };
+    let tmpDirOrph = pathJoin(pathJoin(dir, "uploads_tmp"), sessOrph.uploadId);
+    assert(isDir(tmpDirOrph));
+    let cleaned = cleanupOrphanUploadSessions(dir, nowMs() + 90000000);
+    assert(cleaned >= 1);
+    assert(!isDir(tmpDirOrph));
+
+    // 4. `client_msg_id` idempotency on POST /api/chat and POST /api/tasks/:tid/message + restart persistence + 500-entry FIFO cap
+    let baseEntries = listLen(loadSession(dir, "router").entries);
+    let chatPayload = "{\"message\":\"ping idempotent once\",\"space_id\":\"main\",\"client_msg_id\":\"cmsg-r-101\"}";
+    let rChat1 = testPostJson(cli, "/api/chat", chatPayload);
+    assert(rChat1.status == 200);
+    let countAfter1 = listLen(listFilter(loadSession(dir, "router").entries, (e: TranscriptEntry) ->
+        e.role == RoleUser && strContains(e.content, "ping idempotent once")
+    ));
+    assert(countAfter1 == 1);
+
+    // Duplicate POST /api/chat in same instance MUST NOT duplicate entry or re-run turn
+    let rChat2 = testPostJson(cli, "/api/chat", chatPayload);
+    assert(rChat2.status == 200);
+    let countAfter2 = listLen(listFilter(loadSession(dir, "router").entries, (e: TranscriptEntry) ->
+        e.role == RoleUser && strContains(e.content, "ping idempotent once")
+    ));
+    assert(countAfter2 == 1);
+    let totalEntriesAfter2 = listLen(loadSession(dir, "router").entries);
+    assert(totalEntriesAfter2 > baseEntries);
+
+    // Simulate devReload / process restart with fresh WebState loading persisted `idempotency.json`
+    let stReloaded = newWebState(dir, false);
+    let routerReloaded = match buildWebRouter(stReloaded) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter reloaded failed: " + e),
+    };
+    let cliReloaded = testClient(routerReloaded);
+    let rChat3 = testPostJson(cliReloaded, "/api/chat", chatPayload);
+    assert(rChat3.status == 200);
+    assert(listLen(loadSession(dir, "router").entries) == totalEntriesAfter2);
+
+    // Different space namespace MUST be independent even with same `client_msg_id`
+    let _ = upsertSpace(dir, SpaceConfig {
+        id: "work",
+        name: "Work",
+        workdir: dir,
+        model: "",
+        thinkingLevel: "",
+        instructions: "",
+        createdAtMs: nowMs(),
+    });
+    let rChatOtherSp = testPostJson(
+        cliReloaded,
+        "/api/chat",
+        "{\"message\":\"work space message\",\"space_id\":\"work\",\"client_msg_id\":\"cmsg-r-101\"}"
+    );
+    assert(rChatOtherSp.status == 200);
+    assert(listLen(loadSession(dir, "router_work").entries) >= 1);
+
+    // Task message idempotency (`/api/tasks/:tid/message`)
+    let tIdem = newJobTask("t_idem", "Idem Task", "Test idempotency", CliWorker("agy"), dir, nowMs());
+    let _ = saveTask(dir, tIdem);
+    let taskMsgBody = "{\"message\":\"task followup once\",\"client_msg_id\":\"cmsg-t-202\"}";
+    let rTm1 = testPostJson(cliReloaded, "/api/tasks/t_idem/message", taskMsgBody);
+    assert(rTm1.status == 200);
+    let taskCount1 = listLen(listFilter(loadSession(dir, "task_t_idem").entries, (e: TranscriptEntry) ->
+        e.role == RoleUser && strContains(e.content, "task followup once")
+    ));
+    assert(taskCount1 == 1);
+    let rTm2 = testPostJson(cliReloaded, "/api/tasks/t_idem/message", taskMsgBody);
+    assert(rTm2.status == 200);
+    let taskCount2 = listLen(listFilter(loadSession(dir, "task_t_idem").entries, (e: TranscriptEntry) ->
+        e.role == RoleUser && strContains(e.content, "task followup once")
+    ));
+    assert(taskCount2 == 1);
+
+    // FIFO bounded cap check (`maxIdempotencyEntries() == 500`)
+    let kIdx = cell 0;
+    while (@kIdx < 505) {
+        let _ = recordIdempotencyRecord(dir, "task:cap:k-" + intToStr(@kIdx), "{\"accepted\":true}", 1796900000000 + @kIdx);
+        kIdx <- @kIdx + 1
+    };
+    let recs = loadIdempotencyRecords(dir);
+    assert(listLen(recs) <= maxIdempotencyEntries());
+
+    atomicStore(st.shutdownFlag, 1);
+    notifyVersionWaitersShutdown(st.hub);
+    atomicStore(stReloaded.shutdownFlag, 1);
+    notifyVersionWaitersShutdown(stReloaded.hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWave2ChunkedUploadsAndIdempotency")
+}
+
 def main(): Void = {
     testTaskDelegationAndDoneResume();
     testNeedsInputAndResume();
@@ -10497,6 +10752,7 @@ def main(): Void = {
     testMediaCompressionNoUserNoteLeakAndLegacyStrip();
     testWave1BandwidthAndSyncCore();
     testSemanticShortTaskIds();
+    testWave2ChunkedUploadsAndIdempotency();
     printLn("ALL LOOM TESTS PASSED")
 }
 

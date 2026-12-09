@@ -27,14 +27,17 @@ use std.result.{Result, Ok, Err}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushByte, bytesPushStr, bytesToString, bytesWithPtr}
 use std.codec.{Value, VBool, VInt, VObj, VStr}
 use std.conc.{MVar, mvarNew, mvarTake, mvarPut, spawn}
-use std.control.{forEach}
-use std.list.{listLen, listRev}
+use std.control.{contains, forEach}
+use std.list.{listLen, listRev, listFilter}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strEndsWith, strStartsWith, strTrim, strSplitChar}
 use std.vec.{Vec, vecNew, vecPush}
 use sys.env.{getEnv, hostOs}
 use sys.ffi.{allocBytes, offset, ptrFromInt, readI32Le, readI64Le, sliceToString, withStack}
-use sys.fs.{fileExists, fileMtimeMs, fileSize, mkdirAll, readDir, readFile, readFileBytes, removeFile, renameFile, writeFileAtomic, writeFileBytes}
+use sys.fs.{
+    fileExists, fileMtimeMs, fileSize, mkdirAll, mmapByteAt, mmapLen, readDir, readFile, readFileBytes,
+    removeFile, renameFile, withMmap, writeFileAtomic, writeFileBytes
+}
 use sys.time.{monotonicMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use net.http.{HttpHeader, parseUrl, parseStatusLine, parseHeadersList, httpHeaderGet}
@@ -92,6 +95,8 @@ data CachedPeer {
 
 data PendingBootstrapReq {
     PbHttp { reqId: Int, method: String, url: String, headersJson: String, body: String },
+    PbHttpBytesStr { reqId: Int, method: String, url: String, headersJson: String, bodyStr: String },
+    PbHttpFileSlice { reqId: Int, method: String, url: String, headersJson: String, fileHandleId: Int, filePathStr: String, offset: Int, len: Int },
     PbSse { subId: Int, url: String },
 }
 
@@ -101,6 +106,8 @@ data MainThreadEvent {
     MtSseError { subId: Int, err: String },
     MtImageUpload { url: String, b64: String },
     MtHostHttpSend { reqId: Int, method: String, url: String, headersJson: String, body: String },
+    MtHostHttpSendBytesStr { reqId: Int, method: String, url: String, headersJson: String, bodyStr: String },
+    MtHostHttpSendFileSlice { reqId: Int, method: String, url: String, headersJson: String, fileHandleId: Int, offset: Int, len: Int },
     MtFlushBootstrap,
     MtQuicConnected,
     MtTransportStatus { channel: String, rttMs: Int },
@@ -141,6 +148,7 @@ data TransportCore {
     nextSignalIdBox: MVar Int,
     signalWaitersBox: MVar (List SignalWaiter),
     sseCancelsBox: MVar (List SseCancelEntry),
+    abortedReqsBox: MVar (List Int),
     eventsBox: MVar (List MainThreadEvent),
     artifactCacheBox: MVar ArtifactCacheCfg,
     artifactCacheLock: MVar Void,
@@ -339,6 +347,7 @@ pub def newLoomTransport(cfg: LoomIosConfig, baseHost: HostBridge): LoomTranspor
             nextSignalIdBox: mvarNew(-1000),
             signalWaitersBox: mvarNew(Nil),
             sseCancelsBox: mvarNew(Nil),
+            abortedReqsBox: mvarNew(Nil),
             eventsBox: mvarNew(Nil),
             artifactCacheBox: mvarNew(ArtifactCacheCfg {
                 cacheDir: defaultArtifactCacheDir(cfg),
@@ -1350,10 +1359,116 @@ pub def transportHandleHostHttpResponse(
 ): Void = {
     if (reqId < 0) {
         completeSignalWaiter(tr.core, reqId, status, body)
-    } else {
+    } else if (!consumeHttpAborted(tr.core, reqId)) {
         runtimeOnHttpResponse(rt, reqId, status, body)
     }
 }
+
+/// Convert `ImmArray Char` raw bytes (`bodyLen`) into a binary-safe Sidra `String` (preserving `\0` & high bytes).
+pub def immCharsToByteString(bs: ImmArray Char, bodyLen: Int): String = {
+    let total = immArrayLen(bs);
+    let n = if (bodyLen < 0) 0 else if (bodyLen > total) total else bodyLen;
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        bytesPushByte(out, charToInt(immArrayGet(bs, @i)) & 255);
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+/// Convert a binary-safe Sidra `String` into an `ImmArray Char` for `AsyncHost.httpSendBytes`.
+pub def byteStringToImmChars(s: String): ImmArray Char = {
+    let n = strLen(s);
+    let arr = arrayNew(n, intToChar(0));
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(arr, @i, intToChar(strByteAt(s, @i) & 255));
+        i <- @i + 1
+    };
+    arrayFreeze(arr)
+}
+
+/// Read byte slice `[offset, offset + len)` from `path` via scoped `withMmap` without loading the whole file into heap.
+pub def readFileSliceToByteString(path: String, sliceOffset: Int, sliceLen: Int): Result String String = {
+    if (strLen(strTrim(path)) == 0) {
+        Err("empty file path")
+    } else if (sliceOffset < 0 || sliceLen < 0) {
+        Err("negative file slice bounds")
+    } else {
+        match withMmap(path, m -> {
+            let total = mmapLen(m);
+            if (sliceOffset + sliceLen > total) {
+                Err("file slice out of bounds")
+            } else {
+                let out = bytesNew();
+                let i = cell 0;
+                while (@i < sliceLen) {
+                    bytesPushByte(out, mmapByteAt(m, sliceOffset + @i) & 255);
+                    i <- @i + 1
+                };
+                Ok(bytesToString(out))
+            }
+        }) {
+            Ok(inner) -> inner,
+            Err(e) -> Err(e),
+        }
+    }
+}
+
+def markHttpAborted(core: TransportCore, reqId: Int): Void = {
+    let xs = mvarTake(core.abortedReqsBox);
+    let next = if (contains(xs, reqId)) xs else Cons(reqId, xs);
+    mvarPut(core.abortedReqsBox, next)
+}
+
+def consumeHttpAborted(core: TransportCore, reqId: Int): Bool = {
+    let xs = mvarTake(core.abortedReqsBox);
+    let wasAborted = contains(xs, reqId);
+    let next = if (wasAborted) listFilter(xs, (id: Int) -> id != reqId) else xs;
+    mvarPut(core.abortedReqsBox, next);
+    wasAborted
+}
+
+def isHttpAbortedPeek(core: TransportCore, reqId: Int): Bool = {
+    let xs = mvarTake(core.abortedReqsBox);
+    mvarPut(core.abortedReqsBox, xs);
+    contains(xs, reqId)
+}
+
+/// Canonical iOS Outbox persistence file under `$HOME/Documents/loom-outbox.json`.
+pub def iosOutboxFilePath(): String = {
+    let home = readEnvTrim("HOME");
+    if (strLen(home) > 0) pathJoin(pathJoin(home, "Documents"), "loom-outbox.json") else ""
+}
+
+pub def loadOutboxJsonAt(path: String): String =
+    if (strLen(path) == 0 || !fileExists(path)) ""
+    else match readFile(path) {
+        Ok(s) -> s,
+        Err(_) -> "",
+    }
+
+pub def saveOutboxJsonAtomicAt(path: String, json: String): Void = {
+    if (strLen(path) > 0) {
+        let trimmed = strTrim(json);
+        if (strLen(trimmed) == 0 || trimmed == "[]") {
+            if (fileExists(path)) {
+                let _ = removeFile(path);
+                ()
+            }
+        } else {
+            let dir = parentDirOfPath(path);
+            if (strLen(dir) > 0) { let _ = mkdirAll(dir); () };
+            let _ = writeFileAtomic(path, json);
+            ()
+        }
+    }
+}
+
+pub def loadPersistedOutboxJson(): String = loadOutboxJsonAt(iosOutboxFilePath())
+
+pub def savePersistedOutboxJsonAtomic(json: String): Void = saveOutboxJsonAtomicAt(iosOutboxFilePath(), json)
 
 def buildHttpBase(host: String, port: Int): String =
     if (strContains(host, ":")) "http://[" + host + "]:" + intToStr(port)
@@ -2168,6 +2283,136 @@ def dispatchUiHttp(
     }
 }
 
+def dispatchUiHttpBytesStr(
+    tr: LoomTransport,
+    reqId: Int,
+    method: String,
+    url: String,
+    headersJson: String,
+    bodyStr: String
+): Void = {
+    if (!isHttpAbortedPeek(tr.core, reqId)) {
+        let core = tr.core;
+        let baseAsync = tr.baseHost.asyncHost;
+        let activeBase = getActiveBase(core);
+        match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
+            Some(path) -> {
+                let targetUrl = activeBase + path;
+                let fallbackHeaders = mergeHeadersJsonForBase(core.cfg, activeBase, headersJson);
+                match getActiveQuicConn(core) {
+                    Some(conn) -> {
+                        let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, headersJson, false));
+                        let _ = spawn(() -> {
+                            if (!isHttpAbortedPeek(core, reqId)) {
+                                let t0 = monotonicMs();
+                                match quicHttpExchange(conn, method, apiHostHeader(activeBase), path, hdrs, bodyStr) {
+                                    Ok((status, respBody)) -> {
+                                        let dt = monotonicMs() - t0;
+                                        updateTransportRttOnly(core, if (dt >= 0) dt else 0);
+                                        enqueueMainEvent(core, MtHttpResp { reqId: reqId, status: status, body: respBody })
+                                    },
+                                    Err(_) -> {
+                                        dropFailedQuicConn(core, conn);
+                                        if (!isHttpAbortedPeek(core, reqId)) {
+                                            let gwUrl = core.cfg.apiBase + path;
+                                            let gwHdrs = mergeHeadersJsonForBase(core.cfg, core.cfg.apiBase, headersJson);
+                                            enqueueMainEvent(core, MtHostHttpSendBytesStr {
+                                                reqId: reqId,
+                                                method: method,
+                                                url: gwUrl,
+                                                headersJson: gwHdrs,
+                                                bodyStr: bodyStr,
+                                            })
+                                        }
+                                    },
+                                }
+                            }
+                        });
+                        ()
+                    },
+                    None -> baseAsync.httpSendBytes(reqId, method, targetUrl, fallbackHeaders, byteStringToImmChars(bodyStr), strLen(bodyStr)),
+                }
+            },
+            None -> baseAsync.httpSendBytes(reqId, method, resolveAbsoluteUrlForBase(activeBase, url), headersJson, byteStringToImmChars(bodyStr), strLen(bodyStr)),
+        }
+    }
+}
+
+def dispatchUiHttpFileSlice(
+    tr: LoomTransport,
+    reqId: Int,
+    method: String,
+    url: String,
+    headersJson: String,
+    fileHandleId: Int,
+    filePathStr: String,
+    sliceOffset: Int,
+    sliceLen: Int
+): Void = {
+    if (!isHttpAbortedPeek(tr.core, reqId)) {
+        let core = tr.core;
+        let baseAsync = tr.baseHost.asyncHost;
+        let activeBase = getActiveBase(core);
+        match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
+            Some(path) -> {
+                let targetUrl = activeBase + path;
+                let fallbackHeaders = mergeHeadersJsonForBase(core.cfg, activeBase, headersJson);
+                match getActiveQuicConn(core) {
+                    Some(conn) if (strLen(filePathStr) > 0) -> {
+                        let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, headersJson, false));
+                        let _ = spawn(() -> {
+                            if (!isHttpAbortedPeek(core, reqId)) {
+                                match readFileSliceToByteString(filePathStr, sliceOffset, sliceLen) {
+                                    Ok(bodyStr) -> {
+                                        let t0 = monotonicMs();
+                                        match quicHttpExchange(conn, method, apiHostHeader(activeBase), path, hdrs, bodyStr) {
+                                            Ok((status, respBody)) -> {
+                                                let dt = monotonicMs() - t0;
+                                                updateTransportRttOnly(core, if (dt >= 0) dt else 0);
+                                                enqueueMainEvent(core, MtHttpResp { reqId: reqId, status: status, body: respBody })
+                                            },
+                                            Err(_) -> {
+                                                dropFailedQuicConn(core, conn);
+                                                if (!isHttpAbortedPeek(core, reqId)) {
+                                                    let gwUrl = core.cfg.apiBase + path;
+                                                    let gwHdrs = mergeHeadersJsonForBase(core.cfg, core.cfg.apiBase, headersJson);
+                                                    enqueueMainEvent(core, MtHostHttpSendFileSlice {
+                                                        reqId: reqId,
+                                                        method: method,
+                                                        url: gwUrl,
+                                                        headersJson: gwHdrs,
+                                                        fileHandleId: fileHandleId,
+                                                        offset: sliceOffset,
+                                                        len: sliceLen,
+                                                    })
+                                                }
+                                            },
+                                        }
+                                    },
+                                    Err(_) -> if (!isHttpAbortedPeek(core, reqId)) {
+                                        enqueueMainEvent(core, MtHostHttpSendFileSlice {
+                                            reqId: reqId,
+                                            method: method,
+                                            url: targetUrl,
+                                            headersJson: fallbackHeaders,
+                                            fileHandleId: fileHandleId,
+                                            offset: sliceOffset,
+                                            len: sliceLen,
+                                        })
+                                    },
+                                }
+                            }
+                        });
+                        ()
+                    },
+                    _ -> baseAsync.httpSendFileSlice(reqId, method, targetUrl, fallbackHeaders, fileHandleId, sliceOffset, sliceLen),
+                }
+            },
+            None -> baseAsync.httpSendFileSlice(reqId, method, resolveAbsoluteUrlForBase(activeBase, url), headersJson, fileHandleId, sliceOffset, sliceLen),
+        }
+    }
+}
+
 def dispatchUiSse(tr: LoomTransport, subId: Int, url: String): Void = {
     let core = tr.core;
     let baseAsync = tr.baseHost.asyncHost;
@@ -2192,6 +2437,10 @@ def flushBootstrapList(tr: LoomTransport, reqs: List PendingBootstrapReq): Void 
         match r {
             PbHttp { reqId, method, url, headersJson, body } ->
                 dispatchUiHttp(tr, reqId, method, url, headersJson, body),
+            PbHttpBytesStr { reqId, method, url, headersJson, bodyStr } ->
+                dispatchUiHttpBytesStr(tr, reqId, method, url, headersJson, bodyStr),
+            PbHttpFileSlice { reqId, method, url, headersJson, fileHandleId, filePathStr, offset, len } ->
+                dispatchUiHttpFileSlice(tr, reqId, method, url, headersJson, fileHandleId, filePathStr, offset, len),
             PbSse { subId, url } ->
                 dispatchUiSse(tr, subId, url),
         };
@@ -2212,12 +2461,25 @@ def applyMainThreadEvents(tr: LoomTransport, rt: Runtime, evs: List MainThreadEv
     Nil -> (),
     Cons(ev, rest) -> {
         match ev {
-            MtHttpResp { reqId, status, body } -> runtimeOnHttpResponse(rt, reqId, status, body),
+            MtHttpResp { reqId, status, body } ->
+                if (!consumeHttpAborted(tr.core, reqId)) {
+                    runtimeOnHttpResponse(rt, reqId, status, body)
+                },
             MtSseEvent { subId, evType, payload } -> runtimeOnSseEvent(rt, subId, evType, payload),
             MtSseError { subId, err } -> runtimeOnSseError(rt, subId, err),
             MtImageUpload { url, b64 } -> uploadImage(url, b64),
             MtHostHttpSend { reqId, method, url, headersJson, body } ->
-                tr.baseHost.asyncHost.httpSend(reqId, method, url, headersJson, body),
+                if (!consumeHttpAborted(tr.core, reqId)) {
+                    tr.baseHost.asyncHost.httpSend(reqId, method, url, headersJson, body)
+                },
+            MtHostHttpSendBytesStr { reqId, method, url, headersJson, bodyStr } ->
+                if (!consumeHttpAborted(tr.core, reqId)) {
+                    tr.baseHost.asyncHost.httpSendBytes(reqId, method, url, headersJson, byteStringToImmChars(bodyStr), strLen(bodyStr))
+                },
+            MtHostHttpSendFileSlice { reqId, method, url, headersJson, fileHandleId, offset, len } ->
+                if (!consumeHttpAborted(tr.core, reqId)) {
+                    tr.baseHost.asyncHost.httpSendFileSlice(reqId, method, url, headersJson, fileHandleId, offset, len)
+                },
             MtFlushBootstrap -> flushBootstrapQueue(tr),
             MtQuicConnected -> (@tr.onQuicReady)(),
             MtTransportStatus { channel, rttMs } -> (@tr.onStatusChange)(channel, rttMs),
@@ -2259,9 +2521,41 @@ pub def transportWrapHost(tr: LoomTransport): HostBridge = {
                 _ -> dispatchUiHttp(tr, reqId, method, url, headersJson, body),
             }
         },
-        httpSendBytes: baseAsync.httpSendBytes,
-        httpSendFileSlice: baseAsync.httpSendFileSlice,
-        httpAbort: baseAsync.httpAbort,
+        httpSendBytes: (reqId, method, url, headersJson, body, bodyLen) -> {
+            let bodyStr = immCharsToByteString(body, bodyLen);
+            let activeBase = getActiveBase(core);
+            match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
+                Some(_) if (enqueueBootstrapReq(core, PbHttpBytesStr {
+                    reqId: reqId,
+                    method: method,
+                    url: url,
+                    headersJson: headersJson,
+                    bodyStr: bodyStr,
+                })) -> (),
+                _ -> dispatchUiHttpBytesStr(tr, reqId, method, url, headersJson, bodyStr),
+            }
+        },
+        httpSendFileSlice: (reqId, method, url, headersJson, fileHandleId, sliceOffset, sliceLen) -> {
+            let filePathStr = baseAsync.filePath(fileHandleId);
+            let activeBase = getActiveBase(core);
+            match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
+                Some(_) if (enqueueBootstrapReq(core, PbHttpFileSlice {
+                    reqId: reqId,
+                    method: method,
+                    url: url,
+                    headersJson: headersJson,
+                    fileHandleId: fileHandleId,
+                    filePathStr: filePathStr,
+                    offset: sliceOffset,
+                    len: sliceLen,
+                })) -> (),
+                _ -> dispatchUiHttpFileSlice(tr, reqId, method, url, headersJson, fileHandleId, filePathStr, sliceOffset, sliceLen),
+            }
+        },
+        httpAbort: reqId -> {
+            markHttpAborted(core, reqId);
+            baseAsync.httpAbort(reqId)
+        },
         fileClose: baseAsync.fileClose,
         filePath: baseAsync.filePath,
         sseOpen: (subId, url) -> {

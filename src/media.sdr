@@ -4,17 +4,23 @@
 /// and referenced by lightweight `AttachmentRef` records (`file_ref`), never
 /// embedding large base64 blobs inside JSONL session transcripts.
 
-use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.bytes.{Bytes, bytesLen, bytesNew, bytesPushByte, bytesPushStr, bytesToString, bytesWithPtr}
+use std.codec.{Value, VBool, VInt, VObj, VStr}
 use std.conc.{AtomicInt, atomicAdd, atomicNew}
 use std.control.{forEach}
-use std.list.{listRev}
+use std.list.{listLen, listRev}
 use std.path.{pathJoin}
-use std.str.{intToStr, strContains, strEndsWith, strSplitChar, strStartsWith, strTrim}
-use sys.fs.{fileExists, fileMtimeMs, fileSize, mkdirAll, mmapByteAt, mmapLen, removeFile, renameFile, withMmap, writeFileBytes}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strSplitChar, strStartsWith, strTrim}
+use sys.fs.{fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, mmapByteAt, mmapLen, readDir, readFile, readFileBytes, removeDirAll, removeFile, renameFile, withMmap, writeFileAtomic, writeFileBytes}
 use sys.proc.{Exited, Output, cmdOwnGroup, command, runTimeout}
 use sys.time.{nowMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use types.{AttachmentRef, TranscriptEntry}
-use util.{toLowerAscii}
+use util.{clampInt, sortBy, toLowerAscii}
+
+extern "sdr_sys_fopen" def c_media_fopen(path: String, mode: String): Option Ptr
+extern "fclose" def c_media_fclose(fp: Ptr): Int32
+extern "fwrite" def c_media_fwrite_scoped(buf: ScopedPtr, size: Int, nitems: Int, fp: Ptr): Int
 
 def mediaTmpSeq: AtomicInt = atomicNew(0)
 
@@ -1111,4 +1117,497 @@ pub def stripInternalMediaNotesForDisplay(raw: String, stripAttachedBlock: Bool)
         };
         strTrim(joinLinesNewline(listRev(@keptRev)))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Resumable Binary Chunked Upload Sessions (`<dataDir>/uploads_tmp/<id>/`)
+// ---------------------------------------------------------------------------
+
+pub def maxChunkUploadBytes(): Int = 75497472
+pub def defaultUploadChunkSize(): Int = 524288
+pub def minUploadChunkSize(): Int = 65536
+pub def maxUploadChunkSize(): Int = 2097152
+pub def uploadOrphanTtlMs(): Int = 86400000
+
+pub data UploadSessionMeta : Eq {
+    uploadId: String,
+    filename: String,
+    mimeType: String,
+    totalBytes: Int,
+    chunkSize: Int,
+    totalChunks: Int,
+    createdAtMs: Int,
+}
+
+def uploadsTmpRoot(dataDir: String): String = pathJoin(dataDir, "uploads_tmp")
+def uploadSessionDir(dataDir: String, uploadId: String): String = pathJoin(uploadsTmpRoot(dataDir), uploadId)
+def uploadSessionMetaPath(dataDir: String, uploadId: String): String = pathJoin(uploadSessionDir(dataDir, uploadId), "meta.json")
+def uploadSessionChunkPath(dataDir: String, uploadId: String, idx: Int): String =
+    pathJoin(uploadSessionDir(dataDir, uploadId), "chunk_" + intToStr(idx) + ".part")
+def uploadCompletedCachePath(dataDir: String, uploadId: String): String =
+    pathJoin(uploadsTmpRoot(dataDir), "_completed_" + uploadId + ".json")
+
+/// Strictly validate an upload session ID (`[A-Za-z0-9_-]`, 1..80 chars, never `_completed_*`).
+pub def parseUploadSessionId(raw: String): Result String String = {
+    let trimmed = strTrim(raw);
+    let n = strLen(trimmed);
+    if (raw != trimmed || n == 0 || n > 80) {
+        Err("invalid upload session id")
+    } else if (strStartsWith(trimmed, "_completed_")) {
+        Err("reserved upload session id")
+    } else {
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let b = strByteAt(trimmed, @i) & 255;
+            let allowed = (b >= 48 && b <= 57)
+                || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || b == 45
+                || b == 95;
+            if (!allowed) { ok <- false };
+            i <- @i + 1
+        };
+        if (@ok) Ok(trimmed) else Err("invalid characters in upload session id")
+    }
+}
+
+def metaValField(v: Value, key: String): Option Value = match v {
+    VObj(fs) -> {
+        let cur = cell fs;
+        let out: Cell (Option Value) = cell None;
+        while (match @cur { Nil -> false, Cons(_, _) -> true } && match @out { None -> true, Some(_) -> false }) {
+            match @cur {
+                Cons((k, fv), rest) -> {
+                    if (k == key) { out <- Some(fv) };
+                    cur <- rest
+                },
+                Nil -> (),
+            }
+        };
+        @out
+    },
+    _ -> None,
+}
+
+def metaValStr(v: Value, key: String, fallback: String): String = match metaValField(v, key) {
+    Some(VStr(s)) -> s,
+    _ -> fallback,
+}
+
+def metaValInt(v: Value, key: String, fallback: Int): Int = match metaValField(v, key) {
+    Some(VInt(n)) -> n,
+    _ -> fallback,
+}
+
+def encodeUploadSessionMeta(m: UploadSessionMeta): String =
+    jsonStringify(VObj([
+        ("uploadId", VStr(m.uploadId)),
+        ("filename", VStr(m.filename)),
+        ("mimeType", VStr(m.mimeType)),
+        ("totalBytes", VInt(m.totalBytes)),
+        ("chunkSize", VInt(m.chunkSize)),
+        ("totalChunks", VInt(m.totalChunks)),
+        ("createdAtMs", VInt(m.createdAtMs)),
+    ])) + "\n"
+
+def decodeUploadSessionMeta(raw: String): Option UploadSessionMeta = match jsonParse(raw) {
+    Ok(v) -> {
+        let uid = strTrim(metaValStr(v, "uploadId", ""));
+        let fname = strTrim(metaValStr(v, "filename", ""));
+        let mime = strTrim(metaValStr(v, "mimeType", ""));
+        let tot = metaValInt(v, "totalBytes", 0);
+        let csz = metaValInt(v, "chunkSize", 0);
+        let cnt = metaValInt(v, "totalChunks", 0);
+        let cts = metaValInt(v, "createdAtMs", 0);
+        if (uid == "" || fname == "" || tot <= 0 || csz <= 0 || cnt <= 0) None
+        else Some(UploadSessionMeta {
+            uploadId: uid,
+            filename: fname,
+            mimeType: mime,
+            totalBytes: tot,
+            chunkSize: csz,
+            totalChunks: cnt,
+            createdAtMs: cts,
+        })
+    },
+    Err(_) -> None,
+}
+
+pub def expectedUploadChunkBytes(meta: UploadSessionMeta, idx: Int): Int =
+    if (idx < 0 || idx >= meta.totalChunks) 0
+    else if (idx == meta.totalChunks - 1) meta.totalBytes - idx * meta.chunkSize
+    else meta.chunkSize
+
+def parseChunkPartIdx(name: String): Option Int =
+    if (strStartsWith(name, "chunk_") && strEndsWith(name, ".part") && strLen(name) > 11) {
+        let mid = strSlice(name, 6, strLen(name) - 5);
+        match parseInt(mid) {
+            Ok(idx) if (idx >= 0) -> Some(idx),
+            _ -> None,
+        }
+    } else {
+        None
+    }
+
+pub def listReceivedUploadChunks(dataDir: String, meta: UploadSessionMeta): List Int = {
+    let dir = uploadSessionDir(dataDir, meta.uploadId);
+    match readDir(dir) {
+        Err(_) -> Nil,
+        Ok(entries) -> {
+            let acc: Cell (List Int) = cell Nil;
+            forEach(entries, (name: String) -> match parseChunkPartIdx(name) {
+                Some(idx) if (idx >= 0 && idx < meta.totalChunks) -> {
+                    let exp = expectedUploadChunkBytes(meta, idx);
+                    match fileSize(pathJoin(dir, name)) {
+                        Some(sz) if (sz == exp) -> acc <- Cons(idx, @acc),
+                        _ -> (),
+                    }
+                },
+                _ -> (),
+            });
+            sortBy(@acc, (a: Int, b: Int) -> a < b)
+        },
+    }
+}
+
+def latestDirEntryMtimeMs(dir: String, fallbackMs: Int): Int = {
+    let best = cell (match fileMtimeMs(dir) { Ok(t) -> t, Err(_) -> fallbackMs });
+    match readDir(dir) {
+        Ok(entries) -> forEach(entries, (name: String) -> {
+            match fileMtimeMs(pathJoin(dir, name)) {
+                Ok(t) if (t > @best) -> best <- t,
+                _ -> (),
+            }
+        }),
+        Err(_) -> (),
+    };
+    @best
+}
+
+/// Remove orphaned temporary upload session directories and stale completion caches older than 24h.
+pub def cleanupOrphanUploadSessions(dataDir: String, curNowMs: Int): Int = {
+    let root = uploadsTmpRoot(dataDir);
+    if (!isDir(root)) {
+        0
+    } else match readDir(root) {
+        Err(_) -> 0,
+        Ok(entries) -> {
+            let removed = cell 0;
+            let ttl = uploadOrphanTtlMs();
+            forEach(entries, (name: String) -> {
+                let p = pathJoin(root, name);
+                if (strStartsWith(name, "_completed_") && strEndsWith(name, ".json")) {
+                    match fileMtimeMs(p) {
+                        Ok(mt) if (curNowMs - mt > ttl) -> {
+                            match removeFile(p) {
+                                Ok(_) -> removed <- @removed + 1,
+                                Err(_) -> (),
+                            }
+                        },
+                        _ -> (),
+                    }
+                } else match parseUploadSessionId(name) {
+                    Ok(_) if (isDir(p)) -> {
+                        let latestMt = latestDirEntryMtimeMs(p, curNowMs);
+                        if (curNowMs - latestMt > ttl) {
+                            match removeDirAll(p) {
+                                Ok(_) -> removed <- @removed + 1,
+                                Err(_) -> (),
+                            }
+                        }
+                    },
+                    _ -> (),
+                }
+            });
+            @removed
+        },
+    }
+}
+
+pub def loadUploadSessionMeta(dataDir: String, uploadId: String): Result UploadSessionMeta String = {
+    let cleanId = parseUploadSessionId(uploadId)?;
+    let mp = uploadSessionMetaPath(dataDir, cleanId);
+    if (!fileExists(mp)) {
+        Err("upload session not found: " + cleanId)
+    } else match readFile(mp) {
+        Err(e) -> Err("failed to read upload session: " + e),
+        Ok(raw) -> match decodeUploadSessionMeta(raw) {
+            Some(m) -> Ok(m),
+            None -> Err("corrupt upload session metadata: " + cleanId),
+        },
+    }
+}
+
+pub def loadCompletedUploadResult(dataDir: String, uploadId: String): Option (AttachmentRef, String) =
+    match parseUploadSessionId(uploadId) {
+        Err(_) -> None,
+        Ok(cleanId) -> {
+            let cp = uploadCompletedCachePath(dataDir, cleanId);
+            if (!fileExists(cp)) None
+            else match readFile(cp) {
+                Err(_) -> None,
+                Ok(raw) -> match jsonParse(raw) {
+                    Ok(v) -> {
+                        let name = strTrim(metaValStr(v, "name", ""));
+                        let disp = strTrim(metaValStr(v, "displayName", ""));
+                        let mime = strTrim(metaValStr(v, "mimeType", ""));
+                        let sz = metaValInt(v, "sizeBytes", 0);
+                        let lp = strTrim(metaValStr(v, "localPath", ""));
+                        if (name == "" || lp == "") None
+                        else Some((AttachmentRef {
+                            name: name,
+                            displayName: if (disp != "") disp else name,
+                            mimeType: mime,
+                            sizeBytes: sz,
+                        }, lp))
+                    },
+                    Err(_) -> None,
+                },
+            }
+        },
+    }
+
+def saveCompletedUploadResult(dataDir: String, uploadId: String, att: AttachmentRef, fullPath: String): Result Void String = {
+    let cp = uploadCompletedCachePath(dataDir, uploadId);
+    let doc = VObj([
+        ("name", VStr(att.name)),
+        ("displayName", VStr(att.displayName)),
+        ("mimeType", VStr(att.mimeType)),
+        ("sizeBytes", VInt(att.sizeBytes)),
+        ("localPath", VStr(fullPath)),
+    ]);
+    writeFileAtomic(cp, jsonStringify(doc) + "\n")
+}
+
+pub def createUploadSession(
+    dataDir: String,
+    rawFilename: String,
+    rawMime: String,
+    totalBytes: Int,
+    optChunkSize: Option Int,
+    optClientUploadId: Option String,
+    curNowMs: Int
+): Result (UploadSessionMeta, List Int) String = {
+    let base = strTrim(baseNameOf(strTrim(rawFilename)));
+    if (base == "") {
+        Err("filename is required")
+    } else if (totalBytes <= 0 || totalBytes > maxChunkUploadBytes()) {
+        Err("total_bytes must be between 1 and " + intToStr(maxChunkUploadBytes()))
+    } else {
+        let _ = mkdirAll(uploadsTmpRoot(dataDir))?;
+        let _ = cleanupOrphanUploadSessions(dataDir, curNowMs);
+        let effChunkSize = match optChunkSize {
+            Some(cs) -> clampInt(cs, minUploadChunkSize(), maxUploadChunkSize()),
+            None -> defaultUploadChunkSize(),
+        };
+        let effMime = {
+            let m = strTrim(rawMime);
+            if (m != "" && m != "application/octet-stream") m else mimeTypeFromName(base)
+        };
+        let uid = match optClientUploadId {
+            Some(cid) if (strTrim(cid) != "") -> parseUploadSessionId(strTrim(cid))?,
+            _ -> {
+                let seq = atomicAdd(mediaTmpSeq, 1) + 1;
+                "up_" + intToStr(curNowMs) + "_" + intToStr(seq)
+            },
+        };
+        let existingMetaOpt = if (fileExists(uploadSessionMetaPath(dataDir, uid))) {
+            match loadUploadSessionMeta(dataDir, uid) {
+                Ok(em) if (em.filename == base && em.totalBytes == totalBytes && em.chunkSize == effChunkSize) -> Some(em),
+                _ -> None,
+            }
+        } else {
+            None
+        };
+        match existingMetaOpt {
+            Some(em) -> Ok((em, listReceivedUploadChunks(dataDir, em))),
+            None -> {
+                let totalChunks = (totalBytes + effChunkSize - 1) / effChunkSize;
+                let meta = UploadSessionMeta {
+                    uploadId: uid,
+                    filename: base,
+                    mimeType: effMime,
+                    totalBytes: totalBytes,
+                    chunkSize: effChunkSize,
+                    totalChunks: totalChunks,
+                    createdAtMs: curNowMs,
+                };
+                let sdir = uploadSessionDir(dataDir, uid);
+                let _ = mkdirAll(sdir)?;
+                let _ = writeFileAtomic(uploadSessionMetaPath(dataDir, uid), encodeUploadSessionMeta(meta))?;
+                Ok((meta, Nil))
+            },
+        }
+    }
+}
+
+/// Write raw binary chunk bytes to a unique temporary file under the session directory (safe outside lock).
+pub def stageUploadChunkTempFile(
+    dataDir: String,
+    meta: UploadSessionMeta,
+    idx: Int,
+    rawBytes: ImmArray Int
+): Result String String = {
+    if (idx < 0 || idx >= meta.totalChunks) {
+        Err("chunk index out of range")
+    } else {
+        let exp = expectedUploadChunkBytes(meta, idx);
+        let got = immArrayLen(rawBytes);
+        if (got != exp) {
+            Err("chunk length mismatch: expected " + intToStr(exp) + " bytes, got " + intToStr(got))
+        } else {
+            let b = bytesNew();
+            let i = cell 0;
+            while (@i < got) {
+                bytesPushByte(b, immArrayGet(rawBytes, @i) & 255);
+                i <- @i + 1
+            };
+            let seq = atomicAdd(mediaTmpSeq, 1) + 1;
+            let tmpPath = uploadSessionChunkPath(dataDir, meta.uploadId, idx) + ".tmp." + intToStr(seq);
+            let _ = writeFileBytes(tmpPath, b)?;
+            Ok(tmpPath)
+        }
+    }
+}
+
+/// Atomically promote a staged chunk temp file to `chunk_<idx>.part` (must be called under `uploadLock`).
+pub def commitStagedUploadChunk(
+    dataDir: String,
+    uploadId: String,
+    idx: Int,
+    tmpPath: String
+): Result (List Int) String = {
+    match loadUploadSessionMeta(dataDir, uploadId) {
+        Err(e) -> {
+            let _ = removeFile(tmpPath);
+            Err(e)
+        },
+        Ok(meta) -> {
+            let finalPath = uploadSessionChunkPath(dataDir, meta.uploadId, idx);
+            match renameFile(tmpPath, finalPath) {
+                Err(e) -> {
+                    let _ = removeFile(tmpPath);
+                    Err(e)
+                },
+                Ok(_) -> Ok(listReceivedUploadChunks(dataDir, meta)),
+            }
+        },
+    }
+}
+
+def writeBytesToFp(fp: Ptr, bs: Bytes): Bool = {
+    let total = bytesLen(bs);
+    if (total == 0) true
+    else {
+        let written = bytesWithPtr(bs, (p: ScopedPtr, _n: Int) -> c_media_fwrite_scoped(p, 1, total, fp));
+        written == total
+    }
+}
+
+/// Complete a chunked upload session (must be called under `uploadLock`):
+/// verifies all chunks, streams sequentially to a temp file in `<dataDir>/artifacts/`,
+/// atomically renames into place, caches `UploadResp`, and removes temporary chunk dir.
+pub def completeUploadSessionUnlocked(
+    dataDir: String,
+    uploadId: String,
+    tag: String
+): Result (AttachmentRef, String) String = {
+    let cleanId = parseUploadSessionId(uploadId)?;
+    match loadCompletedUploadResult(dataDir, cleanId) {
+        Some(cached) -> Ok(cached),
+        None -> {
+            let meta = loadUploadSessionMeta(dataDir, cleanId)?;
+            let missingIdx = cell (-1);
+            let totalFound = cell 0;
+            let i = cell 0;
+            while (@i < meta.totalChunks && @missingIdx < 0) {
+                let cp = uploadSessionChunkPath(dataDir, cleanId, @i);
+                let exp = expectedUploadChunkBytes(meta, @i);
+                match fileSize(cp) {
+                    Some(sz) if (sz == exp) -> totalFound <- @totalFound + sz,
+                    _ -> missingIdx <- @i,
+                };
+                i <- @i + 1
+            };
+            if (@missingIdx >= 0) {
+                Err("incomplete upload: missing or invalid chunk #" + intToStr(@missingIdx))
+            } else if (@totalFound != meta.totalBytes) {
+                Err("upload size mismatch: expected " + intToStr(meta.totalBytes) + ", got " + intToStr(@totalFound))
+            } else {
+                let artifactsDir = pathJoin(dataDir, "artifacts");
+                let _ = mkdirAll(artifactsDir)?;
+                let cleanBase = strTrim(baseNameOf(meta.filename));
+                let display = if (cleanBase != "") cleanBase else "file";
+                let ext0 = fileExtLower(display);
+                let ext = if (ext0 != "") ext0 else extFromMime(meta.mimeType);
+                let stemRaw = if (ext0 != "" && strLen(display) > strLen(ext0)) {
+                    strSlice(display, 0, strLen(display) - strLen(ext0))
+                } else {
+                    display
+                };
+                let stemSafe = sanitizeFragment(stemRaw);
+                let fileName = "upload_" + sanitizeFragment(tag) + "_" + stemSafe + ext;
+                let safeName = parseArtifactName(fileName)?;
+                let stored = artifactNameStr(safeName);
+                let fullPath = pathJoin(artifactsDir, stored);
+                let seq = atomicAdd(mediaTmpSeq, 1) + 1;
+                let tmpArtifact = fullPath + ".tmp." + intToStr(seq);
+                match c_media_fopen(tmpArtifact, "wb") {
+                    None -> Err("failed to open artifact temp file: " + tmpArtifact),
+                    Some(fp) -> {
+                        let writeOk = cell true;
+                        let ci = cell 0;
+                        while (@ci < meta.totalChunks && @writeOk) {
+                            let cp = uploadSessionChunkPath(dataDir, cleanId, @ci);
+                            match readFileBytes(cp) {
+                                Err(_) -> writeOk <- false,
+                                Ok(chunkBytes) ->
+                                    if (bytesLen(chunkBytes) != expectedUploadChunkBytes(meta, @ci) || !writeBytesToFp(fp, chunkBytes)) {
+                                        writeOk <- false
+                                    },
+                            };
+                            ci <- @ci + 1
+                        };
+                        let closeRc = c_media_fclose(fp);
+                        if (!@writeOk || closeRc != 0i32) {
+                            let _ = removeFile(tmpArtifact);
+                            Err("failed while streaming chunks to artifact")
+                        } else match fileSize(tmpArtifact) {
+                            Some(actualSz) if (actualSz == meta.totalBytes) -> match renameFile(tmpArtifact, fullPath) {
+                                Err(e) -> {
+                                    let _ = removeFile(tmpArtifact);
+                                    Err(e)
+                                },
+                                Ok(_) -> {
+                                    let att = AttachmentRef {
+                                        name: stored,
+                                        displayName: display,
+                                        mimeType: meta.mimeType,
+                                        sizeBytes: meta.totalBytes,
+                                    };
+                                    let _ = ensureModelMediaPreview(dataDir, att);
+                                    let _ = saveCompletedUploadResult(dataDir, cleanId, att, fullPath);
+                                    let _ = removeDirAll(uploadSessionDir(dataDir, cleanId));
+                                    Ok((att, fullPath))
+                                },
+                            },
+                            _ -> {
+                                let _ = removeFile(tmpArtifact);
+                                Err("stitched artifact byte size mismatch")
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Cancel and delete an upload session cleanly and idempotently (must be called under `uploadLock`).
+pub def deleteUploadSessionUnlocked(dataDir: String, uploadId: String): Result Bool String = {
+    let cleanId = parseUploadSessionId(uploadId)?;
+    let _ = removeDirAll(uploadSessionDir(dataDir, cleanId));
+    let _ = removeFile(uploadCompletedCachePath(dataDir, cleanId));
+    Ok(true)
 }
