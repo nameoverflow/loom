@@ -241,6 +241,8 @@ data HubState {
     shimBinPath: Cell String,
     shimTaskCancels: Map String String,
     activeHandovers: AtomicInt,
+    eventConsumerActive: Cell Bool,
+    pendingEvents: Cell Int,
     draining: Cell Bool,
 }
 
@@ -298,6 +300,8 @@ def newHubState(): HubState = HubState {
     shimBinPath: cell "",
     shimTaskCancels: mapNew(),
     activeHandovers: atomicNew(0),
+    eventConsumerActive: cell false,
+    pendingEvents: cell 0,
     draining: cell false,
 }
 
@@ -726,6 +730,24 @@ pub def enqueueOrClaimTaskActorWithSeq(
     claimed
 }
 
+/// Atomically pop the next queued follow-up input for `taskId` WITHOUT releasing its actor slot.
+pub def popNextTaskInput(hub: RuntimeHub, taskId: String): Option QueuedTaskInput = {
+    let popped = actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
+        None -> None,
+        Some(ts) -> match @(ts.pendingInputs) {
+            Cons(next, rest) -> {
+                ts.pendingInputs <- rest;
+                Some(next)
+            },
+            Nil -> None,
+        },
+    });
+    match popped {
+        Some(_) -> { let _ = bumpHubVersion(hub); popped },
+        None -> None,
+    }
+}
+
 /// Atomically pop the next queued follow-up input for `taskId`, or release its actor slot if empty.
 pub def popNextTaskInputOrRelease(hub: RuntimeHub, taskId: String): Option QueuedTaskInput = {
     let popped = actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
@@ -746,6 +768,54 @@ pub def popNextTaskInputOrRelease(hub: RuntimeHub, taskId: String): Option Queue
         None -> None,
     }
 }
+
+/// Atomically pop the next queued follow-up input for `taskId`, or release its actor slot AND clear
+/// `liveWorker` together inside the same serialized state-actor turn (eliminating any idle window
+/// between completion emission and `clearTaskWorkerLive`).
+pub def popNextTaskInputOrReleaseAndClearLive(hub: RuntimeHub, taskId: String): Option QueuedTaskInput = {
+    let popped = actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.tasks, taskId) {
+        None -> {
+            let _ = mapRemove(st.watchdogNotified, "task:" + taskId);
+            None
+        },
+        Some(ts) -> match @(ts.pendingInputs) {
+            Cons(next, rest) -> {
+                ts.pendingInputs <- rest;
+                Some(next)
+            },
+            Nil -> {
+                ts.actorActive <- false;
+                ts.liveWorker <- false;
+                ts.shimHosted <- false;
+                ts.startedAtMs <- 0;
+                ts.lastActivityMs <- 0;
+                let _ = mapRemove(st.watchdogNotified, "task:" + taskId);
+                None
+            },
+        },
+    });
+    match popped {
+        Some(_) -> { let _ = bumpHubVersion(hub); popped },
+        None -> None,
+    }
+}
+
+/// Unconditionally release `taskId`'s actor slot and clear its `liveWorker` flags atomically.
+pub def releaseTaskActorAndClearLive(hub: RuntimeHub, taskId: String): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        match mapGet(st.tasks, taskId) {
+            Some(ts) -> {
+                ts.actorActive <- false;
+                ts.liveWorker <- false;
+                ts.shimHosted <- false;
+                ts.startedAtMs <- 0;
+                ts.lastActivityMs <- 0
+            },
+            None -> (),
+        };
+        let _ = mapRemove(st.watchdogNotified, "task:" + taskId);
+        ()
+    })
 
 /// Discard any queued follow-up inputs for `taskId` (e.g. when the Task is cancelled).
 pub def clearTaskPendingInputs(hub: RuntimeHub, taskId: String): Void = {
@@ -1402,12 +1472,18 @@ pub def isSpaceRouterRunning(hub: RuntimeHub, spaceId: String): Bool = {
     actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.running), None -> false })
 }
 
-/// Return `true` if ANY Space's Router actor is currently executing a turn (used by `dev/busy` drain).
+/// Return `true` if ANY Space's Router actor is currently executing a turn or has pending/active background wakes
+/// (used by `dev/busy` drain).
 pub def isAnyRouterRunning(hub: RuntimeHub): Bool =
     actorAsk(hub.stateActor, (st: HubState) -> {
         let found = cell false;
         forEach(mapEntries(st.spaces), (pair: (String, SpaceRuntimeState)) -> match pair {
-            (_, sp) -> if (@(sp.running)) { found <- true },
+            (_, sp) -> {
+                let hasWakeQ = match @(sp.wakeQueue) { Cons(_, _) -> true, Nil -> false };
+                if (@(sp.running) || @(sp.actorActive) || @(sp.wakePending) || @(sp.wakeRunnerActive) || hasWakeQ) {
+                    found <- true
+                }
+            },
         });
         @found
     })
@@ -1619,20 +1695,69 @@ pub def markSpaceRouterShimHosted(hub: RuntimeHub, spaceId: String, hosted: Bool
 pub def isHubDraining(hub: RuntimeHub): Bool =
     actorAsk(hub.stateActor, (st: HubState) -> @(st.draining))
 
+/// Mark that a live server `eventCh` consumer loop is attached to `hub` and will call
+/// `endPendingEventDispatch` after dispatching each queued event into `enqueueWakeNotice` / parent tasks.
+pub def markHubEventConsumerActive(hub: RuntimeHub): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> st.eventConsumerActive <- true)
+
+/// Increment in-flight background event dispatch count when a server event consumer is attached.
+/// Returns `true` iff the counter was incremented and must be paired with `endPendingEventDispatch`.
+pub def beginPendingEventDispatch(hub: RuntimeHub): Bool =
+    actorAsk(hub.stateActor, (st: HubState) ->
+        if (@(st.eventConsumerActive)) {
+            st.pendingEvents <- @(st.pendingEvents) + 1;
+            true
+        } else {
+            false
+        }
+    )
+
+/// Mark one in-flight background event dispatch complete (after `enqueueWakeNotice` / parent wake).
+pub def endPendingEventDispatch(hub: RuntimeHub): Void =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let cur = @(st.pendingEvents);
+        st.pendingEvents <- if (cur > 1) cur - 1 else 0
+    })
+
+/// Enqueue a background event line onto `eventCh`, keeping `hubDevBusySnapshot`'s `nonShimBusy` elevated
+/// while a server event consumer is attached until it finishes dispatching into `enqueueWakeNotice`.
+pub def sendHubEvent(hub: RuntimeHub, eventCh: Chan String, line: String): Bool = {
+    let tracked = beginPendingEventDispatch(hub);
+    let sent = chanSend(eventCh, line);
+    if (!sent && tracked) {
+        endPendingEventDispatch(hub)
+    };
+    sent
+}
+
 /// Snapshot `(routerRunning, liveWorkers, shimActive, nonShimCount, nonShimBusy)` for `/api/dev/busy`.
-/// When only `loom-shim`-hosted agents are running and no handover is active, `nonShimBusy` is `false`
-/// so `loom dev` can hot-swap `loom serve` immediately without waiting in `pending_reload`.
+/// When only `loom-shim`-hosted agents are running and no handover, pending wake, non-shim actor, or
+/// in-flight background event dispatch is active, `nonShimBusy` is `false` so `loom dev` can hot-swap
+/// `loom serve` immediately without waiting in `pending_reload`.
 pub def hubDevBusySnapshot(hub: RuntimeHub): (Bool, Int, Int, Int, Bool) =
     actorAsk(hub.stateActor, (st: HubState) -> {
         let rRunning = cell false;
         let nonShimRCount = cell 0;
         let shimAct = cell 0;
         forEach(mapEntries(st.spaces), (pair: (String, SpaceRuntimeState)) -> match pair {
-            (_, sp) -> if (@(sp.running)) {
-                rRunning <- true;
-                if (@(sp.shimHosted)) {
-                    shimAct <- @shimAct + 1
-                } else {
+            (_, sp) -> {
+                let isRun = @(sp.running);
+                let isShim = @(sp.shimHosted);
+                let hasWakeQ = match @(sp.wakeQueue) { Cons(_, _) -> true, Nil -> false };
+                let hasWakeWork = @(sp.wakePending) || @(sp.wakeRunnerActive) || hasWakeQ;
+                let nonShimActor = @(sp.actorActive) && !(isRun && isShim);
+                if (isRun) {
+                    rRunning <- true;
+                    if (isShim) {
+                        shimAct <- @shimAct + 1
+                    } else {
+                        nonShimRCount <- @nonShimRCount + 1
+                    }
+                } else if (nonShimActor) {
+                    rRunning <- true;
+                    nonShimRCount <- @nonShimRCount + 1
+                };
+                if (hasWakeWork) {
                     nonShimRCount <- @nonShimRCount + 1
                 }
             },
@@ -1640,17 +1765,29 @@ pub def hubDevBusySnapshot(hub: RuntimeHub): (Bool, Int, Int, Int, Bool) =
         let wCount = cell 0;
         let nonShimWCount = cell 0;
         forEach(mapEntries(st.tasks), (pair: (String, TaskRuntimeState)) -> match pair {
-            (_, ts) -> if (@(ts.liveWorker)) {
-                wCount <- @wCount + 1;
-                if (@(ts.shimHosted)) {
-                    shimAct <- @shimAct + 1
-                } else {
+            (_, ts) -> {
+                let isLive = @(ts.liveWorker);
+                let isShim = @(ts.shimHosted);
+                let hasPendingIn = match @(ts.pendingInputs) { Cons(_, _) -> true, Nil -> false };
+                let nonShimTaskActor = @(ts.actorActive) && !(isLive && isShim);
+                if (isLive) {
+                    wCount <- @wCount + 1;
+                    if (isShim) {
+                        shimAct <- @shimAct + 1
+                    } else {
+                        nonShimWCount <- @nonShimWCount + 1
+                    }
+                } else if (nonShimTaskActor) {
+                    nonShimWCount <- @nonShimWCount + 1
+                };
+                if (hasPendingIn) {
                     nonShimWCount <- @nonShimWCount + 1
                 }
             },
         });
         let ho = atomicLoad(st.activeHandovers);
-        let nonShimTotal = @nonShimRCount + @nonShimWCount + ho;
+        let evPending = @(st.pendingEvents);
+        let nonShimTotal = @nonShimRCount + @nonShimWCount + ho + evPending;
         (@rRunning, @wCount, @shimAct, nonShimTotal, nonShimTotal > 0)
     })
 
@@ -1789,6 +1926,7 @@ pub def shutdownHub(hub: RuntimeHub): Void = {
     notifyVersionWaitersShutdown(hub);
     let (draining, persList, taskChildren, jobChildren) = actorAsk(hub.stateActor, (st: HubState) -> {
         let isDr = @(st.draining);
+        st.pendingEvents <- 0;
         mapClear(st.childDeadlines);
         mapClear(st.shimTaskCancels);
         forEach(mapEntries(st.tasks), (pair: (String, TaskRuntimeState)) -> match pair {
