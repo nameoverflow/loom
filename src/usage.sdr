@@ -2,9 +2,11 @@
 /// and Historical Session Compatibility Aggregation (`usage`).
 ///
 /// Token Semantics Note (verified against CLI JSONL & ACP/AppServer payloads):
-/// - `agy` (`usage_update` & `PLANNER_RESPONSE`): `inputTokens` is ALREADY uncached input;
-///   `cachedTokens` (`cachedReadTokens`) is separate; `thinkingTokens` (`thoughtTokens`) is
-///   separate from `outputTokens` and billed at output token rates.
+/// - `agy` (`session/prompt` `result.usage` & `PLANNER_RESPONSE`): `inputTokens` is ALREADY uncached
+///   input; `cachedTokens` (`cachedReadTokens`) is separate. In `agy acp`, raw `outputTokens` already
+///   includes `thoughtTokens` (`input + cached + output == totalTokens`), so `parseAcpUsageObject`
+///   splits them into disjoint `(outputTokens - thoughtTokens, thoughtTokens)` before recording so
+///   `totalTokens` and output billing never double-count; `PLANNER_RESPONSE` has `thinkingTokens = 0`.
 /// - `claude` / `anthropic` (`stream-json` & `messages` API): `inputTokens` is ALREADY uncached
 ///   (`input_tokens` excludes `cache_read_input_tokens`); `thinkingTokens` is 0 (`output_tokens`
 ///   already includes thinking).
@@ -16,8 +18,12 @@ use std.codec.{Value, VObj}
 use std.control.{contains, findMap, forEach}
 use std.list.{listAny, listFilter, listFold, listLen, listMap, listRev}
 use std.map.{Map, mapEntries, mapGet, mapInsert, mapNew}
+use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{fileExists, readFile}
 use sys.time.{nowMs}
+use json_sdr.{parse as jsonParse}
 use loom_wire.{
     UsageAccountRowDto, UsageDailyPointDto, UsageFilterOptionDto, UsageFiltersDto,
     UsageKindRowDto, UsageModelRowDto, UsageOverviewDto, UsageProviderRowDto, UsageSummaryDto,
@@ -28,10 +34,13 @@ use schedule.{epochMsToCivil}
 use runtime.{RuntimeHub, hubTzOffsetMin, withUsageLock}
 use store.{
     PersistedSessionUsageMeta, addSessionUsageWithMeta, appendUsageLedgerEntry, findSpace,
-    isUsageLedgerBackfilled, listPersistedSessionUsageMetas, listTasks, loadSpaces,
-    loadUsageLedgerEntries, loadUsageLedgerEntriesInMonthRange, markUsageLedgerBackfilled,
+    isAgyUsageBackfillV2Done, isUsageLedgerBackfilled, listAllRouterSessionMetas,
+    listPersistedSessionUsageMetas, listTasks, loadSpaces, loadUsageLedgerEntries,
+    loadUsageLedgerEntriesInMonthRange, markAgyUsageBackfillV2Done, markUsageLedgerBackfilled,
+    repairSessionMetaModelIfEmpty, repairUsageLedgerEmptyModels, valInt, valStr,
 }
-use accounts.{effectiveAccounts}
+use accounts.{effectiveAccounts, parseIsoTimeMs, resolveAgyDirs}
+use shim.{loadShimCtx, runnerCtxPath}
 
 // ---------------------------------------------------------------------------
 // Calendar Day Helpers (Local Timezone)
@@ -138,10 +147,23 @@ pub data ModelPricing : Eq {
     status: String, // "exact" | "estimated" | "unpriced"
 }
 
+/// Normalize raw model identifiers reported by CLIs/APIs (strip `publishers/google/models/` or `models/`).
+pub def normalizeUsageModelName(raw: String): String = {
+    let s = strTrim(raw);
+    let low = toLowerAscii(s);
+    if (strStartsWith(low, "publishers/google/models/")) {
+        strTrim(strSlice(s, 25, strLen(s)))
+    } else if (strStartsWith(low, "models/")) {
+        strTrim(strSlice(s, 7, strLen(s)))
+    } else {
+        s
+    }
+}
+
 /// Resolve USD-per-1M-tokens pricing for `(model, provider)` using `cfg.usagePricing` overrides
 /// first, then built-in public API pricing tiers, and finally provider-level fallback estimates.
 pub def resolveModelPricing(cfg: LoomConfig, modelRaw: String, providerRaw: String): ModelPricing = {
-    let mLow = toLowerAscii(strTrim(modelRaw));
+    let mLow = toLowerAscii(normalizeUsageModelName(modelRaw));
     let pLow = toLowerAscii(strTrim(providerRaw));
 
     // 1. User-configured `[[usage_pricing]]` overrides (exact match first, then longest prefix).
@@ -190,6 +212,12 @@ def resolveBuiltinModelPricing(mLow: String, pLow: String): ModelPricing = {
         ModelPricing { inputPer1M: 0.30, cachedPer1M: 0.03, outputPer1M: 2.50, status: "exact" }
     } else if (strContains(mLow, "gemini-4-flash")) {
         ModelPricing { inputPer1M: 0.30, cachedPer1M: 0.03, outputPer1M: 2.50, status: "exact" }
+    } else if (strContains(mLow, "gemini-pro-orchestrator-neon")) {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "exact" }
+    } else if (strContains(mLow, "gemini-pro-orchestrator-argon")) {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "estimated" }
+    } else if (strContains(mLow, "gemini-pro-orchestrator")) {
+        ModelPricing { inputPer1M: 0.30, cachedPer1M: 0.03, outputPer1M: 2.50, status: "estimated" }
     } else if (strContains(mLow, "gemini-4")) {
         ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "exact" }
     } else if (strContains(mLow, "gemini-3") && (strContains(mLow, "flash-lite") || strContains(mLow, "flash_lite"))) {
@@ -208,10 +236,16 @@ def resolveBuiltinModelPricing(mLow: String, pLow: String): ModelPricing = {
         ModelPricing { inputPer1M: 0.10, cachedPer1M: 0.025, outputPer1M: 0.40, status: "exact" }
     } else if (strContains(mLow, "gemini-")) {
         ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "estimated" }
+    } else if (strContains(mLow, "model_placeholder")) {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "estimated" }
     } else if (strContains(mLow, "claude-opus-4-0") || strContains(mLow, "claude-opus-4-1") || strContains(mLow, "claude-opus-4.0") || strContains(mLow, "claude-opus-4.1")) {
         ModelPricing { inputPer1M: 15.00, cachedPer1M: 1.50, outputPer1M: 75.00, status: "exact" }
+    } else if (strContains(mLow, "claude-opus-5-5") || strContains(mLow, "claude-opus-5.5")) {
+        ModelPricing { inputPer1M: 4.00, cachedPer1M: 0.20, outputPer1M: 20.00, status: "exact" }
     } else if (strContains(mLow, "claude-opus")) {
         ModelPricing { inputPer1M: 5.00, cachedPer1M: 0.50, outputPer1M: 25.00, status: "exact" }
+    } else if (strContains(mLow, "claude-sonnet-5-5") || strContains(mLow, "claude-sonnet-5.5") || strContains(mLow, "claude-sonnet-5")) {
+        ModelPricing { inputPer1M: 2.00, cachedPer1M: 0.20, outputPer1M: 10.00, status: "exact" }
     } else if (strContains(mLow, "claude-sonnet") || strContains(mLow, "sonnet-4") || strContains(mLow, "sonnet-5")) {
         ModelPricing { inputPer1M: 3.00, cachedPer1M: 0.30, outputPer1M: 15.00, status: "exact" }
     } else if (strContains(mLow, "claude-haiku-4")) {
@@ -313,12 +347,13 @@ pub def recordUsageWithHub(
     let effProv = toLowerAscii(strTrim(provider));
     let effAcctId = if (strTrim(accountId) != "") strTrim(accountId) else "default";
     let effAcctName = if (strTrim(accountName) != "") strTrim(accountName) else effAcctId;
-    let effModel = strTrim(model);
+    let effModel = normalizeUsageModelName(model);
     let effSpace = normalizeSpaceId(spaceId);
     let hasTokens = deltaCalls > 0 || deltaInput > 0 || deltaCached > 0 || deltaOutput > 0 || deltaThinking > 0;
     if (hasTokens) {
         let _ = withUsageLock(hub, () -> {
             ensureUsageLedgerBackfilledLocked(cfg, hub, effTs);
+            ensureAgyTranscriptUsageBackfilledLocked(cfg, hub, effTs);
             let _ = addSessionUsageWithMeta(
                 cfg.dataDir,
                 sessionId,
@@ -412,7 +447,7 @@ def backendToProviderStr(b: WorkerBackend, fallbackProv: ProviderKind): String =
 }
 
 def defaultModelLabelFor(modelRaw: String, provider: String): String = {
-    let m = strTrim(modelRaw);
+    let m = normalizeUsageModelName(modelRaw);
     if (m != "") m
     else if (provider != "") provider + " (default)"
     else "unknown"
@@ -609,6 +644,369 @@ def ensureUsageLedgerBackfilledLocked(cfg: LoomConfig, hub: RuntimeHub, nowVal: 
     }
 }
 
+/// Aggregated usage bucket extracted from an `agy` `transcript.jsonl` grouped by `(dayKey, model)`.
+pub data AgyTranscriptUsageBucket : Eq {
+    dayKey: String,
+    model: String,
+    calls: Int,
+    inputTokens: Int,
+    cachedTokens: Int,
+    outputTokens: Int,
+    maxTsMs: Int,
+}
+
+/// Fast single-pass scan of an `agy` `transcript.jsonl` to find the first non-empty `PLANNER_RESPONSE.model`.
+pub def extractFirstModelFromAgyTranscript(raw: String): String = {
+    let found = cell "";
+    let lines = cell strSplitChar(raw, '\n');
+    while (@found == "" && match @lines { Nil -> false, _ -> true }) {
+        match @lines {
+            Cons(rawLn, rest) -> {
+                lines <- rest;
+                if (strContains(rawLn, "\"PLANNER_RESPONSE\"") && strContains(rawLn, "\"model\"")) {
+                    let ln = strTrim(rawLn);
+                    if (strStartsWith(ln, "{")) {
+                        match jsonParse(ln) {
+                            Ok(v) if (valStr(v, "type", "") == "PLANNER_RESPONSE") -> {
+                                let m = normalizeUsageModelName(valStr(v, "model", ""));
+                                if (m != "") { found <- m }
+                            },
+                            _ -> (),
+                        }
+                    }
+                }
+            },
+            Nil -> (),
+        }
+    };
+    @found
+}
+
+/// Pure, unit-testable parser for `agy` `transcript.jsonl` `PLANNER_RESPONSE` usage grouped by `(dayKey, model)`.
+/// Optional `(minExclusiveTsMs, maxExclusiveTsMs)` bounds prevent overlapping previously recorded ledger entries
+/// or currently in-flight ACP turns. Returns `(firstNonEmptyModel, buckets)`.
+pub def parseAgyTranscriptUsageBuckets(
+    raw: String,
+    tzOffsetMin: Int,
+    minExclusiveTsMs: Int,
+    maxExclusiveTsMs: Int
+): (String, List AgyTranscriptUsageBucket) = {
+    let firstModel = cell "";
+    let bucketsMap: Map String AgyTranscriptUsageBucket = mapNew();
+    forEach(strSplitChar(raw, '\n'), (rawLn: String) -> {
+        if (strContains(rawLn, "\"PLANNER_RESPONSE\"")) {
+            let ln = strTrim(rawLn);
+            if (strStartsWith(ln, "{")) {
+                match jsonParse(ln) {
+                    Ok(v) if (valStr(v, "type", "") == "PLANNER_RESPONSE") -> {
+                        let m = normalizeUsageModelName(valStr(v, "model", ""));
+                        if (m != "" && @firstModel == "") { firstModel <- m };
+                        let ts = parseIsoTimeMs(valStr(v, "created_at", ""));
+                        let afterMin = minExclusiveTsMs <= 0 || (ts > 0 && ts > minExclusiveTsMs);
+                        let beforeMax = maxExclusiveTsMs <= 0 || (ts > 0 && ts < maxExclusiveTsMs);
+                        if (afterMin && beforeMax) {
+                            let inT = valInt(v, "input_tokens", 0);
+                            let caT = valInt(v, "cache_read_tokens", 0);
+                            let outT = valInt(v, "output_tokens", 0);
+                            let inPos = if (inT > 0) inT else 0;
+                            let caPos = if (caT > 0) caT else 0;
+                            let outPos = if (outT > 0) outT else 0;
+                            if (inPos > 0 || caPos > 0 || outPos > 0) {
+                                let dk = if (ts > 0) epochMsToDayKey(ts, tzOffsetMin) else "";
+                                let bKey = dk + "\t" + m;
+                                let prev = match mapGet(bucketsMap, bKey) {
+                                    Some(b) -> b,
+                                    None -> AgyTranscriptUsageBucket {
+                                        dayKey: dk,
+                                        model: m,
+                                        calls: 0,
+                                        inputTokens: 0,
+                                        cachedTokens: 0,
+                                        outputTokens: 0,
+                                        maxTsMs: 0,
+                                    },
+                                };
+                                mapInsert(bucketsMap, bKey, AgyTranscriptUsageBucket {
+                                    dayKey: prev.dayKey,
+                                    model: prev.model,
+                                    calls: prev.calls + 1,
+                                    inputTokens: prev.inputTokens + inPos,
+                                    cachedTokens: prev.cachedTokens + caPos,
+                                    outputTokens: prev.outputTokens + outPos,
+                                    maxTsMs: if (ts > prev.maxTsMs) ts else prev.maxTsMs,
+                                })
+                            }
+                        }
+                    },
+                    _ -> (),
+                }
+            }
+        }
+    });
+    let outRev: Cell (List AgyTranscriptUsageBucket) = cell Nil;
+    forEach(mapEntries(bucketsMap), (pair: (String, AgyTranscriptUsageBucket)) -> match pair {
+        (_, b) -> outRev <- Cons(b, @outRev),
+    });
+    let sorted = sortBy(
+        listRev(@outRev),
+        (a: AgyTranscriptUsageBucket, b: AgyTranscriptUsageBucket) ->
+            if (a.dayKey != b.dayKey) strCompare(a.dayKey, b.dayKey) < 0
+            else strCompare(a.model, b.model) < 0
+    );
+    (@firstModel, sorted)
+}
+
+/// Resolve an exact `agy` `transcript.jsonl` path for a known `cliSessionId` without scanning `~/.gemini`.
+def resolveAgyTranscriptPath(cfg: LoomConfig, accountId: String, cliSessionId: String): Option String = {
+    let sid = strTrim(cliSessionId);
+    if (sid == "" || strContains(sid, "/") || strContains(sid, "..")) {
+        None
+    } else {
+        let gemDirsRev: Cell (List String) = cell Nil;
+        let addGemDir = (gd: String) -> {
+            let clean = strTrim(gd);
+            if (clean != "" && !contains(@gemDirsRev, clean)) {
+                gemDirsRev <- Cons(clean, @gemDirsRev)
+            }
+        };
+        let wantAcct = strTrim(accountId);
+        // 1. Account's isolated home (if non-machine)
+        forEach(cfg.accounts, (acc: AccountConfig) -> {
+            if (acc.providerKind == ProviderAgyCli && acc.id == wantAcct && !acc.machine && strTrim(acc.home) != "") {
+                let (_, gd) = resolveAgyDirs(acc.home);
+                addGemDir(gd)
+            }
+        });
+        // 2. Machine default `~/.gemini`
+        match getEnv("HOME") {
+            Some(h) if (strTrim(h) != "") -> addGemDir(pathJoin(strTrim(h), ".gemini")),
+            _ -> (),
+        };
+        // 3. Any other non-machine agy account homes
+        forEach(cfg.accounts, (acc: AccountConfig) -> {
+            if (acc.providerKind == ProviderAgyCli && !acc.machine && strTrim(acc.home) != "") {
+                let (_, gd) = resolveAgyDirs(acc.home);
+                addGemDir(gd)
+            }
+        });
+        findMap(listRev(@gemDirsRev), (gd: String) -> {
+            let cand = pathJoin(
+                pathJoin(pathJoin(pathJoin(pathJoin(gd, "antigravity-cli"), "brain"), sid), ".system_generated"),
+                pathJoin("logs", "transcript.jsonl")
+            );
+            if (fileExists(cand)) Some(cand) else None
+        })
+    }
+}
+
+/// One-time versioned idempotent migration (`usage_agy_backfill_v2.done`) that:
+/// 1. Repairs empty `"model"` on previously backfilled `agy` ledger entries (`t22`–`t40`, routers)
+///    using their known `cli_session_id` transcripts (without altering or double-counting tokens).
+/// 2. Backfills historical `agy acp` tasks & post-switch Router turns that had zero ACP usage logged
+///    before `session/prompt` `result.usage` capture was wired up.
+/// Strictly targeted by `tasks/*.json` and `sessions/router*.meta.json` — NEVER scans `~/.gemini`,
+/// and short-circuits in O(1) via `isAgyUsageBackfillV2Done` on every subsequent `/api/usage` call.
+/// MUST be called while holding `hub.usageLock`.
+def ensureAgyTranscriptUsageBackfilledLocked(cfg: LoomConfig, hub: RuntimeHub, nowVal: Int): Void = {
+    if (isAgyUsageBackfillV2Done(cfg.dataDir)) {
+        ()
+    } else {
+        let tzMin = hubTzOffsetMin(hub);
+        let ledgerRaw = loadUsageLedgerEntries(cfg.dataDir);
+        let hasLedgerBySess: Map String Bool = mapNew();
+        let hasEmptyModelBySess: Map String Bool = mapNew();
+        let maxTsBySess: Map String Int = mapNew();
+        forEach(ledgerRaw, (e: UsageLedgerEntry) -> {
+            let sid = strTrim(e.sessionId);
+            if (sid != "") {
+                mapInsert(hasLedgerBySess, sid, true);
+                if (toLowerAscii(strTrim(e.provider)) == "agy" && strTrim(e.model) == "") {
+                    mapInsert(hasEmptyModelBySess, sid, true)
+                };
+                let prevMax = match mapGet(maxTsBySess, sid) { Some(t) -> t, None -> 0 };
+                if (e.tsMs > prevMax) {
+                    mapInsert(maxTsBySess, sid, e.tsMs)
+                }
+            }
+        });
+
+        let effAccs = effectiveAccounts(cfg);
+        let accountsById: Map String AccountConfig = mapNew();
+        forEach(effAccs, (a: AccountConfig) -> mapInsert(accountsById, a.id, a));
+
+        let modelRepairBySess: Map String String = mapNew();
+        let backfillOk = cell true;
+
+        // 1. Targeted backfill & empty-model repair for `agy` Tasks with `cli_session_id`.
+        let tasks = listTasks(cfg.dataDir);
+        forEach(tasks, (t: TaskRecord) -> {
+            if (backendToProviderStr(t.backend, cfg.providerKind) == "agy" && strTrim(t.cliSessionId) != "") {
+                let sessId = "task_" + t.id;
+                let hasLedger = match mapGet(hasLedgerBySess, sessId) { Some(b) -> b, None -> false };
+                let hasEmptyMdl = match mapGet(hasEmptyModelBySess, sessId) { Some(b) -> b, None -> false };
+                if (hasLedger) {
+                    if (hasEmptyMdl) {
+                        let detected = match resolveAgyTranscriptPath(cfg, t.accountId, t.cliSessionId) {
+                            Some(tp) -> match readFile(tp) {
+                                Ok(raw) -> extractFirstModelFromAgyTranscript(raw),
+                                Err(_) -> "",
+                            },
+                            None -> "",
+                        };
+                        let effM = if (detected != "") detected else normalizeUsageModelName(t.model);
+                        if (effM != "") {
+                            mapInsert(modelRepairBySess, sessId, effM)
+                        }
+                    }
+                } else {
+                    match resolveAgyTranscriptPath(cfg, t.accountId, t.cliSessionId) {
+                        None -> (),
+                        Some(tp) -> match readFile(tp) {
+                            Err(_) -> (),
+                            Ok(raw) -> {
+                                // Exclude an actively in-flight turn on a running shim so live ACP capture won't overlap it.
+                                let maxExclTs = if (t.status == TaskRunning) {
+                                    match loadShimCtx(runnerCtxPath(cfg.dataDir, sessId)) {
+                                        Some(c) if (c.inTurn && c.turnStartedAtMs > 0) -> c.turnStartedAtMs - 1000,
+                                        _ -> 0,
+                                    }
+                                } else {
+                                    0
+                                };
+                                let (_, buckets) = parseAgyTranscriptUsageBuckets(raw, tzMin, 0, maxExclTs);
+                                let spId = normalizeSpaceId(t.spaceId);
+                                let (effAid, effAname, _) = resolveAccountMeta(accountsById, cfg, t.accountId, "agy");
+                                forEach(buckets, (b: AgyTranscriptUsageBucket) -> {
+                                    let ts = if (b.maxTsMs > 0) b.maxTsMs
+                                        else if (t.updatedAtMs > 0) t.updatedAtMs
+                                        else if (t.createdAtMs > 0) t.createdAtMs
+                                        else nowVal;
+                                    let dk = if (b.dayKey != "") b.dayKey else epochMsToDayKey(ts, tzMin);
+                                    let mdl = if (b.model != "") b.model else normalizeUsageModelName(t.model);
+                                    match appendUsageLedgerEntry(cfg.dataDir, UsageLedgerEntry {
+                                        tsMs: ts,
+                                        dayKey: dk,
+                                        sessionId: sessId,
+                                        targetKind: "task",
+                                        targetId: t.id,
+                                        spaceId: spId,
+                                        provider: "agy",
+                                        accountId: effAid,
+                                        accountName: effAname,
+                                        model: mdl,
+                                        inputTokens: b.inputTokens,
+                                        cachedTokens: b.cachedTokens,
+                                        outputTokens: b.outputTokens,
+                                        thinkingTokens: 0,
+                                        modelCalls: if (b.calls > 0) b.calls else 1,
+                                        durationMs: 0,
+                                    }) {
+                                        Ok(_) -> {
+                                            let _ = addSessionUsageWithMeta(
+                                                cfg.dataDir, sessId, b.calls, b.inputTokens, b.cachedTokens,
+                                                b.outputTokens, 0, 0, mdl, "agy", effAid, ts
+                                            );
+                                            ()
+                                        },
+                                        Err(_) -> backfillOk <- false,
+                                    }
+                                })
+                            },
+                        },
+                    }
+                }
+            }
+        });
+
+        // 2. Targeted backfill & empty-model repair for `agy` Router sessions (`router`, `router_<spaceId>`).
+        let routerMetas = listAllRouterSessionMetas(cfg.dataDir);
+        forEach(routerMetas, (m: PersistedSessionUsageMeta) -> {
+            let prov = if (strTrim(m.cliProvider) != "") toLowerAscii(strTrim(m.cliProvider))
+                else providerKindLabel(cfg.providerKind);
+            if (prov == "agy" && strTrim(m.cliSessionId) != "") {
+                let sessId = m.sessionId;
+                let hasLedger = match mapGet(hasLedgerBySess, sessId) { Some(b) -> b, None -> false };
+                let hasEmptyMdl = match mapGet(hasEmptyModelBySess, sessId) { Some(b) -> b, None -> false };
+                let maxRecTs = match mapGet(maxTsBySess, sessId) { Some(t) -> t, None -> 0 };
+                match resolveAgyTranscriptPath(cfg, m.cliAccountId, m.cliSessionId) {
+                    None -> (),
+                    Some(tp) -> match readFile(tp) {
+                        Err(_) -> (),
+                        Ok(raw) -> {
+                            let minExclTs = if (hasLedger && maxRecTs > 0) maxRecTs + 1000 else 0;
+                            let maxExclTs = match loadShimCtx(runnerCtxPath(cfg.dataDir, sessId)) {
+                                Some(c) if (c.inTurn && c.turnStartedAtMs > 0) -> c.turnStartedAtMs - 1000,
+                                _ -> 0,
+                            };
+                            let (firstMdl, buckets) = parseAgyTranscriptUsageBuckets(raw, tzMin, minExclTs, maxExclTs);
+                            if (hasEmptyMdl && firstMdl != "") {
+                                mapInsert(modelRepairBySess, sessId, firstMdl)
+                            };
+                            let spId = resolveSessionSpaceId(sessId, None);
+                            let tId = if (spId == "main") "router" else "router:" + spId;
+                            let (effAid, effAname, _) = resolveAccountMeta(accountsById, cfg, m.cliAccountId, "agy");
+                            forEach(buckets, (b: AgyTranscriptUsageBucket) -> {
+                                let ts = if (b.maxTsMs > 0) b.maxTsMs else nowVal;
+                                let dk = if (b.dayKey != "") b.dayKey else epochMsToDayKey(ts, tzMin);
+                                let mdl = if (b.model != "") b.model else firstMdl;
+                                match appendUsageLedgerEntry(cfg.dataDir, UsageLedgerEntry {
+                                    tsMs: ts,
+                                    dayKey: dk,
+                                    sessionId: sessId,
+                                    targetKind: "router",
+                                    targetId: tId,
+                                    spaceId: spId,
+                                    provider: "agy",
+                                    accountId: effAid,
+                                    accountName: effAname,
+                                    model: mdl,
+                                    inputTokens: b.inputTokens,
+                                    cachedTokens: b.cachedTokens,
+                                    outputTokens: b.outputTokens,
+                                    thinkingTokens: 0,
+                                    modelCalls: if (b.calls > 0) b.calls else 1,
+                                    durationMs: 0,
+                                }) {
+                                    Ok(_) -> {
+                                        let _ = addSessionUsageWithMeta(
+                                            cfg.dataDir, sessId, b.calls, b.inputTokens, b.cachedTokens,
+                                            b.outputTokens, 0, 0, mdl, "agy", effAid, ts
+                                        );
+                                        ()
+                                    },
+                                    Err(_) -> backfillOk <- false,
+                                }
+                            })
+                        },
+                    },
+                }
+            }
+        });
+
+        // 3. Repair empty `model` on existing v1 ledger entries & session metas in-place (zero token duplication).
+        let repairPairs = mapEntries(modelRepairBySess);
+        let hasRepairs = cell false;
+        forEach(repairPairs, (_: (String, String)) -> hasRepairs <- true);
+        if (@hasRepairs) {
+            match repairUsageLedgerEmptyModels(cfg.dataDir, modelRepairBySess) {
+                Ok(_) -> (),
+                Err(_) -> backfillOk <- false,
+            };
+            forEach(repairPairs, (pair: (String, String)) -> match pair {
+                (sid, mdl) -> {
+                    let _ = repairSessionMetaModelIfEmpty(cfg.dataDir, sid, mdl);
+                    ()
+                },
+            })
+        };
+
+        if (@backfillOk) {
+            let _ = markAgyUsageBackfillV2Done(cfg.dataDir, nowVal);
+            ()
+        }
+    }
+}
+
 /// Build the merged, filtered `UsageOverviewDto` from the sharded usage ledger
 /// (triggering one-time idempotent historical backfill from `sessions/*.meta.json` if needed).
 pub def buildUsageOverview(
@@ -636,6 +1034,7 @@ pub def buildUsageOverview(
 
     let ledgerRaw = withUsageLock(hub, () -> {
         ensureUsageLedgerBackfilledLocked(cfg, hub, nowVal);
+        ensureAgyTranscriptUsageBackfilledLocked(cfg, hub, nowVal);
         if (effRange == "all") loadUsageLedgerEntries(cfg.dataDir)
         else loadUsageLedgerEntriesInMonthRange(cfg.dataDir, startMonthBound, endMonthBound)
     });
