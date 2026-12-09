@@ -1,0 +1,952 @@
+/// Fine-grained Token Usage Ledger, Multi-Provider Token Normalization, API Pricing Table,
+/// and Historical Session Compatibility Aggregation (`usage`).
+///
+/// Token Semantics Note (verified against CLI JSONL & ACP/AppServer payloads):
+/// - `agy` (`usage_update` & `PLANNER_RESPONSE`): `inputTokens` is ALREADY uncached input;
+///   `cachedTokens` (`cachedReadTokens`) is separate; `thinkingTokens` (`thoughtTokens`) is
+///   separate from `outputTokens` and billed at output token rates.
+/// - `claude` / `anthropic` (`stream-json` & `messages` API): `inputTokens` is ALREADY uncached
+///   (`input_tokens` excludes `cache_read_input_tokens`); `thinkingTokens` is 0 (`output_tokens`
+///   already includes thinking).
+/// - `codex` / `openai` (`app-server` `thread/tokenUsage/updated` & `token_count`): OpenAI's
+///   `input_tokens` INCLUDES `cached_input_tokens`! We subtract `cachedTokens` from `inputTokens`
+///   during normalization so cached tokens are NEVER billed twice at full input rate.
+
+use std.codec.{Value, VObj}
+use std.control.{contains, findMap, forEach}
+use std.list.{listAny, listFilter, listFold, listLen, listMap, listRev}
+use std.map.{Map, mapEntries, mapGet, mapInsert, mapNew}
+use std.str.{intToStr, parseInt, strContains, strSplitChar, strStartsWith, strTrim}
+use sys.time.{nowMs}
+use loom_wire.{
+    UsageAccountRowDto, UsageDailyPointDto, UsageFilterOptionDto, UsageFiltersDto,
+    UsageKindRowDto, UsageModelRowDto, UsageOverviewDto, UsageProviderRowDto, UsageSummaryDto,
+}
+use types.*
+use util.{sortBy, strCompare, toLowerAscii}
+use schedule.{epochMsToCivil}
+use runtime.{RuntimeHub, hubTzOffsetMin, withUsageLock}
+use store.{
+    PersistedSessionUsageMeta, addSessionUsageWithMeta, appendUsageLedgerEntry, findSpace,
+    listPersistedSessionUsageMetas, listTasks, loadSpaces, loadUsageLedgerEntries,
+}
+use accounts.{effectiveAccounts}
+
+// ---------------------------------------------------------------------------
+// Calendar Day Helpers (Local Timezone)
+// ---------------------------------------------------------------------------
+
+def pad2(n: Int): String = if (n < 10) "0" + intToStr(n) else intToStr(n)
+
+def pad4(n: Int): String =
+    if (n < 10) "000" + intToStr(n)
+    else if (n < 100) "00" + intToStr(n)
+    else if (n < 1000) "0" + intToStr(n)
+    else intToStr(n)
+
+def fnFloorDiv(a: Int, b: Int): Int = {
+    let q = a / b;
+    let r = a % b;
+    if (r < 0) q - 1 else q
+}
+
+/// Format an epoch millisecond timestamp into local `YYYY-MM-DD` using `tzOffsetMin`.
+pub def epochMsToDayKey(tsMs: Int, tzOffsetMin: Int): String = {
+    let c = epochMsToCivil(tsMs, tzOffsetMin);
+    pad4(c.year) + "-" + pad2(c.month) + "-" + pad2(c.day)
+}
+
+/// Convert epoch milliseconds + UTC offset into integer proleptic days since 1970-01-01.
+pub def epochMsToDayNum(tsMs: Int, tzOffsetMin: Int): Int =
+    fnFloorDiv(fnFloorDiv(tsMs, 1000) + tzOffsetMin * 60, 86400)
+
+/// Convert integer days since 1970-01-01 back to `YYYY-MM-DD`.
+pub def dayNumToDayKey(days: Int): String =
+    epochMsToDayKey(days * 86400000, 0)
+
+/// Parse `YYYY-MM-DD` into integer days since 1970-01-01 (returns `None` on invalid format).
+pub def dayKeyToDayNum(dayKey: String): Option Int = {
+    let s = strTrim(dayKey);
+    match strSplitChar(s, '-') {
+        Cons(ys, Cons(ms, Cons(ds, Nil))) -> match (parseInt(ys), parseInt(ms), parseInt(ds)) {
+            (Ok(y0), Ok(m), Ok(d)) if (y0 >= 1970 && y0 <= 9999 && m >= 1 && m <= 12 && d >= 1 && d <= 31) -> {
+                let y = if (m <= 2) y0 - 1 else y0;
+                let era = fnFloorDiv(y, 400);
+                let yoe = y - era * 400;
+                let mp = if (m > 2) m - 3 else m + 9;
+                let doy = (153 * mp + 2) / 5 + d - 1;
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                Some(era * 146097 + doe - 719468)
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider-Aware Token Normalization & Official API Pricing Table
+// ---------------------------------------------------------------------------
+
+pub data NormalizedUsageTokens : Eq {
+    uncachedInput: Int,
+    cachedInput: Int,
+    output: Int,
+    thinking: Int,
+    totalInput: Int,
+    totalTokens: Int,
+}
+
+/// Normalize raw token counters reported by a CLI/API provider into consistent non-overlapping
+/// `(uncachedInput, cachedInput, output, thinking)` counts.
+/// - `codex` / `openai`: `rawInput` includes `rawCached`, so `uncachedInput = max(0, rawInput - rawCached)`.
+/// - `agy` / `claude` / `anthropic`: `rawInput` already excludes `rawCached`.
+pub def normalizeUsageTokensForProvider(
+    provider: String,
+    rawInput: Int,
+    rawCached: Int,
+    rawOutput: Int,
+    rawThinking: Int
+): NormalizedUsageTokens = {
+    let inPos = if (rawInput > 0) rawInput else 0;
+    let caPos = if (rawCached > 0) rawCached else 0;
+    let outPos = if (rawOutput > 0) rawOutput else 0;
+    let thPos = if (rawThinking > 0) rawThinking else 0;
+    let pLow = toLowerAscii(strTrim(provider));
+    let (uncached, cached) = if (pLow == "codex" || pLow == "openai") {
+        let u = if (inPos >= caPos) inPos - caPos else 0;
+        (u, caPos)
+    } else {
+        (inPos, caPos)
+    };
+    let totIn = uncached + cached;
+    NormalizedUsageTokens {
+        uncachedInput: uncached,
+        cachedInput: cached,
+        output: outPos,
+        thinking: thPos,
+        totalInput: totIn,
+        totalTokens: totIn + outPos + thPos,
+    }
+}
+
+pub data ModelPricing : Eq {
+    inputPer1M: Float,
+    cachedPer1M: Float,
+    outputPer1M: Float,
+    status: String, // "exact" | "estimated" | "unpriced"
+}
+
+/// Resolve USD-per-1M-tokens pricing for `(model, provider)` using `cfg.usagePricing` overrides
+/// first, then built-in public API pricing tiers, and finally provider-level fallback estimates.
+pub def resolveModelPricing(cfg: LoomConfig, modelRaw: String, providerRaw: String): ModelPricing = {
+    let mLow = toLowerAscii(strTrim(modelRaw));
+    let pLow = toLowerAscii(strTrim(providerRaw));
+
+    // 1. User-configured `[[usage_pricing]]` overrides (exact match first, then longest prefix).
+    let exactOverride = findMap(cfg.usagePricing, (ov: UsagePricingOverride) -> {
+        let k = toLowerAscii(strTrim(ov.model));
+        if (k != "" && k == mLow) Some(ModelPricing {
+            inputPer1M: ov.inputPer1M,
+            cachedPer1M: ov.cachedPer1M,
+            outputPer1M: ov.outputPer1M,
+            status: "exact",
+        }) else None
+    });
+    match exactOverride {
+        Some(p) -> p,
+        None -> {
+            let bestPrefix = cell None;
+            let bestLen = cell 0;
+            forEach(cfg.usagePricing, (ov: UsagePricingOverride) -> {
+                let k = toLowerAscii(strTrim(ov.model));
+                if (k != "" && strStartsWith(mLow, k) && strLen(k) > @bestLen) {
+                    bestLen <- strLen(k);
+                    bestPrefix <- Some(ModelPricing {
+                        inputPer1M: ov.inputPer1M,
+                        cachedPer1M: ov.cachedPer1M,
+                        outputPer1M: ov.outputPer1M,
+                        status: "exact",
+                    })
+                }
+            });
+            match @bestPrefix {
+                Some(p) -> p,
+                None -> resolveBuiltinModelPricing(mLow, pLow),
+            }
+        },
+    }
+}
+
+def resolveBuiltinModelPricing(mLow: String, pLow: String): ModelPricing = {
+    if (mLow == "mock-loom-v1" || strStartsWith(mLow, "mock") || (mLow == "" && pLow == "mock")) {
+        ModelPricing { inputPer1M: 0.0, cachedPer1M: 0.0, outputPer1M: 0.0, status: "unpriced" }
+    } else if (strContains(mLow, "gemini-4-hydrogen")) {
+        ModelPricing { inputPer1M: 2.00, cachedPer1M: 0.20, outputPer1M: 12.00, status: "exact" }
+    } else if (strContains(mLow, "gemini-4-neon")) {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "exact" }
+    } else if (strContains(mLow, "gemini-4-carbon")) {
+        ModelPricing { inputPer1M: 0.30, cachedPer1M: 0.03, outputPer1M: 2.50, status: "exact" }
+    } else if (strContains(mLow, "gemini-4-flash")) {
+        ModelPricing { inputPer1M: 0.30, cachedPer1M: 0.03, outputPer1M: 2.50, status: "exact" }
+    } else if (strContains(mLow, "gemini-4")) {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "exact" }
+    } else if (strContains(mLow, "gemini-3") && strContains(mLow, "flash")) {
+        ModelPricing { inputPer1M: 0.50, cachedPer1M: 0.05, outputPer1M: 3.00, status: "exact" }
+    } else if (strContains(mLow, "gemini-3")) {
+        ModelPricing { inputPer1M: 2.00, cachedPer1M: 0.20, outputPer1M: 12.00, status: "exact" }
+    } else if (strContains(mLow, "gemini-2.5-flash-lite") || strContains(mLow, "flash-lite")) {
+        ModelPricing { inputPer1M: 0.10, cachedPer1M: 0.01, outputPer1M: 0.40, status: "exact" }
+    } else if (strContains(mLow, "gemini-2.5-flash")) {
+        ModelPricing { inputPer1M: 0.30, cachedPer1M: 0.03, outputPer1M: 2.50, status: "exact" }
+    } else if (strContains(mLow, "gemini-2.5-pro") || strContains(mLow, "gemini-2.5")) {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "exact" }
+    } else if (strContains(mLow, "gemini-2.0-flash")) {
+        ModelPricing { inputPer1M: 0.10, cachedPer1M: 0.025, outputPer1M: 0.40, status: "exact" }
+    } else if (strContains(mLow, "gemini-")) {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "estimated" }
+    } else if (strContains(mLow, "claude-opus-4-0") || strContains(mLow, "claude-opus-4-1") || strContains(mLow, "claude-opus-4.0") || strContains(mLow, "claude-opus-4.1")) {
+        ModelPricing { inputPer1M: 15.00, cachedPer1M: 1.50, outputPer1M: 75.00, status: "exact" }
+    } else if (strContains(mLow, "claude-opus")) {
+        ModelPricing { inputPer1M: 5.00, cachedPer1M: 0.50, outputPer1M: 25.00, status: "exact" }
+    } else if (strContains(mLow, "claude-sonnet") || strContains(mLow, "sonnet-4") || strContains(mLow, "sonnet-5")) {
+        ModelPricing { inputPer1M: 3.00, cachedPer1M: 0.30, outputPer1M: 15.00, status: "exact" }
+    } else if (strContains(mLow, "claude-haiku-4")) {
+        ModelPricing { inputPer1M: 1.00, cachedPer1M: 0.10, outputPer1M: 5.00, status: "exact" }
+    } else if (strContains(mLow, "claude-3-5-haiku") || strContains(mLow, "claude-3.5-haiku")) {
+        ModelPricing { inputPer1M: 0.80, cachedPer1M: 0.08, outputPer1M: 4.00, status: "exact" }
+    } else if (strContains(mLow, "claude-3-haiku") || strContains(mLow, "claude-haiku")) {
+        ModelPricing { inputPer1M: 0.25, cachedPer1M: 0.025, outputPer1M: 1.25, status: "exact" }
+    } else if (strContains(mLow, "claude")) {
+        ModelPricing { inputPer1M: 3.00, cachedPer1M: 0.30, outputPer1M: 15.00, status: "estimated" }
+    } else if (strContains(mLow, "gpt-5-nano")) {
+        ModelPricing { inputPer1M: 0.05, cachedPer1M: 0.005, outputPer1M: 0.40, status: "exact" }
+    } else if (strContains(mLow, "gpt-5-mini")) {
+        ModelPricing { inputPer1M: 0.25, cachedPer1M: 0.025, outputPer1M: 2.00, status: "exact" }
+    } else if (strContains(mLow, "gpt-5-pro")) {
+        ModelPricing { inputPer1M: 15.00, cachedPer1M: 1.50, outputPer1M: 120.00, status: "exact" }
+    } else if (strContains(mLow, "gpt-5.4") || strContains(mLow, "gpt-5.3") || strContains(mLow, "gpt-5.2") || strContains(mLow, "gpt-5.1")) {
+        ModelPricing { inputPer1M: 1.75, cachedPer1M: 0.175, outputPer1M: 14.00, status: "exact" }
+    } else if (strContains(mLow, "gpt-5")) {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "exact" }
+    } else if (strContains(mLow, "gpt-6")) {
+        ModelPricing { inputPer1M: 2.00, cachedPer1M: 0.20, outputPer1M: 15.00, status: "estimated" }
+    } else if (strContains(mLow, "gpt-4.1-nano")) {
+        ModelPricing { inputPer1M: 0.10, cachedPer1M: 0.025, outputPer1M: 0.40, status: "exact" }
+    } else if (strContains(mLow, "gpt-4.1-mini")) {
+        ModelPricing { inputPer1M: 0.40, cachedPer1M: 0.10, outputPer1M: 1.60, status: "exact" }
+    } else if (strContains(mLow, "gpt-4.1")) {
+        ModelPricing { inputPer1M: 2.00, cachedPer1M: 0.50, outputPer1M: 8.00, status: "exact" }
+    } else if (strContains(mLow, "gpt-4o-mini")) {
+        ModelPricing { inputPer1M: 0.15, cachedPer1M: 0.075, outputPer1M: 0.60, status: "exact" }
+    } else if (strContains(mLow, "gpt-4o")) {
+        ModelPricing { inputPer1M: 2.50, cachedPer1M: 1.25, outputPer1M: 10.00, status: "exact" }
+    } else if (strContains(mLow, "o4-mini") || strContains(mLow, "o3-mini")) {
+        ModelPricing { inputPer1M: 1.10, cachedPer1M: 0.275, outputPer1M: 4.40, status: "exact" }
+    } else if (strContains(mLow, "o3-pro")) {
+        ModelPricing { inputPer1M: 20.00, cachedPer1M: 5.00, outputPer1M: 80.00, status: "exact" }
+    } else if (mLow == "o3" || strStartsWith(mLow, "o3-")) {
+        ModelPricing { inputPer1M: 2.00, cachedPer1M: 0.50, outputPer1M: 8.00, status: "exact" }
+    } else if (strContains(mLow, "codex-mini")) {
+        ModelPricing { inputPer1M: 1.50, cachedPer1M: 0.375, outputPer1M: 6.00, status: "exact" }
+    } else if (strContains(mLow, "deepseek-r1") || strContains(mLow, "deepseek-reasoner")) {
+        ModelPricing { inputPer1M: 0.55, cachedPer1M: 0.14, outputPer1M: 2.19, status: "exact" }
+    } else if (strContains(mLow, "deepseek")) {
+        ModelPricing { inputPer1M: 0.28, cachedPer1M: 0.028, outputPer1M: 0.42, status: "exact" }
+    } else if (strContains(mLow, "qwen3-max") || strContains(mLow, "qwen-max")) {
+        ModelPricing { inputPer1M: 1.20, cachedPer1M: 0.24, outputPer1M: 6.00, status: "exact" }
+    } else if (strContains(mLow, "qwen")) {
+        ModelPricing { inputPer1M: 0.40, cachedPer1M: 0.08, outputPer1M: 1.60, status: "exact" }
+    } else if (pLow == "agy") {
+        ModelPricing { inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 10.00, status: "estimated" }
+    } else if (pLow == "claude" || pLow == "anthropic") {
+        ModelPricing { inputPer1M: 3.00, cachedPer1M: 0.30, outputPer1M: 15.00, status: "estimated" }
+    } else if (pLow == "codex" || pLow == "openai") {
+        ModelPricing { inputPer1M: 1.75, cachedPer1M: 0.175, outputPer1M: 14.00, status: "estimated" }
+    } else {
+        ModelPricing { inputPer1M: 0.0, cachedPer1M: 0.0, outputPer1M: 0.0, status: "unpriced" }
+    }
+}
+
+/// Compute `(costUsd, cacheSavedUsd)` for normalized tokens and `ModelPricing`.
+/// Thinking tokens are billed at the output token rate.
+pub def computeTokenCostUsd(tok: NormalizedUsageTokens, pr: ModelPricing): (Float, Float) = {
+    let inCost = (intToFloat(tok.uncachedInput) * pr.inputPer1M) / 1000000.0;
+    let caCost = (intToFloat(tok.cachedInput) * pr.cachedPer1M) / 1000000.0;
+    let outCost = (intToFloat(tok.output + tok.thinking) * pr.outputPer1M) / 1000000.0;
+    let savedRaw = (intToFloat(tok.cachedInput) * (pr.inputPer1M - pr.cachedPer1M)) / 1000000.0;
+    let saved = if (savedRaw > 0.0) savedRaw else 0.0;
+    (inCost + caCost + outCost, saved)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Recording Hook (Session Meta + Incremental Usage Ledger)
+// ---------------------------------------------------------------------------
+
+/// Record one model call/turn usage increment into both `<sessionId>.meta.json` and
+/// `<dataDir>/usage_ledger.jsonl` under `hub`'s usage lock.
+pub def recordUsageWithHub(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    sessionId: String,
+    targetKind: String,
+    targetId: String,
+    spaceId: String,
+    provider: String,
+    accountId: String,
+    accountName: String,
+    model: String,
+    deltaCalls: Int,
+    deltaInput: Int,
+    deltaCached: Int,
+    deltaOutput: Int,
+    deltaThinking: Int,
+    deltaDurationMs: Int,
+    tsMs: Int
+): Void = {
+    let effTs = if (tsMs > 0) tsMs else nowMs();
+    let tzMin = hubTzOffsetMin(hub);
+    let dayKey = epochMsToDayKey(effTs, tzMin);
+    let effProv = toLowerAscii(strTrim(provider));
+    let effAcctId = if (strTrim(accountId) != "") strTrim(accountId) else "default";
+    let effAcctName = if (strTrim(accountName) != "") strTrim(accountName) else effAcctId;
+    let effModel = strTrim(model);
+    let effSpace = normalizeSpaceId(spaceId);
+    let hasTokens = deltaCalls > 0 || deltaInput > 0 || deltaCached > 0 || deltaOutput > 0 || deltaThinking > 0;
+    if (hasTokens) {
+        let _ = withUsageLock(hub, () -> {
+            let _ = addSessionUsageWithMeta(
+                cfg.dataDir,
+                sessionId,
+                deltaCalls,
+                deltaInput,
+                deltaCached,
+                deltaOutput,
+                deltaThinking,
+                deltaDurationMs,
+                effModel,
+                effProv,
+                effAcctId,
+                effTs
+            );
+            let _ = appendUsageLedgerEntry(cfg.dataDir, UsageLedgerEntry {
+                tsMs: effTs,
+                dayKey: dayKey,
+                sessionId: sessionId,
+                targetKind: targetKind,
+                targetId: targetId,
+                spaceId: effSpace,
+                provider: effProv,
+                accountId: effAcctId,
+                accountName: effAcctName,
+                model: effModel,
+                inputTokens: if (deltaInput > 0) deltaInput else 0,
+                cachedTokens: if (deltaCached > 0) deltaCached else 0,
+                outputTokens: if (deltaOutput > 0) deltaOutput else 0,
+                thinkingTokens: if (deltaThinking > 0) deltaThinking else 0,
+                modelCalls: if (deltaCalls > 0) deltaCalls else 1,
+                durationMs: if (deltaDurationMs > 0) deltaDurationMs else 0,
+            });
+            ()
+        });
+        ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Historical Backfill + Ledger Merge + Multi-Dimensional Aggregation
+// ---------------------------------------------------------------------------
+
+data LedgerSum {
+    calls: Int,
+    input: Int,
+    cached: Int,
+    output: Int,
+    thinking: Int,
+    durationMs: Int,
+}
+
+data EnrichedUsageRow {
+    entry: UsageLedgerEntry,
+    norm: NormalizedUsageTokens,
+    costUsd: Float,
+    cacheSavedUsd: Float,
+    pricingStatus: String,
+    billedPerUse: Bool,
+    effModelLabel: String,
+    effAccountLabel: String,
+    effProvider: String,
+    effSpaceId: String,
+    effKind: String,
+}
+
+data MutableBucket {
+    key: String,
+    label: String,
+    sub: String,
+    flag: Bool,
+    status: String,
+    calls: Int,
+    input: Int,
+    cached: Int,
+    output: Int,
+    thinking: Int,
+    totalTokens: Int,
+    costUsd: Float,
+}
+
+def backendToProviderStr(b: WorkerBackend, fallbackProv: ProviderKind): String = match b {
+    CliWorker(raw) -> {
+        let low = toLowerAscii(strTrim(raw));
+        if (low == "agy" || low == "antigravity") "agy"
+        else if (low == "claude") "claude"
+        else if (low == "codex") "codex"
+        else if (low == "openai" || low == "anthropic" || low == "mock") low
+        else providerKindLabel(fallbackProv)
+    },
+}
+
+def defaultModelLabelFor(modelRaw: String, provider: String): String = {
+    let m = strTrim(modelRaw);
+    if (m != "") m
+    else if (provider != "") provider + " (default)"
+    else "unknown"
+}
+
+def cacheHitPctFloat(uncachedInput: Int, cachedInput: Int): Float = {
+    let tot = uncachedInput + cachedInput;
+    if (tot <= 0) 0.0
+    else (intToFloat(cachedInput) * 100.0) / intToFloat(tot)
+}
+
+def sharePctFloat(partCost: Float, totalCost: Float, partTok: Int, totalTok: Int): Float =
+    if (totalCost > 0.000001) (partCost * 100.0) / totalCost
+    else if (totalTok > 0) (intToFloat(partTok) * 100.0) / intToFloat(totalTok)
+    else 0.0
+
+def normalizeRangeParam(raw: String): String = {
+    let s = toLowerAscii(strTrim(raw));
+    if (s == "7d" || s == "30d" || s == "90d" || s == "all") s else "30d"
+}
+
+def isAllOrEmpty(raw: String): Bool = {
+    let s = toLowerAscii(strTrim(raw));
+    s == "" || s == "all"
+}
+
+def resolveTaskForSession(tasksById: Map String TaskRecord, sessionId: String): Option TaskRecord =
+    if (strStartsWith(sessionId, "task_")) {
+        mapGet(tasksById, strSlice(sessionId, 5, strLen(sessionId)))
+    } else {
+        None
+    }
+
+def resolveSessionSpaceId(sessionId: String, taskOpt: Option TaskRecord): String =
+    match taskOpt {
+        Some(t) -> normalizeSpaceId(t.spaceId),
+        None ->
+            if (sessionId == "router") "main"
+            else if (strStartsWith(sessionId, "router_")) normalizeSpaceId(strSlice(sessionId, 7, strLen(sessionId)))
+            else "main",
+    }
+
+def resolveAccountMeta(
+    accountsById: Map String AccountConfig,
+    cfg: LoomConfig,
+    rawAcctId: String,
+    provider: String
+): (String, String, Bool) = {
+    let trimmed = strTrim(rawAcctId);
+    let aid = if (trimmed != "") trimmed else "default";
+    match mapGet(accountsById, aid) {
+        Some(acc) -> (acc.id, if (strTrim(acc.name) != "") acc.name else acc.id, acc.billedPerUse),
+        None -> {
+            let pLow = toLowerAscii(strTrim(provider));
+            let sameProvAccs = listFilter(cfg.accounts, (a: AccountConfig) -> providerKindLabel(a.providerKind) == pLow);
+            let inferredBilled = pLow == "openai" || pLow == "anthropic";
+            match sameProvAccs {
+                Cons(firstAcc, rest) if (trimmed == "" || (aid == "default" && match rest { Nil -> true, Cons(_, _) -> false })) ->
+                    (firstAcc.id, if (strTrim(firstAcc.name) != "") firstAcc.name else firstAcc.id, firstAcc.billedPerUse),
+                _ -> {
+                    let fallbackName = if (aid == "default") {
+                        if (pLow != "") "Default (" + pLow + ")" else "Default"
+                    } else {
+                        aid
+                    };
+                    (aid, fallbackName, inferredBilled)
+                },
+            }
+        },
+    }
+}
+
+/// Build the merged, filtered `UsageOverviewDto` combining `<dataDir>/usage_ledger.jsonl`
+/// with any un-ledgered historical residuals from `<dataDir>/sessions/*.meta.json` (`*.usage.json`).
+pub def buildUsageOverview(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    rangeParam: String,
+    spaceParam: String,
+    providerParam: String,
+    accountParam: String,
+    modelParam: String,
+    nowMsOverride: Int
+): UsageOverviewDto = {
+    let effRange = normalizeRangeParam(rangeParam);
+    let nowVal = if (nowMsOverride > 0) nowMsOverride else nowMs();
+    let tzMin = hubTzOffsetMin(hub);
+    let todayNum = epochMsToDayNum(nowVal, tzMin);
+
+    let ledgerRaw = withUsageLock(hub, () -> loadUsageLedgerEntries(cfg.dataDir));
+    let sessionMetas = listPersistedSessionUsageMetas(cfg.dataDir);
+    let tasks = listTasks(cfg.dataDir);
+    let spaces = loadSpaces(cfg.dataDir);
+    let effAccs = effectiveAccounts(cfg);
+
+    let tasksById: Map String TaskRecord = mapNew();
+    forEach(tasks, (t: TaskRecord) -> mapInsert(tasksById, t.id, t));
+
+    let spacesById: Map String SpaceConfig = mapNew();
+    forEach(spaces, (sp: SpaceConfig) -> mapInsert(spacesById, sp.id, sp));
+
+    let accountsById: Map String AccountConfig = mapNew();
+    forEach(effAccs, (a: AccountConfig) -> mapInsert(accountsById, a.id, a));
+
+    // Sum already-ledgered counters per `sessionId` so historical session metas never double-count.
+    let ledgerBySess: Map String LedgerSum = mapNew();
+    forEach(ledgerRaw, (e: UsageLedgerEntry) -> {
+        if (strTrim(e.sessionId) != "") {
+            let prev = match mapGet(ledgerBySess, e.sessionId) {
+                Some(s) -> s,
+                None -> LedgerSum { calls: 0, input: 0, cached: 0, output: 0, thinking: 0, durationMs: 0 },
+            };
+            mapInsert(ledgerBySess, e.sessionId, LedgerSum {
+                calls: prev.calls + e.modelCalls,
+                input: prev.input + e.inputTokens,
+                cached: prev.cached + e.cachedTokens,
+                output: prev.output + e.outputTokens,
+                thinking: prev.thinking + e.thinkingTokens,
+                durationMs: prev.durationMs + e.durationMs,
+            })
+        }
+    });
+
+    // Build residual historical entries for pre-ledger sessions (or pre-ledger turns of ongoing sessions).
+    let combinedRev: Cell (List UsageLedgerEntry) = cell Nil;
+    forEach(ledgerRaw, (e: UsageLedgerEntry) -> {
+        let normTs = if (e.tsMs > 0) e.tsMs else nowVal;
+        let dk = if (strTrim(e.dayKey) != "") strTrim(e.dayKey) else epochMsToDayKey(normTs, tzMin);
+        combinedRev <- Cons(UsageLedgerEntry {
+            tsMs: normTs,
+            dayKey: dk,
+            sessionId: e.sessionId,
+            targetKind: if (e.targetKind == "task" || e.targetKind == "router") e.targetKind else if (strStartsWith(e.sessionId, "task_")) "task" else "router",
+            targetId: e.targetId,
+            spaceId: normalizeSpaceId(e.spaceId),
+            provider: toLowerAscii(strTrim(e.provider)),
+            accountId: if (strTrim(e.accountId) != "") strTrim(e.accountId) else "default",
+            accountName: e.accountName,
+            model: strTrim(e.model),
+            inputTokens: e.inputTokens,
+            cachedTokens: e.cachedTokens,
+            outputTokens: e.outputTokens,
+            thinkingTokens: e.thinkingTokens,
+            modelCalls: if (e.modelCalls > 0) e.modelCalls else 1,
+            durationMs: e.durationMs,
+        }, @combinedRev)
+    });
+
+    forEach(sessionMetas, (m: PersistedSessionUsageMeta) -> {
+        let ls = match mapGet(ledgerBySess, m.sessionId) {
+            Some(s) -> s,
+            None -> LedgerSum { calls: 0, input: 0, cached: 0, output: 0, thinking: 0, durationMs: 0 },
+        };
+        let resCalls = if (m.modelCalls > ls.calls) m.modelCalls - ls.calls else 0;
+        let resIn = if (m.inputTokens > ls.input) m.inputTokens - ls.input else 0;
+        let resCa = if (m.cachedTokens > ls.cached) m.cachedTokens - ls.cached else 0;
+        let resOut = if (m.outputTokens > ls.output) m.outputTokens - ls.output else 0;
+        let resThink = if (m.thinkingTokens > ls.thinking) m.thinkingTokens - ls.thinking else 0;
+        let resDur = if (m.durationMs > ls.durationMs) m.durationMs - ls.durationMs else 0;
+        if (resCalls > 0 || resIn > 0 || resCa > 0 || resOut > 0 || resThink > 0) {
+            let taskOpt = resolveTaskForSession(tasksById, m.sessionId);
+            let isTask = strStartsWith(m.sessionId, "task_");
+            let tKind = if (isTask) "task" else "router";
+            let spId = resolveSessionSpaceId(m.sessionId, taskOpt);
+            let tId = match taskOpt {
+                Some(t) -> t.id,
+                None -> if (isTask) strSlice(m.sessionId, 5, strLen(m.sessionId))
+                    else if (spId == "main") "router" else "router:" + spId,
+            };
+            let spCfg = match mapGet(spacesById, spId) {
+                Some(sc) -> sc,
+                None -> findSpace(cfg.dataDir, spId),
+            };
+            let prov = if (strTrim(m.cliProvider) != "") toLowerAscii(strTrim(m.cliProvider))
+                else match taskOpt {
+                    Some(t) -> backendToProviderStr(t.backend, cfg.providerKind),
+                    None -> providerKindLabel(cfg.providerKind),
+                };
+            let acctId = if (strTrim(m.cliAccountId) != "") strTrim(m.cliAccountId)
+                else match taskOpt {
+                    Some(t) if (strTrim(t.accountId) != "") -> strTrim(t.accountId),
+                    _ -> "default",
+                };
+            let mdl = if (strTrim(m.lastModel) != "") strTrim(m.lastModel)
+                else match taskOpt {
+                    Some(t) if (strTrim(t.model) != "") -> strTrim(t.model),
+                    _ -> if (strTrim(spCfg.model) != "") strTrim(spCfg.model) else strTrim(cfg.model),
+                };
+            let ts = if (m.lastCallAtMs > 0) m.lastCallAtMs
+                else match taskOpt {
+                    Some(t) if (t.updatedAtMs > 0) -> t.updatedAtMs,
+                    Some(t) if (t.createdAtMs > 0) -> t.createdAtMs,
+                    _ -> if (m.fallbackMtimeMs > 0) m.fallbackMtimeMs else nowVal,
+                };
+            let dk = epochMsToDayKey(ts, tzMin);
+            let (effAid, effAname, _) = resolveAccountMeta(accountsById, cfg, acctId, prov);
+            combinedRev <- Cons(UsageLedgerEntry {
+                tsMs: ts,
+                dayKey: dk,
+                sessionId: m.sessionId,
+                targetKind: tKind,
+                targetId: tId,
+                spaceId: spId,
+                provider: prov,
+                accountId: effAid,
+                accountName: effAname,
+                model: mdl,
+                inputTokens: resIn,
+                cachedTokens: resCa,
+                outputTokens: resOut,
+                thinkingTokens: resThink,
+                modelCalls: if (resCalls > 0) resCalls else 1,
+                durationMs: resDur,
+            }, @combinedRev)
+        }
+    });
+
+    let allEntries = listRev(@combinedRev);
+
+    // Enrich entries with normalized tokens & API pricing.
+    let enrichEntry = (e: UsageLedgerEntry) -> {
+        let prov = if (e.provider != "") e.provider else providerKindLabel(cfg.providerKind);
+        let mdlLbl = defaultModelLabelFor(e.model, prov);
+        let (effAid, effAname, isBilled) = resolveAccountMeta(accountsById, cfg, e.accountId, prov);
+        let acctLbl = if (strTrim(e.accountName) != "" && e.accountName != effAid) e.accountName else effAname;
+        let norm = normalizeUsageTokensForProvider(prov, e.inputTokens, e.cachedTokens, e.outputTokens, e.thinkingTokens);
+        let pr = resolveModelPricing(cfg, e.model, prov);
+        let (costUsd, savedUsd) = computeTokenCostUsd(norm, pr);
+        EnrichedUsageRow {
+            entry: e,
+            norm: norm,
+            costUsd: costUsd,
+            cacheSavedUsd: savedUsd,
+            pricingStatus: pr.status,
+            billedPerUse: isBilled,
+            effModelLabel: mdlLbl,
+            effAccountLabel: acctLbl,
+            effProvider: prov,
+            effSpaceId: normalizeSpaceId(e.spaceId),
+            effKind: if (e.targetKind == "task") "task" else "router",
+        }
+    };
+    let allRows = listMap(allEntries, enrichEntry);
+
+    // Compute date window `[startDayNum, todayNum]` in local timezone.
+    let startDayNum = if (effRange == "7d") todayNum - 6
+        else if (effRange == "30d") todayNum - 29
+        else if (effRange == "90d") todayNum - 89
+        else {
+            let minNum = cell todayNum;
+            let foundValid = cell false;
+            forEach(allRows, (r: EnrichedUsageRow) -> match dayKeyToDayNum(r.entry.dayKey) {
+                Some(dn) if (dn >= 18262 && dn <= todayNum) -> { // >= 2020-01-01
+                    if (!@foundValid || dn < @minNum) {
+                        minNum <- dn;
+                        foundValid <- true
+                    }
+                },
+                _ -> (),
+            });
+            if (@foundValid) @minNum else todayNum - 6
+        };
+
+    let inRangeRows = listFilter(allRows, (r: EnrichedUsageRow) -> match dayKeyToDayNum(r.entry.dayKey) {
+        Some(dn) -> dn >= startDayNum && dn <= todayNum,
+        None -> false,
+    });
+
+    // Build `availableFilters` from `inRangeRows` + configured accounts/spaces so selectors stay navigable.
+    let spaceOptsMap: Map String String = mapNew();
+    forEach(spaces, (sp: SpaceConfig) -> mapInsert(spaceOptsMap, sp.id, sp.name));
+    let provOptsMap: Map String String = mapNew();
+    let acctOptsMap: Map String String = mapNew();
+    let modelOptsMap: Map String String = mapNew();
+    forEach(inRangeRows, (r: EnrichedUsageRow) -> {
+        if (!match mapGet(spaceOptsMap, r.effSpaceId) { Some(_) -> true, None -> false }) {
+            let sp = findSpace(cfg.dataDir, r.effSpaceId);
+            mapInsert(spaceOptsMap, r.effSpaceId, sp.name)
+        };
+        if (r.effProvider != "") {
+            mapInsert(provOptsMap, r.effProvider, r.effProvider)
+        };
+        mapInsert(acctOptsMap, r.entry.accountId, r.effAccountLabel);
+        mapInsert(modelOptsMap, r.effModelLabel, r.effModelLabel)
+    });
+
+    let toFilterOpts = (m: Map String String) -> {
+        let rev: Cell (List UsageFilterOptionDto) = cell Nil;
+        forEach(mapEntries(m), (pair: (String, String)) -> match pair {
+            (k, lbl) -> rev <- Cons(UsageFilterOptionDto { value: k, label: lbl }, @rev),
+        });
+        sortBy(
+            listRev(@rev),
+            (a: UsageFilterOptionDto, b: UsageFilterOptionDto) -> strCompare(toLowerAscii(a.label), toLowerAscii(b.label)) < 0
+        )
+    };
+
+    let filters = UsageFiltersDto {
+        accounts: toFilterOpts(acctOptsMap),
+        models: toFilterOpts(modelOptsMap),
+        providers: toFilterOpts(provOptsMap),
+        spaces: toFilterOpts(spaceOptsMap),
+    };
+
+    // Apply dimension filters (`space`, `provider`, `account`, `model`).
+    let wantSpace = if (isAllOrEmpty(spaceParam)) "" else normalizeSpaceId(spaceParam);
+    let wantProv = if (isAllOrEmpty(providerParam)) "" else toLowerAscii(strTrim(providerParam));
+    let wantAcct = if (isAllOrEmpty(accountParam)) "" else strTrim(accountParam);
+    let wantModel = if (isAllOrEmpty(modelParam)) "" else strTrim(modelParam);
+
+    let filteredRows = listFilter(inRangeRows, (r: EnrichedUsageRow) ->
+        (wantSpace == "" || r.effSpaceId == wantSpace)
+            && (wantProv == "" || r.effProvider == wantProv)
+            && (wantAcct == "" || r.entry.accountId == wantAcct)
+            && (wantModel == "" || r.effModelLabel == wantModel)
+    );
+
+    // Aggregate summary KPIs, daily buckets, and breakdown maps.
+    let totCost = cell 0.0;
+    let totSaved = cell 0.0;
+    let subUsd = cell 0.0;
+    let apiUsd = cell 0.0;
+    let totIn = cell 0;
+    let totCached = cell 0;
+    let totOut = cell 0;
+    let totThink = cell 0;
+    let totTokens = cell 0;
+    let totCalls = cell 0;
+    let estCalls = cell 0;
+    let unpricedCalls = cell 0;
+
+    let dailyMap: Map String UsageDailyPointDto = mapNew();
+    let modelMap: Map String MutableBucket = mapNew();
+    let acctMap: Map String MutableBucket = mapNew();
+    let provMap: Map String MutableBucket = mapNew();
+    let kindMap: Map String MutableBucket = mapNew();
+
+    let addToBucket = (m: Map String MutableBucket, key: String, label: String, sub: String, flag: Bool, status: String, r: EnrichedUsageRow) -> {
+        let next = match mapGet(m, key) {
+            Some(prev) -> MutableBucket {
+                key: prev.key,
+                label: prev.label,
+                sub: if (prev.sub != "") prev.sub else sub,
+                flag: prev.flag || flag,
+                status: if (prev.status == "unpriced" || status == "unpriced") "unpriced"
+                    else if (prev.status == "estimated" || status == "estimated") "estimated"
+                    else "exact",
+                calls: prev.calls + r.entry.modelCalls,
+                input: prev.input + r.norm.uncachedInput,
+                cached: prev.cached + r.norm.cachedInput,
+                output: prev.output + r.norm.output,
+                thinking: prev.thinking + r.norm.thinking,
+                totalTokens: prev.totalTokens + r.norm.totalTokens,
+                costUsd: prev.costUsd + r.costUsd,
+            },
+            None -> MutableBucket {
+                key: key,
+                label: label,
+                sub: sub,
+                flag: flag,
+                status: status,
+                calls: r.entry.modelCalls,
+                input: r.norm.uncachedInput,
+                cached: r.norm.cachedInput,
+                output: r.norm.output,
+                thinking: r.norm.thinking,
+                totalTokens: r.norm.totalTokens,
+                costUsd: r.costUsd,
+            },
+        };
+        mapInsert(m, key, next)
+    };
+
+    forEach(filteredRows, (r: EnrichedUsageRow) -> {
+        totCost <- @totCost + r.costUsd;
+        totSaved <- @totSaved + r.cacheSavedUsd;
+        if (r.billedPerUse) { apiUsd <- @apiUsd + r.costUsd } else { subUsd <- @subUsd + r.costUsd };
+        totIn <- @totIn + r.norm.uncachedInput;
+        totCached <- @totCached + r.norm.cachedInput;
+        totOut <- @totOut + r.norm.output;
+        totThink <- @totThink + r.norm.thinking;
+        totTokens <- @totTokens + r.norm.totalTokens;
+        totCalls <- @totCalls + r.entry.modelCalls;
+        if (r.pricingStatus == "estimated") { estCalls <- @estCalls + r.entry.modelCalls }
+        else if (r.pricingStatus == "unpriced") { unpricedCalls <- @unpricedCalls + r.entry.modelCalls };
+
+        let dk = r.entry.dayKey;
+        let prevD = match mapGet(dailyMap, dk) {
+            Some(d) -> d,
+            None -> UsageDailyPointDto {
+                dayKey: dk,
+                costUsd: 0.0,
+                totalTokens: 0,
+                inputTokens: 0,
+                cachedTokens: 0,
+                outputTokens: 0,
+                thinkingTokens: 0,
+                calls: 0,
+            },
+        };
+        mapInsert(dailyMap, dk, UsageDailyPointDto {
+            dayKey: dk,
+            costUsd: prevD.costUsd + r.costUsd,
+            totalTokens: prevD.totalTokens + r.norm.totalTokens,
+            inputTokens: prevD.inputTokens + r.norm.uncachedInput,
+            cachedTokens: prevD.cachedTokens + r.norm.cachedInput,
+            outputTokens: prevD.outputTokens + r.norm.output,
+            thinkingTokens: prevD.thinkingTokens + r.norm.thinking,
+            calls: prevD.calls + r.entry.modelCalls,
+        });
+
+        let mKey = r.effModelLabel + "::" + r.effProvider;
+        addToBucket(modelMap, mKey, r.effModelLabel, r.effProvider, false, r.pricingStatus, r);
+        addToBucket(acctMap, r.entry.accountId, r.effAccountLabel, r.effProvider, r.billedPerUse, r.pricingStatus, r);
+        addToBucket(provMap, r.effProvider, r.effProvider, "", false, r.pricingStatus, r);
+        addToBucket(kindMap, r.effKind, r.effKind, "", false, r.pricingStatus, r)
+    });
+
+    // Build continuous daily series from `startDayNum` through `todayNum`.
+    let dailyRev: Cell (List UsageDailyPointDto) = cell Nil;
+    let activeDays = cell 0;
+    let dCur = cell startDayNum;
+    while (@dCur <= todayNum) {
+        let dk = dayNumToDayKey(@dCur);
+        let pt = match mapGet(dailyMap, dk) {
+            Some(p) -> {
+                if (p.calls > 0 || p.totalTokens > 0) { activeDays <- @activeDays + 1 };
+                p
+            },
+            None -> UsageDailyPointDto {
+                dayKey: dk,
+                costUsd: 0.0,
+                totalTokens: 0,
+                inputTokens: 0,
+                cachedTokens: 0,
+                outputTokens: 0,
+                thinkingTokens: 0,
+                calls: 0,
+            },
+        };
+        dailyRev <- Cons(pt, @dailyRev);
+        dCur <- @dCur + 1
+    };
+
+    let sumCost = @totCost;
+    let sumTok = @totTokens;
+    let cmpBuckets = (a: MutableBucket, b: MutableBucket) ->
+        if (a.costUsd > b.costUsd + 0.0000001) true
+        else if (b.costUsd > a.costUsd + 0.0000001) false
+        else if (a.totalTokens != b.totalTokens) a.totalTokens > b.totalTokens
+        else strCompare(a.label, b.label) < 0;
+
+    let mapBucketsSorted = (m: Map String MutableBucket) -> {
+        let rev: Cell (List MutableBucket) = cell Nil;
+        forEach(mapEntries(m), (p: (String, MutableBucket)) -> match p {
+            (_, b) -> rev <- Cons(b, @rev),
+        });
+        sortBy(listRev(@rev), cmpBuckets)
+    };
+
+    let sortedModels = mapBucketsSorted(modelMap);
+    let byModel = listMap(sortedModels, (b: MutableBucket) -> UsageModelRowDto {
+        model: b.label,
+        provider: b.sub,
+        calls: b.calls,
+        inputTokens: b.input,
+        cachedTokens: b.cached,
+        outputTokens: b.output,
+        thinkingTokens: b.thinking,
+        totalTokens: b.totalTokens,
+        cacheHitRatePct: cacheHitPctFloat(b.input, b.cached),
+        costUsd: b.costUsd,
+        sharePct: sharePctFloat(b.costUsd, sumCost, b.totalTokens, sumTok),
+        pricingStatus: b.status,
+    });
+
+    let sortedAccts = mapBucketsSorted(acctMap);
+    let byAccount = listMap(sortedAccts, (b: MutableBucket) -> UsageAccountRowDto {
+        accountId: b.key,
+        accountName: b.label,
+        provider: b.sub,
+        billedPerUse: b.flag,
+        calls: b.calls,
+        inputTokens: b.input,
+        cachedTokens: b.cached,
+        outputTokens: b.output,
+        thinkingTokens: b.thinking,
+        totalTokens: b.totalTokens,
+        cacheHitRatePct: cacheHitPctFloat(b.input, b.cached),
+        costUsd: b.costUsd,
+        sharePct: sharePctFloat(b.costUsd, sumCost, b.totalTokens, sumTok),
+    });
+
+    let sortedProvs = mapBucketsSorted(provMap);
+    let byProvider = listMap(sortedProvs, (b: MutableBucket) -> UsageProviderRowDto {
+        provider: b.label,
+        calls: b.calls,
+        totalTokens: b.totalTokens,
+        costUsd: b.costUsd,
+        sharePct: sharePctFloat(b.costUsd, sumCost, b.totalTokens, sumTok),
+    });
+
+    let sortedKinds = mapBucketsSorted(kindMap);
+    let byKind = listMap(sortedKinds, (b: MutableBucket) -> UsageKindRowDto {
+        kind: b.key,
+        calls: b.calls,
+        inputTokens: b.input,
+        cachedTokens: b.cached,
+        outputTokens: b.output,
+        thinkingTokens: b.thinking,
+        totalTokens: b.totalTokens,
+        costUsd: b.costUsd,
+        sharePct: sharePctFloat(b.costUsd, sumCost, b.totalTokens, sumTok),
+    });
+
+    UsageOverviewDto {
+        range: effRange,
+        tzOffsetMin: tzMin,
+        summary: UsageSummaryDto {
+            totalCostUsd: sumCost,
+            cacheSavedUsd: @totSaved,
+            totalTokens: sumTok,
+            inputTokens: @totIn,
+            cachedTokens: @totCached,
+            outputTokens: @totOut,
+            thinkingTokens: @totThink,
+            cacheHitRatePct: cacheHitPctFloat(@totIn, @totCached),
+            totalCalls: @totCalls,
+            activeDays: @activeDays,
+            estimatedCount: @estCalls,
+            unpricedCount: @unpricedCalls,
+            subscriptionIncludedUsd: @subUsd,
+            billedApiUsd: @apiUsd,
+        },
+        daily: listRev(@dailyRev),
+        byModel: byModel,
+        byAccount: byAccount,
+        byProvider: byProvider,
+        byKind: byKind,
+        availableFilters: filters,
+    }
+}
