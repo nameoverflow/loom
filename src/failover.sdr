@@ -1,0 +1,220 @@
+/// Shared multi-account failover, cooldown, and model-downgrade orchestration (`failover`).
+/// Used by both direct HTTP providers (`provider.sdr`) and CLI Router / Search / Worker
+/// runners (`cli_worker.sdr`) so rate-limit, auth, and model-unavailable recovery never drift.
+
+use std.list.{listLen}
+use std.str.{strTrim}
+use sys.time.{nowMs}
+use types.{AccountConfig, LoomConfig, ProviderKind}
+use accounts.{
+    AccountLease, AccountPool, FailAuth, FailRateLimit, acquireAccount, candidateAccountsFor,
+    classifyProviderFailure, clearModelOverridesForAccount, clearModelOverridesForConfig,
+    configForAccount, isModelUnavailableError, markAccountAuthFailed, markAccountSpent,
+    releaseAccount,
+}
+
+/// Closed decision produced by the failover policy after a single account attempt fails.
+pub data FailoverAction : Eq {
+    FailoverRetryRateLimit,
+    FailoverRetryAuth,
+    FailoverRetryModelOnNextAccount,
+    FailoverDowngradeModel,
+    FailoverStop,
+}
+
+/// Pure failover decision for a failed attempt on one account (unit-tested).
+pub def decideFailoverAction(
+    errMsg: String,
+    hasMoreCandidates: Bool,
+    allowModelFallback: Bool,
+    allowModelDowngrade: Bool,
+    alreadyDowngraded: Bool,
+    effModelUsed: String
+): FailoverAction = {
+    let cls = classifyProviderFailure(errMsg);
+    if (cls == FailRateLimit) {
+        FailoverRetryRateLimit
+    } else if (cls == FailAuth) {
+        FailoverRetryAuth
+    } else if (allowModelFallback && isModelUnavailableError(errMsg)) {
+        if (hasMoreCandidates) {
+            FailoverRetryModelOnNextAccount
+        } else {
+            let cleanM = strTrim(effModelUsed);
+            if (allowModelDowngrade && !alreadyDowngraded && cleanM != "" && cleanM != "mock-loom-v1") {
+                FailoverDowngradeModel
+            } else {
+                FailoverStop
+            }
+        }
+    } else {
+        FailoverStop
+    }
+}
+
+/// Record cooldown/auth-failure state on `pool` when `errMsg` classifies as rate-limit or auth error.
+pub def recordAccountFailureCooldown(
+    pool: AccountPool,
+    activeCfg: LoomConfig,
+    acc: AccountConfig,
+    effModelUsed: String,
+    errMsg: String,
+    tsNow: Int
+): Void = {
+    let cls = classifyProviderFailure(errMsg);
+    if (cls == FailRateLimit) {
+        markAccountSpent(pool, activeCfg, acc, effModelUsed, errMsg, tsNow)
+    } else if (cls == FailAuth) {
+        markAccountAuthFailed(pool, acc, errMsg, tsNow)
+    }
+}
+
+/// Outcome returned by one leased-account attempt inside `runWithAccountFailover`.
+pub data FailoverAttempt a {
+    FailoverDone(a),
+    FailoverErr {
+        err: String,
+        modelUsed: String,
+        allowModelFallback: Bool,
+    },
+}
+
+/// Static configuration for a multi-account failover run.
+pub data FailoverSpec {
+    targetKey: String,
+    stickyAccountId: String,
+    primaryKind: ProviderKind,
+    initialModel: String,
+    allowCrossProviderFallback: Bool,
+    allowModelDowngrade: Bool,
+    emptyCandidatesErr: String,
+}
+
+/// Optional side-effect hooks invoked when switching accounts or downgrading models.
+pub data FailoverHooks {
+    onBeforeRetryAccount: (AccountConfig, String) -> Void,
+    onModelAccountFailover: (AccountConfig, String) -> Void,
+    onModelDowngrade: (String, String) -> Void,
+}
+
+/// No-op hooks for callers that only need cooldown and retry (e.g. HTTP providers & CLI web search).
+pub def defaultFailoverHooks(): FailoverHooks = FailoverHooks {
+    onBeforeRetryAccount: (_acc, _err) -> (),
+    onModelAccountFailover: (_acc, _err) -> (),
+    onModelDowngrade: (_model, _err) -> (),
+}
+
+/// Execute `attemptFn(activeCfg, account, modelDowngraded)` across eligible accounts in `pool`
+/// with automatic rate-limit cooldown, auth failover, and optional model-unavailable fallback.
+/// Always releases every acquired `AccountLease` before retrying or returning.
+pub def runWithAccountFailover(
+    pool: AccountPool,
+    cfg: LoomConfig,
+    spec: FailoverSpec,
+    hooks: FailoverHooks,
+    attemptFn: (LoomConfig, AccountConfig, Bool) -> FailoverAttempt a
+): Result a String = {
+    let cands0 = candidateAccountsFor(cfg, spec.primaryKind, spec.initialModel, spec.allowCrossProviderFallback, Nil);
+    let activeCfg = cell cfg;
+    let curModel = cell spec.initialModel;
+    let modelDowngraded = cell false;
+    let maxAttempts = cell listLen(cands0);
+    let tried = cell Nil;
+    let attempts = cell 0;
+    let lastErr = cell spec.emptyCandidatesErr;
+    let outcome: Cell (Option (Result a String)) = cell None;
+
+    while (@attempts < @maxAttempts) {
+        match @outcome {
+            Some(_) -> attempts <- @maxAttempts,
+            None -> {
+                let tsNow = nowMs();
+                match acquireAccount(
+                    pool,
+                    @activeCfg,
+                    spec.targetKey,
+                    spec.stickyAccountId,
+                    spec.primaryKind,
+                    @curModel,
+                    spec.allowCrossProviderFallback,
+                    @tried,
+                    tsNow
+                ) {
+                    None -> outcome <- Some(Err(@lastErr)),
+                    Some(AccountLease { account: acc0, scope: _, switchedFrom: _ }) -> {
+                        let acc = if (@modelDowngraded) clearModelOverridesForAccount(acc0) else acc0;
+                        let effCfg = configForAccount(@activeCfg, acc);
+                        let res = attemptFn(@activeCfg, acc, @modelDowngraded);
+                        releaseAccount(pool, acc.id);
+                        match res {
+                            FailoverDone(val) -> outcome <- Some(Ok(val)),
+                            FailoverErr { err: errMsg, modelUsed, allowModelFallback } -> {
+                                let effModelUsed = if (strTrim(modelUsed) != "") strTrim(modelUsed) else strTrim(effCfg.model);
+                                let nextTried = Cons(acc.id, @tried);
+                                let moreCands = candidateAccountsFor(
+                                    @activeCfg,
+                                    spec.primaryKind,
+                                    @curModel,
+                                    spec.allowCrossProviderFallback,
+                                    nextTried
+                                );
+                                let hasMore = match moreCands { Cons(_, _) -> true, Nil -> false };
+                                match decideFailoverAction(
+                                    errMsg,
+                                    hasMore,
+                                    allowModelFallback,
+                                    spec.allowModelDowngrade,
+                                    @modelDowngraded,
+                                    effModelUsed
+                                ) {
+                                    FailoverRetryRateLimit -> {
+                                        (hooks.onBeforeRetryAccount)(acc, errMsg);
+                                        markAccountSpent(pool, @activeCfg, acc, effModelUsed, errMsg, nowMs());
+                                        tried <- nextTried;
+                                        lastErr <- errMsg;
+                                        attempts <- @attempts + 1
+                                    },
+                                    FailoverRetryAuth -> {
+                                        (hooks.onBeforeRetryAccount)(acc, errMsg);
+                                        markAccountAuthFailed(pool, acc, errMsg, nowMs());
+                                        tried <- nextTried;
+                                        lastErr <- errMsg;
+                                        attempts <- @attempts + 1
+                                    },
+                                    FailoverRetryModelOnNextAccount -> {
+                                        (hooks.onModelAccountFailover)(acc, errMsg);
+                                        tried <- nextTried;
+                                        lastErr <- errMsg;
+                                        attempts <- @attempts + 1
+                                    },
+                                    FailoverDowngradeModel -> {
+                                        (hooks.onModelDowngrade)(effModelUsed, errMsg);
+                                        modelDowngraded <- true;
+                                        activeCfg <- clearModelOverridesForConfig(cfg);
+                                        curModel <- "";
+                                        let fbCands = candidateAccountsFor(
+                                            @activeCfg,
+                                            spec.primaryKind,
+                                            "",
+                                            spec.allowCrossProviderFallback,
+                                            Nil
+                                        );
+                                        tried <- Nil;
+                                        lastErr <- errMsg;
+                                        attempts <- 0;
+                                        maxAttempts <- match fbCands { Nil -> 0, Cons(_, _) -> listLen(fbCands) }
+                                    },
+                                    FailoverStop -> outcome <- Some(Err(errMsg)),
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    };
+    match @outcome {
+        Some(r) -> r,
+        None -> Err(@lastErr),
+    }
+}

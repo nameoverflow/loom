@@ -17,8 +17,9 @@ use std.conc.{
 use std.control.{forEach}
 use std.hash.{Hash}
 use std.list.{listAppend, listFold, listLen, listMap, listRev}
-use std.map.{Map, mapClear, mapContains, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove}
+use std.map.{Map, mapClear, mapContains, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove, mapValues}
 use std.str.{intToStr, strContains, strStartsWith, strTrim}
+use std.vec.{vecLen, vecNew, vecPush, vecToList}
 use sys.fs.{fileExists, removeDirAll, removeFile}
 use sys.proc.{Child, Pipe, SigKill, SigTerm, childPid, childSignal, childWaitTimeout, pipeClose, pipeWrite}
 use sys.time.{monotonicMs, nowMs, sleepMs}
@@ -108,6 +109,36 @@ pub data PersistentTransport {
     ShimTransport(ShimTransportInfo),
 }
 
+/// Reason a `PersistentHandle` was reaped for inactivity stall.
+pub data HandleStallKind : Eq {
+    NoStall,
+    IdleTurnStall,
+    OpenToolStall,
+}
+
+/// Closed mutually-exclusive lifecycle state of a `PersistentHandle`.
+/// Prevents illegal combinations such as `closed && busy` or `detached && busy`.
+pub data HandleLifecycle : Eq {
+    HandleIdle,
+    HandleBusy { aborting: Bool, toolNudged: Bool },
+    HandleDetached,
+    HandleClosed { stallKind: HandleStallKind, aborted: Bool },
+}
+
+/// Atomic state bundle protected by a single leaf `MVar` on `PersistentHandle`
+/// (NEVER held across blocking I/O or other locks).
+pub data PersistentState {
+    lifecycle: HandleLifecycle,
+    openToolCalls: Int,
+    subagentsLaunchedInTurn: Int,
+    activeSubagents: Int,
+    lastUsedMonoMs: Int,
+    remoteSessionId: String,
+    activeTurnId: String,
+    currentModelId: String,
+    pendingSteers: List SteerRecord,
+}
+
 /// Live bidirectional persistent CLI session handle stored in `RuntimeHub`.
 /// Supports multi-turn reuse, thread-safe stdin writes, real-time in-flight steering,
 /// protocol-level cancellation, idle TTL reaping, silent-hang stall watchdog detection,
@@ -120,55 +151,229 @@ pub data PersistentHandle {
     stdinLock: MVar Void,
     stderrBox: MVar String,
     lineCh: Chan PersistentReadMsg,
-    closed: AtomicInt,
-    detached: AtomicInt,
-    busy: AtomicInt,
-    aborting: AtomicInt,
-    openToolCalls: AtomicInt,
+    state: MVar PersistentState,
     lastActivityMonoMs: AtomicInt,
-    lastUsedMonoMs: AtomicInt,
     latestOffset: AtomicInt,
     lastConsumedOffset: AtomicInt,
     savedOffset: AtomicInt,
+    nextReqId: AtomicInt,
     idleTtlMs: Int,
     stallTimeoutMs: Int,
     openToolStallTimeoutMs: Int,
-    stalledFlag: AtomicInt,
-    toolNudged: AtomicInt,
-    nextReqId: AtomicInt,
-    remoteSessionId: MVar String,
-    activeTurnId: MVar String,
-    currentModelId: MVar String,
     logFilePath: String,
     stateDirPath: String,
     geminiDirPath: String,
-    subagentsLaunchedInTurn: AtomicInt,
-    activeSubagents: AtomicInt,
-    pendingSteers: MVar (List SteerRecord),
     shimCtxBox: MVar (Option ShimCtx),
+}
+
+// ---------------------------------------------------------------------------
+// Pure `HandleLifecycle` State Machine Transitions (unit-tested)
+// ---------------------------------------------------------------------------
+
+pub def lifecycleStartTurn(lc: HandleLifecycle): HandleLifecycle = match lc {
+    HandleIdle -> HandleBusy { aborting: false, toolNudged: false },
+    HandleBusy { aborting: _, toolNudged: _ } -> HandleBusy { aborting: false, toolNudged: false },
+    HandleDetached -> HandleDetached,
+    HandleClosed { stallKind, aborted } -> HandleClosed { stallKind: stallKind, aborted: aborted },
+}
+
+pub def lifecycleEndTurn(lc: HandleLifecycle): HandleLifecycle = match lc {
+    HandleBusy { aborting: _, toolNudged: _ } -> HandleIdle,
+    other -> other,
+}
+
+pub def lifecycleRequestAbort(lc: HandleLifecycle): (HandleLifecycle, Bool) = match lc {
+    HandleBusy { aborting: _, toolNudged } -> (HandleBusy { aborting: true, toolNudged: toolNudged }, true),
+    HandleIdle -> (HandleIdle, true),
+    HandleDetached -> (HandleDetached, false),
+    HandleClosed { stallKind, aborted: _ } -> (HandleClosed { stallKind: stallKind, aborted: true }, false),
+}
+
+pub def lifecycleTryMarkToolNudged(lc: HandleLifecycle): (HandleLifecycle, Bool) = match lc {
+    HandleBusy { aborting, toolNudged: false } -> (HandleBusy { aborting: aborting, toolNudged: true }, true),
+    other -> (other, false),
+}
+
+pub def lifecycleClearToolNudged(lc: HandleLifecycle): HandleLifecycle = match lc {
+    HandleBusy { aborting, toolNudged: _ } -> HandleBusy { aborting: aborting, toolNudged: false },
+    other -> other,
+}
+
+pub def lifecycleDetach(_lc: HandleLifecycle): HandleLifecycle = HandleDetached
+
+/// Transition to `HandleClosed` (preserving `HandleDetached`), returning `(next, wasAlreadyClosedOrDetached, wasDetached)`.
+pub def lifecycleClose(lc: HandleLifecycle, stallKind: HandleStallKind): (HandleLifecycle, Bool, Bool) = match lc {
+    HandleDetached -> (HandleDetached, true, true),
+    HandleClosed { stallKind: prevStall, aborted } -> {
+        let effStall = match stallKind { NoStall -> prevStall, _ -> stallKind };
+        (HandleClosed { stallKind: effStall, aborted: aborted }, true, false)
+    },
+    HandleBusy { aborting, toolNudged: _ } ->
+        (HandleClosed { stallKind: stallKind, aborted: aborting }, false, false),
+    HandleIdle ->
+        (HandleClosed { stallKind: stallKind, aborted: false }, false, false),
+}
+
+pub def lifecycleIsBusy(lc: HandleLifecycle): Bool = match lc {
+    HandleBusy { aborting: _, toolNudged: _ } -> true,
+    _ -> false,
+}
+
+pub def lifecycleIsSteerable(lc: HandleLifecycle): Bool = match lc {
+    HandleBusy { aborting: false, toolNudged: _ } -> true,
+    _ -> false,
+}
+
+pub def lifecycleIsClosed(lc: HandleLifecycle): Bool = match lc {
+    HandleDetached -> true,
+    HandleClosed { stallKind: _, aborted: _ } -> true,
+    _ -> false,
+}
+
+pub def lifecycleIsDetached(lc: HandleLifecycle): Bool = match lc {
+    HandleDetached -> true,
+    _ -> false,
+}
+
+pub def lifecycleIsAborted(lc: HandleLifecycle): Bool = match lc {
+    HandleBusy { aborting: true, toolNudged: _ } -> true,
+    HandleClosed { stallKind: _, aborted: true } -> true,
+    _ -> false,
+}
+
+pub def lifecycleStallKind(lc: HandleLifecycle): HandleStallKind = match lc {
+    HandleClosed { stallKind, aborted: _ } -> stallKind,
+    _ -> NoStall,
+}
+
+/// Construct an initial `PersistentState` bundle for a newly spawned or reattached handle.
+pub def newPersistentState(
+    initialBusy: Bool,
+    nowMono: Int,
+    remoteSessionId: String,
+    activeTurnId: String,
+    currentModelId: String,
+    pendingSteers: List SteerRecord
+): PersistentState = PersistentState {
+    lifecycle: if (initialBusy) HandleBusy { aborting: false, toolNudged: false } else HandleIdle,
+    openToolCalls: 0,
+    subagentsLaunchedInTurn: 0,
+    activeSubagents: 0,
+    lastUsedMonoMs: nowMono,
+    remoteSessionId: strTrim(remoteSessionId),
+    activeTurnId: strTrim(activeTurnId),
+    currentModelId: strTrim(currentModelId),
+    pendingSteers: pendingSteers,
 }
 
 // ---------------------------------------------------------------------------
 // Private Actor-Owned O(1) State Tables (thread-pinned inside `stateActor`)
 // ---------------------------------------------------------------------------
 
+/// Active phase telemetry carried strictly while a Space Router turn is running.
+pub data SpaceTurnPhase : Eq {
+    status: String,
+    phaseKind: String,
+    phaseSinceMs: Int,
+    turnStartedAtMs: Int,
+    lastActivityMs: Int,
+    shimHosted: Bool,
+}
+
+/// Closed runtime execution state for a Space Router (replaces scattered
+/// `running`/`aborted`/`status`/`phaseKind`/`phaseSinceMs`/`turnStartedAtMs`/`lastActivityMs`/`shimHosted` cells).
+pub data SpaceRunState : Eq {
+    SpaceIdle { lastStatus: String, pendingShimHosted: Bool, aborted: Bool },
+    SpaceRunning { phase: SpaceTurnPhase, aborted: Bool },
+}
+
+pub def spaceRunStateIsRunning(rs: SpaceRunState): Bool = match rs {
+    SpaceRunning { phase: _, aborted: _ } -> true,
+    SpaceIdle { lastStatus: _, pendingShimHosted: _, aborted: _ } -> false,
+}
+
+pub def spaceRunStateIsAborted(rs: SpaceRunState): Bool = match rs {
+    SpaceRunning { phase: _, aborted } -> aborted,
+    SpaceIdle { lastStatus: _, pendingShimHosted: _, aborted } -> aborted,
+}
+
+pub def spaceRunStateStatus(rs: SpaceRunState): String = match rs {
+    SpaceRunning { phase, aborted: _ } -> phase.status,
+    SpaceIdle { lastStatus, pendingShimHosted: _, aborted: _ } -> lastStatus,
+}
+
+pub def spaceRunStatePhaseKind(rs: SpaceRunState): String = match rs {
+    SpaceRunning { phase, aborted: _ } -> phase.phaseKind,
+    SpaceIdle { lastStatus: _, pendingShimHosted: _, aborted: _ } -> "",
+}
+
+pub def spaceRunStatePhaseSinceMs(rs: SpaceRunState): Int = match rs {
+    SpaceRunning { phase, aborted: _ } -> phase.phaseSinceMs,
+    SpaceIdle { lastStatus: _, pendingShimHosted: _, aborted: _ } -> 0,
+}
+
+pub def spaceRunStateTurnStartedAtMs(rs: SpaceRunState): Int = match rs {
+    SpaceRunning { phase, aborted: _ } -> phase.turnStartedAtMs,
+    SpaceIdle { lastStatus: _, pendingShimHosted: _, aborted: _ } -> 0,
+}
+
+pub def spaceRunStateLastActivityMs(rs: SpaceRunState): Int = match rs {
+    SpaceRunning { phase, aborted: _ } -> phase.lastActivityMs,
+    SpaceIdle { lastStatus: _, pendingShimHosted: _, aborted: _ } -> 0,
+}
+
+pub def spaceRunStateShimHosted(rs: SpaceRunState): Bool = match rs {
+    SpaceRunning { phase, aborted: _ } -> phase.shimHosted,
+    SpaceIdle { lastStatus: _, pendingShimHosted: _, aborted: _ } -> false,
+}
+
+pub def spaceRunStateSetAborted(rs: SpaceRunState, aborted: Bool): SpaceRunState = match rs {
+    SpaceRunning { phase, aborted: _ } -> SpaceRunning { phase: phase, aborted: aborted },
+    SpaceIdle { lastStatus, pendingShimHosted, aborted: _ } ->
+        SpaceIdle { lastStatus: lastStatus, pendingShimHosted: pendingShimHosted, aborted: aborted },
+}
+
+pub def spaceRunStateSetShimHosted(rs: SpaceRunState, hosted: Bool): SpaceRunState = match rs {
+    SpaceRunning { phase, aborted } ->
+        SpaceRunning { phase: SpaceTurnPhase { ..phase, shimHosted: hosted }, aborted: aborted },
+    SpaceIdle { lastStatus, pendingShimHosted: _, aborted } ->
+        SpaceIdle { lastStatus: lastStatus, pendingShimHosted: hosted, aborted: aborted },
+}
+
+pub def spaceRunStateUpdateStatus(
+    rs: SpaceRunState,
+    effKind: String,
+    status: String,
+    ts: Int,
+    refreshActivity: Bool
+): SpaceRunState = match rs {
+    SpaceRunning { phase, aborted } -> {
+        let changed = phase.status != status || phase.phaseKind != effKind;
+        SpaceRunning {
+            phase: SpaceTurnPhase {
+                ..phase,
+                status: status,
+                phaseKind: effKind,
+                phaseSinceMs: if (changed) ts else phase.phaseSinceMs,
+                lastActivityMs: if (refreshActivity) ts else phase.lastActivityMs,
+            },
+            aborted: aborted,
+        }
+    },
+    SpaceIdle { lastStatus: _, pendingShimHosted, aborted } ->
+        SpaceIdle { lastStatus: status, pendingShimHosted: pendingShimHosted, aborted: aborted },
+}
+
 data SpaceRuntimeState {
     sessionLock: MVar Void,
     chatLock: MVar Void,
-    running: Cell Bool,
-    aborted: Cell Bool,
+    runState: Cell SpaceRunState,
     wakePending: Cell Bool,
     actorActive: Cell Bool,
-    status: Cell String,
-    phaseKind: Cell String,
-    phaseSinceMs: Cell Int,
-    turnStartedAtMs: Cell Int,
-    lastActivityMs: Cell Int,
     lastActiveEpochMs: Cell Int,
     wakeQueue: Cell (List WakeNotice),
     wakeRunnerActive: Cell Bool,
     turnCtx: Cell (Option (String, Int)),
-    shimHosted: Cell Bool,
 }
 
 data TaskRuntimeState {
@@ -244,20 +449,13 @@ data HubState {
 def newSpaceRuntimeState(): SpaceRuntimeState = SpaceRuntimeState {
     sessionLock: mvarNew(()),
     chatLock: mvarNew(()),
-    running: cell false,
-    aborted: cell false,
+    runState: cell (SpaceIdle { lastStatus: "", pendingShimHosted: false, aborted: false }),
     wakePending: cell false,
     actorActive: cell false,
-    status: cell "",
-    phaseKind: cell "",
-    phaseSinceMs: cell 0,
-    turnStartedAtMs: cell 0,
-    lastActivityMs: cell 0,
     lastActiveEpochMs: cell 0,
     wakeQueue: cell Nil,
     wakeRunnerActive: cell false,
     turnCtx: cell None,
-    shimHosted: cell false,
 }
 
 def newTaskRuntimeState(): TaskRuntimeState = TaskRuntimeState {
@@ -368,20 +566,14 @@ pub def hubAccountPool(hub: RuntimeHub): AccountPool = hub.accountPool
 def sseReplayBufferCap(): Int = 128
 
 def takeFirstNLocal(xs: List a, cap: Int): List a = {
-    let cur = cell xs;
-    let rev: Cell (List a) = cell Nil;
-    let n = cell 0;
-    while (@n < cap && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(h, tl) -> {
-                rev <- Cons(h, @rev);
-                n <- @n + 1;
-                cur <- tl
-            },
-            Nil -> (),
-        }
+    let out = vecNew();
+    for x in xs {
+        if (vecLen(out) >= cap) {
+            break
+        };
+        vecPush(out, x)
     };
-    listRev(@rev)
+    vecToList(out)
 }
 
 /// Bump the shared state version with event metadata, record into the bounded 128-event SSE replay buffer,
@@ -850,11 +1042,11 @@ pub def activeSteerSeqs(hub: RuntimeHub, taskId: String): List Int =
         None -> Nil,
         Some(h) -> {
             let ph: PersistentHandle = h;
-            if (atomicLoad(ph.closed) != 0 || atomicLoad(ph.busy) == 0) {
+            let snap = mvarRead(ph.state);
+            if (!lifecycleIsBusy(snap.lifecycle)) {
                 Nil
             } else {
-                let steers: List SteerRecord = peekPendingSteers(ph);
-                listRev(listFold(steers, Nil, (acc: List Int, sr: SteerRecord) ->
+                listRev(listFold(snap.pendingSteers, Nil, (acc: List Int, sr: SteerRecord) ->
                     if (sr.entrySeq > 0) Cons(sr.entrySeq, acc) else acc
                 ))
             }
@@ -1327,29 +1519,46 @@ pub def getTaskLastActivityMs(hub: RuntimeHub, taskId: String): Int =
 
 def applySpaceRunningInActor(st: HubState, sid: String, running: Bool, status: String, ts: Int): Void = {
     let sp = getOrCreateSpace(st, sid);
-    let wasRunning = @(sp.running);
-    let prevStatus = @(sp.status);
-    sp.running <- running;
-    sp.status <- status;
+    let cur = @(sp.runState);
     if (ts > @(sp.lastActiveEpochMs)) {
         sp.lastActiveEpochMs <- ts
     };
     if (running) {
         let inferred = inferPhaseKindFromText(status);
-        sp.phaseKind <- if (inferred != "") inferred else "working";
-        if (!wasRunning || prevStatus != status) {
-            sp.phaseSinceMs <- ts;
-            sp.lastActivityMs <- ts
+        let effKind = if (inferred != "") inferred else "working";
+        let next = match cur {
+            SpaceIdle { lastStatus: _, pendingShimHosted, aborted } -> SpaceRunning {
+                phase: SpaceTurnPhase {
+                    status: status,
+                    phaseKind: effKind,
+                    phaseSinceMs: ts,
+                    turnStartedAtMs: ts,
+                    lastActivityMs: ts,
+                    shimHosted: pendingShimHosted,
+                },
+                aborted: aborted,
+            },
+            SpaceRunning { phase, aborted } -> {
+                let changed = phase.status != status;
+                SpaceRunning {
+                    phase: SpaceTurnPhase {
+                        ..phase,
+                        status: status,
+                        phaseKind: effKind,
+                        phaseSinceMs: if (changed) ts else phase.phaseSinceMs,
+                        lastActivityMs: if (changed) ts else phase.lastActivityMs,
+                    },
+                    aborted: aborted,
+                }
+            },
         };
-        if (!wasRunning) {
-            sp.turnStartedAtMs <- ts
-        }
+        sp.runState <- next
     } else {
-        sp.shimHosted <- false;
-        sp.phaseKind <- "";
-        sp.phaseSinceMs <- 0;
-        sp.turnStartedAtMs <- 0;
-        sp.lastActivityMs <- 0;
+        sp.runState <- SpaceIdle {
+            lastStatus: status,
+            pendingShimHosted: false,
+            aborted: spaceRunStateIsAborted(cur),
+        };
         let _ = mapRemove(st.watchdogNotified, "router:" + sid);
         ()
     }
@@ -1364,41 +1573,26 @@ pub def setSpaceRouterRunning(hub: RuntimeHub, spaceId: String, running: Bool, s
     ()
 }
 
-/// Update the live step status label and `phaseKind` for `spaceId`.
-pub def setSpaceRouterStatusWithKind(hub: RuntimeHub, spaceId: String, kindRaw: String, status: String): Void = {
+def updateSpaceRouterStatusInActor(hub: RuntimeHub, spaceId: String, kindRaw: String, status: String, refreshActivity: Bool): Void = {
     let sid = normalizeSpaceId(spaceId);
     let ts = nowMs();
     let effKind = if (strTrim(kindRaw) != "") strTrim(kindRaw) else inferPhaseKindFromText(status);
     actorAsk(hub.stateActor, (st: HubState) -> {
         let sp = getOrCreateSpace(st, sid);
-        if (@(sp.status) != status || @(sp.phaseKind) != effKind) {
-            sp.phaseSinceMs <- ts
-        };
-        sp.status <- status;
-        sp.phaseKind <- effKind;
-        sp.lastActivityMs <- ts
+        sp.runState <- spaceRunStateUpdateStatus(@(sp.runState), effKind, status, ts, refreshActivity)
     });
     let _ = bumpHubVersion(hub);
     ()
 }
 
+/// Update the live step status label and `phaseKind` for `spaceId`.
+pub def setSpaceRouterStatusWithKind(hub: RuntimeHub, spaceId: String, kindRaw: String, status: String): Void =
+    updateSpaceRouterStatusInActor(hub, spaceId, kindRaw, status, true)
+
 /// Update the live step status label and `phaseKind` for `spaceId` WITHOUT refreshing
 /// `lastActivityMs` (preserves honest silence tracking when restoring an active tool phase).
-pub def setSpaceRouterPhaseDisplayOnly(hub: RuntimeHub, spaceId: String, kindRaw: String, status: String): Void = {
-    let sid = normalizeSpaceId(spaceId);
-    let ts = nowMs();
-    let effKind = if (strTrim(kindRaw) != "") strTrim(kindRaw) else inferPhaseKindFromText(status);
-    actorAsk(hub.stateActor, (st: HubState) -> {
-        let sp = getOrCreateSpace(st, sid);
-        if (@(sp.status) != status || @(sp.phaseKind) != effKind) {
-            sp.phaseSinceMs <- ts
-        };
-        sp.status <- status;
-        sp.phaseKind <- effKind
-    });
-    let _ = bumpHubVersion(hub);
-    ()
-}
+pub def setSpaceRouterPhaseDisplayOnly(hub: RuntimeHub, spaceId: String, kindRaw: String, status: String): Void =
+    updateSpaceRouterStatusInActor(hub, spaceId, kindRaw, status, false)
 
 /// Update the live step status label for `spaceId` (e.g. `"Running web_search…"`).
 pub def setSpaceRouterStatus(hub: RuntimeHub, spaceId: String, status: String): Void =
@@ -1407,7 +1601,10 @@ pub def setSpaceRouterStatus(hub: RuntimeHub, spaceId: String, status: String): 
 /// Read the current live `phaseKind` for `spaceId`'s Router (`""` if idle).
 pub def getSpaceRouterPhaseKind(hub: RuntimeHub, spaceId: String): String = {
     let sid = normalizeSpaceId(spaceId);
-    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.phaseKind), None -> "" })
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> spaceRunStatePhaseKind(@(sp.runState)),
+        None -> "",
+    })
 }
 
 /// Record a live streaming heartbeat timestamp for `spaceId`'s Router turn.
@@ -1416,8 +1613,10 @@ pub def touchSpaceRouterActivity(hub: RuntimeHub, spaceId: String, tsMs: Int): V
     let effTs = if (tsMs > 0) tsMs else nowMs();
     actorAsk(hub.stateActor, (st: HubState) -> {
         let sp = getOrCreateSpace(st, sid);
-        if (effTs > @(sp.lastActivityMs)) {
-            sp.lastActivityMs <- effTs
+        match @(sp.runState) {
+            SpaceRunning { phase, aborted } if (effTs > phase.lastActivityMs) ->
+                sp.runState <- SpaceRunning { phase: SpaceTurnPhase { ..phase, lastActivityMs: effTs }, aborted: aborted },
+            _ -> (),
         };
         if (effTs > @(sp.lastActiveEpochMs)) {
             sp.lastActiveEpochMs <- effTs
@@ -1428,23 +1627,29 @@ pub def touchSpaceRouterActivity(hub: RuntimeHub, spaceId: String, tsMs: Int): V
 /// Read epoch-ms timestamp when `spaceId`'s Router turn started (`0` if idle).
 pub def getSpaceRouterTurnStartedAtMs(hub: RuntimeHub, spaceId: String): Int = {
     let sid = normalizeSpaceId(spaceId);
-    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.turnStartedAtMs), None -> 0 })
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> spaceRunStateTurnStartedAtMs(@(sp.runState)),
+        None -> 0,
+    })
 }
 
 /// Read epoch-ms timestamp of `spaceId`'s most recent Router streaming activity (`0` if idle).
 pub def getSpaceRouterLastActivityMs(hub: RuntimeHub, spaceId: String): Int = {
     let sid = normalizeSpaceId(spaceId);
-    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.lastActivityMs), None -> 0 })
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> spaceRunStateLastActivityMs(@(sp.runState)),
+        None -> 0,
+    })
 }
 
 /// List all Space IDs whose Router is currently marked running.
 pub def runningSpaceIds(hub: RuntimeHub): List String =
     actorAsk(hub.stateActor, (st: HubState) -> {
-        let acc: Cell (List String) = cell Nil;
+        let out = vecNew();
         forEach(mapEntries(st.spaces), (pair: (String, SpaceRuntimeState)) -> match pair {
-            (sid, sp) -> if (@(sp.running)) { acc <- Cons(sid, @acc) },
+            (sid, sp) -> if (spaceRunStateIsRunning(@(sp.runState))) { vecPush(out, sid) },
         });
-        listRev(@acc)
+        vecToList(out)
     })
 
 /// Rate-limit repeated watchdog alerts for `key` to at most once per `cooldownMs`.
@@ -1462,20 +1667,26 @@ pub def shouldEmitWatchdogNudge(hub: RuntimeHub, key: String, currentMs: Int, co
 /// Read epoch-ms timestamp when `spaceId`'s Router entered its current live phase (`0` if idle).
 pub def getSpaceRouterPhaseSinceMs(hub: RuntimeHub, spaceId: String): Int = {
     let sid = normalizeSpaceId(spaceId);
-    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.phaseSinceMs), None -> 0 })
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> spaceRunStatePhaseSinceMs(@(sp.runState)),
+        None -> 0,
+    })
 }
 
 /// Return `true` while `spaceId`'s Router actor is executing a turn.
 pub def isSpaceRouterRunning(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
-    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.running), None -> false })
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> spaceRunStateIsRunning(@(sp.runState)),
+        None -> false,
+    })
 }
 
 /// Return `true` while `spaceId`'s Router async actor or turn is actively running.
 pub def isSpaceRouterActiveNow(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
     actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
-        Some(sp) -> @(sp.running) || @(sp.actorActive),
+        Some(sp) -> spaceRunStateIsRunning(@(sp.runState)) || @(sp.actorActive),
         None -> false,
     })
 }
@@ -1503,7 +1714,7 @@ pub def isSpaceRouterInActiveWindow(hub: RuntimeHub, spaceId: String, nowTs: Int
     let sid = normalizeSpaceId(spaceId);
     actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
         Some(sp) ->
-            @(sp.running)
+            spaceRunStateIsRunning(@(sp.runState))
             || @(sp.actorActive)
             || (@(sp.lastActiveEpochMs) > 0 && nowTs >= @(sp.lastActiveEpochMs) && (nowTs - @(sp.lastActiveEpochMs)) <= windowMs),
         None -> false,
@@ -1518,7 +1729,7 @@ pub def isAnyRouterRunning(hub: RuntimeHub): Bool =
         forEach(mapEntries(st.spaces), (pair: (String, SpaceRuntimeState)) -> match pair {
             (_, sp) -> {
                 let hasWakeQ = match @(sp.wakeQueue) { Cons(_, _) -> true, Nil -> false };
-                if (@(sp.running) || @(sp.actorActive) || @(sp.wakePending) || @(sp.wakeRunnerActive) || hasWakeQ) {
+                if (spaceRunStateIsRunning(@(sp.runState)) || @(sp.actorActive) || @(sp.wakePending) || @(sp.wakeRunnerActive) || hasWakeQ) {
                     found <- true
                 }
             },
@@ -1529,14 +1740,17 @@ pub def isAnyRouterRunning(hub: RuntimeHub): Bool =
 /// Read the current live step status string for `spaceId` (`""` when idle).
 pub def getSpaceRouterStatus(hub: RuntimeHub, spaceId: String): String = {
     let sid = normalizeSpaceId(spaceId);
-    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.status), None -> "" })
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> spaceRunStateStatus(@(sp.runState)),
+        None -> "",
+    })
 }
 
 /// Clear any prior abort signal for `spaceId`.
 pub def clearSpaceRouterAbort(hub: RuntimeHub, spaceId: String): Void = {
     let sid = normalizeSpaceId(spaceId);
     actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
-        Some(sp) -> sp.aborted <- false,
+        Some(sp) -> sp.runState <- spaceRunStateSetAborted(@(sp.runState), false),
         None -> (),
     })
 }
@@ -1544,7 +1758,10 @@ pub def clearSpaceRouterAbort(hub: RuntimeHub, spaceId: String): Void = {
 /// Check whether the user requested stopping `spaceId`'s in-flight Router turn.
 pub def isSpaceRouterAborted(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
-    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) { Some(sp) -> @(sp.aborted), None -> false })
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> spaceRunStateIsAborted(@(sp.runState)),
+        None -> false,
+    })
 }
 
 /// Request aborting `spaceId`'s current Router turn and immediately cancel/terminate its running CLI subprocess.
@@ -1552,9 +1769,9 @@ pub def requestSpaceRouterAbort(hub: RuntimeHub, spaceId: String): Bool = {
     let sid = normalizeSpaceId(spaceId);
     let wasRunning = actorAsk(hub.stateActor, (st: HubState) -> {
         let sp = getOrCreateSpace(st, sid);
-        let r = @(sp.running);
-        sp.aborted <- true;
-        r
+        let cur = @(sp.runState);
+        sp.runState <- spaceRunStateSetAborted(cur, true);
+        spaceRunStateIsRunning(cur)
     });
     let rKey = routerSessionIdForSpace(sid);
     let abortedPers = abortPersistentSession(hub, rKey);
@@ -1599,7 +1816,7 @@ pub def claimSpaceRouterActor(hub: RuntimeHub, spaceId: String, initialStatus: S
             sp.wakePending <- true;
             false
         } else {
-            sp.aborted <- false;
+            sp.runState <- spaceRunStateSetAborted(@(sp.runState), false);
             sp.actorActive <- true;
             applySpaceRunningInActor(st, sid, true, initialStatus, ts);
             true
@@ -1619,14 +1836,14 @@ pub def finishOrContinueSpaceRouterActor(hub: RuntimeHub, spaceId: String): Bool
     let ts = nowMs();
     let cont = actorAsk(hub.stateActor, (st: HubState) -> {
         let sp = getOrCreateSpace(st, sid);
-        if (@(sp.aborted)) {
+        if (spaceRunStateIsAborted(@(sp.runState))) {
             sp.wakePending <- false;
             sp.actorActive <- false;
             applySpaceRunningInActor(st, sid, false, "", ts);
             false
         } else if (@(sp.wakePending)) {
             sp.wakePending <- false;
-            sp.aborted <- false;
+            sp.runState <- spaceRunStateSetAborted(@(sp.runState), false);
             sp.actorActive <- true;
             applySpaceRunningInActor(st, sid, true, "Thinking…", ts);
             true
@@ -1725,7 +1942,7 @@ pub def markSpaceRouterShimHosted(hub: RuntimeHub, spaceId: String, hosted: Bool
     let sid = normalizeSpaceId(spaceId);
     actorAsk(hub.stateActor, (st: HubState) -> {
         let sp = getOrCreateSpace(st, sid);
-        sp.shimHosted <- hosted
+        sp.runState <- spaceRunStateSetShimHosted(@(sp.runState), hosted)
     })
 }
 
@@ -1779,8 +1996,9 @@ pub def hubDevBusySnapshot(hub: RuntimeHub): (Bool, Int, Int, Int, Bool) =
         let shimAct = cell 0;
         forEach(mapEntries(st.spaces), (pair: (String, SpaceRuntimeState)) -> match pair {
             (_, sp) -> {
-                let isRun = @(sp.running);
-                let isShim = @(sp.shimHosted);
+                let rs = @(sp.runState);
+                let isRun = spaceRunStateIsRunning(rs);
+                let isShim = spaceRunStateShimHosted(rs);
                 let hasWakeQ = match @(sp.wakeQueue) { Cons(_, _) -> true, Nil -> false };
                 let hasWakeWork = @(sp.wakePending) || @(sp.wakeRunnerActive) || hasWakeQ;
                 let nonShimActor = @(sp.actorActive) && !(isRun && isShim);
@@ -1948,12 +2166,9 @@ pub def detachHubOnDrain(hub: RuntimeHub): Void = {
     let persList = actorAsk(hub.stateActor, (st: HubState) -> {
         st.draining <- true;
         mapClear(st.shimTaskCancels);
-        let ps: Cell (List PersistentHandle) = cell Nil;
-        forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
-            (_, h) -> ps <- Cons(h, @ps),
-        });
+        let ps = vecToList(mapValues(st.persistentSessions));
         mapClear(st.persistentSessions);
-        listRev(@ps)
+        ps
     });
     forEach(persList, detachPersistentHandle)
 }
@@ -1970,22 +2185,13 @@ pub def shutdownHub(hub: RuntimeHub): Void = {
         forEach(mapEntries(st.tasks), (pair: (String, TaskRuntimeState)) -> match pair {
             (_, ts) -> ts.pendingInputs <- Nil,
         });
-        let ps: Cell (List PersistentHandle) = cell Nil;
-        forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
-            (_, h) -> ps <- Cons(h, @ps),
-        });
+        let ps = vecToList(mapValues(st.persistentSessions));
         mapClear(st.persistentSessions);
-        let tc: Cell (List Child) = cell Nil;
-        forEach(mapEntries(st.activeChildren), (pair: (String, Child)) -> match pair {
-            (_, ch) -> tc <- Cons(ch, @tc),
-        });
+        let tc = vecToList(mapValues(st.activeChildren));
         mapClear(st.activeChildren);
-        let jc: Cell (List Child) = cell Nil;
-        forEach(mapEntries(st.jobChildren), (pair: (String, Child)) -> match pair {
-            (_, ch) -> jc <- Cons(ch, @jc),
-        });
+        let jc = vecToList(mapValues(st.jobChildren));
         mapClear(st.jobChildren);
-        (isDr, listRev(@ps), listRev(@tc), listRev(@jc))
+        (isDr, ps, tc, jc)
     });
     if (draining) {
         forEach(persList, detachPersistentHandle)
@@ -2041,6 +2247,97 @@ pub def clearSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String): Void = {
 // Bidirectional Persistent CLI Session Pool, In-Flight Steering & Watchdog
 // ---------------------------------------------------------------------------
 
+def withPersistentState(h: PersistentHandle, f: (PersistentState) -> (PersistentState, a)): a = {
+    let cur = mvarTake(h.state);
+    let (next, out) = f(cur);
+    mvarPut(h.state, next);
+    out
+}
+
+def updatePersistentState(h: PersistentHandle, f: (PersistentState) -> PersistentState): Void = {
+    let cur = mvarTake(h.state);
+    mvarPut(h.state, f(cur))
+}
+
+/// Snapshot the current `HandleLifecycle` of `h`.
+pub def persistentHandleLifecycle(h: PersistentHandle): HandleLifecycle =
+    mvarRead(h.state).lifecycle
+
+/// Return `true` iff `h` is closed or detached.
+pub def isPersistentHandleClosed(h: PersistentHandle): Bool =
+    lifecycleIsClosed(mvarRead(h.state).lifecycle)
+
+/// Return `true` iff `h` was cleanly detached for zero-downtime server reload.
+pub def isPersistentHandleDetached(h: PersistentHandle): Bool =
+    lifecycleIsDetached(mvarRead(h.state).lifecycle)
+
+/// Return `true` iff abort was requested on `h`'s active/closed turn.
+pub def isPersistentHandleAborted(h: PersistentHandle): Bool =
+    lifecycleIsAborted(mvarRead(h.state).lifecycle)
+
+/// Return the stall reason recorded when `h` was closed (`NoStall` if not stalled).
+pub def persistentHandleStallKind(h: PersistentHandle): HandleStallKind =
+    lifecycleStallKind(mvarRead(h.state).lifecycle)
+
+/// Return `true` iff `h` is still live (not closed/detached/stalled) and reusable.
+pub def isPersistentHandleReusable(h: PersistentHandle): Bool =
+    !lifecycleIsClosed(mvarRead(h.state).lifecycle)
+
+/// Mark `h`'s state as stream-closed (called by stdout/shim reader threads on EOF).
+/// Preserves `HandleDetached` and returns `true` iff the handle had already been detached.
+pub def markPersistentStateStreamClosed(stateBox: MVar PersistentState): Bool = {
+    let cur = mvarTake(stateBox);
+    let (nextLc, _, wasDetached) = lifecycleClose(cur.lifecycle, NoStall);
+    mvarPut(stateBox, PersistentState { ..cur, lifecycle: nextLc });
+    wasDetached
+}
+
+/// Read/write helpers for handle session/turn/model metadata (never hold lock across I/O).
+pub def getPersistentRemoteSessionId(h: PersistentHandle): String =
+    strTrim(mvarRead(h.state).remoteSessionId)
+
+pub def setPersistentRemoteSessionId(h: PersistentHandle, sid: String): Void =
+    updatePersistentState(h, (s: PersistentState) -> PersistentState { ..s, remoteSessionId: strTrim(sid) })
+
+pub def getPersistentActiveTurnId(h: PersistentHandle): String =
+    strTrim(mvarRead(h.state).activeTurnId)
+
+pub def setPersistentActiveTurnId(h: PersistentHandle, tid: String): Void =
+    updatePersistentState(h, (s: PersistentState) -> PersistentState { ..s, activeTurnId: strTrim(tid) })
+
+pub def getPersistentCurrentModelId(h: PersistentHandle): String =
+    strTrim(mvarRead(h.state).currentModelId)
+
+pub def setPersistentCurrentModelId(h: PersistentHandle, mdl: String): Void =
+    updatePersistentState(h, (s: PersistentState) -> PersistentState { ..s, currentModelId: strTrim(mdl) })
+
+pub def persistentHandleOpenToolCalls(h: PersistentHandle): Int =
+    mvarRead(h.state).openToolCalls
+
+pub def persistentHandleActiveSubagents(h: PersistentHandle): Int =
+    mvarRead(h.state).activeSubagents
+
+pub def persistentHandleSubagentsLaunched(h: PersistentHandle): Int =
+    mvarRead(h.state).subagentsLaunchedInTurn
+
+pub def incPersistentSubagentsLaunched(h: PersistentHandle): Void =
+    updatePersistentState(h, (s: PersistentState) -> PersistentState { ..s, subagentsLaunchedInTurn: s.subagentsLaunchedInTurn + 1 })
+
+pub def setPersistentActiveSubagents(h: PersistentHandle, n: Int): Void =
+    updatePersistentState(h, (s: PersistentState) -> PersistentState { ..s, activeSubagents: if (n > 0) n else 0 })
+
+/// Atomically claim the one-shot long-open-tool nudge for the active turn iff
+/// `openToolCalls > 0`, `activeSubagents <= 0`, and `toolNudged == false`.
+pub def tryClaimPersistentToolNudge(h: PersistentHandle): Bool =
+    withPersistentState(h, (s: PersistentState) ->
+        if (s.openToolCalls > 0 && s.activeSubagents <= 0) {
+            let (nextLc, claimed) = lifecycleTryMarkToolNudged(s.lifecycle);
+            (PersistentState { ..s, lifecycle: nextLc }, claimed)
+        } else {
+            (s, false)
+        }
+    )
+
 /// Return the OS child PID of a `PersistentHandle` (works for both direct and shim-attached sessions).
 pub def persistentHandlePid(h: PersistentHandle): Int = match h.transport {
     DirectTransport { child, stdinPipe: _ } -> childPid(child),
@@ -2084,11 +2381,12 @@ pub def markPersistentOffsetPersisted(h: PersistentHandle, exactOffset: Int): Vo
         if (exactOffset > prevSaved) {
             atomicStore(h.savedOffset, exactOffset);
             updatePersistentShimCtx(h, (c: ShimCtx) -> {
+                let snap = mvarRead(h.state);
                 let nextTurn = match c.activeTurn {
                     Some(t) -> Some(ActiveTurnCtx {
                         ..t,
-                        activeTurnId: strTrim(mvarRead(h.activeTurnId)),
-                        pendingSteers: toShimSteerEntries(mvarRead(h.pendingSteers)),
+                        activeTurnId: snap.activeTurnId,
+                        pendingSteers: toShimSteerEntries(snap.pendingSteers),
                     }),
                     None -> None,
                 };
@@ -2096,8 +2394,8 @@ pub def markPersistentOffsetPersisted(h: PersistentHandle, exactOffset: Int): Vo
                     ..c,
                     savedOffset: exactOffset,
                     nextReqId: atomicLoad(h.nextReqId),
-                    remoteSessionId: strTrim(mvarRead(h.remoteSessionId)),
-                    currentModelId: strTrim(mvarRead(h.currentModelId)),
+                    remoteSessionId: snap.remoteSessionId,
+                    currentModelId: snap.currentModelId,
                     activeTurn: nextTurn,
                 }
             })
@@ -2107,11 +2405,11 @@ pub def markPersistentOffsetPersisted(h: PersistentHandle, exactOffset: Int): Vo
 
 /// Write one NDJSON line atomically to a persistent CLI subprocess's stdin (pipe or `loom shim` socket).
 pub def persistentWriteLine(h: PersistentHandle, jsonLine: String): Result Void String = {
-    if (atomicLoad(h.closed) != 0) {
+    if (isPersistentHandleClosed(h)) {
         Err("persistent CLI session is closed")
     } else {
         let _ = mvarTake(h.stdinLock);
-        let res = if (atomicLoad(h.closed) != 0) {
+        let res = if (isPersistentHandleClosed(h)) {
             Err("persistent CLI session is closed")
         } else match h.transport {
             DirectTransport { child: _, stdinPipe } -> pipeWrite(stdinPipe, jsonLine + "\n"),
@@ -2121,7 +2419,7 @@ pub def persistentWriteLine(h: PersistentHandle, jsonLine: String): Result Void 
         match res {
             Ok(()) -> Ok(()),
             Err(e) -> {
-                atomicStore(h.closed, 1);
+                let _ = markPersistentStateStreamClosed(h.state);
                 Err(e)
             },
         }
@@ -2171,10 +2469,12 @@ def closeShimTransportSocket(info: ShimTransportInfo): Void = {
 pub def detachPersistentHandle(h: PersistentHandle): Void = match h.transport {
     DirectTransport { child: _, stdinPipe: _ } -> disposePersistentHandle(h),
     ShimTransport(info) -> {
-        atomicStore(h.detached, 1);
-        atomicStore(h.closed, 1);
-        atomicStore(h.busy, 0);
+        updatePersistentState(h, (s: PersistentState) -> PersistentState {
+            ..s,
+            lifecycle: lifecycleDetach(s.lifecycle),
+        });
         updatePersistentShimCtx(h, (c: ShimCtx) -> {
+            let snap = mvarRead(h.state);
             let curSaved = atomicLoad(h.savedOffset);
             let effSaved0 = if (curSaved > c.savedOffset) curSaved else c.savedOffset;
             let turnStart = match c.activeTurn { Some(t) -> t.turnStartOffset, None -> 0 };
@@ -2182,8 +2482,8 @@ pub def detachPersistentHandle(h: PersistentHandle): Void = match h.transport {
             let nextTurn = match c.activeTurn {
                 Some(t) -> Some(ActiveTurnCtx {
                     ..t,
-                    activeTurnId: strTrim(mvarRead(h.activeTurnId)),
-                    pendingSteers: toShimSteerEntries(mvarRead(h.pendingSteers)),
+                    activeTurnId: snap.activeTurnId,
+                    pendingSteers: toShimSteerEntries(snap.pendingSteers),
                 }),
                 None -> None,
             };
@@ -2191,8 +2491,8 @@ pub def detachPersistentHandle(h: PersistentHandle): Void = match h.transport {
                 ..c,
                 savedOffset: effSaved,
                 nextReqId: atomicLoad(h.nextReqId),
-                remoteSessionId: strTrim(mvarRead(h.remoteSessionId)),
-                currentModelId: strTrim(mvarRead(h.currentModelId)),
+                remoteSessionId: snap.remoteSessionId,
+                currentModelId: snap.currentModelId,
                 activeTurn: nextTurn,
             }
         });
@@ -2200,15 +2500,14 @@ pub def detachPersistentHandle(h: PersistentHandle): Void = match h.transport {
     },
 }
 
-/// Terminate a persistent CLI subprocess cleanly, close stdin/shim, reap process group, and remove temp files.
-pub def disposePersistentHandle(h: PersistentHandle): Void = {
-    let wasDetached = atomicLoad(h.detached) != 0;
-    let wasClosed = atomicLoad(h.closed);
-    atomicStore(h.closed, 1);
-    atomicStore(h.busy, 0);
+def disposePersistentHandleWithStall(h: PersistentHandle, stallKind: HandleStallKind): Void = {
+    let (wasClosed, wasDetached) = withPersistentState(h, (s: PersistentState) -> {
+        let (nextLc, alreadyClosed, detached) = lifecycleClose(s.lifecycle, stallKind);
+        (PersistentState { ..s, lifecycle: nextLc }, (alreadyClosed, detached))
+    });
     match h.transport {
         DirectTransport { child, stdinPipe } -> {
-            if (wasClosed == 0) {
+            if (!wasClosed) {
                 let _ = mvarTake(h.stdinLock);
                 pipeClose(stdinPipe);
                 mvarPut(h.stdinLock, ());
@@ -2252,6 +2551,10 @@ pub def disposePersistentHandle(h: PersistentHandle): Void = {
     }
 }
 
+/// Terminate a persistent CLI subprocess cleanly, close stdin/shim, reap process group, and remove temp files.
+pub def disposePersistentHandle(h: PersistentHandle): Void =
+    disposePersistentHandleWithStall(h, NoStall)
+
 /// Remove and dispose the persistent CLI session registered under `key` (returns `true` if one existed).
 pub def disposePersistentSession(hub: RuntimeHub, key: String): Bool =
     match takePersistentSession(hub, key) {
@@ -2265,97 +2568,110 @@ pub def disposePersistentSession(hub: RuntimeHub, key: String): Bool =
 /// Gracefully dispose all live persistent CLI sessions (called on shutdown / hot-reload).
 pub def closeAllPersistentSessions(hub: RuntimeHub): Void = {
     let all = actorAsk(hub.stateActor, (st: HubState) -> {
-        let acc: Cell (List PersistentHandle) = cell Nil;
-        forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
-            (_, h) -> acc <- Cons(h, @acc),
-        });
+        let xs = vecToList(mapValues(st.persistentSessions));
         mapClear(st.persistentSessions);
-        listRev(@acc)
+        xs
     });
     forEach(all, disposePersistentHandle)
 }
 
-/// Mark the start of an active turn on `h`, arming the stall watchdog and clearing prior steer/abort state.
+/// Mark the start of a fresh active turn on `h`, arming the stall watchdog and clearing prior steer/abort state.
 pub def markPersistentTurnStart(h: PersistentHandle): Void = {
     let now = monotonicMs();
-    atomicStore(h.aborting, 0);
-    atomicStore(h.stalledFlag, 0);
-    atomicStore(h.toolNudged, 0);
-    atomicStore(h.openToolCalls, 0);
-    atomicStore(h.subagentsLaunchedInTurn, 0);
-    atomicStore(h.activeSubagents, 0);
     atomicStore(h.lastActivityMonoMs, now);
-    let _ = mvarTake(h.pendingSteers);
-    mvarPut(h.pendingSteers, Nil);
-    let _ = mvarTake(h.activeTurnId);
-    mvarPut(h.activeTurnId, "");
-    atomicStore(h.busy, 1)
+    updatePersistentState(h, (s: PersistentState) -> PersistentState {
+        ..s,
+        lifecycle: lifecycleStartTurn(s.lifecycle),
+        openToolCalls: 0,
+        subagentsLaunchedInTurn: 0,
+        activeSubagents: 0,
+        activeTurnId: "",
+        pendingSteers: Nil,
+    })
+}
+
+/// Mark the start of a re-attached turn on `h`, preserving restored steers/turn ID while arming liveness.
+pub def markPersistentTurnReattachStart(h: PersistentHandle): Void = {
+    atomicStore(h.lastActivityMonoMs, monotonicMs());
+    updatePersistentState(h, (s: PersistentState) -> PersistentState {
+        ..s,
+        lifecycle: lifecycleStartTurn(s.lifecycle),
+    })
 }
 
 /// Mark the end of an active turn on `h`, refreshing `lastUsedMonoMs` for idle TTL reaping.
 pub def markPersistentTurnEnd(h: PersistentHandle): Void = {
     let now = monotonicMs();
-    atomicStore(h.busy, 0);
-    atomicStore(h.toolNudged, 0);
-    atomicStore(h.openToolCalls, 0);
-    atomicStore(h.activeSubagents, 0);
-    atomicStore(h.lastUsedMonoMs, now);
     atomicStore(h.lastActivityMonoMs, now);
-    let _ = mvarTake(h.activeTurnId);
-    mvarPut(h.activeTurnId, "")
+    updatePersistentState(h, (s: PersistentState) -> PersistentState {
+        ..s,
+        lifecycle: lifecycleEndTurn(s.lifecycle),
+        openToolCalls: 0,
+        activeSubagents: 0,
+        lastUsedMonoMs: now,
+        activeTurnId: "",
+    })
 }
 
 /// Record streaming activity on `h` to reset the silent-hang stall watchdog.
 pub def touchPersistentActivity(h: PersistentHandle): Void = {
     atomicStore(h.lastActivityMonoMs, monotonicMs());
-    atomicStore(h.toolNudged, 0)
+    updatePersistentState(h, (s: PersistentState) -> PersistentState {
+        ..s,
+        lifecycle: lifecycleClearToolNudged(s.lifecycle),
+    })
 }
 
 /// Increment active foreground tool call count on `h` (disarms stall watchdog while a tool runs).
 pub def incPersistentOpenCalls(h: PersistentHandle): Void = {
-    let _ = atomicAdd(h.openToolCalls, 1);
-    touchPersistentActivity(h)
+    atomicStore(h.lastActivityMonoMs, monotonicMs());
+    updatePersistentState(h, (s: PersistentState) -> PersistentState {
+        ..s,
+        lifecycle: lifecycleClearToolNudged(s.lifecycle),
+        openToolCalls: s.openToolCalls + 1,
+    })
 }
 
 /// Decrement active foreground tool call count on `h` (clamped at 0).
 pub def decPersistentOpenCalls(h: PersistentHandle): Void = {
-    if (atomicLoad(h.openToolCalls) > 0) {
-        let _ = atomicAdd(h.openToolCalls, -1);
-        ()
-    };
-    touchPersistentActivity(h)
+    atomicStore(h.lastActivityMonoMs, monotonicMs());
+    updatePersistentState(h, (s: PersistentState) -> PersistentState {
+        ..s,
+        lifecycle: lifecycleClearToolNudged(s.lifecycle),
+        openToolCalls: if (s.openToolCalls > 0) s.openToolCalls - 1 else 0,
+    })
 }
 
 /// Read and clear all steer records injected during the current turn.
 pub def takePendingSteers(h: PersistentHandle): List SteerRecord = {
-    let xs = mvarTake(h.pendingSteers);
-    mvarPut(h.pendingSteers, Nil);
+    let xs = withPersistentState(h, (s: PersistentState) -> (PersistentState { ..s, pendingSteers: Nil }, s.pendingSteers));
     updatePersistentShimCtx(h, (c: ShimCtx) -> mapActiveTurn(c, (t: ActiveTurnCtx) -> ActiveTurnCtx { ..t, pendingSteers: Nil }));
     xs
 }
 
 /// Peek at current steer records injected during the active turn.
-pub def peekPendingSteers(h: PersistentHandle): List SteerRecord = mvarRead(h.pendingSteers)
+pub def peekPendingSteers(h: PersistentHandle): List SteerRecord = mvarRead(h.state).pendingSteers
 
 /// Remove one steer record by its request ID once acknowledged/settled.
 pub def removePendingSteerByReqId(h: PersistentHandle, reqId: String): Option SteerRecord = {
-    let xs = mvarTake(h.pendingSteers);
-    let found: Cell (Option SteerRecord) = cell None;
-    let keptRev: Cell (List SteerRecord) = cell Nil;
-    forEach(xs, (sr: SteerRecord) -> {
-        if (sr.reqId == reqId && match @found { None -> true, Some(_) -> false }) {
-            found <- Some(sr)
-        } else {
-            keptRev <- Cons(sr, @keptRev)
-        }
+    let (foundOpt, kept) = withPersistentState(h, (s: PersistentState) -> {
+        let found: Cell (Option SteerRecord) = cell None;
+        let keptVec = vecNew();
+        forEach(s.pendingSteers, (sr: SteerRecord) -> {
+            if (sr.reqId == reqId && match @found { None -> true, Some(_) -> false }) {
+                found <- Some(sr)
+            } else {
+                vecPush(keptVec, sr)
+            }
+        });
+        let nextKept = vecToList(keptVec);
+        (PersistentState { ..s, pendingSteers: nextKept }, (@found, nextKept))
     });
-    let kept = listRev(@keptRev);
-    mvarPut(h.pendingSteers, kept);
-    match @found {
+    match foundOpt {
         Some(_) -> updatePersistentShimCtx(h, (c: ShimCtx) -> mapActiveTurn(c, (t: ActiveTurnCtx) -> ActiveTurnCtx { ..t, pendingSteers: toShimSteerEntries(kept) })),
         None -> (),
     };
-    @found
+    foundOpt
 }
 
 def commitSteerWriteEx(
@@ -2368,9 +2684,10 @@ def commitSteerWriteEx(
     payload: String,
     touchActivity: Bool
 ): Bool = {
-    let prevSteers = mvarTake(h.pendingSteers);
-    let nextSteers = listAppend(prevSteers, [SteerRecord { reqId: reqId, text: text, entrySeq: entrySeq }]);
-    mvarPut(h.pendingSteers, nextSteers);
+    let nextSteers = withPersistentState(h, (s: PersistentState) -> {
+        let ns = listAppend(s.pendingSteers, [SteerRecord { reqId: reqId, text: text, entrySeq: entrySeq }]);
+        (PersistentState { ..s, pendingSteers: ns }, ns)
+    });
     match persistentWriteLine(h, payload) {
         Ok(()) -> {
             updatePersistentShimCtx(h, (c: ShimCtx) -> ShimCtx {
@@ -2408,12 +2725,14 @@ def sendSteerToPersistentSession(hub: RuntimeHub, key: String, textRaw: String, 
         false
     } else match getPersistentSession(hub, key) {
         None -> false,
-        Some(h) ->
-            if (atomicLoad(h.closed) != 0 || atomicLoad(h.busy) == 0 || atomicLoad(h.aborting) != 0) {
+        Some(h) -> {
+            let ph: PersistentHandle = h;
+            let snap = mvarRead(ph.state);
+            if (!lifecycleIsSteerable(snap.lifecycle)) {
                 false
             } else match h.protocol {
                 ProtoAgyAcp -> {
-                    let sid = strTrim(mvarRead(h.remoteSessionId));
+                    let sid = snap.remoteSessionId;
                     if (sid == "") false
                     else {
                         let reqId = "steer:" + intToStr(atomicAdd(h.nextReqId, 1) + 1);
@@ -2441,8 +2760,8 @@ def sendSteerToPersistentSession(hub: RuntimeHub, key: String, textRaw: String, 
                     commitSteerWriteEx(hub, key, h, reqId, text, entrySeq, payload, touchActivity)
                 },
                 ProtoCodexAppServer -> {
-                    let tid = strTrim(mvarRead(h.remoteSessionId));
-                    let turnId = strTrim(mvarRead(h.activeTurnId));
+                    let tid = snap.remoteSessionId;
+                    let turnId = snap.activeTurnId;
                     if (tid == "" || turnId == "") false
                     else {
                         let reqNum = atomicAdd(h.nextReqId, 1) + 1;
@@ -2458,7 +2777,8 @@ def sendSteerToPersistentSession(hub: RuntimeHub, key: String, textRaw: String, 
                         commitSteerWriteEx(hub, key, h, intToStr(reqNum), text, entrySeq, payload, touchActivity)
                     }
                 },
-            },
+            }
+        },
     }
 }
 
@@ -2479,13 +2799,15 @@ pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
     match getPersistentSession(hub, key) {
         None -> false,
         Some(h) -> {
-            atomicStore(h.aborting, 1);
-            if (atomicLoad(h.closed) != 0) {
+            let (canSend, sid, turnId) = withPersistentState(h, (s: PersistentState) -> {
+                let (nextLc, live) = lifecycleRequestAbort(s.lifecycle);
+                (PersistentState { ..s, lifecycle: nextLc }, (live, s.remoteSessionId, s.activeTurnId))
+            });
+            if (!canSend) {
                 false
             } else {
                 let sent = match h.protocol {
-                    ProtoAgyAcp -> {
-                        let sid = strTrim(mvarRead(h.remoteSessionId));
+                    ProtoAgyAcp ->
                         if (sid != "") {
                             let payload = jsonStringify(VObj([
                                 ("jsonrpc", VStr("2.0")),
@@ -2495,8 +2817,7 @@ pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
                             match persistentWriteLine(h, payload) { Ok(()) -> true, Err(_) -> false }
                         } else {
                             false
-                        }
-                    },
+                        },
                     ProtoClaudeStream -> {
                         let reqNum = atomicAdd(h.nextReqId, 1) + 1;
                         let payload = jsonStringify(VObj([
@@ -2506,21 +2827,18 @@ pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
                         ]));
                         match persistentWriteLine(h, payload) { Ok(()) -> true, Err(_) -> false }
                     },
-                    ProtoCodexAppServer -> {
-                        let tid = strTrim(mvarRead(h.remoteSessionId));
-                        let turnId = strTrim(mvarRead(h.activeTurnId));
-                        if (tid != "" && turnId != "") {
+                    ProtoCodexAppServer ->
+                        if (sid != "" && turnId != "") {
                             let reqNum = atomicAdd(h.nextReqId, 1) + 1;
                             let payload = jsonStringify(VObj([
                                 ("id", VInt(reqNum)),
                                 ("method", VStr("turn/interrupt")),
-                                ("params", VObj([("threadId", VStr(tid)), ("turnId", VStr(turnId))])),
+                                ("params", VObj([("threadId", VStr(sid)), ("turnId", VStr(turnId))])),
                             ]));
                             match persistentWriteLine(h, payload) { Ok(()) -> true, Err(_) -> false }
                         } else {
                             false
-                        }
-                    },
+                        },
                 };
                 if (!sent) {
                     let _ = disposePersistentSession(hub, key);
@@ -2535,30 +2853,28 @@ pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
 /// Sweep persistent CLI sessions for closed handles, idle TTL expiration, or hung silent turns.
 pub def reapPersistentSessions(hub: RuntimeHub, currentMonoMs: Int): Int = {
     let toDispose = actorAsk(hub.stateActor, (st: HubState) -> {
-        let disposeRev: Cell (List PersistentHandle) = cell Nil;
+        let out = vecNew();
         forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
             (k, h) -> {
-                let isClosed = atomicLoad(h.closed) != 0;
-                let isBusy = atomicLoad(h.busy) != 0;
-                let openCalls = atomicLoad(h.openToolCalls);
-                let activeSub = atomicLoad(h.activeSubagents);
-                let lastUsed = atomicLoad(h.lastUsedMonoMs);
+                let snap = mvarRead(h.state);
+                let isClosed = lifecycleIsClosed(snap.lifecycle);
+                let isBusy = lifecycleIsBusy(snap.lifecycle);
                 let lastAct = atomicLoad(h.lastActivityMonoMs);
-                let idleExpired = !isBusy && h.idleTtlMs > 0 && lastUsed > 0 && (currentMonoMs - lastUsed) >= h.idleTtlMs;
-                let stalled = isBusy && openCalls <= 0 && activeSub <= 0 && h.stallTimeoutMs > 0 && lastAct > 0 && (currentMonoMs - lastAct) >= h.stallTimeoutMs;
-                let toolStalled = isBusy && openCalls > 0 && activeSub <= 0 && h.openToolStallTimeoutMs > 0 && lastAct > 0 && (currentMonoMs - lastAct) >= h.openToolStallTimeoutMs;
+                let idleExpired = !isBusy && h.idleTtlMs > 0 && snap.lastUsedMonoMs > 0 && (currentMonoMs - snap.lastUsedMonoMs) >= h.idleTtlMs;
+                let stalled = isBusy && snap.openToolCalls <= 0 && snap.activeSubagents <= 0 && h.stallTimeoutMs > 0 && lastAct > 0 && (currentMonoMs - lastAct) >= h.stallTimeoutMs;
+                let toolStalled = isBusy && snap.openToolCalls > 0 && snap.activeSubagents <= 0 && h.openToolStallTimeoutMs > 0 && lastAct > 0 && (currentMonoMs - lastAct) >= h.openToolStallTimeoutMs;
                 if (isClosed || idleExpired || stalled || toolStalled) {
-                    if (toolStalled) { atomicStore(h.stalledFlag, 2) }
-                    else if (stalled) { atomicStore(h.stalledFlag, 1) };
+                    let stallKind = if (toolStalled) OpenToolStall else if (stalled) IdleTurnStall else NoStall;
                     let _ = mapRemove(st.persistentSessions, k);
-                    disposeRev <- Cons(h, @disposeRev)
+                    vecPush(out, (h, stallKind))
                 }
             },
         });
-        listRev(@disposeRev)
+        vecToList(out)
     });
-    listFold(toDispose, 0, (count: Int, h: PersistentHandle) -> {
-        disposePersistentHandle(h);
+    listFold(toDispose, 0, (count: Int, pair: (PersistentHandle, HandleStallKind)) -> {
+        let (h, stallKind) = pair;
+        disposePersistentHandleWithStall(h, stallKind);
         count + 1
     })
 }
