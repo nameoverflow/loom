@@ -1,0 +1,1130 @@
+/// Pure domain model, closed ADTs, and single-MVar state nucleus for `loom_ios` transport.
+///
+/// Locking invariant (deadlock-free by construction):
+/// - `TransportCore` owns exactly 3 synchronization primitives:
+///   1. `stateBox: MVar TransportState` — all in-memory transport state; held ONLY for pure
+///      microsecond transitions (never network I/O, disk I/O, or blocking waits).
+///   2. `wakeSignalBox: MVar Bool` — dedicated redraw wakeup semaphore; signalled strictly
+///      AFTER releasing `stateBox`.
+///   3. `artifactCacheLock: MVar Void` — dedicated filesystem LRU serializer; never nested
+///      with `stateBox`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.codec.{Value, VInt, VObj, VStr}
+use std.conc.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarEmpty, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.control.{contains, findMap}
+use std.list.{listAppend, listFilter, listFold, listLen, listMap, listRev}
+use std.path.{pathDirname, pathJoin}
+use std.str.{intToStr, parseInt, strContains, strStartsWith, strTrim}
+use std.vec.{Vec, vecNew, vecPush}
+use sys.env.{getEnv, hostOs}
+use sys.fs.{fileExists, mkdirAll, readFile, writeFileAtomic}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use loom_wire.{valBool, valField, valInt, valStr}
+use net.http.{HttpHeader, parseUrl}
+use net.quic.{QuicConn}
+use carafe.{HostBridge}
+
+// ---------------------------------------------------------------------------
+// Configuration & Peer Metadata
+// ---------------------------------------------------------------------------
+
+pub data LoomIosConfig {
+    apiBase: String,
+    cfClientId: String,
+    cfClientSecret: String,
+    apiToken: String,
+    alpn: String,
+    localHost: String,
+    localHttpPort: Int,
+    probeLocalhost: Bool,
+    peerCachePath: String,
+    stunServers: List String,
+}
+
+pub data CachedPeer {
+    localHost: String,
+    lanIp: String,
+    httpPort: Int,
+    quicPort: Int,
+    fingerprint: String,
+    alpn: String,
+}
+
+pub data ArtifactCacheCfg {
+    cacheDir: String,
+    maxBytes: Int,
+}
+
+pub data CacheDiskEntry {
+    filePath: String,
+    size: Int,
+    mtimeMs: Int,
+}
+
+// ---------------------------------------------------------------------------
+// Closed Domain ADTs (Zero Stringly-Typed Internal State)
+// ---------------------------------------------------------------------------
+
+pub data ChannelKind : Eq {
+    ChannelLocal,
+    ChannelLanQuic,
+    ChannelP2pQuic,
+    ChannelRelay,
+}
+
+pub def formatChannelKind(ch: ChannelKind): String = match ch {
+    ChannelLocal -> "local",
+    ChannelLanQuic -> "lan-quic",
+    ChannelP2pQuic -> "p2p-quic",
+    ChannelRelay -> "relay",
+}
+
+pub def parseChannelKind(raw: String): Option ChannelKind = match asciiLowerStr(strTrim(raw)) {
+    "local" -> Some(ChannelLocal),
+    "lan-quic" -> Some(ChannelLanQuic),
+    "p2p-quic" -> Some(ChannelP2pQuic),
+    "relay" -> Some(ChannelRelay),
+    _ -> None,
+}
+
+pub def fallbackChannelForCfg(cfg: LoomIosConfig): ChannelKind =
+    if (strContains(cfg.apiBase, "127.0.0.1") || strContains(cfg.apiBase, "localhost")) ChannelLocal
+    else ChannelRelay
+
+pub data NetInterfaceKind : Eq {
+    NetUnknown,
+    NetWifi,
+    NetCellular,
+    NetWired,
+    NetOther,
+    NetNone,
+}
+
+pub def formatNetInterfaceKind(kind: NetInterfaceKind): String = match kind {
+    NetUnknown -> "",
+    NetWifi -> "wifi",
+    NetCellular -> "cellular",
+    NetWired -> "wired",
+    NetOther -> "other",
+    NetNone -> "none",
+}
+
+pub def parseNetInterfaceKind(raw: String): NetInterfaceKind = match asciiLowerStr(strTrim(raw)) {
+    "wifi" -> NetWifi,
+    "cellular" -> NetCellular,
+    "wired" -> NetWired,
+    "none" -> NetNone,
+    _ -> NetOther,
+}
+
+pub data NetworkPathSnapshot : Eq {
+    generation: Int,
+    satisfied: Bool,
+    interfaceKind: String,
+    isExpensive: Bool,
+    isConstrained: Bool,
+}
+
+pub data NetPathState : Eq {
+    generation: Int,
+    satisfied: Bool,
+    interfaceKind: NetInterfaceKind,
+    isExpensive: Bool,
+    isConstrained: Bool,
+}
+
+pub def defaultNetPathState(): NetPathState = NetPathState {
+    generation: 0,
+    satisfied: true,
+    interfaceKind: NetUnknown,
+    isExpensive: false,
+    isConstrained: false,
+}
+
+pub def netPathToSnapshot(s: NetPathState): NetworkPathSnapshot = NetworkPathSnapshot {
+    generation: s.generation,
+    satisfied: s.satisfied,
+    interfaceKind: formatNetInterfaceKind(s.interfaceKind),
+    isExpensive: s.isExpensive,
+    isConstrained: s.isConstrained,
+}
+
+pub def netPathFromSnapshot(snap: NetworkPathSnapshot): NetPathState = NetPathState {
+    generation: snap.generation,
+    satisfied: snap.satisfied,
+    interfaceKind: if (!snap.satisfied) NetNone else parseNetInterfaceKind(snap.interfaceKind),
+    isExpensive: snap.isExpensive,
+    isConstrained: snap.isConstrained,
+}
+
+pub data BackoffConfig : Eq {
+    baseMs: Int,
+    maxMs: Int,
+    maxAttempts: Int,
+}
+
+pub data BackoffPhase : Eq {
+    BackoffIdle,
+    BackoffArmed { attempt: Int },
+    BackoffExhausted { attempts: Int },
+}
+
+pub data BackoffState : Eq {
+    phase: BackoffPhase,
+    generation: Int,
+    cfg: BackoffConfig,
+}
+
+pub def defaultBackoffState(): BackoffState = BackoffState {
+    phase: BackoffIdle,
+    generation: 0,
+    cfg: BackoffConfig { baseMs: 3000, maxMs: 30000, maxAttempts: 8 },
+}
+
+pub def backoffAttemptCount(b: BackoffState): Int = match b.phase {
+    BackoffIdle -> 0,
+    BackoffArmed { attempt } -> attempt,
+    BackoffExhausted { attempts } -> attempts,
+}
+
+pub def backoffIsArmed(b: BackoffState): Bool = match b.phase {
+    BackoffArmed { attempt: _ } -> true,
+    _ -> false,
+}
+
+pub def armBackoff(b: BackoffState): BackoffState = match b.phase {
+    BackoffIdle -> BackoffState { ..b, phase: BackoffArmed { attempt: 0 } },
+    BackoffArmed { attempt: _ } -> b,
+    BackoffExhausted { attempts } -> BackoffState { ..b, phase: BackoffArmed { attempt: attempts } },
+}
+
+pub def resetBackoff(b: BackoffState): BackoffState =
+    BackoffState { ..b, phase: BackoffIdle, generation: b.generation + 1 }
+
+pub def bumpBackoffGeneration(b: BackoffState): BackoffState =
+    BackoffState { ..b, generation: b.generation + 1 }
+
+pub data ConnState {
+    ConnDisconnected,
+    ConnConnected { connId: Int, conn: QuicConn },
+}
+
+pub def activeConnOpt(c: ConnState): Option QuicConn = match c {
+    ConnConnected { connId: _, conn } -> Some(conn),
+    ConnDisconnected -> None,
+}
+
+pub def isConnPresent(c: ConnState): Bool = match c {
+    ConnConnected { connId: _, conn: _ } -> true,
+    ConnDisconnected -> false,
+}
+
+pub data HttpPayload {
+    PayloadText(String),
+    PayloadBytesStr(String),
+    PayloadFileSlice { fileHandleId: Int, filePathStr: String, offset: Int, len: Int },
+}
+
+pub data PendingBootstrapReq {
+    PbHttp { reqId: Int, method: String, url: String, headersJson: String, payload: HttpPayload },
+    PbSse { subId: Int, url: String },
+}
+
+pub data BootstrapState {
+    BootstrapOpen,
+    BootstrapHolding { queuedRev: List PendingBootstrapReq },
+}
+
+pub data MainThreadEvent {
+    MtHttpResp { reqId: Int, status: Int, body: String },
+    MtSseEvent { subId: Int, evType: String, payload: String },
+    MtSseError { subId: Int, err: String },
+    MtImageUpload { url: String, b64: String },
+    MtHostHttpSend { reqId: Int, method: String, url: String, headersJson: String, payload: HttpPayload },
+    MtHostSseClose { subId: Int },
+    MtFlushBootstrap { reqs: List PendingBootstrapReq },
+    MtQuicConnected,
+    MtTransportStatus { channel: ChannelKind, rttMs: Int },
+    MtNetworkPathChanged { snap: NetworkPathSnapshot, pathSwitched: Bool },
+}
+
+pub data SignalWaiter {
+    reqId: Int,
+    replyBox: MVar (Int, String),
+}
+
+pub data SseCancelEntry {
+    subId: Int,
+    cancelled: AtomicInt,
+}
+
+// ---------------------------------------------------------------------------
+// Single-MVar Transport State & Core
+// ---------------------------------------------------------------------------
+
+pub data TransportState {
+    activeBase: String,
+    conn: ConnState,
+    nextQuicConnId: Int,
+    upgradingEpoch: Int,
+    pathEpoch: Int,
+    foreground: Bool,
+    netMonitorRunning: Bool,
+    netPath: NetPathState,
+    backoff: BackoffState,
+    bootstrap: BootstrapState,
+    wakeEnabled: Bool,
+    wakePending: Bool,
+    nextSignalId: Int,
+    signalWaiters: List SignalWaiter,
+    sseCancels: List SseCancelEntry,
+    baseSseSubs: List Int,
+    abortedReqs: List Int,
+    dispatchedToBase: List Int,
+    eventsRev: List MainThreadEvent,
+    artifactCache: ArtifactCacheCfg,
+    channel: ChannelKind,
+    rttMs: Int,
+}
+
+pub data TransportCore {
+    cfg: LoomIosConfig,
+    stateBox: MVar TransportState,
+    wakeSignalBox: MVar Bool,
+    artifactCacheLock: MVar Void,
+}
+
+pub data TransportWakeHandle {
+    core: TransportCore,
+}
+
+pub data LoomTransport {
+    core: TransportCore,
+    baseHost: HostBridge,
+    onQuicReady: Cell (() -> Void),
+    onStatusChange: Cell ((String, Int) -> Void),
+    onNetworkPathChange: Cell ((Bool, String, Bool, Bool, Bool) -> Void),
+}
+
+// ---------------------------------------------------------------------------
+// Pure Helpers & Wire Value Decoding (reusing `loom_wire`)
+// ---------------------------------------------------------------------------
+
+pub def defaultStunServers(): List String = [
+    "stun.cloudflare.com:3478",
+    "stun.miwifi.com:3478",
+    "stun.l.google.com:19302",
+]
+
+pub def emptyCachedPeer(): CachedPeer = CachedPeer {
+    localHost: "",
+    lanIp: "",
+    httpPort: 7420,
+    quicPort: 0,
+    fingerprint: "",
+    alpn: "loom-quic/1",
+}
+
+pub def listToStringVec(xs: List String): Vec String = {
+    let v: Vec String = vecNew();
+    for x in xs { vecPush(v, x) };
+    v
+}
+
+/// Read an integer field via `loom_wire`, also accepting decimal integer strings.
+pub def valIntFlex(v: Value, key: String, fallback: Int): Int = match valField(v, key) {
+    Some(VStr(s)) -> match parseInt(strTrim(s)) { Ok(n) -> n, Err(_) -> fallback },
+    _ -> valInt(v, key, fallback),
+}
+
+pub def asciiLowerStr(s: String): String = {
+    let n = strLen(s);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        bytesPushByte(out, if (b >= 65 && b <= 90) b + 32 else b);
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+pub def stripTrailingSlash(s: String): String = {
+    let t = strTrim(s);
+    let n = strLen(t);
+    if (n > 1 && strByteAt(t, n - 1) == 47) strSlice(t, 0, n - 1) else t
+}
+
+pub def readEnvTrim(name: String): String = match getEnv(name) {
+    Some(v) -> strTrim(v),
+    None -> "",
+}
+
+pub def parentDirNonEmpty(p: String): String = {
+    let d = pathDirname(p);
+    if (d == "." || d == "/") "" else d
+}
+
+pub def ensureParentDir(path: String): Void = {
+    let dir = parentDirNonEmpty(path);
+    if (strLen(dir) > 0) {
+        let _ = mkdirAll(dir);
+        ()
+    }
+}
+
+def nonEmptyOr(candidate: String, fallback: String): String =
+    if (strLen(candidate) > 0) candidate else fallback
+
+def validPortOr(candidate: Int, fallback: Int): Int =
+    if (candidate > 0 && candidate <= 65535) candidate else fallback
+
+pub def defaultArtifactCacheMaxBytes(): Int = 134217728 // 128 MiB
+
+pub def defaultArtifactCacheDir(cfg: LoomIosConfig): String = {
+    let envDir = readEnvTrim("LOOM_ARTIFACT_CACHE_DIR");
+    if (strLen(envDir) > 0) {
+        envDir
+    } else {
+        let home = readEnvTrim("HOME");
+        if (strLen(home) > 0) {
+            pathJoin(pathJoin(pathJoin(home, "Library"), "Caches"), "loom-artifacts")
+        } else if (strLen(cfg.peerCachePath) > 0) {
+            let p = parentDirNonEmpty(cfg.peerCachePath);
+            if (strLen(p) > 0) pathJoin(p, "loom-artifacts") else ""
+        } else {
+            ""
+        }
+    }
+}
+
+/// Load runtime configuration from `$HOME/Documents/loom-ios.json`
+/// overridden by `LOOM_API_BASE` / `LOOM_CF_CLIENT_ID` / `LOOM_CF_CLIENT_SECRET` /
+/// `LOOM_API_TOKEN` / `LOOM_LOCAL_HOST` / `LOOM_LOCAL_HTTP_PORT`.
+pub def loadLoomIosConfig(): LoomIosConfig = {
+    let home = readEnvTrim("HOME");
+    let docsDir = if (strLen(home) > 0) pathJoin(home, "Documents") else "";
+    let cachePath = if (strLen(docsDir) > 0) pathJoin(docsDir, "loom-ios-peer.json") else "";
+    let defaults = LoomIosConfig {
+        apiBase: "https://loom.hcyue.me",
+        cfClientId: "",
+        cfClientSecret: "",
+        apiToken: "",
+        alpn: "loom-quic/1",
+        localHost: "",
+        localHttpPort: 7420,
+        probeLocalhost: hostOs() == "macos",
+        peerCachePath: cachePath,
+        stunServers: defaultStunServers(),
+    };
+    let fromFile = if (strLen(docsDir) == 0) {
+        defaults
+    } else {
+        let cfgPath = pathJoin(docsDir, "loom-ios.json");
+        if (!fileExists(cfgPath)) defaults
+        else match readFile(cfgPath) {
+            Ok(raw) -> match jsonParse(raw) {
+                Ok(v) -> LoomIosConfig {
+                    ..defaults,
+                    apiBase: nonEmptyOr(stripTrailingSlash(valStr(v, "apiBase", "")), defaults.apiBase),
+                    cfClientId: nonEmptyOr(strTrim(valStr(v, "cfClientId", "")), defaults.cfClientId),
+                    cfClientSecret: nonEmptyOr(strTrim(valStr(v, "cfClientSecret", "")), defaults.cfClientSecret),
+                    apiToken: nonEmptyOr(strTrim(valStr(v, "apiToken", "")), defaults.apiToken),
+                    localHost: nonEmptyOr(strTrim(valStr(v, "localHost", "")), defaults.localHost),
+                    localHttpPort: validPortOr(valIntFlex(v, "localHttpPort", 0), defaults.localHttpPort),
+                },
+                Err(_) -> defaults,
+            },
+            Err(_) -> defaults,
+        }
+    };
+    let envPort = match parseInt(readEnvTrim("LOOM_LOCAL_HTTP_PORT")) {
+        Ok(p) -> validPortOr(p, fromFile.localHttpPort),
+        Err(_) -> fromFile.localHttpPort,
+    };
+    LoomIosConfig {
+        ..fromFile,
+        apiBase: nonEmptyOr(stripTrailingSlash(readEnvTrim("LOOM_API_BASE")), fromFile.apiBase),
+        cfClientId: nonEmptyOr(readEnvTrim("LOOM_CF_CLIENT_ID"), fromFile.cfClientId),
+        cfClientSecret: nonEmptyOr(readEnvTrim("LOOM_CF_CLIENT_SECRET"), fromFile.cfClientSecret),
+        apiToken: nonEmptyOr(readEnvTrim("LOOM_API_TOKEN"), fromFile.apiToken),
+        localHost: nonEmptyOr(readEnvTrim("LOOM_LOCAL_HOST"), fromFile.localHost),
+        localHttpPort: envPort,
+    }
+}
+
+pub def loadCachedPeer(path: String): CachedPeer =
+    if (strLen(path) == 0 || !fileExists(path)) {
+        emptyCachedPeer()
+    } else {
+        match readFile(path) {
+            Ok(raw) -> match jsonParse(raw) {
+                Ok(v) -> CachedPeer {
+                    localHost: strTrim(valStr(v, "localHost", "")),
+                    lanIp: strTrim(valStr(v, "lanIp", "")),
+                    httpPort: validPortOr(valIntFlex(v, "httpPort", 7420), 7420),
+                    quicPort: valIntFlex(v, "quicPort", 0),
+                    fingerprint: strTrim(valStr(v, "fingerprint", "")),
+                    alpn: nonEmptyOr(strTrim(valStr(v, "alpn", "")), "loom-quic/1"),
+                },
+                Err(_) -> emptyCachedPeer(),
+            },
+            Err(_) -> emptyCachedPeer(),
+        }
+    }
+
+pub def saveCachedPeer(path: String, peer: CachedPeer): Void = {
+    if (strLen(path) > 0 && (strLen(peer.lanIp) > 0 || strLen(peer.localHost) > 0)) {
+        ensureParentDir(path);
+        let payload = jsonStringify(VObj([
+            ("localHost", VStr(peer.localHost)),
+            ("lanIp", VStr(peer.lanIp)),
+            ("httpPort", VInt(peer.httpPort)),
+            ("quicPort", VInt(peer.quicPort)),
+            ("fingerprint", VStr(peer.fingerprint)),
+            ("alpn", VStr(peer.alpn)),
+        ]));
+        let _ = writeFileAtomic(path, payload);
+        ()
+    }
+}
+
+/// Pure exponential backoff delay calculation (`baseMs * 2^attempt` capped at `maxMs`,
+/// with `[0, 25%]` jitter also capped at `maxMs`).
+pub def computeQuicBackoffMsWithJitter(attempt: Int, baseMs: Int, maxMs: Int, jitterPct: Int): Int = {
+    let effBase = if (baseMs < 1) 1 else baseMs;
+    let effMax = if (maxMs < effBase) effBase else maxMs;
+    let shift = if (attempt <= 0) 0 else if (attempt > 10) 10 else attempt;
+    let raw = cell effBase;
+    let i = cell 0;
+    while (@i < shift && @raw < effMax) {
+        raw <- if (@raw > effMax / 2) effMax else @raw * 2;
+        i <- @i + 1
+    };
+    let capped = if (@raw > effMax) effMax else @raw;
+    let jp = if (jitterPct < 0) 0 else if (jitterPct > 25) 25 else jitterPct;
+    let total = capped + (capped * jp) / 100;
+    if (total > effMax) effMax else total
+}
+
+/// Parse JSON payload returned by `loom_net_monitor_snapshot`.
+pub def parseNetworkPathSnapshot(raw: String): Result NetworkPathSnapshot String = match jsonParse(raw) {
+    Err(e) -> Err("invalid network path snapshot: " + e),
+    Ok(v) -> match v {
+        VObj(_) -> {
+            let gen = valIntFlex(v, "generation", 0);
+            let sat = valBool(v, "satisfied", true);
+            let kind = if (!sat) NetNone
+                else parseNetInterfaceKind(valStr(v, "interfaceKind", "other"));
+            Ok(netPathToSnapshot(NetPathState {
+                generation: gen,
+                satisfied: sat,
+                interfaceKind: kind,
+                isExpensive: valBool(v, "isExpensive", false),
+                isConstrained: valBool(v, "isConstrained", false),
+            }))
+        },
+        _ -> Err("expected network path snapshot object"),
+    },
+}
+
+// ---------------------------------------------------------------------------
+// URL & Header Helpers
+// ---------------------------------------------------------------------------
+
+def pairsHasKeyLower(pairs: List (String, Value), lowerKey: String): Bool = match pairs {
+    Nil -> false,
+    Cons((k, _), rest) -> if (asciiLowerStr(k) == lowerKey) true else pairsHasKeyLower(rest, lowerKey),
+}
+
+pub def mergeAuthHeadersPairs(cfg: LoomIosConfig, headersJson: String, includeCfAccess: Bool): List (String, Value) = {
+    let basePairs = if (strLen(strTrim(headersJson)) > 0) {
+        match jsonParse(headersJson) {
+            Ok(VObj(ps)) -> ps,
+            _ -> Nil,
+        }
+    } else Nil;
+    let p1 = if (includeCfAccess && strLen(cfg.cfClientId) > 0 && !pairsHasKeyLower(basePairs, "cf-access-client-id")) {
+        Cons(("CF-Access-Client-Id", VStr(cfg.cfClientId)), basePairs)
+    } else basePairs;
+    let p2 = if (includeCfAccess && strLen(cfg.cfClientSecret) > 0 && !pairsHasKeyLower(p1, "cf-access-client-secret")) {
+        Cons(("CF-Access-Client-Secret", VStr(cfg.cfClientSecret)), p1)
+    } else p1;
+    if (strLen(cfg.apiToken) > 0 && !pairsHasKeyLower(p2, "authorization")) {
+        Cons(("Authorization", VStr("Bearer " + cfg.apiToken)), p2)
+    } else p2
+}
+
+pub def mergeHeadersJsonForBase(cfg: LoomIosConfig, targetBase: String, headersJson: String): String =
+    jsonStringify(VObj(mergeAuthHeadersPairs(cfg, headersJson, targetBase == cfg.apiBase)))
+
+pub def pairsToHttpHeaders(pairs: List (String, Value)): List HttpHeader = match pairs {
+    Nil -> Nil,
+    Cons((k, VStr(v)), rest) -> Cons(HttpHeader(k, v), pairsToHttpHeaders(rest)),
+    Cons(_, rest) -> pairsToHttpHeaders(rest),
+}
+
+def stripBasePrefix(url: String, base: String): Option String =
+    if (strLen(base) > 0 && strStartsWith(url, base)) {
+        let tail = strSlice(url, strLen(base), strLen(url));
+        if (strLen(tail) == 0) Some("/")
+        else if (strStartsWith(tail, "/")) Some(tail)
+        else Some("/" + tail)
+    } else None
+
+/// Extract relative `/api/...` path from either a relative URL, `apiBase`-prefixed URL, or `activeBase`-prefixed URL.
+pub def extractApiPathForBases(apiBase: String, activeBase: String, url: String): Option String = {
+    let u = strTrim(url);
+    if (strStartsWith(u, "/")) Some(u)
+    else match stripBasePrefix(u, apiBase) {
+        Some(p) -> Some(p),
+        None -> stripBasePrefix(u, activeBase),
+    }
+}
+
+pub def resolveAbsoluteUrlForBase(base: String, url: String): String = {
+    let u = strTrim(url);
+    if (strStartsWith(u, "http://") || strStartsWith(u, "https://")) u
+    else if (strStartsWith(u, "/")) base + u
+    else base + "/" + u
+}
+
+pub def apiHostHeader(apiBase: String): String = match parseUrl(apiBase) {
+    Ok(p) -> p.host,
+    Err(_) -> "loom.local",
+}
+
+pub def buildHttpBase(host: String, port: Int): String =
+    if (strContains(host, ":")) "http://[" + host + "]:" + intToStr(port)
+    else "http://" + host + ":" + intToStr(port)
+
+// ---------------------------------------------------------------------------
+// Core Construction & Single-Lock State Primitives
+// ---------------------------------------------------------------------------
+
+pub def newTransportCore(cfg: LoomIosConfig): TransportCore = {
+    let initChan = if (cfg.probeLocalhost || strContains(cfg.apiBase, "127.0.0.1") || strContains(cfg.apiBase, "localhost")) {
+        ChannelLocal
+    } else {
+        ChannelRelay
+    };
+    let initState = TransportState {
+        activeBase: cfg.apiBase,
+        conn: ConnDisconnected,
+        nextQuicConnId: 1,
+        upgradingEpoch: 0,
+        pathEpoch: 1,
+        foreground: true,
+        netMonitorRunning: false,
+        netPath: defaultNetPathState(),
+        backoff: defaultBackoffState(),
+        bootstrap: BootstrapOpen,
+        wakeEnabled: false,
+        wakePending: false,
+        nextSignalId: -1000,
+        signalWaiters: Nil,
+        sseCancels: Nil,
+        baseSseSubs: Nil,
+        abortedReqs: Nil,
+        dispatchedToBase: Nil,
+        eventsRev: Nil,
+        artifactCache: ArtifactCacheCfg {
+            cacheDir: defaultArtifactCacheDir(cfg),
+            maxBytes: defaultArtifactCacheMaxBytes(),
+        },
+        channel: initChan,
+        rttMs: -1,
+    };
+    TransportCore {
+        cfg: cfg,
+        stateBox: mvarNew(initState),
+        wakeSignalBox: mvarEmpty(),
+        artifactCacheLock: mvarNew(()),
+    }
+}
+
+pub def readState(core: TransportCore): TransportState =
+    mvarRead(core.stateBox)
+
+pub def modifyState(core: TransportCore, f: (TransportState) -> (TransportState, a)): a = {
+    let st = mvarTake(core.stateBox);
+    let (next, out) = f(st);
+    mvarPut(core.stateBox, next);
+    out
+}
+
+pub def updateState(core: TransportCore, f: (TransportState) -> TransportState): Void = {
+    let st = mvarTake(core.stateBox);
+    mvarPut(core.stateBox, f(st))
+}
+
+pub def fireWakeIf(core: TransportCore, shouldWake: Bool): Void =
+    if (shouldWake) { mvarPut(core.wakeSignalBox, true) }
+
+def pushEventInState(st: TransportState, ev: MainThreadEvent): (TransportState, Bool) = {
+    let shouldWake = st.wakeEnabled && !st.wakePending;
+    (TransportState {
+        ..st,
+        eventsRev: Cons(ev, st.eventsRev),
+        wakePending: if (shouldWake) true else st.wakePending,
+    }, shouldWake)
+}
+
+def pushEventsInState(st: TransportState, evs: List MainThreadEvent): (TransportState, Bool) = match evs {
+    Nil -> (st, false),
+    _ -> {
+        let nextEvents = listFold(evs, st.eventsRev, (acc, ev) -> Cons(ev, acc));
+        let shouldWake = st.wakeEnabled && !st.wakePending;
+        (TransportState {
+            ..st,
+            eventsRev: nextEvents,
+            wakePending: if (shouldWake) true else st.wakePending,
+        }, shouldWake)
+    },
+}
+
+pub def enqueueMainEvent(core: TransportCore, ev: MainThreadEvent): Void = {
+    let wake = modifyState(core, st -> pushEventInState(st, ev));
+    fireWakeIf(core, wake)
+}
+
+pub def drainMainEventsAtomic(core: TransportCore): List MainThreadEvent =
+    modifyState(core, st -> match st.eventsRev {
+        Nil -> (st, Nil),
+        raw -> (TransportState { ..st, eventsRev: Nil }, listRev(raw)),
+    })
+
+pub def getActiveBase(core: TransportCore): String =
+    readState(core).activeBase
+
+pub def setActiveBase(core: TransportCore, nextBase: String): Void = {
+    let clean = stripTrailingSlash(nextBase);
+    if (strLen(clean) > 0) {
+        updateState(core, st -> TransportState { ..st, activeBase: clean })
+    }
+}
+
+pub def updateTransportRttOnly(core: TransportCore, rttMs: Int): Void = {
+    let wake = modifyState(core, st ->
+        if (st.rttMs == rttMs) (st, false)
+        else pushEventInState(
+            TransportState { ..st, rttMs: rttMs },
+            MtTransportStatus { channel: st.channel, rttMs: rttMs }
+        )
+    );
+    fireWakeIf(core, wake)
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap Gate Primitives
+// ---------------------------------------------------------------------------
+
+pub def activateBootstrapAtomic(core: TransportCore): Void =
+    updateState(core, st -> match st.bootstrap {
+        BootstrapOpen -> TransportState { ..st, bootstrap: BootstrapHolding { queuedRev: Nil } },
+        BootstrapHolding { queuedRev: _ } -> st,
+    })
+
+pub def enqueueBootstrapReq(core: TransportCore, req: PendingBootstrapReq): Bool =
+    modifyState(core, st -> match st.bootstrap {
+        BootstrapHolding { queuedRev } ->
+            (TransportState { ..st, bootstrap: BootstrapHolding { queuedRev: Cons(req, queuedRev) } }, true),
+        BootstrapOpen -> (st, false),
+    })
+
+pub def releaseBootstrap(core: TransportCore): Void = {
+    let wake = modifyState(core, st -> match st.bootstrap {
+        BootstrapHolding { queuedRev } ->
+            pushEventInState(
+                TransportState { ..st, bootstrap: BootstrapOpen },
+                MtFlushBootstrap { reqs: listRev(queuedRev) }
+            ),
+        BootstrapOpen -> (st, false),
+    });
+    fireWakeIf(core, wake)
+}
+
+// ---------------------------------------------------------------------------
+// Connection, Upgrade & Backoff Atomic Transitions
+// ---------------------------------------------------------------------------
+
+pub def shouldAbortUpgradeEpoch(core: TransportCore, myEpoch: Int): Bool = {
+    let st = readState(core);
+    myEpoch != st.pathEpoch || !st.netPath.satisfied
+}
+
+def statusChangeEvents(st: TransportState, channel: ChannelKind, rttMs: Int): List MainThreadEvent =
+    if (st.channel != channel || st.rttMs != rttMs) [MtTransportStatus { channel: channel, rttMs: rttMs }]
+    else Nil
+
+/// Atomically install a newly connected QUIC session if `myEpoch` is still current and network is satisfied.
+/// Returns `(installed, connToCloseOutsideLock)` — caller MUST close the returned `QuicConn` outside the lock.
+pub def attachQuicConnAtomic(
+    core: TransportCore,
+    myEpoch: Int,
+    newConn: QuicConn,
+    channel: ChannelKind,
+    rttMs: Int
+): (Bool, Option QuicConn) = {
+    let (installed, toClose, wake) = modifyState(core, st ->
+        if (myEpoch != st.pathEpoch || !st.netPath.satisfied) {
+            (st, (false, Some(newConn), false))
+        } else {
+            let oldConn = activeConnOpt(st.conn);
+            let statusEvs = statusChangeEvents(st, channel, rttMs);
+            let (nextBoot, readyEv) = match st.bootstrap {
+                BootstrapHolding { queuedRev } ->
+                    (BootstrapOpen, MtFlushBootstrap { reqs: listRev(queuedRev) }),
+                BootstrapOpen ->
+                    (BootstrapOpen, MtQuicConnected),
+            };
+            let st1 = TransportState {
+                ..st,
+                conn: ConnConnected { connId: st.nextQuicConnId, conn: newConn },
+                nextQuicConnId: st.nextQuicConnId + 1,
+                backoff: resetBackoff(st.backoff),
+                bootstrap: nextBoot,
+                channel: channel,
+                rttMs: rttMs,
+            };
+            let (st2, shouldWake) = pushEventsInState(st1, listAppend(statusEvs, [readyEv]));
+            (st2, (true, oldConn, shouldWake))
+        }
+    );
+    fireWakeIf(core, wake);
+    (installed, toClose)
+}
+
+/// Atomically drop a failed QUIC connection matching `failedConnId`, revert to fallback base/channel, and arm backoff.
+/// Returns `(dropped, connToCloseOutsideLock)`.
+pub def dropFailedQuicConnAtomic(core: TransportCore, failedConnId: Int): (Bool, Option QuicConn) = {
+    let (dropped, toClose, wake) = modifyState(core, st -> match st.conn {
+        ConnConnected { connId, conn } if (connId == failedConnId) -> {
+            let fbCh = fallbackChannelForCfg(core.cfg);
+            let st1 = TransportState {
+                ..st,
+                conn: ConnDisconnected,
+                activeBase: core.cfg.apiBase,
+                channel: fbCh,
+                rttMs: -1,
+                backoff: armBackoff(st.backoff),
+            };
+            let (st2, shouldWake) = pushEventsInState(st1, statusChangeEvents(st, fbCh, -1));
+            (st2, (true, Some(conn), shouldWake))
+        },
+        _ -> (st, (false, None, false)),
+    });
+    fireWakeIf(core, wake);
+    (dropped, toClose)
+}
+
+/// Close any active QUIC connection, bump `pathEpoch`, and reset backoff.
+pub def closeQuicAndResetAtomic(core: TransportCore): Option QuicConn =
+    modifyState(core, st -> (
+        TransportState {
+            ..st,
+            conn: ConnDisconnected,
+            pathEpoch: st.pathEpoch + 1,
+            backoff: resetBackoff(st.backoff),
+        },
+        activeConnOpt(st.conn)
+    ))
+
+/// Try to claim the upgrade slot for the current `pathEpoch` when disconnected & network satisfied.
+/// Returns `Some(epoch)` if the caller should spawn an upgrade fiber.
+pub def tryAcquireUpgradeSlotAtomic(core: TransportCore): Option Int =
+    modifyState(core, st ->
+        if (!st.netPath.satisfied || st.upgradingEpoch == st.pathEpoch || isConnPresent(st.conn)) {
+            (st, None)
+        } else {
+            (TransportState {
+                ..st,
+                upgradingEpoch: st.pathEpoch,
+                backoff: armBackoff(st.backoff),
+            }, Some(st.pathEpoch))
+        }
+    )
+
+/// Release the upgrade slot for `epoch` and report whether a backoff retry should be scheduled.
+pub def finishUpgradeSlotAtomic(core: TransportCore, epoch: Int, succeeded: Bool): Bool =
+    modifyState(core, st -> {
+        let nextUp = if (st.upgradingEpoch == epoch) 0 else st.upgradingEpoch;
+        let st1 = TransportState { ..st, upgradingEpoch: nextUp };
+        let shouldBackoff = !succeeded
+            && epoch == st1.pathEpoch
+            && backoffIsArmed(st1.backoff)
+            && st1.netPath.satisfied
+            && st1.foreground
+            && !isConnPresent(st1.conn);
+        (st1, shouldBackoff)
+    })
+
+/// Reserve the next backoff retry slot (attempt + generation + timing config) if eligible.
+pub def tryReserveBackoffRetryAtomic(core: TransportCore): Option (Int, Int, BackoffConfig) =
+    modifyState(core, st ->
+        if (!st.netPath.satisfied || !st.foreground || isConnPresent(st.conn)) {
+            (st, None)
+        } else {
+            let attempt = backoffAttemptCount(st.backoff);
+            let cfg = st.backoff.cfg;
+            if (attempt >= cfg.maxAttempts) {
+                (TransportState {
+                    ..st,
+                    backoff: BackoffState { ..st.backoff, phase: BackoffExhausted { attempts: attempt } },
+                }, None)
+            } else {
+                let nextGen = st.backoff.generation + 1;
+                (TransportState {
+                    ..st,
+                    backoff: BackoffState {
+                        ..st.backoff,
+                        phase: BackoffArmed { attempt: attempt + 1 },
+                        generation: nextGen,
+                    },
+                }, Some((attempt, nextGen, cfg)))
+            }
+        }
+    )
+
+pub def isBackoffRetryStillValid(core: TransportCore, expectedGen: Int): Bool = {
+    let st = readState(core);
+    st.backoff.generation == expectedGen && st.netPath.satisfied && st.foreground && !isConnPresent(st.conn)
+}
+
+// ---------------------------------------------------------------------------
+// Network Path Atomic Transition
+// ---------------------------------------------------------------------------
+
+pub data PathApplyEffect {
+    stale: Bool,
+    oldConn: Option QuicConn,
+    cancelledSseFlags: List AtomicInt,
+    shouldScheduleUpgrade: Bool,
+    needQuicCheckForUpgrade: Bool,
+}
+
+def buildSseTeardownEvents(quicSubs: List SseCancelEntry, baseSubs: List Int, reason: String): List MainThreadEvent = {
+    let quicEvs = listMap(quicSubs, (e: SseCancelEntry) -> MtSseError { subId: e.subId, err: reason });
+    let baseEvs = listRev(listFold(baseSubs, Nil, (acc, sid) ->
+        Cons(MtSseError { subId: sid, err: reason }, Cons(MtHostSseClose { subId: sid }, acc))
+    ));
+    listAppend(quicEvs, baseEvs)
+}
+
+pub def applyNetworkPathAtomic(core: TransportCore, snap: NetworkPathSnapshot): PathApplyEffect = {
+    let (effect, wake) = modifyState(core, st -> {
+        let prev = st.netPath;
+        if (snap.generation < prev.generation || (prev.generation > 0 && snap.generation == prev.generation)) {
+            (st, (PathApplyEffect {
+                stale: true,
+                oldConn: None,
+                cancelledSseFlags: Nil,
+                shouldScheduleUpgrade: false,
+                needQuicCheckForUpgrade: false,
+            }, false))
+        } else {
+            let nextNet = netPathFromSnapshot(snap);
+            let nextSnap = netPathToSnapshot(nextNet);
+            let isInitialBaseline = prev.generation == 0 && snap.generation > 0;
+            let samePathIdentity = prev.generation > 0
+                && prev.satisfied == nextNet.satisfied
+                && prev.interfaceKind == nextNet.interfaceKind
+                && prev.isExpensive == nextNet.isExpensive;
+            let switched = if (isInitialBaseline) !nextNet.satisfied else !samePathIdentity;
+            if (switched) {
+                let fbCh = fallbackChannelForCfg(core.cfg);
+                let statusEvs = statusChangeEvents(st, fbCh, -1);
+                let oldConn = activeConnOpt(st.conn);
+                let cancelFlags = listMap(st.sseCancels, (e: SseCancelEntry) -> e.cancelled);
+                let pathEv = MtNetworkPathChanged { snap: nextSnap, pathSwitched: true };
+                let teardownEvs = buildSseTeardownEvents(
+                    st.sseCancels,
+                    st.baseSseSubs,
+                    if (!nextNet.satisfied) "network offline" else "network path changed"
+                );
+                let allEvs = if (!nextNet.satisfied) {
+                    listAppend(statusEvs, Cons(pathEv, teardownEvs))
+                } else {
+                    listAppend(statusEvs, listAppend(teardownEvs, [pathEv]))
+                };
+                let st1 = TransportState {
+                    ..st,
+                    netPath: nextNet,
+                    pathEpoch: st.pathEpoch + 1,
+                    backoff: resetBackoff(st.backoff),
+                    activeBase: core.cfg.apiBase,
+                    channel: fbCh,
+                    rttMs: -1,
+                    conn: ConnDisconnected,
+                    sseCancels: Nil,
+                    baseSseSubs: Nil,
+                };
+                let (st2, shouldWake) = pushEventsInState(st1, allEvs);
+                (st2, (PathApplyEffect {
+                    stale: false,
+                    oldConn: oldConn,
+                    cancelledSseFlags: cancelFlags,
+                    shouldScheduleUpgrade: nextNet.satisfied && st1.foreground,
+                    needQuicCheckForUpgrade: false,
+                }, shouldWake))
+            } else {
+                let st1 = TransportState { ..st, netPath: nextNet };
+                let (st2, shouldWake) = pushEventInState(st1, MtNetworkPathChanged { snap: nextSnap, pathSwitched: false });
+                (st2, (PathApplyEffect {
+                    stale: false,
+                    oldConn: None,
+                    cancelledSseFlags: Nil,
+                    shouldScheduleUpgrade: false,
+                    needQuicCheckForUpgrade: nextNet.satisfied && st1.foreground,
+                }, shouldWake))
+            }
+        }
+    });
+    for flag in effect.cancelledSseFlags { atomicStore(flag, 1) };
+    fireWakeIf(core, wake);
+    effect
+}
+
+// ---------------------------------------------------------------------------
+// SSE Cancel, Signal Waiters & HTTP Abort Tracking
+// ---------------------------------------------------------------------------
+
+pub def sseCancelled(flag: AtomicInt): Bool =
+    atomicLoad(flag) != 0
+
+pub def registerSseCancel(core: TransportCore, subId: Int): AtomicInt = {
+    let flag = atomicNew(0);
+    updateState(core, st -> TransportState {
+        ..st,
+        sseCancels: Cons(SseCancelEntry { subId: subId, cancelled: flag }, st.sseCancels),
+    });
+    flag
+}
+
+pub def cancelSseEntry(core: TransportCore, subId: Int): Bool = {
+    let matched = modifyState(core, st -> {
+        let hit = listFilter(st.sseCancels, (e: SseCancelEntry) -> e.subId == subId);
+        match hit {
+            Nil -> (st, Nil),
+            _ -> (TransportState {
+                ..st,
+                sseCancels: listFilter(st.sseCancels, (e: SseCancelEntry) -> e.subId != subId),
+            }, listMap(hit, (e: SseCancelEntry) -> e.cancelled)),
+        }
+    });
+    for flag in matched { atomicStore(flag, 1) };
+    match matched { Nil -> false, _ -> true }
+}
+
+pub def registerBaseSseSub(core: TransportCore, subId: Int): Void =
+    updateState(core, st ->
+        if (contains(st.baseSseSubs, subId)) st
+        else TransportState { ..st, baseSseSubs: Cons(subId, st.baseSseSubs) }
+    )
+
+pub def removeBaseSseSub(core: TransportCore, subId: Int): Void =
+    updateState(core, st -> TransportState {
+        ..st,
+        baseSseSubs: listFilter(st.baseSseSubs, (id: Int) -> id != subId),
+    })
+
+pub def allocateSignalWaiterAtomic(
+    core: TransportCore,
+    method: String,
+    url: String,
+    headersJson: String,
+    body: String
+): (Int, MVar (Int, String)) = {
+    let replyBox: MVar (Int, String) = mvarEmpty();
+    let (reqId, wake) = modifyState(core, st -> {
+        let id = st.nextSignalId - 1;
+        let waiter = SignalWaiter { reqId: id, replyBox: replyBox };
+        let st1 = TransportState {
+            ..st,
+            nextSignalId: id,
+            signalWaiters: Cons(waiter, st.signalWaiters),
+        };
+        let (st2, shouldWake) = pushEventInState(st1, MtHostHttpSend {
+            reqId: id,
+            method: method,
+            url: url,
+            headersJson: headersJson,
+            payload: PayloadText(body),
+        });
+        (st2, (id, shouldWake))
+    });
+    fireWakeIf(core, wake);
+    (reqId, replyBox)
+}
+
+/// Complete a pending signal waiter at most once (atomic pop under `stateBox`, reply outside lock).
+pub def completeSignalWaiter(core: TransportCore, reqId: Int, status: Int, body: String): Void = {
+    let popped = modifyState(core, st -> {
+        let found = findMap(st.signalWaiters, (w: SignalWaiter) ->
+            if (w.reqId == reqId) Some(w) else None
+        );
+        match found {
+            None -> (st, None),
+            Some(w) -> (TransportState {
+                ..st,
+                signalWaiters: listFilter(st.signalWaiters, (x: SignalWaiter) -> x.reqId != reqId),
+            }, Some(w)),
+        }
+    });
+    match popped {
+        Some(w) -> mvarPut(w.replyBox, (status, body)),
+        None -> (),
+    }
+}
+
+def takeInts(xs: List Int, maxLen: Int): List Int =
+    if (maxLen <= 0) Nil
+    else match xs {
+        Nil -> Nil,
+        Cons(h, t) -> Cons(h, takeInts(t, maxLen - 1)),
+    }
+
+def prependCappedInt(xs: List Int, v: Int, maxLen: Int): List Int =
+    if (contains(xs, v)) xs
+    else if (listLen(xs) < maxLen) Cons(v, xs)
+    else takeInts(Cons(v, xs), maxLen)
+
+pub def consumeHttpAborted(core: TransportCore, reqId: Int): Bool =
+    modifyState(core, st ->
+        if (!contains(st.abortedReqs, reqId)) (st, false)
+        else (TransportState {
+            ..st,
+            abortedReqs: listFilter(st.abortedReqs, (id: Int) -> id != reqId),
+        }, true)
+    )
+
+pub def recordDispatchedToBase(core: TransportCore, reqId: Int): Void =
+    if (reqId > 0) {
+        updateState(core, st -> TransportState {
+            ..st,
+            dispatchedToBase: prependCappedInt(st.dispatchedToBase, reqId, 512),
+        })
+    }
+
+pub def consumeDispatchedToBase(core: TransportCore, reqId: Int): Bool =
+    modifyState(core, st ->
+        if (!contains(st.dispatchedToBase, reqId)) (st, false)
+        else (TransportState {
+            ..st,
+            dispatchedToBase: listFilter(st.dispatchedToBase, (id: Int) -> id != reqId),
+        }, true)
+    )
+
+/// Mark `reqId` aborted AND atomically check+consume whether it had been dispatched to baseHost.
+pub def abortAndConsumeDispatchedAtomic(core: TransportCore, reqId: Int): Bool =
+    modifyState(core, st -> {
+        let nextAborted = prependCappedInt(st.abortedReqs, reqId, 512);
+        let wasDispatched = contains(st.dispatchedToBase, reqId);
+        let nextDisp = if (wasDispatched) {
+            listFilter(st.dispatchedToBase, (id: Int) -> id != reqId)
+        } else st.dispatchedToBase;
+        (TransportState { ..st, abortedReqs: nextAborted, dispatchedToBase: nextDisp }, wasDispatched)
+    })

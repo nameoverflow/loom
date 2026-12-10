@@ -1,0 +1,617 @@
+/// QUIC HTTP/1.1 & SSE wire framing, streaming gzip decompression, Base64, and binary slice helpers.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesPushStr, bytesToString, bytesWithPtr}
+use std.codec.{VStr}
+use std.conc.{AtomicInt}
+use std.str.{intToStr, parseInt, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.ffi.{offset, ptrFromInt, readI32Le, readI64Le, sliceToString, withStack}
+use sys.fs.{mmapByteAt, mmapLen, withMmap}
+use net.http.{HttpHeader, httpHeaderGet, parseHeadersList, parseStatusLine}
+use net.quic.{
+    QuicConn, QuicStream,
+    quicConnOpenStream, quicStreamClose, quicStreamConclude, quicStreamRead, quicStreamWrite
+}
+use carafe.{SseParser, sseParserFeed, sseParserNew}
+use transport_state.{
+    MainThreadEvent, MtSseError, MtSseEvent, TransportCore,
+    apiHostHeader, asciiLowerStr, cancelSseEntry, enqueueMainEvent, getActiveBase,
+    mergeAuthHeadersPairs, pairsToHttpHeaders, sseCancelled
+}
+
+extern "loom_zlib_gunzip" def c_loom_zlib_gunzip(
+    inBuf: ScopedPtr,
+    inLen: Int32,
+    maxOutLen: Int32,
+    outBufOut: ScopedPtr,
+    outLenOut: ScopedPtr,
+): Int32
+extern "loom_zlib_free" def c_loom_zlib_free(ptr: Ptr): Void
+
+/// Copy and free a malloc'd `(ptr: i64, len: i32)` buffer pair written into a 16-byte stack slot.
+pub def readOwnedCBuffer(outBox: ScopedPtr): String = {
+    let addr = readI64Le(outBox, 0);
+    let outLen = readI32Le(outBox, 8);
+    match ptrFromInt(addr) {
+        None -> "",
+        Some(p) -> {
+            let s = if (outLen > 0) sliceToString(p, outLen) else "";
+            c_loom_zlib_free(p);
+            s
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Header & Chunked Framing
+// ---------------------------------------------------------------------------
+
+def findHeaderBoundary(raw: String): Int = {
+    let n = strLen(raw);
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i + 3 < n && @found < 0) {
+        if (strByteAt(raw, @i) == 13 && strByteAt(raw, @i + 1) == 10
+            && strByteAt(raw, @i + 2) == 13 && strByteAt(raw, @i + 3) == 10) {
+            found <- @i
+        } else {
+            i <- @i + 1
+        }
+    };
+    @found
+}
+
+def stripTrailingCr(s: String): String = {
+    let n = strLen(s);
+    if (n > 0 && strByteAt(s, n - 1) == 13) strSlice(s, 0, n - 1) else s
+}
+
+def writeQuicHeaders(out: Bytes, hs: List HttpHeader): Void = {
+    for HttpHeader(k, v) in hs {
+        let kl = asciiLowerStr(k);
+        if (kl != "host" && kl != "connection" && kl != "content-length") {
+            bytesPushStr(out, k + ": " + v + "\r\n")
+        }
+    }
+}
+
+def buildQuicHttpHead(method: String, host: String, path: String, headers: List HttpHeader, bodyLen: Int): String = {
+    let out = bytesNew();
+    bytesPushStr(out, method + " " + path + " HTTP/1.1\r\n");
+    bytesPushStr(out, "Host: " + host + "\r\n");
+    bytesPushStr(out, "Connection: close\r\n");
+    writeQuicHeaders(out, headers);
+    if (bodyLen > 0) {
+        bytesPushStr(out, "Content-Length: " + intToStr(bodyLen) + "\r\n")
+    };
+    bytesPushStr(out, "\r\n");
+    bytesToString(out)
+}
+
+def buildQuicHttpPayload(method: String, host: String, path: String, headers: List HttpHeader, body: String): String = {
+    let head = buildQuicHttpHead(method, host, path, headers, strLen(body));
+    if (strLen(body) > 0) head + body else head
+}
+
+/// Write a potentially multi-megabyte body in bounded 64KB chunks so `quicStreamWrite`'s
+/// internal partial-write retry loop never re-slices the entire remaining multi-MB payload.
+def quicStreamWriteChunked(stream: QuicStream, payload: String): Result Void String = {
+    let total = strLen(payload);
+    if (total <= 65536) {
+        quicStreamWrite(stream, payload)
+    } else {
+        let off = cell 0;
+        let errOpt: Cell (Option String) = cell None;
+        while (@off < total && match @errOpt { None -> true, Some(_) -> false }) {
+            let end = if (@off + 65536 < total) @off + 65536 else total;
+            match quicStreamWrite(stream, strSlice(payload, @off, end)) {
+                Ok(_) -> off <- end,
+                Err(e) -> errOpt <- Some(e),
+            }
+        };
+        match @errOpt {
+            Some(e) -> Err(e),
+            None -> Ok(()),
+        }
+    }
+}
+
+def parseHexInt(s: String): Int = {
+    let t = strTrim(s);
+    let n = strLen(t);
+    if (n == 0) {
+        -1
+    } else {
+        let acc = cell 0;
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let b = strByteAt(t, @i);
+            let d = if (b >= 48 && b <= 57) b - 48
+                else if (b >= 65 && b <= 70) b - 55
+                else if (b >= 97 && b <= 102) b - 87
+                else -1;
+            if (d < 0) {
+                if (b == 59) { i <- n } else { ok <- false }
+            } else {
+                acc <- (@acc * 16) + d;
+                i <- @i + 1
+            }
+        };
+        if (@ok) @acc else -1
+    }
+}
+
+/// Strict RFC 9112 chunked transfer decoder: requires a valid terminating `0\r\n` chunk
+/// and rejects empty or truncated chunked streams (e.g. server disconnect/devReload mid-response).
+def decodeChunkedBodyStrict(raw: String): Result String String = {
+    let n = strLen(raw);
+    if (n == 0) {
+        Err("truncated chunked HTTP response over QUIC (empty body)")
+    } else {
+        let out = bytesNew();
+        let pos = cell 0;
+        let sawZero = cell false;
+        let errOpt: Cell (Option String) = cell None;
+        while (!@sawZero && match @errOpt { None -> true, Some(_) -> false } && @pos < n) {
+            match strIndexOfByte(raw, 10, @pos) {
+                None -> errOpt <- Some("truncated chunked HTTP response over QUIC (unterminated size line)"),
+                Some(nl) -> {
+                    let sz = parseHexInt(stripTrailingCr(strSlice(raw, @pos, nl)));
+                    if (sz < 0) {
+                        errOpt <- Some("invalid chunk size in HTTP response over QUIC")
+                    } else if (sz == 0) {
+                        sawZero <- true;
+                        pos <- n
+                    } else {
+                        let dataStart = nl + 1;
+                        if (sz > n - dataStart) {
+                            errOpt <- Some("truncated chunked HTTP response over QUIC")
+                        } else {
+                            let dataEnd = dataStart + sz;
+                            bytesPushStr(out, strSlice(raw, dataStart, dataEnd));
+                            if (dataEnd + 1 < n && strByteAt(raw, dataEnd) == 13 && strByteAt(raw, dataEnd + 1) == 10) {
+                                pos <- dataEnd + 2
+                            } else if (dataEnd < n && strByteAt(raw, dataEnd) == 10) {
+                                pos <- dataEnd + 1
+                            } else {
+                                errOpt <- Some("truncated chunked HTTP response over QUIC (missing chunk CRLF)")
+                            }
+                        }
+                    }
+                },
+            }
+        };
+        match @errOpt {
+            Some(e) -> Err(e),
+            None -> if (!@sawZero) {
+                Err("truncated chunked HTTP response over QUIC (missing terminating zero chunk)")
+            } else {
+                Ok(bytesToString(out))
+            },
+        }
+    }
+}
+
+def decodeChunkedFeed(rawBuf: String): (String, String) = {
+    let out = bytesNew();
+    let cur = cell rawBuf;
+    let more = cell true;
+    while (@more) {
+        let s = @cur;
+        let n = strLen(s);
+        let crlf = cell (-1);
+        let i = cell 0;
+        while (@i + 1 < n && @crlf < 0) {
+            if (strByteAt(s, @i) == 13 && strByteAt(s, @i + 1) == 10) { crlf <- @i } else { i <- @i + 1 }
+        };
+        if (@crlf < 0) {
+            more <- false
+        } else {
+            let sz = parseHexInt(strTrim(strSlice(s, 0, @crlf)));
+            if (sz < 0) {
+                more <- false
+            } else if (sz == 0) {
+                cur <- "";
+                more <- false
+            } else if (@crlf + 2 + sz + 2 <= n) {
+                bytesPushStr(out, strSlice(s, @crlf + 2, @crlf + 2 + sz));
+                cur <- strSlice(s, @crlf + 2 + sz + 2, n)
+            } else {
+                more <- false
+            }
+        }
+    };
+    (bytesToString(out), @cur)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Zlib Gzip Decompression (32 MiB Zip-Bomb Guard)
+// ---------------------------------------------------------------------------
+
+/// Default 32 MiB zip-bomb protection cap for gzip HTTP decompression.
+pub def defaultMaxGzipOutputBytes(): Int = 33554432
+
+/// Binary-safe streaming gzip decompression backed by `zlib` with an explicit `maxOutBytes` cap.
+pub def gzipDecompressWithLimit(rawBytes: String, maxOutBytes: Int): Result String String = {
+    let inLen = strLen(rawBytes);
+    if (inLen <= 0) {
+        Err("empty gzip payload")
+    } else if (inLen > 2147483647) {
+        Err("gzip input exceeded i32 byte limit")
+    } else if (maxOutBytes <= 0 || maxOutBytes > 2147483647) {
+        Err("invalid gzip max output limit")
+    } else {
+        let b = bytesNew();
+        bytesPushStr(b, rawBytes);
+        withStack(16, (outBox: ScopedPtr) -> {
+            let outLenPtr = offset(outBox, 8);
+            let rc = bytesWithPtr(b, (inPtr: ScopedPtr, n: Int) ->
+                c_loom_zlib_gunzip(inPtr, intToI32(n), intToI32(maxOutBytes), outBox, outLenPtr)
+            );
+            if (rc == 0i32) {
+                let addr = readI64Le(outBox, 0);
+                let outLen = readI32Le(outBox, 8);
+                match ptrFromInt(addr) {
+                    None -> if (outLen == 0) Ok("") else Err("zlib returned null output buffer"),
+                    Some(p) -> {
+                        let s = if (outLen > 0) sliceToString(p, outLen) else "";
+                        c_loom_zlib_free(p);
+                        Ok(s)
+                    },
+                }
+            } else if (rc == (-3i32)) {
+                Err("gzip decompressed payload exceeded max limit (" + intToStr(maxOutBytes) + " bytes)")
+            } else if (rc == (-1i32)) {
+                Err("invalid gzip input")
+            } else if (rc == (-2i32)) {
+                Err("zlib inflateInit2 failed")
+            } else if (rc == (-5i32)) {
+                Err("zlib out of memory")
+            } else {
+                Err("corrupt or truncated gzip stream (code " + intToStr(i32ToInt(rc)) + ")")
+            }
+        })
+    }
+}
+
+/// Binary-safe streaming gzip decompression backed by `zlib` (enforces 32 MiB zip-bomb limit).
+pub def gzipDecompress(rawBytes: String): Result String String =
+    gzipDecompressWithLimit(rawBytes, defaultMaxGzipOutputBytes())
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Response Parsing & QUIC Stream Exchange
+// ---------------------------------------------------------------------------
+
+def extractHttpBodyWire(respHdrs: List HttpHeader, rawBody: String): Result (String, Bool) String = {
+    let isChunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
+        Some(te) -> strContains(asciiLowerStr(te), "chunked"),
+        None -> false,
+    };
+    if (isChunked) {
+        let decoded = decodeChunkedBodyStrict(rawBody)?;
+        Ok((decoded, true))
+    } else {
+        match httpHeaderGet(respHdrs, "content-length") {
+            None -> Ok((rawBody, false)),
+            Some(clRaw) -> match parseInt(strTrim(clRaw)) {
+                Err(_) -> Err("invalid Content-Length over QUIC: " + clRaw),
+                Ok(expectedLen) ->
+                    if (expectedLen < 0) {
+                        Err("negative Content-Length over QUIC: " + clRaw)
+                    } else if (strLen(rawBody) < expectedLen) {
+                        Err("truncated HTTP response over QUIC (expected "
+                            + intToStr(expectedLen) + " bytes, got "
+                            + intToStr(strLen(rawBody)) + ")")
+                    } else if (strLen(rawBody) > expectedLen) {
+                        Ok((strSlice(rawBody, 0, expectedLen), true))
+                    } else {
+                        Ok((rawBody, true))
+                    },
+            },
+        }
+    }
+}
+
+def decodeHttpContentEncoding(respHdrs: List HttpHeader, bodyWire: String): Result String String = {
+    let ce = match httpHeaderGet(respHdrs, "content-encoding") {
+        Some(v) -> asciiLowerStr(strTrim(v)),
+        None -> "",
+    };
+    if (strLen(ce) == 0 || ce == "identity") {
+        Ok(bodyWire)
+    } else if (ce == "gzip" || ce == "x-gzip") {
+        match gzipDecompress(bodyWire) {
+            Ok(plain) -> Ok(plain),
+            Err(ge) -> Err("gzip decompress failed over QUIC: " + ge),
+        }
+    } else {
+        Err("unsupported Content-Encoding in HTTP response over QUIC: " + ce)
+    }
+}
+
+/// Parse and validate an HTTP/1.1 response received over a QUIC stream:
+/// - Rejects missing header/body delimiter or invalid status line.
+/// - Validates `Transfer-Encoding: chunked` strictly (must end with `0`-size chunk).
+/// - Validates `Content-Length` strictly (rejects empty/truncated bodies on mid-stream EOF/devReload).
+/// - Transparently decompresses `Content-Encoding: gzip` / `x-gzip` (including chunked + gzip).
+/// - Rejects unsupported `Content-Encoding` (e.g. `br`) and empty `application/json` 2xx bodies.
+pub def parseQuicHttpResponse(method: String, raw: String): Result (Int, String) String = {
+    let boundary = findHeaderBoundary(raw);
+    if (boundary < 0) {
+        Err("malformed HTTP response over QUIC (missing CRLFCRLF)")
+    } else {
+        let hdrBlock = strSlice(raw, 0, boundary);
+        let rawBody = strSlice(raw, boundary + 4, strLen(raw));
+        let (statusLine, hdrLines) = match strSplitChar(hdrBlock, '\n') {
+            Nil -> Err("empty HTTP status line over QUIC"),
+            Cons(st, rest) -> Ok((st, rest)),
+        }?;
+        let code = parseStatusLine(stripTrailingCr(statusLine))?;
+        let respHdrs = parseHeadersList(hdrLines);
+        if (asciiLowerStr(strTrim(method)) == "head" || code == 204 || code == 304 || (code >= 100 && code < 200)) {
+            Ok((code, ""))
+        } else {
+            let (bodyWire, hasLenOrChunk) = extractHttpBodyWire(respHdrs, rawBody)?;
+            let plainBody = decodeHttpContentEncoding(respHdrs, bodyWire)?;
+            let isJson = match httpHeaderGet(respHdrs, "content-type") {
+                Some(ct) -> strContains(asciiLowerStr(ct), "json"),
+                None -> false,
+            };
+            if (!hasLenOrChunk && code >= 200 && code < 300 && isJson && strLen(strTrim(plainBody)) == 0) {
+                Err("empty JSON HTTP response over QUIC")
+            } else {
+                Ok((code, plainBody))
+            }
+        }
+    }
+}
+
+def hasHttpHeaderCi(hdrs: List HttpHeader, targetLower: String): Bool = match hdrs {
+    Nil -> false,
+    Cons(HttpHeader(k, _), rest) -> if (asciiLowerStr(k) == targetLower) true else hasHttpHeaderCi(rest, targetLower),
+}
+
+def isSseHeaders(hdrs: List HttpHeader): Bool = match hdrs {
+    Nil -> false,
+    Cons(HttpHeader(k, v), rest) ->
+        if (asciiLowerStr(k) == "accept" && strContains(asciiLowerStr(v), "text/event-stream")) true
+        else isSseHeaders(rest),
+}
+
+/// Execute a single HTTP/1.1 request/response over a dedicated bidirectional QUIC stream.
+/// Automatically negotiates `Accept-Encoding: gzip` for non-SSE, non-artifact requests when not explicitly set.
+/// Binary-safe: returns decoded raw response body bytes intact (including PNG/JPEG artifacts).
+pub def quicHttpExchange(
+    conn: QuicConn,
+    method: String,
+    host: String,
+    path: String,
+    headers: List HttpHeader,
+    body: String
+): Result (Int, String) String = {
+    let effHeaders = if (!strStartsWith(path, "/api/artifacts/")
+        && !isSseHeaders(headers)
+        && !hasHttpHeaderCi(headers, "accept-encoding")) {
+        Cons(HttpHeader("Accept-Encoding", "gzip"), headers)
+    } else {
+        headers
+    };
+    let stream = quicConnOpenStream(conn)?;
+    let headWire = buildQuicHttpHead(method, host, path, effHeaders, strLen(body));
+    let writeRes = match quicStreamWrite(stream, headWire) {
+        Err(e) -> Err(e),
+        Ok(_) -> if (strLen(body) > 0) quicStreamWriteChunked(stream, body) else Ok(()),
+    };
+    match writeRes {
+        Err(e) -> { quicStreamClose(stream); Err(e) },
+        Ok(_) -> {
+            let _ = quicStreamConclude(stream);
+            let out = bytesNew();
+            let done = cell false;
+            let errOpt: Cell (Option String) = cell None;
+            while (!@done && match @errOpt { None -> true, Some(_) -> false }) {
+                match quicStreamRead(stream, 16384) {
+                    Ok(chunk) -> {
+                        if (strLen(chunk) == 0) { done <- true }
+                        else bytesPushStr(out, chunk)
+                    },
+                    Err(e) -> errOpt <- Some(e),
+                }
+            };
+            quicStreamClose(stream);
+            match @errOpt {
+                Some(e) -> Err(e),
+                None -> parseQuicHttpResponse(method, bytesToString(out)),
+            }
+        },
+    }
+}
+
+def feedSsePayload(buf: Cell String, isChunked: Bool, sseParser: SseParser, onSseEv: (String, String) -> Void): Void =
+    if (isChunked) {
+        let (plain, left) = decodeChunkedFeed(@buf);
+        buf <- left;
+        sseParserFeed(sseParser, plain, onSseEv)
+    } else {
+        let rem = @buf;
+        buf <- "";
+        sseParserFeed(sseParser, rem, onSseEv)
+    }
+
+/// Stream Server-Sent Events directly over a dedicated bidirectional QUIC stream.
+pub def runQuicSseLoop(
+    core: TransportCore,
+    connId: Int,
+    conn: QuicConn,
+    subId: Int,
+    path: String,
+    cancelFlag: AtomicInt,
+    onQuicDrop: (Int) -> Void
+): Void = {
+    let hdrs = pairsToHttpHeaders(Cons(("Accept", VStr("text/event-stream")), mergeAuthHeadersPairs(core.cfg, "{}", false)));
+    match quicConnOpenStream(conn) {
+        Err(e) -> {
+            onQuicDrop(connId);
+            if (!sseCancelled(cancelFlag)) {
+                enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE open failed: " + e })
+            }
+        },
+        Ok(stream) -> {
+            let reqWire = buildQuicHttpPayload("GET", apiHostHeader(getActiveBase(core)), path, hdrs, "");
+            match quicStreamWrite(stream, reqWire) {
+                Err(e) -> {
+                    quicStreamClose(stream);
+                    onQuicDrop(connId);
+                    if (!sseCancelled(cancelFlag)) {
+                        enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE write failed: " + e })
+                    }
+                },
+                Ok(_) -> {
+                    let _ = quicStreamConclude(stream);
+                    let headersDone = cell false;
+                    let isChunked = cell false;
+                    let buf = cell "";
+                    let loopDone = cell false;
+                    let sseParser: SseParser = sseParserNew();
+                    let onSseEv = (ev: String, pl: String) -> enqueueMainEvent(core, MtSseEvent {
+                        subId: subId,
+                        evType: ev,
+                        payload: pl,
+                    });
+
+                    while (!@loopDone && !sseCancelled(cancelFlag)) {
+                        match quicStreamRead(stream, 8192) {
+                            Ok(chunk) -> {
+                                if (strLen(chunk) == 0) {
+                                    loopDone <- true
+                                } else {
+                                    buf <- @buf + chunk;
+                                    if (!@headersDone) {
+                                        let bIdx = findHeaderBoundary(@buf);
+                                        if (bIdx >= 0) {
+                                            let hdrBlock = strSlice(@buf, 0, bIdx);
+                                            buf <- strSlice(@buf, bIdx + 4, strLen(@buf));
+                                            headersDone <- true;
+                                            match strSplitChar(hdrBlock, '\n') {
+                                                Cons(_, hdrLines) -> {
+                                                    let respHdrs = parseHeadersList(hdrLines);
+                                                    isChunked <- match httpHeaderGet(respHdrs, "transfer-encoding") {
+                                                        Some(te) -> strContains(asciiLowerStr(te), "chunked"),
+                                                        None -> false,
+                                                    }
+                                                },
+                                                Nil -> (),
+                                            };
+                                            feedSsePayload(buf, @isChunked, sseParser, onSseEv)
+                                        }
+                                    } else {
+                                        feedSsePayload(buf, @isChunked, sseParser, onSseEv)
+                                    }
+                                }
+                            },
+                            Err(e) -> {
+                                loopDone <- true;
+                                if (!sseCancelled(cancelFlag)) {
+                                    onQuicDrop(connId);
+                                    enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE read failed: " + e })
+                                }
+                            },
+                        }
+                    };
+                    quicStreamClose(stream);
+                    let _ = cancelSseEntry(core, subId);
+                    if (!sseCancelled(cancelFlag)) {
+                        enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE stream closed" })
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Base64 & Binary Byte / Mmap Slice Helpers
+// ---------------------------------------------------------------------------
+
+def base64TableByte(idx: Int): Int =
+    if (idx < 26) 65 + idx
+    else if (idx < 52) 97 + (idx - 26)
+    else if (idx < 62) 48 + (idx - 52)
+    else if (idx == 62) 43
+    else 47
+
+/// Pure-Sidra RFC 4648 Base64 encoder for uploading raw image bytes into Carafe's GPU texture cache.
+pub def base64EncodeStr(raw: String): String = {
+    let n = strLen(raw);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b0 = strByteAt(raw, @i) & 255;
+        let has1 = (@i + 1) < n;
+        let has2 = (@i + 2) < n;
+        let b1 = if (has1) strByteAt(raw, @i + 1) & 255 else 0;
+        let b2 = if (has2) strByteAt(raw, @i + 2) & 255 else 0;
+        let tri = (b0 << 16) | (b1 << 8) | b2;
+        bytesPushByte(out, base64TableByte((tri >> 18) & 63));
+        bytesPushByte(out, base64TableByte((tri >> 12) & 63));
+        bytesPushByte(out, if (has1) base64TableByte((tri >> 6) & 63) else 61);
+        bytesPushByte(out, if (has2) base64TableByte(tri & 63) else 61);
+        i <- @i + 3
+    };
+    bytesToString(out)
+}
+
+/// Convert `ImmArray Char` raw bytes (`bodyLen`) into a binary-safe Sidra `String` (preserving `\0` & high bytes).
+pub def immCharsToByteString(bs: ImmArray Char, bodyLen: Int): String = {
+    let total = immArrayLen(bs);
+    let n = if (bodyLen < 0) 0 else if (bodyLen > total) total else bodyLen;
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        bytesPushByte(out, charToInt(immArrayGet(bs, @i)) & 255);
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+/// Convert a binary-safe Sidra `String` into an `ImmArray Char` for `AsyncHost.httpSendBytes`.
+pub def byteStringToImmChars(s: String): ImmArray Char = {
+    let n = strLen(s);
+    let arr = arrayNew(n, intToChar(0));
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(arr, @i, intToChar(strByteAt(s, @i) & 255));
+        i <- @i + 1
+    };
+    arrayFreeze(arr)
+}
+
+/// Read byte slice `[offset, offset + len)` from `path` via scoped `withMmap` without loading the whole file into heap.
+pub def readFileSliceToByteString(path: String, sliceOffset: Int, sliceLen: Int): Result String String =
+    if (strLen(strTrim(path)) == 0) {
+        Err("empty file path")
+    } else if (sliceOffset < 0 || sliceLen < 0) {
+        Err("negative file slice bounds")
+    } else if (sliceLen == 0) {
+        Ok("")
+    } else {
+        match withMmap(path, m -> {
+            let total = mmapLen(m);
+            if (sliceOffset > total || sliceLen > total - sliceOffset) {
+                Err("file slice out of bounds")
+            } else {
+                let out = bytesNew();
+                let i = cell 0;
+                while (@i < sliceLen) {
+                    bytesPushByte(out, mmapByteAt(m, sliceOffset + @i) & 255);
+                    i <- @i + 1
+                };
+                Ok(bytesToString(out))
+            }
+        }) {
+            Ok(inner) -> inner,
+            Err(e) -> Err(e),
+        }
+    }

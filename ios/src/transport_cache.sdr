@@ -1,0 +1,545 @@
+/// Disk LRU artifact cache, image magic-byte validation, binary HTTP image fallback,
+/// and atomic Outbox / Cold-Start Snapshot persistence for `loom_ios`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesLen, bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{VArr, VObj}
+use std.conc.{mvarPut, mvarTake, spawn}
+use std.list.{listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, isSpaceByte, strEndsWith, strStartsWith, strTrim}
+use sys.ffi.{offset, withStack}
+use sys.fs.{
+    fileExists, fileMtimeMs, fileSize, mkdirAll, readDir, readFile, readFileBytes,
+    removeFile, renameFile, writeFileAtomic, writeFileBytes
+}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{parse as jsonParse}
+use loom_wire.{valField, valInt}
+use net.quic.{QuicConn}
+use transport_state.{
+    ArtifactCacheCfg, CacheDiskEntry, MtImageUpload, TransportCore,
+    apiHostHeader, enqueueMainEvent, ensureParentDir, extractApiPathForBases,
+    getActiveBase, mergeAuthHeadersPairs, mergeHeadersJsonForBase,
+    pairsToHttpHeaders, readEnvTrim, readState
+}
+use transport_wire.{base64EncodeStr, quicHttpExchange, readOwnedCBuffer}
+
+extern "loom_ios_touch_file" def c_loom_ios_touch_file(path: String): Int32
+extern "loom_ios_http_get_binary" def c_loom_ios_http_get_binary(
+    url: String,
+    headersJson: String,
+    timeoutMs: Int32,
+    outBufOut: ScopedPtr,
+    outLenOut: ScopedPtr,
+): Int32
+extern "arc4random" def c_arc4random(): Int32
+
+// ---------------------------------------------------------------------------
+// CSPRNG Nonce, Outbox & Cold-Start Snapshot Persistence
+// ---------------------------------------------------------------------------
+
+/// Generate a per-launch high-entropy session nonce for iOS (`ClientMsgId` / `ClientUploadId`).
+pub def generateHighEntropyIosNonce(): String = {
+    let r1 = i32ToInt(c_arc4random()) & 2147483647;
+    let r2 = i32ToInt(c_arc4random()) & 2147483647;
+    intToStr(nowMs()) + "-" + intToStr(monotonicMs()) + "-" + intToStr(r1) + "-" + intToStr(r2)
+}
+
+/// Canonical iOS Outbox persistence file under `$HOME/Documents/loom-outbox.json`.
+pub def iosOutboxFilePath(): String = {
+    let home = readEnvTrim("HOME");
+    if (strLen(home) > 0) pathJoin(pathJoin(home, "Documents"), "loom-outbox.json") else ""
+}
+
+pub def loadOutboxJsonAt(path: String): String =
+    if (strLen(path) == 0 || !fileExists(path)) ""
+    else match readFile(path) {
+        Ok(s) -> s,
+        Err(_) -> "",
+    }
+
+pub def saveOutboxJsonAtomicAt(path: String, json: String): Void = {
+    if (strLen(path) > 0) {
+        let trimmed = strTrim(json);
+        if (strLen(trimmed) == 0 || trimmed == "[]") {
+            if (fileExists(path)) {
+                let _ = removeFile(path);
+                ()
+            }
+        } else {
+            ensureParentDir(path);
+            let _ = writeFileAtomic(path, json);
+            ()
+        }
+    }
+}
+
+pub def loadPersistedOutboxJson(): String = loadOutboxJsonAt(iosOutboxFilePath())
+
+pub def savePersistedOutboxJsonAtomic(json: String): Void = saveOutboxJsonAtomicAt(iosOutboxFilePath(), json)
+
+/// Canonical iOS Cold-Start Snapshot Cache file under `$HOME/Documents/loom-snapshot-cache.json`.
+pub def iosSnapCacheFilePath(): String = {
+    let home = readEnvTrim("HOME");
+    if (strLen(home) > 0) pathJoin(pathJoin(home, "Documents"), "loom-snapshot-cache.json") else ""
+}
+
+def isValidColdSnapCacheJson(raw: String): Bool = match jsonParse(raw) {
+    Ok(v) -> match v {
+        VObj(_) -> {
+            let verOk = valInt(v, "schemaVersion", 0) == 1;
+            let spacesOk = match valField(v, "spaces") {
+                Some(VArr(_)) -> true,
+                _ -> false,
+            };
+            verOk && spacesOk
+        },
+        _ -> false,
+    },
+    Err(_) -> false,
+}
+
+/// Load persisted cold-start snapshot cache at `path`, automatically deleting corrupt/invalid-schema files.
+pub def loadSnapCacheJsonAt(path: String): String =
+    if (strLen(path) == 0 || !fileExists(path)) {
+        ""
+    } else {
+        match readFile(path) {
+            Ok(s) ->
+                if (strLen(strTrim(s)) == 0 || !isValidColdSnapCacheJson(s)) {
+                    let _ = removeFile(path);
+                    ""
+                } else {
+                    s
+                },
+            Err(_) -> {
+                let _ = removeFile(path);
+                ""
+            },
+        }
+    }
+
+/// Atomically persist or clear cold-start snapshot cache at `path` (enforces 512 KiB size limit).
+pub def saveSnapCacheJsonAtomicAt(path: String, json: String): Void = {
+    if (strLen(path) > 0) {
+        let trimmed = strTrim(json);
+        if (strLen(trimmed) == 0 || trimmed == "{}" || trimmed == "null") {
+            if (fileExists(path)) {
+                let _ = removeFile(path);
+                ()
+            }
+        } else if (strLen(json) <= 524288) {
+            ensureParentDir(path);
+            let _ = writeFileAtomic(path, json);
+            ()
+        }
+    }
+}
+
+pub def loadPersistedSnapCacheJson(): String = loadSnapCacheJsonAt(iosSnapCacheFilePath())
+
+pub def savePersistedSnapCacheJsonAtomic(json: String): Void = saveSnapCacheJsonAtomicAt(iosSnapCacheFilePath(), json)
+
+// ---------------------------------------------------------------------------
+// Artifact Cache Keying & Image Signature Validation
+// ---------------------------------------------------------------------------
+
+def hexNibLower(n: Int): Int = {
+    let d = n & 15;
+    if (d < 10) 48 + d else 87 + d
+}
+
+def fnv64HexLocal(s: String): String = {
+    let n = strLen(s);
+    let h = cell (-3750763034362895579);
+    let prime = 1099511628211;
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i) & 255;
+        h <- (@h ^ b) * prime;
+        i <- @i + 1
+    };
+    let out = bytesNew();
+    let k = cell 15;
+    let val = @h;
+    while (@k >= 0) {
+        bytesPushByte(out, hexNibLower((val >>> (@k * 4)) & 15));
+        k <- @k - 1
+    };
+    bytesToString(out)
+}
+
+def stripRetryParamLocal(url: String): String = {
+    let n = strLen(url);
+    let i = cell (n - 1);
+    let foundIdx = cell (-1);
+    while (@i >= 0 && @foundIdx < 0) {
+        let ch = strByteAt(url, @i) & 255;
+        if ((ch == 63 || ch == 38) && @i + 4 <= n && strSlice(url, @i + 1, @i + 4) == "_r=") {
+            foundIdx <- @i
+        };
+        i <- @i - 1
+    };
+    if (@foundIdx >= 0) strSlice(url, 0, @foundIdx) else url
+}
+
+pub def artifactCacheFileName(rawPath: String): String = {
+    let key = stripRetryParamLocal(strTrim(rawPath));
+    fnv64HexLocal(key) + fnv64HexLocal("v2:" + key) + ".bin"
+}
+
+def lowerAsciiByte(b: Int): Int =
+    if (b >= 65 && b <= 90) b + 32 else b
+
+def matchAsciiPrefixCi(s: String, offset: Int, lowerPat: String): Bool = {
+    let pn = strLen(lowerPat);
+    if (offset < 0 || offset + pn > strLen(s)) {
+        false
+    } else {
+        let i = cell 0;
+        let ok = cell true;
+        while (@i < pn && @ok) {
+            if (lowerAsciiByte(strByteAt(s, offset + @i) & 255) != (strByteAt(lowerPat, @i) & 255)) {
+                ok <- false
+            };
+            i <- @i + 1
+        };
+        @ok
+    }
+}
+
+def findAsciiSubstrCi(s: String, startOff: Int, maxScan: Int, lowerNeedle: String): Bool = {
+    let n = strLen(s);
+    let pn = strLen(lowerNeedle);
+    let endLim = if (startOff + maxScan < n) startOff + maxScan else n;
+    let i = cell startOff;
+    let found = cell false;
+    while (@i + pn <= endLim && !@found) {
+        if (matchAsciiPrefixCi(s, @i, lowerNeedle)) { found <- true };
+        i <- @i + 1
+    };
+    @found
+}
+
+/// Validate that downloaded artifact bytes match an allowed image format signature
+/// (PNG, JPEG, GIF, WebP, HEIC/HEIF/AVIF, BMP, ICO/CUR, TIFF, or `<svg` XML),
+/// rejecting HTML/JSON error pages so corrupted bodies are never cached on disk.
+pub def isLikelyImageBytes(rawBytes: String): Bool = {
+    let n = strLen(rawBytes);
+    if (n < 2) {
+        false
+    } else {
+        let b0 = strByteAt(rawBytes, 0) & 255;
+        let b1 = strByteAt(rawBytes, 1) & 255;
+        if (n >= 8 && b0 == 137 && b1 == 80 && (strByteAt(rawBytes, 2) & 255) == 78 && (strByteAt(rawBytes, 3) & 255) == 71) {
+            true // PNG: 89 50 4E 47
+        } else if (n >= 3 && b0 == 255 && b1 == 216 && (strByteAt(rawBytes, 2) & 255) == 255) {
+            true // JPEG: FF D8 FF
+        } else if (n >= 6 && strStartsWith(rawBytes, "GIF8") && ((strByteAt(rawBytes, 4) & 255) == 55 || (strByteAt(rawBytes, 4) & 255) == 57) && (strByteAt(rawBytes, 5) & 255) == 97) {
+            true // GIF87a / GIF89a
+        } else if (n >= 12 && strStartsWith(rawBytes, "RIFF")
+            && (strByteAt(rawBytes, 8) & 255) == 87 && (strByteAt(rawBytes, 9) & 255) == 69
+            && (strByteAt(rawBytes, 10) & 255) == 66 && (strByteAt(rawBytes, 11) & 255) == 80) {
+            true // WebP: RIFF....WEBP
+        } else if (n >= 12 && (strByteAt(rawBytes, 4) & 255) == 102 && (strByteAt(rawBytes, 5) & 255) == 116
+            && (strByteAt(rawBytes, 6) & 255) == 121 && (strByteAt(rawBytes, 7) & 255) == 112) {
+            true // ISO BMFF (HEIC/HEIF/AVIF): ....ftyp
+        } else if (b0 == 66 && b1 == 77) {
+            true // BMP: BM
+        } else if (n >= 4 && b0 == 0 && b1 == 0 && ((strByteAt(rawBytes, 2) & 255) == 1 || (strByteAt(rawBytes, 2) & 255) == 2) && (strByteAt(rawBytes, 3) & 255) == 0) {
+            true // ICO / CUR
+        } else if (n >= 4 && ((b0 == 73 && b1 == 73 && (strByteAt(rawBytes, 2) & 255) == 42 && (strByteAt(rawBytes, 3) & 255) == 0)
+            || (b0 == 77 && b1 == 77 && (strByteAt(rawBytes, 2) & 255) == 0 && (strByteAt(rawBytes, 3) & 255) == 42))) {
+            true // TIFF
+        } else {
+            // SVG (optional UTF-8 BOM + whitespace + `<svg` or `<?xml...<svg`)
+            let idx = cell (if (n >= 3 && b0 == 239 && b1 == 187 && (strByteAt(rawBytes, 2) & 255) == 191) 3 else 0);
+            while (@idx < n && isSpaceByte(strByteAt(rawBytes, @idx) & 255)) {
+                idx <- @idx + 1
+            };
+            let start = @idx;
+            matchAsciiPrefixCi(rawBytes, start, "<svg")
+                || (matchAsciiPrefixCi(rawBytes, start, "<?xml") && findAsciiSubstrCi(rawBytes, start, 512, "<svg"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Disk Artifact LRU Cache (Dedicated `artifactCacheLock`, Never Nested with `stateBox`)
+// ---------------------------------------------------------------------------
+
+def splitCacheEntriesAlternating(xs: List CacheDiskEntry): (List CacheDiskEntry, List CacheDiskEntry) = {
+    let leftRev: Cell (List CacheDiskEntry) = cell Nil;
+    let rightRev: Cell (List CacheDiskEntry) = cell Nil;
+    let toLeft = cell true;
+    for e in xs {
+        if (@toLeft) { leftRev <- Cons(e, @leftRev) }
+        else { rightRev <- Cons(e, @rightRev) };
+        toLeft <- !(@toLeft)
+    };
+    (listRev(@leftRev), listRev(@rightRev))
+}
+
+def mergeSortedCacheEntries(aInit: List CacheDiskEntry, bInit: List CacheDiskEntry): List CacheDiskEntry = {
+    let a: Cell (List CacheDiskEntry) = cell aInit;
+    let b: Cell (List CacheDiskEntry) = cell bInit;
+    let accRev: Cell (List CacheDiskEntry) = cell Nil;
+    let done = cell false;
+    while (!@done) {
+        match (@a, @b) {
+            (Cons(ha, ta), Cons(hb, tb)) ->
+                if (ha.mtimeMs <= hb.mtimeMs) {
+                    accRev <- Cons(ha, @accRev);
+                    a <- ta
+                } else {
+                    accRev <- Cons(hb, @accRev);
+                    b <- tb
+                },
+            (Cons(ha, ta), Nil) -> {
+                accRev <- Cons(ha, @accRev);
+                a <- ta
+            },
+            (Nil, Cons(hb, tb)) -> {
+                accRev <- Cons(hb, @accRev);
+                b <- tb
+            },
+            (Nil, Nil) -> done <- true,
+        }
+    };
+    listRev(@accRev)
+}
+
+/// Strictly `O(N log N)` worst-case merge sort by ascending `mtimeMs` (recursion depth <= 14 for 16K entries).
+pub def sortCacheEntriesOldestFirst(xs: List CacheDiskEntry): List CacheDiskEntry = match xs {
+    Nil -> Nil,
+    Cons(_, Nil) -> xs,
+    _ -> {
+        let (left, right) = splitCacheEntriesAlternating(xs);
+        mergeSortedCacheEntries(sortCacheEntriesOldestFirst(left), sortCacheEntriesOldestFirst(right))
+    },
+}
+
+def withArtifactCacheLock(core: TransportCore, f: () -> a): a = {
+    let _ = mvarTake(core.artifactCacheLock);
+    let res = f();
+    mvarPut(core.artifactCacheLock, ());
+    res
+}
+
+def getArtifactCacheCfg(core: TransportCore): ArtifactCacheCfg =
+    readState(core).artifactCache
+
+def evictArtifactCacheLru(dir: String, maxBytes: Int): Void = match readDir(dir) {
+    Err(_) -> (),
+    Ok(names) -> {
+        let entriesRev: Cell (List CacheDiskEntry) = cell Nil;
+        let total = cell 0;
+        for nm in names {
+            if (strEndsWith(nm, ".bin")) {
+                let fp = pathJoin(dir, nm);
+                match fileSize(fp) {
+                    Some(sz) if (sz >= 0) -> {
+                        let mt = match fileMtimeMs(fp) { Ok(m) -> m, Err(_) -> 0 };
+                        total <- @total + sz;
+                        entriesRev <- Cons(CacheDiskEntry { filePath: fp, size: sz, mtimeMs: mt }, @entriesRev)
+                    },
+                    _ -> (),
+                }
+            }
+        };
+        if (@total > maxBytes) {
+            let sorted = sortCacheEntriesOldestFirst(listRev(@entriesRev));
+            let curTotal = cell @total;
+            for e in sorted {
+                if (@curTotal > maxBytes) {
+                    match removeFile(e.filePath) {
+                        Ok(_) -> curTotal <- @curTotal - e.size,
+                        Err(_) -> (),
+                    }
+                }
+            }
+        }
+    },
+}
+
+def deleteArtifactFromDiskCache(core: TransportCore, pathKey: String): Void = {
+    let cfg = getArtifactCacheCfg(core);
+    if (strLen(cfg.cacheDir) > 0) {
+        withArtifactCacheLock(core, () -> {
+            let fp = pathJoin(cfg.cacheDir, artifactCacheFileName(pathKey));
+            if (fileExists(fp)) {
+                let _ = removeFile(fp);
+                ()
+            }
+        })
+    }
+}
+
+def readArtifactFromDiskCache(core: TransportCore, pathKey: String): Option String = {
+    let cfg = getArtifactCacheCfg(core);
+    if (strLen(cfg.cacheDir) == 0 || cfg.maxBytes <= 0) {
+        None
+    } else {
+        withArtifactCacheLock(core, () -> {
+            let fp = pathJoin(cfg.cacheDir, artifactCacheFileName(pathKey));
+            if (!fileExists(fp)) {
+                None
+            } else {
+                match readFileBytes(fp) {
+                    Ok(bs) if (bytesLen(bs) > 0) -> {
+                        let s = bytesToString(bs);
+                        if (isLikelyImageBytes(s)) {
+                            let _ = c_loom_ios_touch_file(fp);
+                            Some(s)
+                        } else {
+                            let _ = removeFile(fp);
+                            None
+                        }
+                    },
+                    _ -> {
+                        let _ = removeFile(fp);
+                        None
+                    },
+                }
+            }
+        })
+    }
+}
+
+def writeArtifactToDiskCache(core: TransportCore, pathKey: String, rawBody: String): Void = {
+    let cfg = getArtifactCacheCfg(core);
+    let n = strLen(rawBody);
+    if (strLen(cfg.cacheDir) > 0 && cfg.maxBytes > 0 && n > 0 && n <= cfg.maxBytes && n <= 33554432 && isLikelyImageBytes(rawBody)) {
+        withArtifactCacheLock(core, () -> {
+            match mkdirAll(cfg.cacheDir) {
+                Err(_) -> (),
+                Ok(_) -> {
+                    let finalPath = pathJoin(cfg.cacheDir, artifactCacheFileName(pathKey));
+                    let tmpPath = finalPath + ".tmp";
+                    let b = bytesNew();
+                    bytesPushStr(b, rawBody);
+                    match writeFileBytes(tmpPath, b) {
+                        Ok(_) -> match renameFile(tmpPath, finalPath) {
+                            Ok(_) -> evictArtifactCacheLru(cfg.cacheDir, cfg.maxBytes),
+                            Err(_) -> { let _ = removeFile(tmpPath); () },
+                        },
+                        Err(_) -> { let _ = removeFile(tmpPath); () },
+                    }
+                },
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary-Safe Host HTTP Fallback & Image Request Pipeline
+// ---------------------------------------------------------------------------
+
+def nativeBinaryHttpGet(url: String, headersJson: String, timeoutMs: Int): (Int, String) =
+    withStack(16, (outBox: ScopedPtr) -> {
+        let outLenPtr = offset(outBox, 8);
+        let status = c_loom_ios_http_get_binary(url, headersJson, intToI32(timeoutMs), outBox, outLenPtr);
+        let body = readOwnedCBuffer(outBox);
+        (i32ToInt(status), body)
+    })
+
+def fetchBinaryHttpWithFallbackAndRetry(core: TransportCore, activeBase: String, path: String): (Int, String) = {
+    let hasActive = strLen(activeBase) > 0 && activeBase != core.cfg.apiBase;
+    let firstRes = if (hasActive) {
+        nativeBinaryHttpGet(activeBase + path, mergeHeadersJsonForBase(core.cfg, activeBase, "{}"), 6000)
+    } else {
+        nativeBinaryHttpGet(core.cfg.apiBase + path, mergeHeadersJsonForBase(core.cfg, core.cfg.apiBase, "{}"), 10000)
+    };
+    let (st1, b1) = firstRes;
+    if (st1 >= 200 && st1 < 300 && strLen(b1) > 0) {
+        (st1, b1)
+    } else if (st1 >= 400 && st1 < 500) {
+        firstRes
+    } else {
+        if (!hasActive) { sleepMs(120) };
+        nativeBinaryHttpGet(core.cfg.apiBase + path, mergeHeadersJsonForBase(core.cfg, core.cfg.apiBase, "{}"), 12000)
+    }
+}
+
+def tryFetchImageOverQuic(
+    core: TransportCore,
+    activeBase: String,
+    trimmedKey: String,
+    getQuicConn: () -> Option (Int, QuicConn),
+    onQuicDrop: (Int) -> Void
+): Option (Int, String) =
+    if (!strStartsWith(trimmedKey, "/")) {
+        None
+    } else match getQuicConn() {
+        None -> None,
+        Some((connId, conn)) -> {
+            let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, "{}", false));
+            match quicHttpExchange(conn, "GET", apiHostHeader(activeBase), trimmedKey, hdrs, "") {
+                Ok((st, rawBody)) if (st >= 200 && st < 300 && strLen(rawBody) > 0 && isLikelyImageBytes(rawBody)) ->
+                    Some((st, rawBody)),
+                Ok((st, _)) if (st >= 400 && st < 500) ->
+                    Some((st, "")),
+                Ok(_) -> None,
+                Err(_) -> {
+                    onQuicDrop(connId);
+                    None
+                },
+            }
+        },
+    }
+
+def cacheAndUploadImage(core: TransportCore, url: String, trimmedKey: String, rawBody: String): Void = {
+    writeArtifactToDiskCache(core, trimmedKey, rawBody);
+    enqueueMainEvent(core, MtImageUpload { url: url, b64: base64EncodeStr(rawBody) })
+}
+
+/// Handle a Carafe `OP_IMAGE` request: disk LRU cache -> active QUIC -> authenticated binary HTTP fallback.
+pub def handleImageRequestWithQuic(
+    core: TransportCore,
+    url: String,
+    getQuicConn: () -> Option (Int, QuicConn),
+    onQuicDrop: (Int) -> Void
+): Void = {
+    let activeBase = getActiveBase(core);
+    let pathKey = match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
+        Some(p) -> p,
+        None -> strTrim(url),
+    };
+    if (strLen(pathKey) > 0) {
+        let _ = spawn(() -> {
+            let trimmedKey = strTrim(pathKey);
+            let cacheHit = if (stripRetryParamLocal(trimmedKey) != trimmedKey) {
+                deleteArtifactFromDiskCache(core, trimmedKey);
+                None
+            } else {
+                readArtifactFromDiskCache(core, trimmedKey)
+            };
+            match cacheHit {
+                Some(cachedRaw) ->
+                    enqueueMainEvent(core, MtImageUpload { url: url, b64: base64EncodeStr(cachedRaw) }),
+                None -> match tryFetchImageOverQuic(core, activeBase, trimmedKey, getQuicConn, onQuicDrop) {
+                    Some((st, rawBody)) if (st >= 200 && st < 300 && strLen(rawBody) > 0 && isLikelyImageBytes(rawBody)) ->
+                        cacheAndUploadImage(core, url, trimmedKey, rawBody),
+                    Some(_) ->
+                        enqueueMainEvent(core, MtImageUpload { url: url, b64: "" }),
+                    None -> {
+                        let freshBase = getActiveBase(core);
+                        let (fbSt, fbBody) = if (strStartsWith(trimmedKey, "/")) {
+                            fetchBinaryHttpWithFallbackAndRetry(core, freshBase, trimmedKey)
+                        } else {
+                            nativeBinaryHttpGet(trimmedKey, "{}", 10000)
+                        };
+                        if (fbSt >= 200 && fbSt < 300 && strLen(fbBody) > 0 && isLikelyImageBytes(fbBody)) {
+                            cacheAndUploadImage(core, url, trimmedKey, fbBody)
+                        } else {
+                            enqueueMainEvent(core, MtImageUpload { url: url, b64: "" })
+                        }
+                    },
+                },
+            }
+        });
+        ()
+    }
+}

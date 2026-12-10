@@ -1,0 +1,381 @@
+/// Tests for `loom_ios` disk LRU artifact cache, image signature checks, binary HTTP fallback,
+/// merge-sort stress, Outbox atomic persistence, and cold-start snapshot cache recovery.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.codec.{VInt, VObj, VStr}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use std.list.{listLen, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains}
+use sys.fs.{fileExists, mkdirAll, readDir, removeDirAll, removeFile, writeFileAtomic}
+use sys.net.{tcpAccept, tcpClose, tcpCloseListener, tcpListen, tcpLocalPort, tcpRead, tcpWrite}
+use sys.time.{monotonicMs, sleepMs}
+use json_sdr.{stringify as jsonStringify}
+use net.quic.{
+    QuicServer, QuicStream,
+    quicConnAcceptStream, quicConnClose, quicServerAcceptConn, quicServerBind,
+    quicServerClose, quicServerFingerprint, quicServerLocalPort,
+    quicStreamClose, quicStreamConclude, quicStreamRead, quicStreamWrite
+}
+use carafe.{
+    AsyncHost, HostBridge, Runtime,
+    col, emptyBox, headlessHost, onImageRequest, runtimeCreate, runtimeOnImageRequest, runtimeStepFrame
+}
+use transport.{
+    CacheDiskEntry, LoomIosConfig, LoomTransport, artifactCacheFileName, base64EncodeStr,
+    isLikelyImageBytes, loadOutboxJsonAt, loadSnapCacheJsonAt, newLoomTransport,
+    saveOutboxJsonAtomicAt, saveSnapCacheJsonAtomicAt, sortCacheEntriesOldestFirst,
+    transportCloseQuic, transportDrainMainThread, transportHandleImageRequest,
+    transportIsQuicConnected, transportScheduleUpgrade, transportSetArtifactCache,
+    transportWrapHost
+}
+
+def bytesFromIntListStr(xs: List Int): String = {
+    let b = bytesNew();
+    for v in xs { bytesPushByte(b, v) };
+    bytesToString(b)
+}
+
+def pngHeader40(tag: String): String =
+    bytesFromIntListStr([137, 80, 78, 71, 13, 10, 26, 10]) + tag + "0123456789012345678901234567890"
+
+def sampleBinPng(): String =
+    bytesFromIntListStr([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 1, 2, 3, 4])
+
+def pumpUntilConnected(tr: LoomTransport, rt: Runtime, maxMs: Int): Void = {
+    let dl = monotonicMs() + maxMs;
+    while (!transportIsQuicConnected(tr) && monotonicMs() < dl) {
+        let _ = transportDrainMainThread(tr, rt);
+        let _ = runtimeStepFrame(rt, 390.0, 844.0);
+        sleepMs(10)
+    }
+}
+
+def waitUntilNonEmpty(tr: LoomTransport, rt: Runtime, target: Cell String, maxMs: Int): Void = {
+    let dl = monotonicMs() + maxMs;
+    while (strLen(@target) == 0 && monotonicMs() < dl) {
+        let _ = transportDrainMainThread(tr, rt);
+        sleepMs(10)
+    }
+}
+
+def startFailQuicArtifactServer(): (QuicServer, MVar Bool) = {
+    let srv = match quicServerBind("127.0.0.1", 0, "loom-quic/1") {
+        Ok(s) -> s,
+        Err(e) -> panic("quicServerBind failed: " + e),
+    };
+    let stopBox = mvarNew(false);
+    let _ = spawn(() -> {
+        while (!mvarRead(stopBox)) {
+            match quicServerAcceptConn(srv, 100) {
+                Ok(Some(conn)) -> {
+                    let _ = spawn(() -> {
+                        let done = cell false;
+                        while (!@done && !mvarRead(stopBox)) {
+                            match quicConnAcceptStream(conn, 100) {
+                                Ok(Some(st)) -> {
+                                    let _ = spawn(() -> {
+                                        let _ = quicStreamRead(st, 4096);
+                                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                        let _ = quicStreamWrite(st, resp);
+                                        let _ = quicStreamConclude(st);
+                                        quicStreamClose(st)
+                                    });
+                                    ()
+                                },
+                                Ok(None) -> (),
+                                Err(_) -> done <- true,
+                            }
+                        };
+                        quicConnClose(conn)
+                    });
+                    ()
+                },
+                _ -> (),
+            }
+        }
+    });
+    (srv, stopBox)
+}
+
+def testImageMagicByteValidation(): Void = {
+    assert(isLikelyImageBytes(sampleBinPng()));
+    assert(isLikelyImageBytes(bytesFromIntListStr([255, 216, 255, 224])));
+    assert(isLikelyImageBytes("GIF89a......"));
+    assert(isLikelyImageBytes("RIFF1234WEBP"));
+    assert(isLikelyImageBytes("BM123456"));
+    assert(isLikelyImageBytes("  \n<svg viewBox=\"0 0 10 10\"></svg>"));
+    assert(!isLikelyImageBytes("<!DOCTYPE html><html>err</html>"));
+    assert(!isLikelyImageBytes("<html><body>Access Denied</body></html>"));
+    assert(!isLikelyImageBytes("{\"error\":\"not found\"}"));
+    assert(!isLikelyImageBytes(""))
+}
+
+def testMergeSortStress2000Entries(): Void = {
+    let manyRev: Cell (List CacheDiskEntry) = cell Nil;
+    let mi = cell 0;
+    while (@mi < 2000) {
+        let mt = if (@mi < 1500) 1000 else (2000 - @mi);
+        manyRev <- Cons(CacheDiskEntry { filePath: "/tmp/f_" + intToStr(@mi), size: 10, mtimeMs: mt }, @manyRev);
+        mi <- @mi + 1
+    };
+    let sortedMany = sortCacheEntriesOldestFirst(listRev(@manyRev));
+    assert(listLen(sortedMany) == 2000);
+    let prevMt = cell (-1);
+    for e in sortedMany {
+        assert(e.mtimeMs >= @prevMt);
+        prevMt <- e.mtimeMs
+    }
+}
+
+def testOutboxAtomicPersistence(): Void = {
+    let dir = "/tmp/loom_ios_cache_spec_outbox";
+    let obPath = pathJoin(dir, "loom-outbox.json");
+    let _ = removeDirAll(dir);
+    assert(loadOutboxJsonAt(obPath) == "");
+    let obSample = "[{\"id\":\"failed-1\",\"clientMsgId\":\"cmsg-ios-1\",\"kind\":\"router\",\"spaceId\":\"main\",\"rawDraft\":\"hi ios\"}]";
+    saveOutboxJsonAtomicAt(obPath, obSample);
+    assert(fileExists(obPath));
+    assert(loadOutboxJsonAt(obPath) == obSample);
+    saveOutboxJsonAtomicAt(obPath, "[]");
+    assert(!fileExists(obPath));
+    let _ = removeDirAll(dir);
+    ()
+}
+
+def testColdStartSnapshotPersistence(): Void = {
+    let snapDir = "/tmp/loom_ios_cache_spec_snap";
+    let snapPath = pathJoin(snapDir, "loom-snapshot-cache.json");
+    let _ = removeDirAll(snapDir);
+    assert(loadSnapCacheJsonAt(snapPath) == "");
+    let validSnapCache = "{\"schemaVersion\":1,\"activeSpaceId\":\"main\",\"savedAtMs\":1797000000000,\"spaces\":[{\"spaceId\":\"main\",\"snapshot\":{\"version\":1,\"activeSpaceId\":\"main\",\"spaces\":[{\"id\":\"main\",\"name\":\"Main\"}],\"router\":{\"entries\":[]}},\"scrollY\":0.0,\"atBottom\":true}]}";
+    saveSnapCacheJsonAtomicAt(snapPath, validSnapCache);
+    assert(fileExists(snapPath));
+    assert(loadSnapCacheJsonAt(snapPath) == validSnapCache);
+
+    // Corrupt JSON -> returns "" and deletes corrupt file
+    let _ = writeFileAtomic(snapPath, "{broken_json");
+    assert(fileExists(snapPath));
+    assert(loadSnapCacheJsonAt(snapPath) == "");
+    assert(!fileExists(snapPath));
+
+    // Wrong schemaVersion -> returns "" and deletes invalid file
+    let _ = writeFileAtomic(snapPath, "{\"schemaVersion\":99,\"spaces\":[]}");
+    assert(fileExists(snapPath));
+    assert(loadSnapCacheJsonAt(snapPath) == "");
+    assert(!fileExists(snapPath));
+
+    // Explicit clear deletes file
+    saveSnapCacheJsonAtomicAt(snapPath, validSnapCache);
+    assert(fileExists(snapPath));
+    saveSnapCacheJsonAtomicAt(snapPath, "");
+    assert(!fileExists(snapPath));
+    let _ = removeDirAll(snapDir);
+    ()
+}
+
+def testDiskLruCacheAndHttpFallback(): Void = {
+    let diskCacheDir = "/tmp/loom_ios_cache_spec_lru";
+    let _ = removeDirAll(diskCacheDir);
+    let _ = mkdirAll(diskCacheDir);
+
+    let binPng = sampleBinPng();
+    let bBody = pngHeader40("B");
+    let cBody = pngHeader40("C");
+
+    let tcpListener = match tcpListen("127.0.0.1", 0) {
+        Ok(l) -> l,
+        Err(e) -> panic("tcpListen failed: " + e),
+    };
+    let httpPort = tcpLocalPort(tcpListener);
+    let httpServedCount: AtomicInt = atomicNew(0);
+    let sawAuthHdr: AtomicInt = atomicNew(0);
+    let sawCfHdr: AtomicInt = atomicNew(0);
+    let stopHttp = mvarNew(false);
+    let _ = spawn(() -> {
+        while (!mvarRead(stopHttp)) {
+            match tcpAccept(tcpListener) {
+                Ok(conn) -> {
+                    match tcpRead(conn, 4096) {
+                        Ok(req) -> {
+                            if (strContains(req, "Authorization: Bearer tok-http-fb")) { atomicStore(sawAuthHdr, 1) };
+                            if (strContains(req, "CF-Access-Client-Id: cf-fb-id")) { atomicStore(sawCfHdr, 1) };
+                            let reply = if (strContains(req, "GET /api/artifacts/img_a.png") || strContains(req, "GET /api/artifacts/fail_quic.png") || strContains(req, "GET /api/artifacts/corrupt_test.png")) {
+                                let _ = atomicAdd(httpServedCount, 1);
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " + intToStr(strLen(binPng)) + "\r\nConnection: close\r\n\r\n" + binPng
+                            } else if (strContains(req, "GET /api/artifacts/img_b.png")) {
+                                let _ = atomicAdd(httpServedCount, 1);
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 40\r\nConnection: close\r\n\r\n" + bBody
+                            } else if (strContains(req, "GET /api/artifacts/img_c.png")) {
+                                let _ = atomicAdd(httpServedCount, 1);
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 40\r\nConnection: close\r\n\r\n" + cBody
+                            } else if (strContains(req, "GET /api/artifacts/html_err.png")) {
+                                let _ = atomicAdd(httpServedCount, 1);
+                                let hErr = "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>";
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + intToStr(strLen(hErr)) + "\r\nConnection: close\r\n\r\n" + hErr
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            };
+                            let _ = tcpWrite(conn, reply);
+                            ()
+                        },
+                        Err(_) -> (),
+                    };
+                    tcpClose(conn)
+                },
+                Err(_) -> (),
+            }
+        }
+    });
+
+    let upUrl = cell "";
+    let upB64 = cell "";
+    let base = headlessHost();
+    let hostH = HostBridge {
+        ..base,
+        asyncHost: AsyncHost {
+            ..base.asyncHost,
+            uploadImage: (u, b64) -> { upUrl <- u; upB64 <- b64 },
+        },
+    };
+    let cfg = LoomIosConfig {
+        apiBase: "http://127.0.0.1:" + intToStr(httpPort),
+        cfClientId: "cf-fb-id",
+        cfClientSecret: "cf-fb-sec",
+        apiToken: "tok-http-fb",
+        alpn: "loom-quic/1",
+        localHost: "",
+        localHttpPort: httpPort,
+        probeLocalhost: false,
+        peerCachePath: "",
+        stunServers: Nil,
+    };
+    let tr = newLoomTransport(cfg, hostH);
+    transportSetArtifactCache(tr, diskCacheDir, 85);
+    let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> {
+        let _ = col(() -> { let _ = emptyBox(); () });
+        onImageRequest(url -> transportHandleImageRequest(tr, url))
+    });
+
+    // 1. QUIC absent -> binary HTTP fallback with auth + CF headers (NUL bytes intact)
+    upUrl <- ""; upB64 <- "";
+    assert(runtimeOnImageRequest(rt, "/api/artifacts/img_a.png"));
+    waitUntilNonEmpty(tr, rt, upB64, 4000);
+    assert(@upUrl == "/api/artifacts/img_a.png");
+    assert(@upB64 == base64EncodeStr(binPng));
+    assert(atomicLoad(sawAuthHdr) == 1 && atomicLoad(sawCfHdr) == 1);
+    assert(atomicLoad(httpServedCount) == 1);
+
+    // 2. Request img_b.png (40 bytes -> total 60 <= 85)
+    sleepMs(20);
+    upUrl <- ""; upB64 <- "";
+    assert(runtimeOnImageRequest(rt, "/api/artifacts/img_b.png"));
+    waitUntilNonEmpty(tr, rt, upB64, 4000);
+    assert(atomicLoad(httpServedCount) == 2);
+
+    // 3. Cache hit on img_a.png (0 network hits) AND touches mtime so img_b.png becomes LRU oldest
+    sleepMs(20);
+    upUrl <- ""; upB64 <- "";
+    assert(runtimeOnImageRequest(rt, "/api/artifacts/img_a.png"));
+    waitUntilNonEmpty(tr, rt, upB64, 2000);
+    assert(@upB64 == base64EncodeStr(binPng));
+    assert(atomicLoad(httpServedCount) == 2);
+
+    // 4. Fetch img_c.png (40 bytes -> total 100 > 85): evicts img_b.png and retains img_a + img_c
+    sleepMs(20);
+    upUrl <- ""; upB64 <- "";
+    assert(runtimeOnImageRequest(rt, "/api/artifacts/img_c.png"));
+    waitUntilNonEmpty(tr, rt, upB64, 4000);
+    assert(atomicLoad(httpServedCount) == 3);
+    let cachedFiles = match readDir(diskCacheDir) { Ok(fs) -> fs, Err(_) -> Nil };
+    assert(listLen(cachedFiles) == 2);
+
+    // img_a.png still hits disk cache with 0 extra HTTP requests
+    upUrl <- ""; upB64 <- "";
+    assert(runtimeOnImageRequest(rt, "/api/artifacts/img_a.png"));
+    waitUntilNonEmpty(tr, rt, upB64, 2000);
+    assert(@upB64 == base64EncodeStr(binPng));
+    assert(atomicLoad(httpServedCount) == 3);
+
+    // 5. QUIC 500 on `/api/artifacts/fail_quic.png` -> falls back to HTTP and caches result
+    let (qSrv, qStop) = startFailQuicArtifactServer();
+    let quicPeerCache = "/tmp/loom_ios_cache_spec_peer.json";
+    let _ = writeFileAtomic(quicPeerCache, jsonStringify(VObj([
+        ("localHost", VStr("")),
+        ("lanIp", VStr("127.0.0.1")),
+        ("httpPort", VInt(httpPort)),
+        ("quicPort", VInt(quicServerLocalPort(qSrv))),
+        ("fingerprint", VStr(quicServerFingerprint(qSrv))),
+        ("alpn", VStr("loom-quic/1")),
+    ])));
+    let trQ = newLoomTransport(LoomIosConfig { ..cfg, peerCachePath: quicPeerCache }, hostH);
+    transportSetArtifactCache(trQ, diskCacheDir, 128);
+    let rtQ = runtimeCreate(390.0, 844.0, transportWrapHost(trQ), () -> {
+        let _ = col(() -> { let _ = emptyBox(); () });
+        onImageRequest(url -> transportHandleImageRequest(trQ, url))
+    });
+    transportScheduleUpgrade(trQ);
+    pumpUntilConnected(trQ, rtQ, 3000);
+    assert(transportIsQuicConnected(trQ));
+    upUrl <- ""; upB64 <- "";
+    let beforeFbCnt = atomicLoad(httpServedCount);
+    assert(runtimeOnImageRequest(rtQ, "/api/artifacts/fail_quic.png"));
+    waitUntilNonEmpty(trQ, rtQ, upB64, 4000);
+    assert(@upB64 == base64EncodeStr(binPng));
+    assert(atomicLoad(httpServedCount) == beforeFbCnt + 1);
+    transportCloseQuic(trQ);
+    let _ = mvarTake(qStop);
+    mvarPut(qStop, true);
+    sleepMs(80);
+    quicServerClose(qSrv);
+    let _ = removeFile(quicPeerCache);
+
+    // 6. Corrupt `.bin` evicted on `?_r=1` retry AND on normal magic-byte check; 200 HTML never cached
+    transportSetArtifactCache(trQ, diskCacheDir, 4096);
+    let corruptPath = pathJoin(diskCacheDir, artifactCacheFileName("/api/artifacts/corrupt_test.png"));
+    let _ = writeFileAtomic(corruptPath, "<html>CORRUPT_CACHED_HTML</html>");
+    let beforeCor1 = atomicLoad(httpServedCount);
+    upUrl <- ""; upB64 <- "";
+    assert(runtimeOnImageRequest(rtQ, "/api/artifacts/corrupt_test.png?_r=1"));
+    waitUntilNonEmpty(trQ, rtQ, upB64, 4000);
+    assert(atomicLoad(httpServedCount) == beforeCor1 + 1);
+    assert(@upB64 == base64EncodeStr(binPng));
+
+    let _ = writeFileAtomic(corruptPath, "<!DOCTYPE html>BAD");
+    let beforeCor2 = atomicLoad(httpServedCount);
+    upUrl <- ""; upB64 <- "";
+    assert(runtimeOnImageRequest(rtQ, "/api/artifacts/corrupt_test.png"));
+    waitUntilNonEmpty(trQ, rtQ, upB64, 4000);
+    assert(atomicLoad(httpServedCount) == beforeCor2 + 1);
+    assert(@upB64 == base64EncodeStr(binPng));
+
+    upUrl <- ""; upB64 <- "sentinel";
+    assert(runtimeOnImageRequest(rtQ, "/api/artifacts/html_err.png"));
+    waitUntilNonEmpty(trQ, rtQ, upUrl, 4000);
+    assert(@upUrl == "/api/artifacts/html_err.png" && @upB64 == "");
+    assert(!fileExists(pathJoin(diskCacheDir, artifactCacheFileName("/api/artifacts/html_err.png"))));
+
+    // Shut down mock HTTP server and confirm cached fail_quic.png still serves offline
+    let _ = mvarTake(stopHttp);
+    mvarPut(stopHttp, true);
+    tcpCloseListener(tcpListener);
+
+    upUrl <- ""; upB64 <- "";
+    assert(runtimeOnImageRequest(rtQ, "/api/artifacts/fail_quic.png"));
+    waitUntilNonEmpty(trQ, rtQ, upB64, 2000);
+    assert(@upB64 == base64EncodeStr(binPng));
+
+    let _ = removeDirAll(diskCacheDir);
+    ()
+}
+
+def main(): Void = {
+    testImageMagicByteValidation();
+    testMergeSortStress2000Entries();
+    testOutboxAtomicPersistence();
+    testColdStartSnapshotPersistence();
+    testDiskLruCacheAndHttpFallback();
+    printLn("PASS: loom_ios disk LRU cache, image fallback, outbox, and snapshot persistence")
+}
