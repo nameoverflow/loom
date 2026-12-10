@@ -1,0 +1,861 @@
+/// WebUI state snapshot, Space summary, SSE stream, Settings, Drafts, Memory, Usage, and Search routes (`webui.state`).
+
+use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
+use std.conc.{atomicLoad}
+use std.control.{forEach}
+use std.hash.{hash}
+use std.list.{listAny, listAppend, listFilter, listFold, listMap, listRev}
+use std.map.{Map, mapGet, mapInsert, mapNew}
+use std.str.{intToStr, parseInt, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.time.{nowMs}
+use json_sdr.{stringify as jsonStringify}
+use loom_wire.*
+use web_sdr.core.{ApiError, BadRequest, BodyEmpty, Forbidden, Internal, Path, Query, Request, RequestParts, Response, Router, State, headersEmpty, headersGet, headersSet, responseJsonRaw, responseSetHeader, sseEvent, sseStream}
+use web_sdr.layer.{etagMatchesIfNoneMatch}
+use types.*
+use util.{sortBy}
+use codec.{optTrim}
+use handover.{historySearch}
+use store.{ConfigPatch, deleteDraft, deleteSpace, findSpace, listBgJobs, listTasks, loadCards, loadConfig, loadDrafts, loadMemory, loadSession, loadSessionLastTsAndSeq, loadSpaceMemory, loadSpaces, saveEditableConfig, saveMemory, saveSpaceMemory, upsertDraft, upsertSpace}
+use runtime.{ReplayEmpty, ReplayEvents, ReplayWindowExceeded, SseBufferEvent, WaitShutdown, WaitTimeout, WaitVersion, bumpHubVersion, getSpaceRouterLastActivityMs, getSpaceRouterPhaseKind, getSpaceRouterPhaseSinceMs, getSpaceRouterStatus, getSpaceRouterTurnStartedAtMs, hubVersion, isSpaceRouterRunning, latestSseEventId, sseEventsSince, waitForHubVersionChange, withDraftsLock, withSpaceChatLock}
+use router.{manualHandoverForSpaceWithHub}
+use ui_assets.{uiAssetsEtag}
+use usage.{buildUsageOverview}
+use webui.static.{EventsQuery, HistorySearchQuery, RouterHistoryQuery, StateQuery, UsageQuery, WebState, WireJson, attachmentToDto, bgJobToDto, bumpVersion, cardToDto, composerDraftToDto, configToDto, ctStrEq, currentDevReloadStatus, draftAttachmentDtosToRefs, entryToDto, fnv64Hex, isRequestAuthorized, memoryToDto, routerStateSessionToDtoPaged, taskToStateSummaryDtoWithJobs}
+use webui.tasks.{isTaskRecordActive, isTaskRecordFailed, isTaskRecordTerminal, scanTaskLinkRefsInto, takeUpTo, taskRecordCursorBefore, taskRecordUpdatedDescBefore}
+
+def lastEntryTsAndSeq(entries: List TranscriptEntry): (Int, Int) = {
+    let last = cell (0, 0);
+    for e in entries {
+        last <- (e.tsMs, e.seq)
+    };
+    @last
+}
+
+
+def buildSpaceSummaryDto(
+    st: WebState,
+    sp: SpaceConfig,
+    tasks: List TaskRecord,
+    cards: List AnswerCard,
+    activeSessOpt: Option SessionState
+): SpaceSummaryDto = {
+    let sid = sp.id;
+    let openCnt = cell 0;
+    let needsCnt = cell 0;
+    forEach(tasks, (t: TaskRecord) -> {
+        if (!t.archived && normalizeSpaceId(t.spaceId) == sid) {
+            match t.status {
+                TaskRunning -> openCnt <- @openCnt + 1,
+                TaskWaiting(_) -> openCnt <- @openCnt + 1,
+                TaskNeedsInput(_) -> {
+                    openCnt <- @openCnt + 1;
+                    let isDismissed = listAny(cards, (c: AnswerCard) ->
+                        c.taskId == t.id && c.status == "dismissed" && c.resolvedAtMs >= t.updatedAtMs
+                    );
+                    if (!isDismissed) {
+                        needsCnt <- @needsCnt + 1
+                    }
+                },
+                _ -> (),
+            }
+        }
+    });
+    let cardCnt = listFold(cards, 0, (acc: Int, c: AnswerCard) ->
+        if (c.status == "pending" && c.taskId == "" && normalizeSpaceId(c.spaceId) == sid) acc + 1 else acc
+    );
+    let (lastTs, lastSeq) = match activeSessOpt {
+        Some(s) -> lastEntryTsAndSeq(s.entries),
+        None -> loadSessionLastTsAndSeq(st.dataDir, routerSessionIdForSpace(sid)),
+    };
+    SpaceSummaryDto {
+        id: sp.id,
+        name: sp.name,
+        workdir: sp.workdir,
+        model: sp.model,
+        thinkingLevel: sp.thinkingLevel,
+        instructions: sp.instructions,
+        createdAtMs: sp.createdAtMs,
+        running: isSpaceRouterRunning(st.hub, sid),
+        status: getSpaceRouterStatus(st.hub, sid),
+        openTaskCount: @openCnt,
+        needsInputCount: @needsCnt,
+        pendingCardCount: cardCnt,
+        lastMessageAtMs: lastTs,
+        lastEntrySeq: lastSeq,
+    }
+}
+
+
+pub def handleHealth(State(st): State WebState): Response = {
+    let cfg = loadConfig(st.dataDir);
+    let baseVal = wireToVal(HealthResp {
+        ok: true,
+        version: hubVersion(st.hub),
+        provider: providerKindLabel(cfg.providerKind),
+        model: cfg.model,
+    });
+    let payload = match baseVal {
+        VObj(fs) -> jsonStringify(VObj(listAppend(fs, [("uiAssetsEtag", VStr(uiAssetsEtag()))]))),
+        _ -> jsonStringify(baseVal),
+    };
+    responseJsonRaw(200, payload)
+}
+
+
+pub def handleVersion(State(st): State WebState): WireJson VersionResp =
+    WireJson(VersionResp { version: hubVersion(st.hub) })
+
+
+def selectStateSnapshotTasks(
+    activeSid: String,
+    tasks: List TaskRecord,
+    entries: List EntryDto,
+    cards: List AnswerCard
+): (Int, List TaskRecord) = {
+    let activeCount = cell 0;
+    forEach(tasks, (t: TaskRecord) -> {
+        if (!t.archived && normalizeSpaceId(t.spaceId) == activeSid && isTaskRecordActive(t)) {
+            activeCount <- @activeCount + 1
+        }
+    });
+    let refIds: Map String Bool = mapNew();
+    forEach(entries, (e: EntryDto) -> scanTaskLinkRefsInto(e.content, refIds));
+    forEach(cards, (c: AnswerCard) -> {
+        if (c.status == "pending" && strLen(strTrim(c.taskId)) > 0) {
+            mapInsert(refIds, strTrim(c.taskId), true)
+        }
+    });
+
+    let seen: Map String Bool = mapNew();
+    let picked: Cell (List TaskRecord) = cell Nil;
+    let addIfNew = (t: TaskRecord) -> {
+        match mapGet(seen, t.id) {
+            Some(_) -> (),
+            None -> {
+                mapInsert(seen, t.id, true);
+                picked <- Cons(t, @picked)
+            },
+        }
+    };
+
+    // 1. All active tasks across spaces (running / needs_input / waiting / watching)
+    forEach(tasks, (t: TaskRecord) -> {
+        if (!t.archived && isTaskRecordActive(t)) {
+            addIfNew(t)
+        }
+    });
+
+    // 2. Recent unarchived failed tasks (prioritize active space, cap cross-space)
+    let failedAll = sortBy(
+        listFilter(tasks, (t: TaskRecord) -> !t.archived && isTaskRecordFailed(t)),
+        taskRecordUpdatedDescBefore
+    );
+    let failedActiveSp = takeUpTo(listFilter(failedAll, (t: TaskRecord) -> normalizeSpaceId(t.spaceId) == activeSid), 20);
+    let failedOtherSp = takeUpTo(listFilter(failedAll, (t: TaskRecord) -> normalizeSpaceId(t.spaceId) != activeSid), 20);
+    forEach(failedActiveSp, addIfNew);
+    forEach(failedOtherSp, addIfNew);
+
+    // 3. Most recent 20 unarchived completed/cancelled tasks in active space (+ up to 8 cross-space)
+    let termAll = sortBy(
+        listFilter(tasks, (t: TaskRecord) -> !t.archived && isTaskRecordTerminal(t)),
+        taskRecordUpdatedDescBefore
+    );
+    let termActiveSp = takeUpTo(listFilter(termAll, (t: TaskRecord) -> normalizeSpaceId(t.spaceId) == activeSid), 20);
+    let termOtherSp = takeUpTo(listFilter(termAll, (t: TaskRecord) -> normalizeSpaceId(t.spaceId) != activeSid), 8);
+    forEach(termActiveSp, addIfNew);
+    forEach(termOtherSp, addIfNew);
+
+    // 4. Always preserve tasks referenced via `loom://task/<id>` in delivered router entries or pending cards
+    forEach(tasks, (t: TaskRecord) -> {
+        match mapGet(refIds, t.id) {
+            Some(true) -> addIfNew(t),
+            _ -> (),
+        }
+    });
+
+    (@activeCount, sortBy(@picked, taskRecordCursorBefore))
+}
+
+
+def stripWeakEtagToken(raw: String): String = {
+    let t = strTrim(raw);
+    if (strStartsWith(t, "W/") || strStartsWith(t, "w/")) strTrim(strSlice(t, 2, strLen(t))) else t
+}
+
+
+def etagQueryMatches(clientRaw: String, serverEtag: String): Bool = {
+    let c = stripWeakEtagToken(clientRaw);
+    let s = stripWeakEtagToken(serverEtag);
+    if (strLen(c) == 0 || strLen(s) == 0) false
+    else if (c == s) true
+    else {
+        let unquotedS = if (strLen(s) >= 2 && strByteAt(s, 0) == 34 && strByteAt(s, strLen(s) - 1) == 34) {
+            strSlice(s, 1, strLen(s) - 1)
+        } else s;
+        let unquotedC = if (strLen(c) >= 2 && strByteAt(c, 0) == 34 && strByteAt(c, strLen(c) - 1) == 34) {
+            strSlice(c, 1, strLen(c) - 1)
+        } else c;
+        unquotedC == unquotedS
+    }
+}
+
+
+def parseSliceSigsMap(rawOpt: Option String): Map String String = {
+    let m: Map String String = mapNew();
+    match rawOpt {
+        None -> m,
+        Some(raw) -> {
+            let trimmed = strTrim(raw);
+            if (strLen(trimmed) > 0) {
+                forEach(strSplitChar(trimmed, ','), (item: String) -> {
+                    let it = strTrim(item);
+                    match strIndexOfByte(it, 61, 0) {
+                        Some(eq) if (eq > 0 && eq + 1 < strLen(it)) -> {
+                            let k = strTrim(strSlice(it, 0, eq));
+                            let v = strTrim(strSlice(it, eq + 1, strLen(it)));
+                            if (strLen(k) > 0 && strLen(v) > 0) {
+                                mapInsert(m, k, v)
+                            }
+                        },
+                        _ -> (),
+                    }
+                })
+            };
+            m
+        },
+    }
+}
+
+
+/// Filter `cards` for `/api/state` to keep only:
+/// 1. All `status == "pending"` cards across spaces;
+/// 2. Active-space Router cards whose `entrySeq` falls within `[winMin, winMax]` (delivered entries or loaded range);
+/// 3. Cards associated with `trimmedTasks`.
+pub def selectStateSnapshotCards(
+    activeSid: String,
+    cards: List AnswerCard,
+    routerEntries: List EntryDto,
+    isIncremental: Bool,
+    trimmedTasks: List TaskRecord,
+    minSeqOpt: Option Int,
+    afterSeqOpt: Option Int,
+): List AnswerCard = {
+    let delivMin = cell 0;
+    let delivMax = cell 0;
+    forEach(routerEntries, (e: EntryDto) -> {
+        if (e.seq > 0) {
+            if (@delivMin == 0 || e.seq < @delivMin) { delivMin <- e.seq };
+            if (e.seq > @delivMax) { delivMax <- e.seq }
+        }
+    });
+    let minReq = match minSeqOpt { Some(m) if (m > 0) -> m, _ -> 0 };
+    let afterReq = match afterSeqOpt { Some(a) if (a > 0) -> a, _ -> 0 };
+    let winMin = if (isIncremental) {
+        if (minReq > 0 && @delivMin > 0) {
+            if (minReq < @delivMin) minReq else @delivMin
+        } else if (minReq > 0) {
+            minReq
+        } else {
+            @delivMin
+        }
+    } else {
+        @delivMin
+    };
+    let winMax = if (isIncremental) {
+        if (@delivMax > afterReq) @delivMax else afterReq
+    } else {
+        @delivMax
+    };
+
+    let taskIds: Map String Bool = mapNew();
+    forEach(trimmedTasks, (t: TaskRecord) -> mapInsert(taskIds, t.id, true));
+
+    listFilter(cards, (c: AnswerCard) -> {
+        let tid = strTrim(c.taskId);
+        if (c.status == "pending") {
+            true
+        } else if (tid != "") {
+            match mapGet(taskIds, tid) {
+                Some(true) -> true,
+                _ -> false,
+            }
+        } else {
+            normalizeSpaceId(c.spaceId) == activeSid
+                && c.entrySeq > 0
+                && winMax > 0
+                && c.entrySeq >= winMin
+                && c.entrySeq <= winMax
+        }
+    })
+}
+
+
+pub def handleState(State(st): State WebState, parts: RequestParts, Query(q): Query StateQuery): Response = {
+    let cfg = loadConfig(st.dataDir);
+    let reqSpaceRaw = match q.space { Some(s) -> strTrim(s), None -> "main" };
+    let activeSp = findSpace(st.dataDir, reqSpaceRaw);
+    let activeSid = activeSp.id;
+    let routerSess = loadSession(st.dataDir, routerSessionIdForSpace(activeSid));
+    let tasks = listTasks(st.dataDir);
+    let cards = loadCards(st.dataDir);
+    let jobs = listBgJobs(st.dataDir);
+    let drafts = loadDrafts(st.dataDir);
+    let mem = loadMemory(st.dataDir);
+    let spMem = loadSpaceMemory(st.dataDir, activeSid);
+    let allSpaces = loadSpaces(st.dataDir);
+    let spaceDtos = listMap(allSpaces, (sp: SpaceConfig) ->
+        buildSpaceSummaryDto(st, sp, tasks, cards, if (sp.id == activeSid) Some(routerSess) else None)
+    );
+    let rRunning = isSpaceRouterRunning(st.hub, activeSid);
+    let rStatus = getSpaceRouterStatus(st.hub, activeSid);
+    let rPhaseKind = if (rRunning) getSpaceRouterPhaseKind(st.hub, activeSid) else "";
+    let rStarted = if (rRunning) getSpaceRouterTurnStartedAtMs(st.hub, activeSid) else 0;
+    let rPhase = if (rRunning) getSpaceRouterPhaseSinceMs(st.hub, activeSid) else 0;
+    let rLastAct0 = if (rRunning) getSpaceRouterLastActivityMs(st.hub, activeSid) else 0;
+    let rLastAct = if (rLastAct0 > 0) rLastAct0 else rPhase;
+    let routerDto = routerStateSessionToDtoPaged(routerSess, q.limit, q.after_seq, q.before_seq, q.min_seq, q.gen);
+    let (activeTaskCnt, trimmedTasks) = selectStateSnapshotTasks(activeSid, tasks, routerDto.entries, cards);
+    let trimmedCards = selectStateSnapshotCards(activeSid, cards, routerDto.entries, routerDto.incremental, trimmedTasks, q.min_seq, q.after_seq);
+
+    let cfgDto = configToDto(st, cfg);
+    let taskDtos = listMap(trimmedTasks, (t: TaskRecord) -> taskToStateSummaryDtoWithJobs(st.hub, t, jobs));
+    let cardDtos = listMap(trimmedCards, cardToDto);
+    let jobDtos = listMap(jobs, bgJobToDto);
+    let draftDtos = listMap(drafts, composerDraftToDto);
+    let memDto = memoryToDto(mem);
+    let spMemDto = memoryToDto(spMem);
+    let devRelDto = currentDevReloadStatus(st.dataDir);
+
+    let spacesVal = wireToVal(spaceDtos);
+    let configVal = wireToVal(cfgDto);
+    let routerVal = wireToVal(routerDto);
+    let tasksVal = wireToVal(taskDtos);
+    let cardsVal = wireToVal(cardDtos);
+    let jobsVal = wireToVal(jobDtos);
+    let draftsVal = wireToVal(draftDtos);
+    let memoryVal = wireToVal(memDto);
+    let spaceMemoryVal = wireToVal(spMemDto);
+    let devReloadVal = wireToVal(devRelDto);
+
+    let sigSp = fnv64Hex(jsonStringify(spacesVal));
+    let sigCfg = fnv64Hex(jsonStringify(configVal));
+    let sigRtr = fnv64Hex(jsonStringify(routerVal));
+    let sigTsk = fnv64Hex(jsonStringify(tasksVal));
+    let sigCrd = fnv64Hex(jsonStringify(cardsVal));
+    let sigJob = fnv64Hex(jsonStringify(jobsVal));
+    let sigDrf = fnv64Hex(jsonStringify(draftsVal));
+    let sigMem = fnv64Hex(jsonStringify(memoryVal));
+    let sigSmem = fnv64Hex(jsonStringify(spaceMemoryVal));
+    let sigDev = fnv64Hex(jsonStringify(devReloadVal));
+
+    let sliceSigsStr = "sp=" + sigSp
+        + ",cfg=" + sigCfg
+        + ",tsk=" + sigTsk
+        + ",crd=" + sigCrd
+        + ",job=" + sigJob
+        + ",drf=" + sigDrf
+        + ",mem=" + sigMem
+        + ",smem=" + sigSmem;
+    let ver = hubVersion(st.hub);
+    let stateEtag = "\"" + fnv64Hex(
+        activeSid + "|" + intToStr(ver) + "|" + intToStr(activeTaskCnt) + "|"
+        + (if (rRunning) "1" else "0") + "|" + rStatus + "|" + rPhaseKind + "|"
+        + intToStr(rStarted) + "|" + intToStr(rPhase) + "|" + intToStr(rLastAct) + "|"
+        + sliceSigsStr + "|" + sigRtr + "|" + sigDev
+    ) + "\"";
+
+    let queryHit = match q.etag {
+        Some(et) -> etagQueryMatches(et, stateEtag),
+        None -> false,
+    };
+    let inmHit = etagMatchesIfNoneMatch(parts.headers, stateEtag);
+    if (queryHit || inmHit) {
+        let h0 = headersSet(headersEmpty(), "etag", stateEtag);
+        let h1 = headersSet(h0, "cache-control", "no-cache");
+        Response {
+            status: 304,
+            headers: h1,
+            body: BodyEmpty,
+        }
+    } else {
+        let clientSigs = parseSliceSigsMap(q.slice_sigs);
+        let hasClientSigs = match q.slice_sigs {
+            Some(raw) -> strLen(strTrim(raw)) > 0,
+            None -> false,
+        };
+        let isSliceUnchanged = (sigKey: String, curSig: String) ->
+            hasClientSigs && match mapGet(clientSigs, sigKey) {
+                Some(prevSig) -> prevSig == curSig,
+                None -> false,
+            };
+
+        let omittedRev: Cell (List String) = cell Nil;
+        let fieldsRev: Cell (List (String, Value)) = cell [
+            ("devReload", devReloadVal),
+            ("router", routerVal),
+            ("routerLastActivityMs", VInt(rLastAct)),
+            ("routerPhaseSinceMs", VInt(rPhase)),
+            ("routerStartedAtMs", VInt(rStarted)),
+            ("routerPhaseKind", VStr(rPhaseKind)),
+            ("routerStatus", VStr(rStatus)),
+            ("routerRunning", VBool(rRunning)),
+            ("activeTaskCount", VInt(activeTaskCnt)),
+            ("activeSpaceId", VStr(activeSid)),
+            ("serverNowMs", VInt(nowMs())),
+            ("version", VInt(ver)),
+        ];
+        let pushSlice = (jsonKey: String, sigKey: String, curSig: String, val: Value) -> {
+            if (isSliceUnchanged(sigKey, curSig)) {
+                omittedRev <- Cons(jsonKey, @omittedRev)
+            } else {
+                fieldsRev <- Cons((jsonKey, val), @fieldsRev)
+            }
+        };
+        pushSlice("spaces", "sp", sigSp, spacesVal);
+        pushSlice("config", "cfg", sigCfg, configVal);
+        pushSlice("tasks", "tsk", sigTsk, tasksVal);
+        pushSlice("cards", "crd", sigCrd, cardsVal);
+        pushSlice("jobs", "job", sigJob, jobsVal);
+        pushSlice("drafts", "drf", sigDrf, draftsVal);
+        pushSlice("memory", "mem", sigMem, memoryVal);
+        pushSlice("spaceMemory", "smem", sigSmem, spaceMemoryVal);
+
+        let omittedList = listRev(@omittedRev);
+        fieldsRev <- Cons(("stateEtag", VStr(stateEtag)), @fieldsRev);
+        fieldsRev <- Cons(("sliceSigs", VStr(sliceSigsStr)), @fieldsRev);
+        fieldsRev <- Cons(("slicesOmitted", VArr(listMap(omittedList, (s: String) -> VStr(s)))), @fieldsRev);
+
+        let bodyJson = jsonStringify(VObj(listRev(@fieldsRev)));
+        let r0 = responseJsonRaw(200, bodyJson);
+        let r1 = responseSetHeader(r0, "etag", stateEtag);
+        responseSetHeader(r1, "cache-control", "no-cache")
+    }
+}
+
+
+pub def handleRouterHistory(State(st): State WebState, Query(q): Query RouterHistoryQuery): WireJson SessionDto = {
+    let reqSpaceRaw = match q.space { Some(s) -> strTrim(s), None -> "main" };
+    let activeSp = findSpace(st.dataDir, reqSpaceRaw);
+    let routerSess = loadSession(st.dataDir, routerSessionIdForSpace(activeSp.id));
+    let lim = match q.limit { Some(l) -> if (l > 0) l else 60, None -> 60 };
+    WireJson(routerStateSessionToDtoPaged(routerSess, Some(lim), None, q.before_seq, q.min_seq, None))
+}
+
+
+pub def handleGetDrafts(State(st): State WebState): WireJson DraftsResp = {
+    let drafts = withDraftsLock(st.hub, () -> loadDrafts(st.dataDir));
+    WireJson(DraftsResp {
+        drafts: listMap(drafts, composerDraftToDto),
+        version: hubVersion(st.hub),
+    })
+}
+
+
+pub def handleUpsertDraft(State(st): State WebState, WireJson(req): WireJson UpsertDraftReq): Result (WireJson UpsertDraftResp) ApiError = {
+    let txt = match req.text { Some(s) -> s, None -> "" };
+    let atts = draftAttachmentDtosToRefs(req.attachments);
+    let qa = match req.quote_author { Some(s) -> s, None -> "" };
+    let qt = match req.quote_text { Some(s) -> s, None -> "" };
+    let ts = nowMs();
+    match withDraftsLock(st.hub, () -> upsertDraft(st.dataDir, req.target_key, txt, atts, qa, qt, ts)) {
+        Err(e) -> Err(BadRequest(e)),
+        Ok(None) -> {
+            let ver = bumpVersion(st);
+            Ok(WireJson(UpsertDraftResp {
+                targetKey: strTrim(req.target_key),
+                cleared: true,
+                text: "",
+                attachments: Nil,
+                quoteAuthor: "",
+                quoteText: "",
+                updatedAtMs: ts,
+                version: ver,
+            }))
+        },
+        Ok(Some(d)) -> {
+            let ver = bumpVersion(st);
+            Ok(WireJson(UpsertDraftResp {
+                targetKey: d.targetKey,
+                cleared: false,
+                text: d.text,
+                attachments: listMap(d.attachments, attachmentToDto),
+                quoteAuthor: d.quoteAuthor,
+                quoteText: d.quoteText,
+                updatedAtMs: d.updatedAtMs,
+                version: ver,
+            }))
+        },
+    }
+}
+
+
+def buildSpacesResp(st: WebState, allSpaces: List SpaceConfig, ver: Int): SpacesResp = {
+    let tasks = listTasks(st.dataDir);
+    let cards = loadCards(st.dataDir);
+    SpacesResp {
+        spaces: listMap(allSpaces, (s: SpaceConfig) -> buildSpaceSummaryDto(st, s, tasks, cards, None)),
+        version: ver,
+    }
+}
+
+
+pub def handleListSpaces(State(st): State WebState): WireJson SpacesResp =
+    WireJson(buildSpacesResp(st, loadSpaces(st.dataDir), hubVersion(st.hub)))
+
+
+pub def handleUpsertSpace(State(st): State WebState, WireJson(req): WireJson UpsertSpaceReq): Result (WireJson SpacesResp) ApiError = {
+    let name = strTrim(req.name);
+    let reqIdTrim = optTrim(req.id, "");
+    let rawId = if (reqIdTrim != "") reqIdTrim else name;
+    if (name == "" && rawId == "") {
+        Err(BadRequest("space name is required"))
+    } else {
+        let sid0 = normalizeSpaceId(rawId);
+        // If user entered a non-ASCII display name (e.g. "输入法") without an ASCII id, derive a deterministic slug.
+        let sid = if (sid0 == "main" && strTrim(rawId) != "main" && strTrim(rawId) != "Main" && reqIdTrim != "main") {
+            let h = hash(name);
+            let posH = if (h < 0) -h else h;
+            "sp-" + intToStr(posH % 1000000)
+        } else {
+            sid0
+        };
+        let sp = SpaceConfig {
+            id: sid,
+            name: if (name != "") name else sid,
+            workdir: optTrim(req.workdir, ""),
+            model: optTrim(req.model, ""),
+            thinkingLevel: normalizeThinkingLevel(optTrim(req.thinking_level, "")),
+            instructions: optTrim(req.instructions, ""),
+            createdAtMs: nowMs(),
+        };
+        match upsertSpace(st.dataDir, sp) {
+            Err(e) -> Err(BadRequest(e)),
+            Ok(allSpaces) -> Ok(WireJson(buildSpacesResp(st, allSpaces, bumpVersion(st)))),
+        }
+    }
+}
+
+
+pub def handleDeleteSpace(State(st): State WebState, Path(rawSid): Path String): Result (WireJson SpacesResp) ApiError = {
+    match deleteSpace(st.dataDir, rawSid) {
+        Err(e) -> Err(BadRequest(e)),
+        Ok(allSpaces) -> {
+            let _ = withDraftsLock(st.hub, () -> deleteDraft(st.dataDir, routerDraftKey(rawSid)));
+            Ok(WireJson(buildSpacesResp(st, allSpaces, bumpVersion(st))))
+        },
+    }
+}
+
+
+pub def handleAuthStatus(State(st): State WebState, req: Request): Response = {
+    let cfg = loadConfig(st.dataDir);
+    let reqAuth = strTrim(cfg.authToken) != "";
+    let authed = isRequestAuthorized(req, cfg.authToken);
+    let body = "{\"required\":" + (if (reqAuth) "true" else "false")
+        + ",\"authenticated\":" + (if (authed) "true" else "false") + "}";
+    responseJsonRaw(200, body)
+}
+
+
+pub def handleAuthLogin(State(st): State WebState, WireJson(req): WireJson AuthLoginReq): Result Response ApiError = {
+    let cfg = loadConfig(st.dataDir);
+    let expected = strTrim(cfg.authToken);
+    if (expected == "") {
+        Ok(responseJsonRaw(200, "{\"ok\":true,\"required\":false}"))
+    } else if (ctStrEq(strTrim(req.token), expected)) {
+        let r0 = responseJsonRaw(200, "{\"ok\":true,\"authenticated\":true}");
+        Ok(responseSetHeader(r0, "set-cookie", "loom_token=" + expected + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"))
+    } else {
+        Err(Forbidden("invalid access token"))
+    }
+}
+
+
+pub def handleAuthLogout(): Response = {
+    let r0 = responseJsonRaw(200, "{\"ok\":true,\"authenticated\":false}");
+    responseSetHeader(r0, "set-cookie", "loom_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+
+pub def handleGetConfig(State(st): State WebState): WireJson ConfigDto = {
+    let cfg = loadConfig(st.dataDir);
+    WireJson(configToDto(st, cfg))
+}
+
+
+pub def handleUpdateConfig(State(st): State WebState, WireJson(req): WireJson UpdateConfigReq): Result (WireJson ConfigDto) ApiError = {
+    let patch = ConfigPatch {
+        provider: req.provider,
+        model: req.model,
+        decideModel: req.decide_model,
+        thinkingLevel: req.thinking_level,
+        defaultWorkerBackend: req.default_worker_backend,
+        searchCli: req.search_cli,
+        notifyMacOs: req.notify_macos,
+        notifyWebhook: req.notify_webhook,
+        uiLang: req.ui_lang,
+        contextSoftCap: req.context_soft_cap,
+        cacheTtlMs: req.cache_ttl_ms,
+        coldCacheTokenThreshold: req.cold_cache_token_threshold,
+        cliWorkerTimeoutMs: req.cli_worker_timeout_ms,
+        authToken: req.auth_token,
+    };
+    match saveEditableConfig(st.dataDir, patch) {
+        Err(e) -> Err(BadRequest(e)),
+        Ok(cfg) -> {
+            let _ = bumpVersion(st);
+            Ok(WireJson(configToDto(st, cfg)))
+        },
+    }
+}
+
+
+pub def handleGetUsage(State(st): State WebState, Query(q): Query UsageQuery): WireJson UsageOverviewDto = {
+    let cfg = loadConfig(st.dataDir);
+    let nowOverride = match q.now_ms { Some(n) if (n > 0) -> n, _ -> 0 };
+    WireJson(buildUsageOverview(
+        cfg,
+        st.hub,
+        optTrim(q.range, "30d"),
+        optTrim(q.space, "all"),
+        optTrim(q.provider, "all"),
+        optTrim(q.account, "all"),
+        optTrim(q.model, "all"),
+        nowOverride
+    ))
+}
+
+
+pub def handleHandover(State(st): State WebState, WireJson(req): WireJson HandoverReq): Result (WireJson HandoverDto) ApiError = {
+    let cfg = loadConfig(st.dataDir);
+    let note = match req.note {
+        Some(n) -> strTrim(n),
+        None -> "",
+    };
+    let sid = match req.space_id {
+        Some(s) -> normalizeSpaceId(s),
+        None -> "main",
+    };
+    let res = withSpaceChatLock(st.hub, sid, () -> manualHandoverForSpaceWithHub(cfg, st.hub, sid, note, nowMs()));
+    match res {
+        Ok(rec) -> {
+            let _ = bumpVersion(st);
+            Ok(WireJson(HandoverDto {
+                generation: rec.generation,
+                compactedThrough: rec.compactedThrough,
+                reason: handoverReasonLabel(rec.reason),
+                createdAtMs: rec.createdAtMs,
+                pendingNote: rec.pendingNote,
+                preamble: rec.preamble,
+            }))
+        },
+        Err(e) -> Err(Internal(e)),
+    }
+}
+
+
+pub def handleHistorySearch(
+    State(st): State WebState,
+    Query(q): Query HistorySearchQuery,
+): WireJson HistorySearchResp = {
+    let lim = match q.limit {
+        Some(n) if (n > 0 && n <= 100) -> n,
+        _ -> 20,
+    };
+    let spParam = match q.space { Some(s) -> strTrim(s), None -> "main" };
+    let msgsOnly = match q.mode { Some(m) -> strTrim(m) == "messages", None -> false };
+    let filterPool = (entries: List TranscriptEntry) -> if (msgsOnly) {
+        listFilter(entries, (e: TranscriptEntry) ->
+            (e.role == RoleUser || (e.role == RoleAssistant && e.toolName != "thought"))
+            && strLen(strTrim(e.content)) > 0
+        )
+    } else {
+        entries
+    };
+    let entriesRev: Cell (List EntryDto) = cell Nil;
+    let hitsRev: Cell (List HistorySearchHitDto) = cell Nil;
+    if (spParam == "all") {
+        let allSps = loadSpaces(st.dataDir);
+        forEach(allSps, (sp: SpaceConfig) -> {
+            let sess = loadSession(st.dataDir, routerSessionIdForSpace(sp.id));
+            let spHits = historySearch(filterPool(sess.entries), q.q, lim);
+            forEach(spHits, (e: TranscriptEntry) -> {
+                let tagged = TranscriptEntry { ..e, content: "[" + sp.name + "] " + e.content };
+                entriesRev <- Cons(entryToDto(tagged), @entriesRev);
+                hitsRev <- Cons(HistorySearchHitDto {
+                    spaceId: sp.id,
+                    spaceName: sp.name,
+                    entry: entryToDto(e),
+                }, @hitsRev)
+            })
+        })
+    } else {
+        let sp = findSpace(st.dataDir, spParam);
+        let sess = loadSession(st.dataDir, routerSessionIdForSpace(sp.id));
+        let spHits = historySearch(filterPool(sess.entries), q.q, lim);
+        forEach(spHits, (e: TranscriptEntry) -> {
+            let dto = entryToDto(e);
+            entriesRev <- Cons(dto, @entriesRev);
+            hitsRev <- Cons(HistorySearchHitDto {
+                spaceId: sp.id,
+                spaceName: sp.name,
+                entry: dto,
+            }, @hitsRev)
+        })
+    };
+    WireJson(HistorySearchResp {
+        query: q.q,
+        entries: listRev(@entriesRev),
+        hits: listRev(@hitsRev),
+    })
+}
+
+
+pub def handleUpdateMemory(State(st): State WebState, WireJson(req): WireJson UpdateMemoryReq): Result (WireJson MemoryDto) ApiError = {
+    let spOpt = match req.space_id {
+        Some(s) if (strTrim(s) != "") -> Some(normalizeSpaceId(s)),
+        _ -> None,
+    };
+    let saveRes = match spOpt {
+        Some(sid) -> {
+            let prev = loadSpaceMemory(st.dataDir, sid);
+            saveSpaceMemory(st.dataDir, sid, prev.version, req.content, nowMs())
+        },
+        None -> {
+            let prev = loadMemory(st.dataDir);
+            saveMemory(st.dataDir, prev.version, req.content, nowMs())
+        },
+    };
+    match saveRes {
+        Ok(m) -> {
+            let _ = bumpVersion(st);
+            Ok(WireJson(memoryToDto(m)))
+        },
+        Err(e) -> Err(Internal(e)),
+    }
+}
+
+
+/// Default SSE idle heartbeat interval (18s: keeps mobile/proxy connections alive and detects half-open sockets).
+pub def sseHeartbeatIntervalMs(): Int = 18000
+
+
+/// Encode one SSE `event: state` frame with `id: <eventId>` (when `eventId > 0`) and rich metadata.
+pub def formatSseStateFrameEx(eventId: Int, version: Int, tsMs: Int, kind: String, spaceId: String): String = {
+    let body = sseEvent("state", jsonStringify(wireToVal(SseStateEventDto {
+        version: version,
+        ts: tsMs,
+        eventId: eventId,
+        kind: kind,
+        spaceId: spaceId,
+    })));
+    if (eventId > 0) "id: " + intToStr(eventId) + "\n" + body else body
+}
+
+
+/// Encode one SSE `event: state` frame with backward-compatible `{"version": N, "ts": T, ...}` payload.
+pub def formatSseStateFrame(version: Int, tsMs: Int): String =
+    formatSseStateFrameEx(0, version, tsMs, "", "")
+
+
+/// Encode one SSE `event: resync` frame prompting the client to perform a full `loadState`.
+pub def formatSseResyncFrame(eventId: Int, version: Int, tsMs: Int, reason: String): String = {
+    let body = sseEvent("resync", jsonStringify(wireToVal(SseResyncEventDto {
+        version: version,
+        ts: tsMs,
+        eventId: eventId,
+        reason: reason,
+    })));
+    if (eventId > 0) "id: " + intToStr(eventId) + "\n" + body else body
+}
+
+
+/// Encode one SSE `event: ping` keepalive frame (`{"ts": T, "version": N}`).
+pub def formatSsePingFrame(version: Int, tsMs: Int): String =
+    sseEvent("ping", jsonStringify(wireToVal(SsePingEventDto { ts: tsMs, version: version })))
+
+
+def resolveSseLastEventId(parts: RequestParts, q: EventsQuery): Int = {
+    let hdrId = match headersGet(parts.headers, "last-event-id") {
+        Some(raw) -> match parseInt(strTrim(raw)) {
+            Ok(n) if (n > 0) -> n,
+            _ -> 0,
+        },
+        None -> 0,
+    };
+    if (hdrId > 0) hdrId
+    else match q.last_event_id {
+        Some(n) if (n > 0) -> n,
+        _ -> 0,
+    }
+}
+
+
+/// Event-driven long-lived Server-Sent Events stream:
+/// - Emits `id: <eventId>` on state/resync frames and replays missed events on `Last-Event-ID` / `?last_event_id=`
+/// - Emits `event: resync` if `Last-Event-ID` fell outside the 128-event replay ring (or after server restart)
+/// - Immediately wakes on `bumpHubVersion` (zero polling latency)
+/// - Emits `event: ping` heartbeats every `sseHeartbeatIntervalMs()` while idle
+/// - Guarantees zero leaked waiters on client disconnect, write failure, or shutdown
+pub def handleEvents(State(st): State WebState, parts: RequestParts, Query(q): Query EventsQuery): Response = {
+    let clientLastId = resolveSseLastEventId(parts, q);
+    let initVer = hubVersion(st.hub);
+    let lastVer = cell initVer;
+    let pendingFrames: Cell (List String) = cell Nil;
+    if (clientLastId > 0) {
+        match sseEventsSince(st.hub, clientLastId) {
+            ReplayEvents(evs) -> match evs {
+                Nil -> pendingFrames <- [formatSsePingFrame(initVer, nowMs())],
+                Cons(_, _) -> {
+                    let frames = listMap(evs, (ev: SseBufferEvent) ->
+                        formatSseStateFrameEx(ev.eventId, ev.version, ev.tsMs, ev.kind, ev.spaceId)
+                    );
+                    let tailVer = match listRev(evs) {
+                        Cons(lastEv, _) -> lastEv.version,
+                        Nil -> initVer,
+                    };
+                    lastVer <- tailVer;
+                    pendingFrames <- frames
+                },
+            },
+            ReplayEmpty -> pendingFrames <- [formatSsePingFrame(initVer, nowMs())],
+            ReplayWindowExceeded(latestId) ->
+                pendingFrames <- [formatSseResyncFrame(latestId, initVer, nowMs(), "window_exceeded")],
+        }
+    } else {
+        let evId = latestSseEventId(st.hub);
+        pendingFrames <- [formatSseStateFrameEx(evId, initVer, nowMs(), "state", "")]
+    };
+    let hbMs = sseHeartbeatIntervalMs();
+    sseStream(() -> {
+        if (atomicLoad(st.shutdownFlag) != 0) {
+            None
+        } else match @pendingFrames {
+            Cons(headFrame, restFrames) -> {
+                pendingFrames <- restFrames;
+                Some(headFrame)
+            },
+            Nil -> match waitForHubVersionChange(st.hub, @lastVer, hbMs, st.shutdownFlag) {
+                WaitShutdown -> None,
+                WaitVersion(curV) -> {
+                    lastVer <- curV;
+                    let evId = latestSseEventId(st.hub);
+                    Some(formatSseStateFrameEx(evId, curV, nowMs(), "state", ""))
+                },
+                WaitTimeout(curV) -> {
+                    if (atomicLoad(st.shutdownFlag) != 0) {
+                        None
+                    } else if (curV != @lastVer) {
+                        lastVer <- curV;
+                        let evId = latestSseEventId(st.hub);
+                        Some(formatSseStateFrameEx(evId, curV, nowMs(), "state", ""))
+                    } else {
+                        Some(formatSsePingFrame(curV, nowMs()))
+                    }
+                },
+            },
+        }
+    })
+}
+

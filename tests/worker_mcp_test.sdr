@@ -1,0 +1,1613 @@
+/// Worker MCP bridge, background jobs, task collaboration, RuntimeHub, and watchdog tests.
+
+use std.codec.{VInt, VObj, VStr, Value}
+use std.conc.{Chan, atomicLoad, atomicNew, atomicStore, chanRecv, chanUnbounded, mvarNew, spawn}
+use std.list.{listAny, listLen}
+use std.path.{pathJoin}
+use std.str.{strContains, strJoin}
+use sys.fs.{fileExists, isDir, mkdirAll, readFile, removeDirAll, writeFileAtomic}
+use sys.proc.{childWaitTimeout, cmdCwd, cmdOwnGroup, command, run, spawn as procSpawn}
+use sys.time.{monotonicMs, sleepMs}
+use json_sdr.{parse as jsonParse}
+use types.*
+use store.{appendSessionEntry, computeNextTaskId, ensureLayout, findCardById, formatCardForImText, listOpenTasksForSpace, listTasks, loadBgJob, loadConfig, loadMemory, loadSession, loadTask, readRecentNotifications, saveBgJob, saveSpaces, saveTask}
+use media.{artifactNameStr, base64DecodeBytes, base64EncodeBytes, loadAttachmentBytes, parseArtifactName, saveBase64Attachment}
+use runtime.{ProtoAgyAcp, QueuedTaskInput, activeChildDeadlineCount, clearTaskPendingInputs, getTaskLastActivityMs, getTaskPhaseKind, getTaskProgress, inferPhaseKindFromText, markHubExternalReaper, newStandaloneHub, popNextTaskInputOrRelease, queuedTaskInputCount, reapExpiredChildDeadlines, reapPersistentSessions, registerChildDeadline, setTaskPhaseDisplayOnly, setTaskProgressWithKind, trySystemNudgePersistentSession, unregisterChildDeadline}
+use persistent_cli.{PEvPhase, PEvSystemNote, POpenReady, PTurnErr, PersistentEvent, PersistentOpenSpec, acquireOrOpenPersistentSessionWithCmd, detectAgyLogRetryNotice, isSubagentLaunchToolName, parseAcpUpdateFrames, parseAgySubagentProgress, runTurnOnPersistentHandle}
+use dev_tools.{buildWebhookPayload, cleanupGitWorktree, createGitWorktree, httpRequestTool, inspectGitDiff, isLoopbackHttpUrl}
+use cli_worker.{EngineAgy, buildWorkerContextPreambleForRecord, cliWebSearch, detectAutoWaitReason, detectLoomMcpLoadError, resolveSearchEngine, runCliWorkerEx}
+use mcp.{buildAgyMcpSettingsJson, buildClaudeMcpConfigJson, buildCodexMcpFlags, resolveLoomMcpExecutableWith, syncAgyMcpConfig, withBuiltinLoomMcp}
+use jobs.{notifyBgJob, queryBgJobs, readBgJobLog, recoverOrphanedBgJobs, startBgJob, stopBgJob}
+use worker_mcp.{dispatchRouterMcpToolWithForward, dispatchWorkerMcpToolWithForward, forwardLiveApiWithRetry, isRetryableLiveApiConnectError, routerMcpToolTimeoutMs, workerAskHumanCore, workerMcpToolTimeoutMs, workerSearchCoreInSpace, workerTaskCancelOfflineCore, workerTaskCreateOfflineCore, workerWaitCore, workerWaitCoreWithSeconds}
+use im.{ImDispatched, ImInboundMsg, handleImInbound, newImHub}
+use daemon.{buildWaitOverduePrompt, checkOverdueWaitingTasksEx, checkStaleActiveTasksEx, gcStaleWorkspaces}
+use router.{answerCardWithHub, executeRouterToolDirectInSpace, humanCancelTaskWithHub}
+use loom_wire.{TaskDetailDto, TaskDiffDto, TaskDto}
+use web_sdr.core.{call}
+use web_sdr.test.{testClient, testGet, testPostJson}
+use webui.{buildWebRouter, newWebState}
+use test_support.{testRespJson, freshDir, listRecentDoneTasks, createPendingCard, findPendingCardForScope, enqueueOrClaimTaskActor, spawnAsyncWorkerEx, checkStaleActiveTasks, handleWorkerMcpJsonLine, routerChatTurnEx, humanCreateChildTaskWithOptions, humanCreateTaskWithHub, humanMessageTaskWithHub}
+
+def testAsyncBackgroundWorkerAndWatchdog(): Void = {
+    let dir = freshDir("async_bg");
+    let cfg = defaultConfig(dir);
+    let ch = chanUnbounded();
+
+    // Non-blocking async dispatch via routerChatTurnEx(..., Some(ch))
+    match routerChatTurnEx(cfg, "task: background audit", 1000, Some(ch)) {
+        Err(e) -> panic("async routerChatTurnEx failed: " + e),
+        Ok(reply) -> {
+            assert(strContains(reply, "Spawned Task background-audit"));
+            ()
+        },
+    };
+
+    // Wait for background worker completion event on channel.
+    match chanRecv(ch) {
+        None -> panic("expected background completion event"),
+        Some(evLine) -> {
+            assert(strContains(evLine, "Task background-audit"));
+            assert(strContains(evLine, "done"));
+            ()
+        },
+    };
+
+    match loadTask(dir, "background-audit") {
+        Err(e) -> panic("loadTask background-audit failed: " + e),
+        Ok(t) -> assert(t.status == TaskDone),
+    };
+
+    // Persistent notification was recorded.
+    let notices = readRecentNotifications(dir, 5);
+    match notices {
+        Cons(first, _) -> assert(strContains(first, "Task background-audit")),
+        Nil -> panic("expected persisted notification"),
+    };
+
+    // Watchdog detects stale Running JobTask.
+    let staleTask = newJobTask("t_stale", "Stuck job", "stuck", CliWorker("agy"), "", 1000);
+    let _ = saveTask(dir, staleTask);
+    let nudges = checkStaleActiveTasks(cfg, 500000, 60000);
+    match nudges {
+        Cons(EvtWatchdogNudge { taskId, title: _ }, Nil) -> assert(taskId == "t_stale"),
+        _ -> panic("expected watchdog nudge for t_stale"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testAsyncBackgroundWorkerAndWatchdog")
+}
+
+
+def testGitWorktreeAndDiff(): Void = {
+    let dir = freshDir("devtools");
+    let repoDir = pathJoin(dir, "repo");
+    let _ = mkdirAll(repoDir);
+    let sampleFile = pathJoin(repoDir, "alpha.txt");
+    let _ = writeFileAtomic(sampleFile, "line1\nunique_token\n");
+
+    // Git worktree isolation & cleanup on real temporary git repo.
+    let _ = run(command("/bin/sh", [
+        "-c",
+        "cd " + repoDir + " && git init -q && git config user.email test@loom.local && git config user.name LoomTest && git add alpha.txt && git commit -q -m init",
+    ]));
+    match createGitWorktree(dir, "t42", repoDir) {
+        Err(e) -> panic("createGitWorktree failed: " + e),
+        Ok((wtPath, branch)) -> {
+            assert(branch == "loom/t42");
+            assert(isDir(wtPath));
+            assert(fileExists(pathJoin(wtPath, "alpha.txt")));
+            let _ = writeFileAtomic(pathJoin(wtPath, "alpha.txt"), "line1\npatched_token\n");
+            let diffRep = inspectGitDiff(wtPath, 16384);
+            assert(diffRep.isGit);
+            assert(strContains(diffRep.diff, "+patched_token"));
+            cleanupGitWorktree(wtPath);
+            assert(!isDir(wtPath))
+        },
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testGitWorktreeAndDiff")
+}
+
+
+def testRuntimeHubLockAndRealCancel(): Void = {
+    let dir = freshDir("runtime");
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Real process-group cancel on a running CliWorker keeps TaskCancelled on disk.
+    let ch = chanUnbounded();
+    let created = match humanCreateTaskWithHub(
+        cfg, hub, "Long sleep", "sleep test",
+        CliWorker("sleep 30"), "", false, 1000, Some(ch)
+    ) {
+        Ok(t) -> t,
+        Err(e) -> panic("humanCreateTaskWithHub failed: " + e),
+    };
+    sleepMs(200);
+    match humanCancelTaskWithHub(cfg, hub, created.id, 1500) {
+        Ok(c) -> assert(c.status == TaskCancelled),
+        Err(e) -> panic("humanCancelTaskWithHub failed: " + e),
+    };
+    // Background worker must unblock quickly and preserve TaskCancelled.
+    let _ = chanRecv(ch);
+    match loadTask(dir, created.id) {
+        Ok(t) -> assert(t.status == TaskCancelled),
+        Err(e) -> panic("loadTask failed: " + e),
+    };
+
+    // 2. Semantic ID allocated cleanly & legacy monotonic ID still works when t1 exists.
+    assert(created.id == "long-sleep");
+    let _ = saveTask(dir, newJobTask("t1", "Legacy task", "body", CliWorker("echo ok"), "", 1000));
+    assert(computeNextTaskId(dir) == "t2");
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRuntimeHubLockAndRealCancel")
+}
+
+
+def testMcpPassthroughAndMultimodalArtifacts(): Void = {
+    let dir = freshDir("mcp_pass");
+    let _ = ensureLayout(dir);
+
+    // 1. Binary-safe Base64 round-trip with embedded 0x00 bytes (like PNG header).
+    let rawMut = arrayNew(8, 0);
+    arraySet(rawMut, 0, 137);
+    arraySet(rawMut, 1, 80);
+    arraySet(rawMut, 2, 78);
+    arraySet(rawMut, 3, 71);
+    arraySet(rawMut, 4, 0);
+    arraySet(rawMut, 5, 255);
+    arraySet(rawMut, 6, 0);
+    arraySet(rawMut, 7, 42);
+    let rawImm = arrayFreeze(rawMut);
+    let b64 = base64EncodeBytes(rawImm);
+    let decoded = match base64DecodeBytes(b64) {
+        Ok(bs) -> bs,
+        Err(e) -> panic("base64DecodeBytes failed: " + e),
+    };
+    assert(immArrayLen(decoded) == 8);
+    assert(immArrayGet(decoded, 0) == 137);
+    assert(immArrayGet(decoded, 4) == 0);
+    assert(immArrayGet(decoded, 5) == 255);
+    assert(immArrayGet(decoded, 7) == 42);
+
+    // 2. Configure [[mcp_servers]] + timeouts in loom.toml and verify loadConfig + 3-CLI passthrough builders.
+    let tomlRaw = "provider = \"mock\"\ndefault_worker_backend = \"cli:agy\"\ncli_worker_timeout_ms = 600000\n\n[[mcp_servers]]\nname = \"browser\"\ncommand = \"npx\"\nargs = [\"-y\", \"@playwright/mcp@latest\"]\n\n[[mcp_servers]]\nname = \"macos\"\ncommand = \"macos-mcp\"\nargs = []\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), tomlRaw);
+    let cfg = loadConfig(dir);
+    assert(cfg.defaultWorkerBackend == CliWorker("agy"));
+    assert(cfg.cliWorkerTimeoutMs == 600000);
+    assert(listLen(cfg.mcpServers) == 2);
+
+    match buildAgyMcpSettingsJson(cfg.mcpServers) {
+        Some(js) -> assert(strContains(js, "\"mcpServers\"") && strContains(js, "\"browser\"") && strContains(js, "\"macos\"")),
+        None -> panic("expected Agy mcp_config.json payload"),
+    };
+    let agyGemTestDir = pathJoin(dir, "agy_gemini");
+    let _ = mkdirAll(pathJoin(agyGemTestDir, "config"));
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(agyGemTestDir, "config"), "mcp_config.json"),
+        "{\"mcpServers\":{\"existing\":{\"command\":\"keep-me\",\"args\":[]}}}\n"
+    );
+    assert(match syncAgyMcpConfig(agyGemTestDir, cfg.mcpServers) { Ok(_) -> true, Err(_) -> false });
+    let syncedMcp = match readFile(pathJoin(pathJoin(agyGemTestDir, "config"), "mcp_config.json")) {
+        Ok(s) -> s,
+        Err(e) -> panic("failed reading synced mcp_config.json: " + e),
+    };
+    assert(strContains(syncedMcp, "\"existing\"") && strContains(syncedMcp, "\"browser\"") && strContains(syncedMcp, "\"macos\""));
+    match buildClaudeMcpConfigJson(cfg.mcpServers) {
+        Some(js) -> assert(strContains(js, "\"mcpServers\"") && strContains(js, "\"stdio\"") && strContains(js, "\"browser\"")),
+        None -> panic("expected Claude --mcp-config JSON"),
+    };
+    assert(listLen(buildCodexMcpFlags(cfg.mcpServers)) >= 12);
+
+    // 3. Verify saved PNG bytes on disk preserve embedded NUL bytes AND WebUI /api/artifacts/:name serves them.
+    let saved = match saveBase64Attachment(dir, "t1", "c1", "image/png", b64) {
+        Ok(a) -> a,
+        Err(e) -> panic("saveBase64Attachment failed: " + e),
+    };
+    assert(saved.mimeType == "image/png");
+    assert(saved.sizeBytes == 8);
+    let safeName = match parseArtifactName(saved.name) {
+        Ok(n) -> n,
+        Err(e) -> panic("parseArtifactName failed: " + e),
+    };
+    match loadAttachmentBytes(dir, safeName) {
+        Ok(diskBs) -> {
+            assert(immArrayLen(diskBs) == 8);
+            assert(immArrayGet(diskBs, 4) == 0);
+            assert(immArrayGet(diskBs, 7) == 42)
+        },
+        Err(e) -> panic("loadAttachmentBytes failed: " + e),
+    };
+    match parseArtifactName("../etc/passwd") {
+        Err(_) -> (),
+        Ok(_) -> panic("path traversal must be rejected"),
+    };
+
+    let st = newWebState(dir, false);
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+    let rArt = testGet(cli, "/api/artifacts/" + artifactNameStr(safeName));
+    assert(rArt.status == 200);
+    let rBad = testGet(cli, "/api/artifacts/..secret");
+    assert(rBad.status == 400);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testMcpPassthroughAndMultimodalArtifacts")
+}
+
+
+def testWebSearchHttpRequestWebhookAndDiff(): Void = {
+    let dir = freshDir("personal_ed");
+    let _ = ensureLayout(dir);
+
+    let tomlCfg = "provider = \"claude\"\nsearch_cli = \"printf 'CLI_SEARCH_OK:%s' \\\"$LOOM_SEARCH_QUERY\\\"\"\nnotify_webhook = \"https://open.feishu.cn/open-apis/bot/v2/hook/test-id\"\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), tomlCfg);
+
+    let cfg = loadConfig(dir);
+    assert(cfg.notifyWebhook == "https://open.feishu.cn/open-apis/bot/v2/hook/test-id");
+
+    // 1. CLI-backed web_search + resolveSearchEngine
+    let defCfg = defaultConfig(dir);
+    assert(resolveSearchEngine(defCfg) == EngineAgy);
+    match cliWebSearch(cfg, "sidra lang", 3) {
+        Ok(res) -> assert(res == "CLI_SEARCH_OK:sidra lang"),
+        Err(e) -> panic("cliWebSearch failed: " + e),
+    };
+
+    // 2. http_request validation & webhook payload formatting
+    match httpRequestTool("GET", "file:///etc/passwd", Nil, "", 5000) {
+        Err(e) -> assert(strContains(e, "http://")),
+        Ok(_) -> panic("file:// URL must be rejected"),
+    };
+    match httpRequestTool("BOGUS", "https://example.com", Nil, "", 5000) {
+        Err(e) -> assert(strContains(e, "unsupported")),
+        Ok(_) -> panic("unsupported HTTP method must be rejected"),
+    };
+    let feishuBody = buildWebhookPayload(cfg.notifyWebhook, "Task t1", "task", "done");
+    assert(strContains(feishuBody, "\"msg_type\":\"text\""));
+    assert(strContains(feishuBody, "[Loom] Task t1"));
+    let genericBody = buildWebhookPayload("https://hooks.example.com/notify", "Task t1", "task", "done");
+    assert(strContains(genericBody, "\"source\":\"loom\""));
+
+    // 3. Git diff inspection + GET /api/tasks/:tid/diff
+    let repoDir = pathJoin(dir, "repo");
+    let _ = mkdirAll(repoDir);
+    let _ = writeFileAtomic(pathJoin(repoDir, "hello.txt"), "old_line\n");
+    let _ = run(command("/bin/sh", ["-c", "cd '" + repoDir + "' && git init -q && git config user.email t@t && git config user.name t && git add hello.txt && git commit -qm init"]));
+    let _ = writeFileAtomic(pathJoin(repoDir, "hello.txt"), "new_line\n");
+
+    let diffRep = inspectGitDiff(repoDir, 16384);
+    assert(diffRep.isGit);
+    assert(strContains(diffRep.diff, "+new_line"));
+    assert(strContains(diffRep.diff, "-old_line"));
+
+    let st = newWebState(dir, false);
+    let t = newJobTask("t1", "Diff task", "Inspect diff", CliWorker("claude"), repoDir, 1000);
+    let _ = saveTask(dir, t);
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+
+    let rDiff = testGet(cli, "/api/tasks/t1/diff");
+    assert(rDiff.status == 200);
+    let diffDto: TaskDiffDto = match testRespJson(rDiff) {
+        Ok(d) -> d,
+        Err(_) -> panic("decode TaskDiffDto failed"),
+    };
+    assert(diffDto.isGit);
+    assert(strContains(diffDto.diff, "+new_line"));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWebSearchHttpRequestWebhookAndDiff")
+}
+
+
+def testWorkerMcpBridgeCardsAndPreservedNeedsInput(): Void = {
+    let dir = freshDir("worker_mcp_cards");
+    let _ = ensureLayout(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Built-in `loom` MCP injection for Claude/Codex (per-task env) vs Agy (shared without per-task env)
+    let claudeMcps = withBuiltinLoomMcp(dir, "t1", "http://127.0.0.1:7420", "tok_123", Nil, true);
+    assert(listLen(claudeMcps) == 1);
+    let claudeJson = match buildClaudeMcpConfigJson(claudeMcps) { Some(s) -> s, None -> "" };
+    assert(strContains(claudeJson, "\"loom\""));
+    assert(strContains(claudeJson, "worker-mcp"));
+    assert(strContains(claudeJson, "LOOM_TASK_ID"));
+    assert(strContains(claudeJson, "LOOM_API_URL"));
+
+    let agyMcps = withBuiltinLoomMcp(dir, "t1", "http://127.0.0.1:7420", "tok_123", Nil, false);
+    let agyJson = match buildAgyMcpSettingsJson(agyMcps) { Some(s) -> s, None -> "" };
+    assert(strContains(agyJson, "\"loom\""));
+    assert(!strContains(agyJson, "LOOM_TASK_ID"));
+
+    // 2. JSON-RPC 2.0 protocol: initialize + tools/list exposes all 4 built-in Worker MCP tools
+    let initResp = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") {
+        Some(s) -> s,
+        None -> panic("expected initialize response"),
+    };
+    assert(strContains(initResp, "protocolVersion"));
+    assert(strContains(initResp, "\"loom\""));
+
+    let listResp = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") {
+        Some(s) -> s,
+        None -> panic("expected tools/list response"),
+    };
+    assert(strContains(listResp, "loom_ask_human"));
+    assert(strContains(listResp, "loom_post"));
+    assert(strContains(listResp, "loom_search"));
+    assert(strContains(listResp, "loom_trigger_create"));
+
+    // Notifications return None
+    assert(match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") {
+        None -> true,
+        Some(_) -> false,
+    });
+
+    // 3. Worker calls `loom_ask_human` with clickable options -> Task transitions to TaskNeedsInput + AnswerCard created
+    let t1 = newJobTask("t1", "Deploy release", "Deploy v2", CliWorker("echo done"), "", 1000);
+    let _ = saveTask(dir, t1);
+    let askReq = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_ask_human\",\"arguments\":{\"task_id\":\"t1\",\"question\":\"Push tag to origin?\",\"options\":[{\"label\":\"Push now\",\"detail\":\"Runs git push --tags\",\"recommended\":true},{\"label\":\"Skip push\",\"action\":\"close\"}]}}}";
+    let askResp = match handleWorkerMcpJsonLine(dir, askReq) {
+        Some(s) -> s,
+        None -> panic("expected ask_human response"),
+    };
+    assert(strContains(askResp, "needs_input"));
+    match loadTask(dir, "t1") {
+        Ok(tLoaded) -> match tLoaded.status {
+            TaskNeedsInput(q) -> assert(q == "Push tag to origin?"),
+            _ -> panic("expected TaskNeedsInput after loom_ask_human"),
+        },
+        Err(e) -> panic("loadTask failed: " + e),
+    };
+    let pendingCard = match findPendingCardForScope(dir, "t1") {
+        Some(c) -> c,
+        None -> panic("expected pending AnswerCard for t1"),
+    };
+    assert(pendingCard.cardType == "options");
+    assert(listLen(pendingCard.options) == 2);
+
+    // 4. Worker calls `loom_post` with a local file attachment -> stored in task transcript with AttachmentRef
+    let imgPath = pathJoin(dir, "chart.png");
+    let _ = writeFileAtomic(imgPath, "PNGDATA");
+    let postReq = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_post\",\"arguments\":{\"task_id\":\"t1\",\"text\":\"Rendered benchmark chart\",\"files\":[\"" + imgPath + "\"]}}}";
+    let postResp = match handleWorkerMcpJsonLine(dir, postReq) {
+        Some(s) -> s,
+        None -> panic("expected loom_post response"),
+    };
+    assert(strContains(postResp, "1 attachment(s)"));
+    let t1Sess = loadSession(dir, "task_t1");
+    assert(listLen(t1Sess.entries) >= 2);
+
+    // 5. Worker calls `loom_search` and `loom_trigger_create`
+    let searchReq = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_search\",\"arguments\":{\"query\":\"benchmark chart\"}}}";
+    let searchResp = match handleWorkerMcpJsonLine(dir, searchReq) {
+        Some(s) -> s,
+        None -> panic("expected loom_search response"),
+    };
+    assert(strContains(searchResp, "t1"));
+
+    let trigReq = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_trigger_create\",\"arguments\":{\"title\":\"Watch CI\",\"content\":\"Report CI failure\",\"interval_ms\":30000,\"guard_cmd\":\"echo green\"}}}";
+    let trigResp = match handleWorkerMcpJsonLine(dir, trigReq) {
+        Some(s) -> s,
+        None -> panic("expected loom_trigger_create response"),
+    };
+    assert(strContains(trigResp, "Created Trigger watch-ci"));
+
+    // 6. Zero-token `action: "close"` option resolves card without waking agent and closes TaskNeedsInput -> TaskDone
+    let cfg = defaultConfig(dir);
+    match answerCardWithHub(cfg, hub, pendingCard.id, "Skip push", "", 2000, None) {
+        Ok((closedCard, wokeRouter, _)) -> {
+            assert(closedCard.status == "closed");
+            assert(closedCard.chosenLabel == "Skip push");
+            assert(!wokeRouter);
+            ()
+        },
+        Err(e) -> panic("answerCardWithHub close failed: " + e),
+    };
+    match loadTask(dir, "t1") {
+        Ok(tAfterClose) -> assert(tAfterClose.status == TaskDone),
+        Err(e) -> panic("loadTask after close failed: " + e),
+    };
+
+    // 7. When an external CLI worker calls `loom_ask_human` before exit 0, `runCliWorkerEx` preserves `TaskNeedsInput`!
+    let t3 = newJobTask("t3", "Interactive worker", "Need confirmation", CliWorker("echo goodbye"), "", 3000);
+    let _ = saveTask(dir, t3);
+    let _ = workerAskHumanCore(dir, Some(hub), "t3", "Confirm prod migration?", "options", [
+        CardOption { label: "Confirm", detail: "", recommended: true, action: "reply" },
+    ], "", 3100);
+    match runCliWorkerEx(cfg, hub, t3, "echo goodbye", "Run check", 3200) {
+        Ok(afterRun) -> match afterRun.status {
+            TaskNeedsInput(q) -> assert(q == "Confirm prod migration?"),
+            _ -> panic("expected runCliWorkerEx to preserve TaskNeedsInput set during run"),
+        },
+        Err(e) -> panic("runCliWorkerEx failed: " + e),
+    };
+
+    // 8. IM numbered quick-reply ("2") hits zero-token close option on pending Router card
+    let rCard = match createPendingCard(dir, "options", "Push changes?", "", [
+        CardOption { label: "Push to main", detail: "git push", recommended: true, action: "reply" },
+        CardOption { label: "Keep local", detail: "no push", recommended: false, action: "close" },
+    ], "", 1, 4000) {
+        Ok(c) -> c,
+        Err(e) -> panic("createPendingCard failed: " + e),
+    };
+    let imFmt = formatCardForImText(rCard);
+    assert(strContains(imFmt, "1. Push to main（推荐）"));
+    assert(strContains(imFmt, "2. Keep local"));
+    let imHub = newImHub(dir, mvarNew(()));
+    let chCfg = ImChannelConfig {
+        name: "tg_card",
+        platform: ImPlatformTelegram,
+        enabled: true,
+        botToken: "",
+        appToken: "",
+        appId: "",
+        appSecret: "",
+        domain: "",
+        verificationToken: "",
+        allowedChatIds: ["chat_1"],
+        allowAll: false,
+        defaultSpace: "",
+    };
+    let resIm = handleImInbound(cfg, hub, imHub, chCfg, ImInboundMsg {
+        channelName: "tg_card",
+        platform: ImPlatformTelegram,
+        chatId: "chat_1",
+        threadId: "",
+        messageId: "m_card_close",
+        sender: "u1",
+        text: "2",
+        replyToken: "",
+        files: Nil,
+    }, None, false);
+    match resIm {
+        ImDispatched { reply, commandHandled } -> {
+            assert(commandHandled);
+            assert(strContains(reply, "Keep local"));
+            ()
+        },
+        _ -> panic("expected numeric IM reply to close pending card"),
+    };
+    match findCardById(dir, rCard.id) {
+        Some(c) -> assert(c.status == "closed"),
+        None -> panic("expected card to exist"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWorkerMcpBridgeCardsAndPreservedNeedsInput")
+}
+
+
+def testWorkerBackgroundJobsLifecycleNotifyAndMcp(): Void = {
+    let dir = freshDir("bg_jobs");
+    let _ = ensureLayout(dir);
+    let hub = newStandaloneHub();
+    let evCh: Chan String = chanUnbounded();
+
+    // 1. Worker MCP `tools/list` exposes all 4 job tools
+    let listResp = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}") {
+        Some(s) -> s,
+        None -> panic("expected tools/list"),
+    };
+    assert(strContains(listResp, "loom_job_start"));
+    assert(strContains(listResp, "loom_job_list"));
+    assert(strContains(listResp, "loom_job_log"));
+    assert(strContains(listResp, "loom_job_stop"));
+
+    // 2. Start a short job -> captures stdout/stderr to log, updates status to `exited`, emits completion event
+    let t1 = newJobTask("t1", "Build job owner", "Run build", CliWorker("echo ok"), dir, 1000);
+    let _ = saveTask(dir, t1);
+    let j1 = match startBgJob(dir, hub, "t1", "fast-build", "echo hello_from_job_1; echo line_two", dir, false, Some(evCh), 1100) {
+        Ok(j) -> j,
+        Err(e) -> panic("startBgJob failed: " + e),
+    };
+    assert(j1.id == "job_1");
+    assert(j1.status == "running");
+    // Wait up to 3s for exit
+    let waited = cell 0;
+    let exited = cell false;
+    while (@waited < 3000 && !@exited) {
+        match loadBgJob(dir, j1.id) {
+            Ok(curJ) if (curJ.status != "running") -> exited <- true,
+            _ -> {
+                sleepMs(50);
+                waited <- @waited + 50
+            },
+        }
+    };
+    match loadBgJob(dir, j1.id) {
+        Ok(doneJ) -> {
+            assert(doneJ.status == "exited");
+            assert(doneJ.exitCode == 0);
+            ()
+        },
+        Err(e) -> panic("loadBgJob failed: " + e),
+    };
+    match readBgJobLog(dir, j1.id, 20) {
+        Ok(logTxt) -> {
+            assert(strContains(logTxt, "hello_from_job_1"));
+            assert(strContains(logTxt, "line_two"));
+            ()
+        },
+        Err(e) -> panic("readBgJobLog failed: " + e),
+    };
+    match chanRecv(evCh) {
+        Some(evLine) -> {
+            assert(strContains(evLine, "[job] job_1 (fast-build) -> exited (exit=0) [task=t1]"));
+            assert(strContains(evLine, "hello_from_job_1"));
+            ()
+        },
+        None -> panic("expected job exit event on eventCh"),
+    };
+
+    // 3. Start a long-running watch job, send `notifyBgJob`, then cleanly stop its process group
+    let j2 = match startBgJob(dir, hub, "t1", "ci-watch", "echo watch_started; sleep 30", dir, true, Some(evCh), 2000) {
+        Ok(j) -> j,
+        Err(e) -> panic("startBgJob watch failed: " + e),
+    };
+    assert(j2.watch);
+    match notifyBgJob(dir, Some(hub), Some(evCh), j2.id, "t1", "CI checks turned green", 2100) {
+        Ok(nLine) -> assert(strContains(nLine, "[job-notify] job_2 (ci-watch) [task=t1]: CI checks turned green")),
+        Err(e) -> panic("notifyBgJob failed: " + e),
+    };
+    match chanRecv(evCh) {
+        Some(nEv) -> assert(strContains(nEv, "CI checks turned green")),
+        None -> panic("expected job-notify event"),
+    };
+    match stopBgJob(dir, hub, j2.id, 2200) {
+        Ok(stoppedJ) -> assert(stoppedJ.status == "stopped"),
+        Err(e) -> panic("stopBgJob failed: " + e),
+    };
+
+    // 4. Worker MCP `loom_job_list` and `loom_job_log` read live persisted jobs
+    let mcpList = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_job_list\",\"arguments\":{\"task_id\":\"t1\"}}}") {
+        Some(s) -> s,
+        None -> panic("expected loom_job_list"),
+    };
+    assert(strContains(mcpList, "job_1"));
+    assert(strContains(mcpList, "job_2"));
+    let mcpLog = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_job_log\",\"arguments\":{\"job_id\":\"job_1\",\"lines\":10}}}") {
+        Some(s) -> s,
+        None -> panic("expected loom_job_log"),
+    };
+    assert(strContains(mcpLog, "hello_from_job_1"));
+
+    // 5. Startup orphan recovery marks stale `"running"` jobs on disk as `"stopped"`
+    let orphan = BgJobRecord {
+        id: "job_99",
+        name: "orphaned",
+        taskId: "t1",
+        command: "sleep 999",
+        cwd: dir,
+        watch: true,
+        status: "running",
+        exitCode: -1,
+        logPath: "",
+        createdAtMs: 100,
+        updatedAtMs: 100,
+        endedAtMs: 0,
+    };
+    let _ = saveBgJob(dir, orphan);
+    let recCount = recoverOrphanedBgJobs(dir, hub, 5000);
+    assert(recCount == 1);
+    match loadBgJob(dir, "job_99") {
+        Ok(recJ) -> assert(recJ.status == "stopped"),
+        Err(e) -> panic(e),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWorkerBackgroundJobsLifecycleNotifyAndMcp")
+}
+
+
+def testTaskCollabParentWakeReuseAndWorkspaceGc(): Void = {
+    let dir = freshDir("task_collab_gc");
+    let _ = ensureLayout(dir);
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Worker MCP `tools/list` exposes `loom_task_create`, `loom_task_send`, `loom_task_cancel`
+    let listResp = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}") {
+        Some(s) -> s,
+        None -> panic("expected tools/list"),
+    };
+    assert(strContains(listResp, "loom_task_create"));
+    assert(strContains(listResp, "loom_task_send"));
+    assert(strContains(listResp, "loom_task_cancel"));
+
+    // 2. Auto-allocated per-Task workspace (`workspaces/<tid>`) + depth <= 2 nesting guard
+    let (p0, _) = match humanCreateChildTaskWithOptions(
+        cfg, hub, "", "Root Lead", "Lead project",
+        CliWorker("echo root_ok"), "", "", "", false, "core", Nil, 1000, None
+    ) {
+        Ok(res) -> res,
+        Err(e) -> panic("create root task failed: " + e),
+    };
+    assert(p0.parentTaskId == "");
+    assert(strContains(p0.workspaceDir, "/workspaces/" + p0.id));
+    assert(isDir(p0.workspaceDir));
+    assert(p0.workdir == p0.workspaceDir);
+
+    // Child depth 1 & grandchild depth 2 succeed; depth 3 is rejected!
+    let c1 = match workerTaskCreateOfflineCore(dir, p0.id, VObj([
+        ("title", VStr("Child L1")),
+        ("content", VStr("Sub work 1")),
+    ]), 1100) {
+        Ok(t) -> t,
+        Err(e) -> panic("create L1 child failed: " + e),
+    };
+    assert(c1.parentTaskId == p0.id);
+    assert(isDir(c1.workspaceDir));
+    let c2 = match workerTaskCreateOfflineCore(dir, c1.id, VObj([
+        ("title", VStr("Child L2")),
+        ("content", VStr("Sub work 2")),
+    ]), 1200) {
+        Ok(t) -> t,
+        Err(e) -> panic("create L2 child failed: " + e),
+    };
+    assert(c2.parentTaskId == c1.id);
+    match workerTaskCreateOfflineCore(dir, c2.id, VObj([
+        ("title", VStr("Too Deep L3")),
+        ("content", VStr("Should fail")),
+    ]), 1300) {
+        Ok(_) -> panic("expected depth > 2 to be rejected"),
+        Err(e) -> assert(strContains(e, "nesting depth")),
+    };
+    // `for: "router"` creates a top-level Task even when called from a deep child
+    let topFromChild = match workerTaskCreateOfflineCore(dir, c2.id, VObj([
+        ("title", VStr("Top Level Task")),
+        ("content", VStr("Independent")),
+        ("for", VStr("router")),
+    ]), 1350) {
+        Ok(t) -> t,
+        Err(e) -> panic("for=router create failed: " + e),
+    };
+    assert(topFromChild.parentTaskId == "");
+
+    // 3. Ownership-checked cancel + cascade stop non-watch jobs & cancel open children
+    match workerTaskCancelOfflineCore(dir, topFromChild.id, c1.id, 1400) {
+        Ok(_) -> panic("expected unrelated task cancel to be rejected"),
+        Err(e) -> assert(strContains(e, "permission denied")),
+    };
+    let jChild = match startBgJob(dir, hub, c2.id, "child-sleep", "sleep 30", c2.workspaceDir, false, None, 1450) {
+        Ok(j) -> j,
+        Err(e) -> panic("startBgJob on c2 failed: " + e),
+    };
+    assert(jChild.status == "running");
+    // Cancelling c1 cascades to open child c2 AND stops c2's non-watch background job!
+    match humanCancelTaskWithHub(cfg, hub, c1.id, 1500) {
+        Ok(cancelledC1) -> assert(cancelledC1.status == TaskCancelled),
+        Err(e) -> panic("cancel c1 failed: " + e),
+    };
+    match loadTask(dir, c2.id) {
+        Ok(reC2) -> assert(reC2.status == TaskCancelled),
+        Err(e) -> panic(e),
+    };
+    match loadBgJob(dir, jChild.id) {
+        Ok(reJ) -> assert(reJ.status == "stopped"),
+        Err(e) -> panic(e),
+    };
+
+    // 4. Worker MCP `loom_task_send` prepends `[From Task <caller>]` & rejects self-send
+    let selfErr = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_task_send\",\"arguments\":{\"caller_task_id\":\"" + p0.id + "\",\"task_id\":\"" + p0.id + "\",\"message\":\"loop\"}}}") {
+        Some(s) -> s,
+        None -> panic("expected self-send resp"),
+    };
+    assert(strContains(selfErr, "cannot send a message to yourself"));
+    let sendOk = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_task_send\",\"arguments\":{\"caller_task_id\":\"" + topFromChild.id + "\",\"task_id\":\"" + p0.id + "\",\"message\":\"please review PR\"}}}") {
+        Some(s) -> s,
+        None -> panic("expected task_send resp"),
+    };
+    assert(strContains(sendOk, "Delivered message to Task " + p0.id));
+    let p0Sess = loadSession(dir, "task_" + p0.id);
+    assert(strContains(strJoin(std.list.listMap(p0Sess.entries, (e: TranscriptEntry) -> e.content), "\n"), "[From Task " + topFromChild.id + "]"));
+
+    // 5. Concurrent same-repo write protection auto-isolates second running task into git worktree
+    let repoDir = pathJoin(dir, "sample_repo");
+    let _ = mkdirAll(repoDir);
+    let _ = run(cmdCwd(command("git", ["init", "-q"]), repoDir));
+    let _ = run(cmdCwd(command("git", ["config", "user.email", "test@loom.local"]), repoDir));
+    let _ = run(cmdCwd(command("git", ["config", "user.name", "Loom Test"]), repoDir));
+    let _ = writeFileAtomic(pathJoin(repoDir, "README.md"), "hello\n");
+    let _ = run(cmdCwd(command("git", ["add", "."]), repoDir));
+    let _ = run(cmdCwd(command("git", ["commit", "-q", "-m", "init"]), repoDir));
+    // Place an active running task directly on `repoDir`
+    let busyRepoTask = newJobTask("t_busy_repo", "Busy Repo Task", "Editing repo", CliWorker("echo ok"), repoDir, 1600);
+    let _ = saveTask(dir, busyRepoTask);
+    let (isoChild, isoNote) = match humanCreateChildTaskWithOptions(
+        cfg, hub, "", "Concurrent Repo Task", "Second edit",
+        CliWorker("echo ok"), "", "", repoDir, false, "", Nil, 1700, None
+    ) {
+        Ok(res) -> res,
+        Err(e) -> panic("concurrent repo task failed: " + e),
+    };
+    assert(isoChild.worktree.branch == "loom/" + isoChild.id);
+    assert(isDir(isoChild.worktree.path));
+    match isoNote {
+        Some(n) -> assert(strContains(n, "auto-isolated worktree")),
+        None -> panic("expected auto-isolated worktree note"),
+    };
+
+    // 6. Recently Done list + Archive API (`POST /api/tasks/:tid/archive`) auto-cleans clean worktree
+    let recentBefore = listRecentDoneTasks(dir, 5);
+    assert(listLen(recentBefore) >= 1);
+    let st = newWebState(dir, false);
+    let r = match buildWebRouter(st) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(r);
+    let rArch = testPostJson(cli, "/api/tasks/" + isoChild.id + "/archive", "{\"archived\":true}");
+    assert(rArch.status == 200);
+    assert(strContains(rArch.bodyText, "\"archived\":true"));
+    match loadTask(dir, isoChild.id) {
+        Ok(archT) -> {
+            assert(archT.archived);
+            assert(archT.worktree.path == "");
+            ()
+        },
+        Err(e) -> panic(e),
+    };
+    // Archived task is excluded from `listRecentDoneTasks`
+    let recentAfter = listRecentDoneTasks(dir, 10);
+    let hasArchived = cell false;
+    let rc = cell recentAfter;
+    while (match @rc { Nil -> false, _ -> true }) {
+        match @rc {
+            Cons(rt, rr) -> {
+                if (rt.id == isoChild.id) { hasArchived <- true };
+                rc <- rr
+            },
+            Nil -> (),
+        }
+    };
+    assert(!@hasArchived);
+
+    // 7. Workspace GC deletes scratch workspace of archived & >14d done tasks while preserving transcripts & active tasks
+    let _ = writeFileAtomic(pathJoin(isoChild.workspaceDir, "scratch.tmp"), "temp");
+    let _ = writeFileAtomic(pathJoin(c1.workspaceDir, "old.tmp"), "old");
+    let _ = writeFileAtomic(pathJoin(dir, "artifacts/keep.txt"), "artifact");
+    // Run GC at `now = 1500 + 15 days` -> cleans `isoChild` (archived) and `c1`/`c2` (cancelled > 14d ago), keeps `topFromChild` (running)
+    let cleanedCount = gcStaleWorkspaces(dir, 1500 + 15 * 86400000, 14 * 86400000);
+    assert(cleanedCount >= 2);
+    assert(!isDir(isoChild.workspaceDir));
+    assert(!isDir(c1.workspaceDir));
+    assert(isDir(topFromChild.workspaceDir));
+    assert(fileExists(pathJoin(dir, "tasks/" + isoChild.id + ".json")));
+    assert(fileExists(pathJoin(dir, "artifacts/keep.txt")));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testTaskCollabParentWakeReuseAndWorkspaceGc")
+}
+
+
+def testZeroThreadTaskActorQueueAndSharedReaper(): Void = {
+    let dir = freshDir("zero_thread_actor_reaper");
+    let _ = ensureLayout(dir);
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Unit test 0-thread Task actor queue: claim once, queue #2 & #3 without spawning, drain FIFO, release cleanly.
+    assert(enqueueOrClaimTaskActor(hub, "t1", "turn 1", 1000));
+    assert(!enqueueOrClaimTaskActor(hub, "t1", "turn 2", 2000));
+    assert(!enqueueOrClaimTaskActor(hub, "t1", "turn 3", 3000));
+    assert(queuedTaskInputCount(hub, "t1") == 2);
+
+    match popNextTaskInputOrRelease(hub, "t1") {
+        Some(QueuedTaskInput { message, tsMs, entrySeq: _ }) -> assert(message == "turn 2" && tsMs == 2000),
+        None -> panic("expected turn 2"),
+    };
+    match popNextTaskInputOrRelease(hub, "t1") {
+        Some(QueuedTaskInput { message, tsMs, entrySeq: _ }) -> assert(message == "turn 3" && tsMs == 3000),
+        None -> panic("expected turn 3"),
+    };
+    assert(match popNextTaskInputOrRelease(hub, "t1") { None -> true, Some(_) -> false });
+    assert(queuedTaskInputCount(hub, "t1") == 0);
+    // Released cleanly: next enqueue claims the actor slot again.
+    assert(enqueueOrClaimTaskActor(hub, "t1", "turn 4", 4000));
+    clearTaskPendingInputs(hub, "t1");
+    assert(match popNextTaskInputOrRelease(hub, "t1") { None -> true, Some(_) -> false });
+
+    // 2. End-to-end async follow-up while Task is running:
+    //    Turn 2 is queued onto the running actor (0 extra threads) and cleanly transitions from
+    //    Turn 1's `TaskDone` back to `TaskRunning` -> `TaskDone` without `cannot complete worker run for task in status done`!
+    let evCh: Chan String = chanUnbounded();
+    let tCmd = "sleep 0.25; printf 'ran:%s' \"$LOOM_TASK_PROMPT\"";
+    let tAsync = newJobTask("t_actor", "Actor follow-up test", "first-step", CliWorker(tCmd), dir, 1000);
+    let _ = saveTask(dir, tAsync);
+    assert(spawnAsyncWorkerEx(dir, hub, "t_actor", "first-step", 1000, evCh));
+    // Immediately send follow-up while Turn 1 is still sleeping: must enqueue with 0 extra threads!
+    match humanMessageTaskWithHub(cfg, hub, "t_actor", "second-step-override", 1100, Some(evCh)) {
+        Ok(_) -> (),
+        Err(e) -> panic("humanMessageTaskWithHub follow-up failed: " + e),
+    };
+    assert(queuedTaskInputCount(hub, "t_actor") <= 1);
+    let doneEv = match chanRecv(evCh) { Some(s) -> s, None -> panic("expected final actor completion event") };
+    assert(strContains(doneEv, "Task t_actor -> done"));
+    assert(strContains(doneEv, "second-step-override"));
+    match loadTask(dir, "t_actor") {
+        Ok(finalT) -> {
+            assert(finalT.status == TaskDone);
+            assert(strContains(finalT.lastResult, "second-step-override"))
+        },
+        Err(e) -> panic("loadTask t_actor failed: " + e),
+    };
+
+    // 3. Shared subprocess timeout reaper (0 per-child watchdog threads):
+    let rHub = newStandaloneHub();
+    markHubExternalReaper(rHub);
+    let child = match procSpawn(cmdOwnGroup(command("/bin/sleep", ["30"]), true)) {
+        Ok(c) -> c,
+        Err(e) -> panic("spawn sleep failed: " + e),
+    };
+    let timedFlag = atomicNew(0);
+    registerChildDeadline(rHub, "sleep_test", child, 5000, timedFlag);
+    assert(activeChildDeadlineCount(rHub) == 1);
+    assert(reapExpiredChildDeadlines(rHub, 4999) == 0);
+    assert(atomicLoad(timedFlag) == 0);
+    assert(reapExpiredChildDeadlines(rHub, 5000) == 1);
+    assert(atomicLoad(timedFlag) == 1);
+    let _ = childWaitTimeout(child, 2000);
+    unregisterChildDeadline(rHub, "sleep_test");
+    assert(activeChildDeadlineCount(rHub) == 0);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testZeroThreadTaskActorQueueAndSharedReaper")
+}
+
+
+def testMcpExeFallbackAndLoadErrorDetection(): Void = {
+    let dir = freshDir("mcp_exe_fallback");
+    let dataDir = pathJoin(dir, "data");
+    let fakeHome = pathJoin(dir, "home");
+    let devBinDir = pathJoin(dataDir, "dev-bin");
+    let localBinDir = pathJoin(pathJoin(fakeHome, ".local"), "bin");
+    let _ = mkdirAll(devBinDir);
+    let _ = mkdirAll(localBinDir);
+
+    let liveExe = pathJoin(dir, "cur_loom");
+    let devExe = pathJoin(devBinDir, "loom");
+    let localExe = pathJoin(localBinDir, "loom");
+    let missingExe = pathJoin(dir, "deleted_build_loom");
+    let _ = writeFileAtomic(liveExe, "bin");
+    let _ = writeFileAtomic(devExe, "bin");
+    let _ = writeFileAtomic(localExe, "bin");
+
+    // 1. Existing exePath is preferred.
+    assert(resolveLoomMcpExecutableWith(Some(liveExe), dataDir, Some(fakeHome)) == liveExe);
+    // 2. Deleted exePath (e.g. `rm -rf build`) falls back to `<dataDir>/dev-bin/loom`.
+    assert(resolveLoomMcpExecutableWith(Some(missingExe), dataDir, Some(fakeHome)) == devExe);
+    // 3. When `<dataDir>/dev-bin/loom` is absent, falls back to `$HOME/.local/bin/loom`.
+    assert(resolveLoomMcpExecutableWith(Some(missingExe), pathJoin(dir, "empty_data"), Some(fakeHome)) == localExe);
+    // 4. When none exist, falls back to bare `"loom"` on PATH.
+    assert(resolveLoomMcpExecutableWith(Some(missingExe), pathJoin(dir, "empty_data"), Some(pathJoin(dir, "empty_home"))) == "loom");
+
+    // 5. `detectLoomMcpLoadError` catches agy/claude/codex MCP server spawn failures without false positives.
+    assert(match detectLoomMcpLoadError("Encountered error in step execution: server name loom failed to load: fork/exec /Users/nomofu/code/loom/build/loom: no such file or directory") {
+        Some(msg) -> strContains(msg, "server name loom failed to load"),
+        None -> false,
+    });
+    assert(match detectLoomMcpLoadError("Everything looks great, task completed.") {
+        None -> true,
+        Some(_) -> false,
+    });
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testMcpExeFallbackAndLoadErrorDetection")
+}
+
+
+def testWorkerSearchSpacesAndPreambleGuidance(): Void = {
+    let dir = freshDir("worker_search_spaces");
+    let _ = ensureLayout(dir);
+
+    // 1. Register main + two custom Spaces (`quant`, `juxu`)
+    let spQuant = SpaceConfig {
+        id: "quant",
+        name: "Quant Research",
+        workdir: "",
+        model: "",
+        thinkingLevel: "",
+        instructions: "",
+        createdAtMs: 1000,
+    };
+    let spJuxu = SpaceConfig {
+        id: "juxu",
+        name: "Juxu IME",
+        workdir: "",
+        model: "",
+        thinkingLevel: "",
+        instructions: "",
+        createdAtMs: 1001,
+    };
+    let _ = saveSpaces(dir, [defaultMainSpace(), spQuant, spJuxu]);
+
+    // 2. Populate distinct Router histories across main, quant, and juxu
+    let mainSess = loadSession(dir, routerSessionIdForSpace("main"));
+    let _ = appendSessionEntry(dir, mainSess, plainEntry(1, 1100, 0, RoleUser, "Main decision: SHARED_TOKEN deploy gateway on port 7420", "", ""));
+    let quantSess = loadSession(dir, routerSessionIdForSpace("quant"));
+    let _ = appendSessionEntry(dir, quantSess, plainEntry(1, 1200, 0, RoleUser, "Quant note: SHARED_TOKEN alpha_decay_half_life = 6h", "", ""));
+    let juxuSess = loadSession(dir, routerSessionIdForSpace("juxu"));
+    let _ = appendSessionEntry(dir, juxuSess, plainEntry(1, 1300, 0, RoleUser, "Juxu note: SHARED_TOKEN wubi86_trie_v3", "", ""));
+
+    // 3. Save tasks across main, quant, and juxu (with transcripts)
+    let tMain = newJobTask("t1", "Main gateway setup", "Configure gateway", CliWorker("echo ok"), "", 2000);
+    let _ = saveTask(dir, tMain);
+    let tQuant = withTaskSpace(newJobTask("t2", "Quant backtest", "Run alpha backtest", CliWorker("echo ok"), "", 2100), "quant", 2100);
+    let _ = saveTask(dir, tQuant);
+    let tJuxu = withTaskSpace(newJobTask("t3", "Juxu trie builder", "Build wubi86 trie", CliWorker("echo ok"), "", 2200), "juxu", 2200);
+    let _ = saveTask(dir, tJuxu);
+    let tJuxuSess = loadSession(dir, "task_t3");
+    let _ = appendSessionEntry(dir, tJuxuSess, plainEntry(1, 2250, 0, RoleAssistant, "Compiled wubi86_trie_v3 successfully", "", ""));
+
+    // 4. MCP tools/list exposes `space` parameter on `loom_search`
+    let listResp = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}") {
+        Some(s) -> s,
+        None -> panic("expected tools/list response"),
+    };
+    assert(strContains(listResp, "\"loom_search\""));
+    assert(strContains(listResp, "\"space\""));
+
+    // 5. Non-main Space Worker (`t2` in `quant`) calls `loom_search(query=...)` -> hits `quant` Router history & tasks, isolated from `main`/`juxu`
+    let quantDefaultReq = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_search\",\"arguments\":{\"caller_task_id\":\"t2\",\"query\":\"SHARED_TOKEN\"}}}";
+    let quantDefaultResp = match handleWorkerMcpJsonLine(dir, quantDefaultReq) {
+        Some(s) -> s,
+        None -> panic("expected quant loom_search response"),
+    };
+    assert(strContains(quantDefaultResp, "alpha_decay_half_life"));
+    assert(!strContains(quantDefaultResp, "wubi86_trie_v3"));
+    assert(!strContains(quantDefaultResp, "deploy gateway on port 7420"));
+
+    // 6. `space="all"` searches Router histories and Tasks across all Spaces
+    let allSpacesReq = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"loom_search\",\"arguments\":{\"caller_task_id\":\"t2\",\"query\":\"SHARED_TOKEN\",\"space\":\"all\"}}}";
+    let allSpacesResp = match handleWorkerMcpJsonLine(dir, allSpacesReq) {
+        Some(s) -> s,
+        None -> panic("expected space=all loom_search response"),
+    };
+    assert(strContains(allSpacesResp, "deploy gateway on port 7420"));
+    assert(strContains(allSpacesResp, "alpha_decay_half_life"));
+    assert(strContains(allSpacesResp, "wubi86_trie_v3"));
+
+    // 7. Explicit `space="juxu"` targets that Space's Router history and tasks; direct `task_id="t3"` reads task transcript
+    let juxuExplicit = workerSearchCoreInSpace(dir, "quant", "SHARED_TOKEN", "juxu", "", 0, 10);
+    assert(strContains(juxuExplicit, "wubi86_trie_v3"));
+    assert(!strContains(juxuExplicit, "alpha_decay_half_life"));
+    let taskDirect = workerSearchCoreInSpace(dir, "quant", "", "", "t3", 0, 10);
+    assert(strContains(taskDirect, "Compiled wubi86_trie_v3 successfully"));
+
+    // 8. No-arg call lists current Space tasks; `space="all"` lists all Spaces' tasks
+    let quantList = workerSearchCoreInSpace(dir, "quant", "", "", "", 0, 10);
+    assert(strContains(quantList, "t2") && !strContains(quantList, "t1") && !strContains(quantList, "t3"));
+    let allList = workerSearchCoreInSpace(dir, "quant", "", "all", "", 0, 10);
+    assert(strContains(allList, "t1") && strContains(allList, "t2") && strContains(allList, "t3"));
+
+    // 9. Worker preamble contains clear `loom_search` usage guidance and plain-file dirs, without pre-injecting a task list
+    let cfg = loadConfig(dir);
+    let preamble = buildWorkerContextPreambleForRecord(cfg, tQuant, "Inspect recent decisions");
+    assert(strContains(preamble, "loom_search(query?, task_id?, space?, from_seq?, count?)"));
+    assert(strContains(preamble, "space=\"all\""));
+    assert(strContains(preamble, "space=\"<id>\""));
+    assert(strContains(preamble, pathJoin(dir, "sessions") + "/"));
+    assert(strContains(preamble, pathJoin(dir, "tasks") + "/"));
+    assert(strContains(preamble, pathJoin(dir, "workspaces") + "/"));
+    assert(!strContains(preamble, "Main gateway setup"));
+    assert(!strContains(preamble, "Juxu trie builder"));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWorkerSearchSpacesAndPreambleGuidance")
+}
+
+
+def testMcpLiveForwardNoOfflineFallbackRetryTimeoutsAndLoopback(): Void = {
+    let dir = freshDir("mcp_live_forward_guard");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Loopback URL detection (bypassing TUN/system proxies strictly for loopback hosts)
+    assert(isLoopbackHttpUrl("http://127.0.0.1:7420/api/router/tool"));
+    assert(isLoopbackHttpUrl("http://127.0.0.1/api"));
+    assert(isLoopbackHttpUrl("http://127.0.0.1"));
+    assert(isLoopbackHttpUrl("https://127.0.0.1:8443/x?a=1"));
+    assert(isLoopbackHttpUrl("http://localhost:7420/api/worker/post"));
+    assert(isLoopbackHttpUrl("https://LOCALHOST/api"));
+    assert(isLoopbackHttpUrl("http://[::1]:7420/api/router/tool"));
+    assert(isLoopbackHttpUrl("http://[::1]/api"));
+    assert(isLoopbackHttpUrl("http://[::1]"));
+    assert(!isLoopbackHttpUrl("http://127.0.0.1.evil.com/api"));
+    assert(!isLoopbackHttpUrl("http://localhost.example.com/api"));
+    assert(!isLoopbackHttpUrl("http://127.0.0.1@evil.com/api"));
+    assert(!isLoopbackHttpUrl("https://api.github.com/repos"));
+    assert(!isLoopbackHttpUrl("file:///etc/passwd"));
+    assert(!isLoopbackHttpUrl(""));
+
+    // 2. Per-tool timeout tiering
+    assert(routerMcpToolTimeoutMs("web_search") == 75000);
+    assert(routerMcpToolTimeoutMs("http_request") == 75000);
+    assert(routerMcpToolTimeoutMs("send_message") == 45000);
+    assert(routerMcpToolTimeoutMs("task_create") == 45000);
+    assert(routerMcpToolTimeoutMs("task_update") == 45000);
+    assert(routerMcpToolTimeoutMs("task_send") == 30000);
+    assert(routerMcpToolTimeoutMs("search") == 30000);
+    assert(routerMcpToolTimeoutMs("task_cancel") == 30000);
+    assert(routerMcpToolTimeoutMs("trigger_create") == 30000);
+    assert(workerMcpToolTimeoutMs("loom_post") == 45000);
+    assert(workerMcpToolTimeoutMs("loom_task_create") == 45000);
+    assert(workerMcpToolTimeoutMs("loom_ask_human") == 30000);
+    assert(workerMcpToolTimeoutMs("loom_task_send") == 30000);
+    assert(workerMcpToolTimeoutMs("loom_task_cancel") == 30000);
+    assert(workerMcpToolTimeoutMs("loom_trigger_create") == 30000);
+    assert(workerMcpToolTimeoutMs("loom_job_start") == 30000);
+    assert(workerMcpToolTimeoutMs("loom_job_stop") == 30000);
+
+    // 3. Connect-error retry policy: retry ONLY `curl exit=7:`, NEVER retry timeouts/post-connect errors
+    assert(isRetryableLiveApiConnectError("curl exit=7: Failed to connect to 127.0.0.1 port 7420"));
+    assert(!isRetryableLiveApiConnectError("curl exit=28: Operation timed out after 15000 milliseconds"));
+    assert(!isRetryableLiveApiConnectError("http_request timed out after 30000ms"));
+    assert(!isRetryableLiveApiConnectError("curl exit=52: Empty reply from server"));
+    assert(!isRetryableLiveApiConnectError("curl exit=56: Recv failure"));
+
+    // 3a. Recovers on 3rd attempt when first two hit curl exit=7
+    let attemptsRecover = cell 0;
+    let recRes = forwardLiveApiWithRetry(3, 0, () -> {
+        attemptsRecover <- @attemptsRecover + 1;
+        if (@attemptsRecover < 3) {
+            Err("curl exit=7: Connection refused")
+        } else {
+            Ok("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"message\":\"recovered\"}")
+        }
+    });
+    assert(@attemptsRecover == 3);
+    assert(match recRes { Ok(s) -> strContains(s, "recovered"), Err(_) -> false });
+
+    // 3b. Caps retries at maxRetries (1 initial + 3 retries = 4 total attempts)
+    let attemptsExhaust = cell 0;
+    let exRes = forwardLiveApiWithRetry(3, 0, () -> {
+        attemptsExhaust <- @attemptsExhaust + 1;
+        Err("curl exit=7: Connection refused")
+    });
+    assert(@attemptsExhaust == 4);
+    assert(match exRes { Err(e) -> strContains(e, "curl exit=7:"), Ok(_) -> false });
+
+    // 3c. Timeout error (`exit=28`) executes ONCE with zero retries
+    let attemptsTimeout = cell 0;
+    let toRes = forwardLiveApiWithRetry(3, 0, () -> {
+        attemptsTimeout <- @attemptsTimeout + 1;
+        Err("curl exit=28: Operation timed out")
+    });
+    assert(@attemptsTimeout == 1);
+    assert(match toRes { Err(e) -> strContains(e, "curl exit=28:"), Ok(_) -> false });
+
+    // 4. Router MCP dispatch: `Some(Err(...))` returns error and NEVER calls `offlineRouterExec`,
+    //    and attaches `deadline_ms` so late queued requests cannot execute after client timeout.
+    let seenCell = cell 1;
+    let offlineCalls = cell 0;
+    let observedTimeout = cell 0;
+    let observedBody = cell "";
+    let failForward = (_ep: String, body: String, tms: Int) -> {
+        observedTimeout <- tms;
+        observedBody <- body;
+        Some(Err("curl exit=28: Operation timed out after 30000 milliseconds"))
+    };
+    let offlineExec = (_nm: String, _a: Value, _src: String, s: Int) -> {
+        offlineCalls <- @offlineCalls + 1;
+        ("offline executed", false, s + 1)
+    };
+    let (rErrMsg, rIsErr) = dispatchRouterMcpToolWithForward(
+        "task_send",
+        VObj([("task_id", VStr("t1")), ("message", VStr("ping"))]),
+        seenCell,
+        failForward,
+        offlineExec
+    );
+    assert(rIsErr);
+    assert(strContains(rErrMsg, "curl exit=28"));
+    assert(strContains(@observedBody, "\"deadline_ms\":"));
+    assert(@offlineCalls == 0);
+    assert(@observedTimeout == 30000);
+    assert(@seenCell == 1);
+
+    // Expired `deadline_ms` on `/api/router/tool` is rejected before any side effects execute.
+    let stDl = newWebState(dir, false);
+    let rDl = match buildWebRouter(stDl) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter deadline test failed: " + e),
+    };
+    let cDl = testClient(rDl);
+    let expiredResp = testPostJson(
+        cDl,
+        "/api/router/tool",
+        "{\"tool\":\"task_create\",\"args\":{\"title\":\"Expired\",\"content\":\"Must not run\"},\"space_id\":\"main\",\"deadline_ms\":1000}"
+    );
+    assert(expiredResp.status == 400 && strContains(expiredResp.bodyText, "expired"));
+    assert(listLen(listTasks(dir)) == 0);
+
+    // Verify slow router tools forward their higher timeout budget
+    let _ = dispatchRouterMcpToolWithForward(
+        "web_search",
+        VObj([("query", VStr("loom"))]),
+        seenCell,
+        failForward,
+        offlineExec
+    );
+    assert(@observedTimeout == 75000);
+    assert(@offlineCalls == 0);
+    let _ = dispatchRouterMcpToolWithForward(
+        "task_create",
+        VObj([("title", VStr("t")), ("content", VStr("c"))]),
+        seenCell,
+        failForward,
+        offlineExec
+    );
+    assert(@observedTimeout == 45000);
+    assert(@offlineCalls == 0);
+
+    // 5. Router MCP dispatch: `None` (true offline CLI mode) invokes `offlineRouterExec` and advances `seenCell`
+    let noneForward = (_ep: String, _body: String, _tms: Int) -> None;
+    let (rOffMsg, rOffErr) = dispatchRouterMcpToolWithForward(
+        "send_message",
+        VObj([("text", VStr("offline hi"))]),
+        seenCell,
+        noneForward,
+        offlineExec
+    );
+    assert(!rOffErr && rOffMsg == "offline executed");
+    assert(@offlineCalls == 1);
+    assert(@seenCell == 2);
+
+    // 6. Worker MCP dispatch: seed a running Task `t1` and verify `Some(Err(...))` NEVER mutates disk offline
+    let seeded = newJobTask("t1", "Worker test", "Do work", CliWorker("agy"), "", 1000);
+    let _ = match saveTask(dir, seeded) { Ok(_) -> (), Err(e) -> panic(e) };
+    let workerFailForward = (_ep: String, _body: String, tms: Int) -> {
+        observedTimeout <- tms;
+        Some(Err("curl exit=28: Operation timed out"))
+    };
+
+    // 6a. loom_ask_human -> error, task remains TaskRunning, no card created
+    let (wAskMsg, wAskErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_ask_human", VObj([("task_id", VStr("t1")), ("question", VStr("Approve?"))]), 2000, workerFailForward
+    );
+    assert(wAskErr && strContains(wAskMsg, "curl exit=28") && @observedTimeout == 30000);
+    assert(match loadTask(dir, "t1") { Ok(t) -> t.status == TaskRunning, Err(_) -> false });
+
+    // 6b. loom_post -> error, no session entry written offline, timeout == 45000
+    let (wPostMsg, wPostErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_post", VObj([("task_id", VStr("t1")), ("text", VStr("progress"))]), 2100, workerFailForward
+    );
+    assert(wPostErr && strContains(wPostMsg, "curl exit=28") && @observedTimeout == 45000);
+    assert(listLen(loadSession(dir, "task_t1").entries) == 0);
+
+    // 6c. loom_task_create -> error, no child task created offline, timeout == 45000
+    let (wCreateMsg, wCreateErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_task_create", VObj([("caller_task_id", VStr("t1")), ("title", VStr("Child")), ("content", VStr("Sub"))]), 2200, workerFailForward
+    );
+    assert(wCreateErr && strContains(wCreateMsg, "curl exit=28") && @observedTimeout == 45000);
+    assert(listLen(listTasks(dir)) == 1);
+
+    // 6d. loom_task_send -> error, no message appended offline
+    let (wSendMsg, wSendErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_task_send", VObj([("caller_task_id", VStr("t2")), ("task_id", VStr("t1")), ("message", VStr("hi"))]), 2300, workerFailForward
+    );
+    assert(wSendErr && strContains(wSendMsg, "curl exit=28") && @observedTimeout == 30000);
+    assert(listLen(loadSession(dir, "task_t1").entries) == 0);
+
+    // 6e. loom_trigger_create -> error, no trigger task created offline
+    let (wTrigMsg, wTrigErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_trigger_create", VObj([("title", VStr("T")), ("content", VStr("C")), ("in_minutes", VInt(5))]), 2400, workerFailForward
+    );
+    assert(wTrigErr && strContains(wTrigMsg, "curl exit=28"));
+    assert(listLen(listTasks(dir)) == 1);
+
+    // 6f. loom_job_start / loom_job_stop / loom_task_cancel -> error, no offline side effects
+    let (wJobStartMsg, wJobStartErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_job_start", VObj([("task_id", VStr("t1")), ("name", VStr("j")), ("command", VStr("echo hi"))]), 2500, workerFailForward
+    );
+    assert(wJobStartErr && strContains(wJobStartMsg, "curl exit=28"));
+    assert(listLen(queryBgJobs(dir, "", true)) == 0);
+
+    let (wJobStopMsg, wJobStopErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_job_stop", VObj([("job_id", VStr("j1"))]), 2600, workerFailForward
+    );
+    assert(wJobStopErr && strContains(wJobStopMsg, "curl exit=28"));
+
+    let (wCanMsg, wCanErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_task_cancel", VObj([("caller_task_id", VStr("t0")), ("task_id", VStr("t1"))]), 2700, workerFailForward
+    );
+    assert(wCanErr && strContains(wCanMsg, "curl exit=28"));
+    assert(match loadTask(dir, "t1") { Ok(t) -> t.status == TaskRunning, Err(_) -> false });
+
+    // 7. Worker MCP offline mode (`None`) still persists updates & task messages cleanly
+    let (wOffPostMsg, wOffPostErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_post", VObj([("task_id", VStr("t1")), ("text", VStr("offline update"))]), 2800, noneForward
+    );
+    assert(!wOffPostErr && strContains(wOffPostMsg, "Posted update #1"));
+    assert(listLen(loadSession(dir, "task_t1").entries) == 1);
+
+    // 8. Lazy session/memory execution in `executeRouterToolDirectInSpace` (including `send_message` fast-path held check,
+    //    `search` task-board & task_id paths, and `memory_update` global mode)
+    let outMem = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "c_mem",
+        "memory_update", VObj([("scope", VStr("global")), ("mode", VStr("append")), ("content", VStr("- lazy mem ok"))]), 3000, None
+    );
+    assert(outMem.ok && strContains(loadMemory(dir).content, "lazy mem ok"));
+
+    let outBoard = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "c_board",
+        "search", VObj([]), 3100, None
+    );
+    assert(outBoard.ok && strContains(outBoard.output, "t1"));
+
+    let outTaskSearch = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "c_tsearch",
+        "search", VObj([("task_id", VStr("t1"))]), 3200, None
+    );
+    assert(outTaskSearch.ok && strContains(outTaskSearch.output, "offline update"));
+
+    // Seed user #1 + #2 on router session and verify fast-path `send_message` holds then succeeds
+    let rs0 = loadSession(dir, "router");
+    let rs1 = match appendSessionEntry(dir, rs0, plainEntry(1, 3300, 1, RoleUser, "u1", "", "")) { Ok(s) -> s, Err(e) -> panic(e) };
+    let _ = match appendSessionEntry(dir, rs1, plainEntry(2, 3400, 1, RoleUser, "u2", "", "")) { Ok(s) -> s, Err(e) -> panic(e) };
+    let outHeld = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 1, "c_sm1",
+        "send_message", VObj([("text", VStr("stale"))]), 3500, None
+    );
+    assert(outHeld.ok && strContains(outHeld.output, "held:") && outHeld.seenUserSeq == 2);
+    let outSent = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 2, "c_sm2",
+        "send_message", VObj([("text", VStr("fresh reply"))]), 3600, None
+    );
+    assert(outSent.ok && strContains(outSent.output, "sent visible message") && !strContains(outSent.output, "held:"));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testMcpLiveForwardNoOfflineFallbackRetryTimeoutsAndLoopback")
+}
+
+
+def testWorkerStatusWaitingWatchingAndAgySubagentLiveness(): Void = {
+    // 1. Pure `parseAgySubagentProgress` scopes to the latest `USER_INPUT` turn and counts completed subagents via `sender=<id>`.
+    let sampleTranscript = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"old turn\"}\n"
+        + "{\"step_index\":1,\"type\":\"GENERIC\",\"content\":\"Created the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"old-sub-0\\\"\\n}\"}\n"
+        + "{\"step_index\":10,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"current turn\"}\n"
+        + "{\"step_index\":11,\"type\":\"GENERIC\",\"content\":\"Created the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"sub-a\\\",\\n  \\\"logAbsoluteUri\\\": \\\"file:///tmp/gem/antigravity-cli/brain/sub-a/.system_generated/logs/transcript.jsonl\\\"\\n}\"}\n"
+        + "{\"step_index\":12,\"type\":\"GENERIC\",\"content\":\"Created the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"sub-b\\\"\\n}\"}\n"
+        + "{\"step_index\":13,\"type\":\"GENERIC\",\"content\":\"Created the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"sub-c\\\"\\n}\"}\n"
+        + "{\"step_index\":14,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] timestamp=2026-12-07T14:30:01Z sender=sub-b priority=HIGH content=done\"}\n";
+    let (tot1, done1, pending1) = parseAgySubagentProgress(sampleTranscript, "/tmp/gem");
+    assert(tot1 == 3);
+    assert(done1 == 1);
+    assert(listLen(pending1) == 2);
+    assert(isSubagentLaunchToolName("Run invoke_subagent"));
+    assert(isSubagentLaunchToolName("invoke_subagent"));
+    assert(!isSubagentLaunchToolName("edit_file"));
+
+    // 2. Pure `detectAgyLogRetryNotice` detects active 503/429 retries and clears once streaming resumes.
+    let retry503 = "I1207 22:30:22 machine_generate.go:596] Run: attempt 1 failed (HTTP 503): No capacity available, retrying in 4s\n";
+    match detectAgyLogRetryNotice(retry503) {
+        Some(msg) -> assert(strContains(msg, "upstream busy")),
+        None -> panic("expected 503 retry notice"),
+    };
+    let resumedLog = retry503 + "I1207 22:30:26 http_helpers.go:817] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\n";
+    assert(match detectAgyLogRetryNotice(resumedLog) { None -> true, Some(_) -> false });
+
+    // 3. `parseAcpUpdateFrames` preserves distinct `PEvPhase` kinds (`writing`, `thinking`, `requesting`).
+    let msgFrame = match jsonParse("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hello\"}}") {
+        Ok(v) -> parseAcpUpdateFrames(v),
+        Err(e) -> panic(e),
+    };
+    let sawWritingPhase = cell false;
+    let curM = cell msgFrame;
+    while (match @curM { Nil -> false, _ -> true }) {
+        match @curM {
+            Cons(ev, rest) -> {
+                curM <- rest;
+                match ev {
+                    PEvPhase { kind, text: _ } if (kind == "writing") -> sawWritingPhase <- true,
+                    _ -> (),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    assert(@sawWritingPhase);
+
+    // 4. TaskWaiting lifecycle, `loom_wait` Worker MCP tool, `/api/worker/wait`, `detectAutoWaitReason`, & `TaskDto.watching`.
+    let dir = freshDir("worker_waiting_watching");
+    let _ = ensureLayout(dir);
+    let hub = newStandaloneHub();
+    let cfg = loadConfig(dir);
+
+    let t1 = newJobTask("t1", "Parent orchestration", "Run child work", CliWorker("agy"), dir, 1000);
+    let _ = saveTask(dir, t1);
+
+    // `workerWaitCore` transitions to `TaskWaiting`, writes `loom_wait` timeline entry, and sets phaseKind.
+    let waited = match workerWaitCore(dir, Some(hub), "t1", "Waiting for 2 subtasks", false, 1500) {
+        Ok(wt) -> wt,
+        Err(e) -> panic("workerWaitCore failed: " + e),
+    };
+    match waited.status {
+        TaskWaiting(r) -> assert(r == "Waiting for 2 subtasks"),
+        _ -> panic("expected TaskWaiting"),
+    };
+    assert(getTaskPhaseKind(hub, "t1") == "waiting");
+    // Persisted cleanly on disk & counted in `listOpenTasksForSpace`
+    let reloaded = match loadTask(dir, "t1") { Ok(rt) -> rt, Err(e) -> panic(e) };
+    match reloaded.status {
+        TaskWaiting(r) -> assert(r == "Waiting for 2 subtasks"),
+        _ -> panic("expected persisted TaskWaiting"),
+    };
+    assert(listLen(listOpenTasksForSpace(dir, "main")) == 1);
+    // Crash recovery & stale watchdog MUST NOT touch intentional `TaskWaiting`!
+    assert(match recoverInterruptedTask(reloaded, 999999) { None -> true, Some(_) -> false });
+    assert(listLen(checkStaleActiveTasksEx(cfg, hub, 999999999, 60000)) == 0);
+    // `humanDeleteTask` refuses deleting a waiting task
+    assert(match router.humanDeleteTask(cfg, hub, "t1") { Err(_) -> true, Ok(_) -> false });
+
+    // `tools/list` exposes `loom_wait` and HTTP `/api/worker/wait` + `/api/tasks/t1` expose `status="waiting"`, `phaseKind`, `watching`.
+    let toolsJson = match handleWorkerMcpJsonLine(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}") {
+        Some(s) -> s,
+        None -> panic("expected tools/list response"),
+    };
+    assert(strContains(toolsJson, "loom_wait"));
+
+    let st = newWebState(dir, false);
+    let webRouter = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(webRouter);
+    let rWait = testPostJson(cli, "/api/worker/wait", "{\"task_id\":\"t1\",\"reason\":\"Waiting on CI\",\"watch\":false}");
+    assert(rWait.status == 200);
+    let rDet = testGet(cli, "/api/tasks/t1");
+    assert(rDet.status == 200);
+    let td: TaskDetailDto = match testRespJson(rDet) {
+        Ok(x) -> x,
+        Err(_) -> panic("decode /api/tasks/t1 failed"),
+    };
+    assert(td.task.status == "waiting");
+    assert(td.task.statusDetail == "Waiting on CI");
+    assert(td.task.phaseKind == "waiting");
+    assert(!td.task.watching);
+
+    // Follow-up resumes `TaskWaiting` cleanly into `TaskRunning`.
+    let resumed = match acceptTaskFollowup(reloaded, 3000) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("acceptTaskFollowup failed: " + e),
+    };
+    assert(resumed.status == TaskRunning);
+    let _ = saveTask(dir, resumed);
+
+    // `detectAutoWaitReason` detects open led child task & running watch job.
+    let child = withTaskParent(newJobTask("t2", "Child track", "Do part A", CliWorker("agy"), dir, 3100), "t1", 3100);
+    let _ = saveTask(dir, child);
+    match detectAutoWaitReason(dir, "t1") {
+        Some((msg, isW)) -> assert(strContains(msg, "1 subtask") && !isW),
+        None -> panic("expected auto-wait reason for open child task"),
+    };
+    // TriggerTask idle between ticks reports `watching = true` and `phaseKind = "watching"` via `/api/tasks/t3`.
+    let trig = newTriggerTask("t3", "CI Sentinel", "check ci", 0, 60000, "", 0, "true", "", "", 0, CliWorker("agy"), dir, 3200);
+    let _ = saveTask(dir, trig);
+    let rTrig = testGet(cli, "/api/tasks/t3");
+    assert(rTrig.status == 200);
+    let trigDet: TaskDetailDto = match testRespJson(rTrig) {
+        Ok(x) -> x,
+        Err(_) -> panic("decode /api/tasks/t3 failed"),
+    };
+    assert(trigDet.task.watching);
+    assert(trigDet.task.phaseKind == "watching");
+
+    // `inferPhaseKindFromText` classifies distinct live phases cleanly.
+    assert(inferPhaseKindFromText("Waiting for subagents (2/4 done)…") == "waiting_subagents");
+    assert(inferPhaseKindFromText("Waiting for model…") == "requesting");
+    assert(inferPhaseKindFromText("Writing…") == "writing");
+    assert(inferPhaseKindFromText("Thinking…") == "thinking");
+    assert(inferPhaseKindFromText("Retrying model request…") == "retrying");
+    assert(inferPhaseKindFromText("Running command…") == "tool");
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWorkerStatusWaitingWatchingAndAgySubagentLiveness")
+}
+
+
+def testWaitOverdueNudgeOpenToolPhaseAndHungToolWatchdog(): Void = {
+    let dir = freshDir("wait_nudge_tool_guard");
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. `setTaskPhaseDisplayOnly` restores running tool phase WITHOUT resetting `lastActivityMs`
+    setTaskProgressWithKind(hub, "t_phase", "writing", "Writing…");
+    let act0 = getTaskLastActivityMs(hub, "t_phase");
+    assert(act0 > 0);
+    sleepMs(15);
+    setTaskPhaseDisplayOnly(hub, "t_phase", "tool", "Running lldb…");
+    assert(getTaskPhaseKind(hub, "t_phase") == "tool");
+    assert(getTaskProgress(hub, "t_phase") == "Running lldb…");
+    assert(getTaskLastActivityMs(hub, "t_phase") == act0);
+
+    // 2. Background agy `acp.log` housekeeping noise does NOT trigger retry/liveness
+    let noiseLog = "I1208 13:17:36 fetchAvailableModels\nI1208 13:23:37 loadCodeAssist\nI1208 14:15:37 token refreshed\n";
+    assert(match detectAgyLogRetryNotice(noiseLog) { None -> true, Some(_) -> false });
+
+    // 3. `loom_wait` persists `seconds`/`waitUntilMs`, postpones while a `watch` job is running,
+    //    and wakes + records `wait_overdue` once overdue with no running watch job!
+    let t0 = newJobTask("t_wait_due", "Wait overdue test", "Wait for CI", CliWorker("agy"), dir, 100000);
+    let _ = match saveTask(dir, t0) { Ok(()) -> (), Err(e) -> panic(e) };
+    let waited = match workerWaitCoreWithSeconds(dir, Some(hub), "t_wait_due", "Waiting on external CI", false, 120, 100000) {
+        Ok(tw) -> tw,
+        Err(e) -> panic(e),
+    };
+    assert(waited.waitSeconds == 120);
+    assert(waited.waitUntilMs == 220000);
+    let reloaded = match loadTask(dir, "t_wait_due") { Ok(x) -> x, Err(e) -> panic(e) };
+    assert(reloaded.waitSeconds == 120 && reloaded.waitUntilMs == 220000);
+
+    // Before deadline: no overdue events
+    let evsEarly = checkOverdueWaitingTasksEx(cfg, hub, 219000, None);
+    assert(listLen(evsEarly) == 0);
+
+    // While a `watch` background job is running: postpones deadline instead of waking spuriously
+    let watchJob = match startBgJob(dir, hub, "t_wait_due", "sleep 20", "ci-watch", dir, true, None, 105000) {
+        Ok(j) -> j,
+        Err(e) -> panic(e),
+    };
+    let evsWatch = checkOverdueWaitingTasksEx(cfg, hub, 225000, None);
+    assert(listLen(evsWatch) == 0);
+    let postponed = match loadTask(dir, "t_wait_due") { Ok(x) -> x, Err(e) -> panic(e) };
+    assert(postponed.waitUntilMs == 345000);
+    let _ = stopBgJob(dir, hub, watchJob.id, 226000);
+
+    // Once watch job stopped and deadline elapsed: wakes to TaskRunning, clears deadline, appends `wait_overdue` notice
+    let evsOverdue = checkOverdueWaitingTasksEx(cfg, hub, 350000, None);
+    assert(listLen(evsOverdue) == 1);
+    match evsOverdue {
+        Cons(EvtWaitOverdue { taskId, title: _, waitedSec }, Nil) -> {
+            assert(taskId == "t_wait_due");
+            assert(waitedSec == 120)
+        },
+        _ -> panic("expected EvtWaitOverdue"),
+    };
+    let woken = match loadTask(dir, "t_wait_due") { Ok(x) -> x, Err(e) -> panic(e) };
+    assert(match woken.status { TaskRunning -> true, _ -> false });
+    assert(woken.waitUntilMs == 0 && woken.waitSeconds == 0);
+    let wSess = loadSession(dir, "task_t_wait_due");
+    assert(listAny(wSess.entries, (e: TranscriptEntry) -> e.toolName == "wait_overdue"));
+    assert(strContains(buildWaitOverduePrompt("Waiting on external CI", 120), "Waiting on external CI"));
+
+    // 4. Hung foreground tool call (`openToolCalls > 0`):
+    //    - At `stallTimeoutMs` (120ms): NOT killed yet (gets nudged instead of premature kill)
+    //    - At `openToolStallTimeoutMs` (360ms = 3x): reaped with `stalledFlag == 2` and clear error message!
+    let mockHungToolScript = pathJoin(dir, "mock_hung_tool.py");
+    let pySrc = "import json, sys, time\n"
+        + "for line in sys.stdin:\n"
+        + "    line = line.strip()\n"
+        + "    if not line: continue\n"
+        + "    msg = json.loads(line)\n"
+        + "    m = msg.get('method', '')\n"
+        + "    rid = msg.get('id')\n"
+        + "    if m == 'initialize':\n"
+        + "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n"
+        + "    elif m == 'session/new':\n"
+        + "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'s-hung-tool','models':{'availableModels':[{'modelId':'gemini-4-neon','name':'Gemini 4'}]}}}), flush=True)\n"
+        + "    elif m == 'session/prompt' and not str(rid).startswith('steer:'):\n"
+        + "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'update':{'sessionUpdate':'tool_call','toolCallId':'tc1','title':'lldb','rawInput':{'cmd':'lldb'}}}}), flush=True)\n"
+        + "        time.sleep(30)\n";
+    let _ = match writeFileAtomic(mockHungToolScript, pySrc) { Ok(()) -> (), Err(e) -> panic(e) };
+    let dummyAcc = AccountConfig {
+        id: "mock_acc",
+        name: "Mock",
+        enabled: true,
+        providerKind: ProviderAgyCli,
+        home: "",
+        machine: true,
+        billedPerUse: false,
+        fallback: false,
+        priority: 1,
+        maxConcurrentSessions: 0,
+        accountKey: "",
+        host: "",
+        port: 0,
+        useTls: false,
+        path: "",
+        apiKey: "",
+        model: "",
+        decideModel: "",
+        thinkingLevel: "",
+        models: Nil,
+        disabledModels: Nil,
+        env: Nil,
+    };
+    let spec = PersistentOpenSpec {
+        sessionKey: "task:t_hung_tool",
+        protocol: ProtoAgyAcp,
+        dataDir: dir,
+        workdir: dir,
+        account: dummyAcc,
+        model: "",
+        thinkingLevel: "",
+        resumeSessionId: "",
+        isRouter: false,
+        systemPromptPath: "",
+        staticSystemPrompt: "",
+        promptVersion: "",
+        mcpServers: Nil,
+        extraEnv: Nil,
+        addDirs: Nil,
+        hasImages: false,
+        artifactsDir: "",
+        idleTtlMs: 60000,
+        stallTimeoutMs: 150,
+    };
+    let cmd = command("python3", ["-u", mockHungToolScript]);
+    match acquireOrOpenPersistentSessionWithCmd(hub, spec, Some(cmd), () -> false) {
+        POpenReady { handle: h, resumedOk: _, sessionId: _, reused: _ } -> {
+            let sawNudgeNote = cell false;
+            let nudgeSentOk = atomicNew(0);
+            let nudgePreservedAct = atomicNew(0);
+            let _ = spawn(() -> {
+                sleepMs(220);
+                // At ~220ms (> 150ms stallTimeoutMs, < 450ms openToolStallTimeoutMs): still alive!
+                let r1 = reapPersistentSessions(hub, monotonicMs());
+                assert(r1 == 0);
+                // System wait nudge writes in-flight steer WITHOUT resetting `lastActivityMonoMs`
+                let actBefore = atomicLoad(h.lastActivityMonoMs);
+                if (trySystemNudgePersistentSession(hub, "task:t_hung_tool", "[Loom Wait Nudge] check hung tool")) {
+                    atomicStore(nudgeSentOk, 1)
+                };
+                if (atomicLoad(h.lastActivityMonoMs) == actBefore) {
+                    atomicStore(nudgePreservedAct, 1)
+                };
+                sleepMs(60);
+                // Past `openToolStallTimeoutMs` (1500ms): STILL reaped as hung tool despite nudge!
+                let r2 = reapPersistentSessions(hub, monotonicMs() + 2000);
+                assert(r2 >= 1)
+            });
+            let res = runTurnOnPersistentHandle(hub, h, "run lldb", Nil, 0, (ev: PersistentEvent) -> match ev {
+                PEvSystemNote { toolName, text: _ } if (toolName == "wait_nudge") -> sawNudgeNote <- true,
+                _ -> (),
+            });
+            match res {
+                PTurnErr { err, sessionId: _, hadSideEffects: _, toolsLost: _, stalled, resumeCorrupted: _, unconsumedSteers: _ } -> {
+                    assert(stalled);
+                    assert(strContains(err, "while running tool"))
+                },
+                _ -> panic("expected hung-tool PTurnErr"),
+            };
+            assert(atomicLoad(nudgeSentOk) == 1);
+            assert(atomicLoad(nudgePreservedAct) == 1);
+            assert(!trySystemNudgePersistentSession(hub, "task:t_hung_tool", "ping"));
+            let _ = @sawNudgeNote;
+            ()
+        },
+        _ -> panic("failed to open mock hung tool session"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWaitOverdueNudgeOpenToolPhaseAndHungToolWatchdog")
+}
+
+
+def main(): Void = {
+    testAsyncBackgroundWorkerAndWatchdog();
+    testGitWorktreeAndDiff();
+    testRuntimeHubLockAndRealCancel();
+    testMcpPassthroughAndMultimodalArtifacts();
+    testWebSearchHttpRequestWebhookAndDiff();
+    testWorkerMcpBridgeCardsAndPreservedNeedsInput();
+    testWorkerBackgroundJobsLifecycleNotifyAndMcp();
+    testTaskCollabParentWakeReuseAndWorkspaceGc();
+    testZeroThreadTaskActorQueueAndSharedReaper();
+    testMcpExeFallbackAndLoadErrorDetection();
+    testWorkerSearchSpacesAndPreambleGuidance();
+    testMcpLiveForwardNoOfflineFallbackRetryTimeoutsAndLoopback();
+    testWorkerStatusWaitingWatchingAndAgySubagentLiveness();
+    testWaitOverdueNudgeOpenToolPhaseAndHungToolWatchdog();
+    printLn("ALL WORKER_MCP_TEST PASSED")
+}

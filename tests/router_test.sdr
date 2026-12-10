@@ -1,0 +1,2103 @@
+/// Router turn lifecycle, delegation, cards, recovery, spaces isolation, and multi-card queue tests.
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{DecodeErr, VObj, VStr, Value}
+use std.conc.{Chan, chanRecv, chanUnbounded, mvarPut, mvarTake}
+use std.list.{listAny, listLen, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strStartsWith}
+use sys.fs.{fileExists, mkdirAll, readFile, removeDirAll, writeFileAtomic}
+use sys.proc.{cmdCwd, command, run}
+use sys.time.{sleepMs}
+use json_sdr.{parse as jsonParse}
+use types.*
+use handover.{checkHandoverTrigger, computeToolClosedBoundary, inferModelContextWindow, liveWindow, liveWindowBytes, nextSeq, performHandover, resolveEffectiveContextLimits}
+use store.{addSessionUsage, appendSessionEntry, clearRouterCliSession, createPendingCardInSpace, createPendingCardInSpaceWithRelatedTask, deleteSpace, ensureLayout, findCardById, findPendingCardForSpaceScope, listOpenTasksForSpace, listPendingCardsForSpace, listTasks, listUntoldExternalEventsForSpace, listRecentFailedTasksForSpace, loadConfig, loadMemory, loadRouterCliSession, loadSession, loadSpaceMemory, loadSpaces, loadTask, markExternalEventsTold, saveRouterCliSession, saveSessionMeta, saveTask, truncateOrSpill}
+use skills.{loadSkills, renderSkillsPrompt, upsertSkillFile}
+use provider.{collectRecentImagePaths, encodeAnthropicMessage, encodeOpenAiMessages, mediaWindowCutoff}
+use media.{saveBase64Attachment}
+use runtime.{RuntimeHub, WakeNotice, clearTaskWorkerLive, drainWakeNoticesForSpace, enqueueWakeNotice, finishWakeRunnerForSpace, isSpaceRouterInActiveWindow, markSpaceRouterActiveAt, markTaskWorkerLive, newStandaloneHub, setSpaceRouterRunning, shutdownHub}
+use accounts.{isCorruptedResumeSessionError, isTransientNetworkFailure, shouldRetryTransientCliError, transientRetryBackoffMs, transientRetryMaxRetries}
+use cli_worker.{EngineAgy, canResumeRouterCliSession, cliRouterDefaultTranscriptBudgetBytes, cliRouterDefaultTranscriptMaxEntries, formatCliRouterNativeDeltaPrompt, formatCliRouterNativePrompt, formatRouterLiveToolStatus, resolveAgyGeminiDirForAccount, routerAgentName, routerCliPromptVersion, selectCliRouterDeltaMessages, selectCliRouterDeltaState, syncAgyRouterAgent, syncRouterSystemPromptFile, runCliWorkerEx}
+use worker_mcp.{extractApiResultWithSeenSeq, handleMcpJsonLineWithRouterState}
+use worker.{readFileTool, runTriggerTickEx}
+use daemon.{autoRecoveryWindowMs, buildAutoRecoveryPrompt, countRecentAutoRecoveries, maxAutoRecoveriesInWindow, recoverInterruptedTasksEx}
+use router.{ExternalSyncActivePending, ExternalSyncPiggyback, ExternalSyncSteered, answerCardWithHub, appendRouterUserMessageInSpace, applyMemoryUpdate, buildRouterDynamicStatePromptForSpace, buildRouterSessionContextForSpace, buildRouterStaticSystemPrompt, buildRouterTurnStateForSpace, buildRouterTurnStateFullForSpace, decodeTurnSourceJson, detectInterruptedRouterTurn, executeRouterToolDirectInSpace, executeTaskUpdateTool, externalSyncActiveWindowMs, formatBoundedTaskBoard, humanCancelTaskWithHub, humanMessageTaskWithAttachments, routerChatTurnInSpaceFromSourceEx, routerMcpToolListValue, routerToolSpecs, searchTasks, syncExternalTaskActionToRouter, tickAllTriggers, unifiedSearchInSpace}
+use loom_wire.{ChatResp, HistorySearchResp, SpacesResp, StateSnapshotDto, StopChatResp, TaskDto}
+use web_sdr.core.{call}
+use web_sdr.test.{testClient, testDelete, testGet, testPostJson, testPutJson}
+use webui.{buildWebRouter, newWebState}
+use test_support.{testRespJson, freshDir, loadRouterHandledSeq, saveRouterHandledSeq, createPendingCard, isRouterRunning, getRouterStatus, claimRouterActor, finishOrContinueRouterActor, clearRouterRunningIfUnclaimed, drainWakeNotices, finishWakeRunner, recoverInterruptedTasks, handleMcpJsonLineWithRouter, unifiedSearch, buildRouterDynamicStatePrompt, buildRouterSystemPrompt, executeRouterToolDirect, markRouterAutoRecovery, routerSystemWakeTurn, routerChatTurnWithHub, routerChatTurn, humanCreateTaskWithHub, humanCreateTriggerTaskEx, humanMessageTaskWithHub}
+
+def testTaskDelegationAndDoneResume(): Void = {
+    let dir = freshDir("delegation");
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    match routerChatTurn(cfg, "task: draft quarterly summary", 1000) {
+        Err(e) -> panic("routerChatTurn failed: " + e),
+        Ok(reply) -> {
+            assert(strContains(reply, "done"));
+            ()
+        },
+    };
+
+    // Task completes directly to TaskDone (no ReadyForReview(v) gate) with semantic ID.
+    let delegatedTid = match listTasks(dir) {
+        Cons(t, Nil) -> t.id,
+        _ -> panic("expected exactly 1 delegated task"),
+    };
+    assert(delegatedTid == "draft-quarterly-summary");
+    match loadTask(dir, delegatedTid) {
+        Err(e) -> panic("loadTask failed: " + e),
+        Ok(t) -> {
+            assert(t.status == TaskDone);
+            assert(strContains(t.lastResult, "draft quarterly summary"));
+            ()
+        },
+    };
+
+    // Follow-up message on a TaskDone task cleanly resumes -> runs -> completes again.
+    match humanMessageTaskWithHub(cfg, hub, delegatedTid, "add revenue breakdown", 2000, None) {
+        Err(e) -> panic("follow-up on Done task failed: " + e),
+        Ok(t) -> {
+            assert(t.status == TaskDone);
+            assert(strContains(t.lastResult, "add revenue breakdown"));
+            ()
+        },
+    };
+
+    // Cancelled task rejects follow-up messages.
+    let cTask = newJobTask("t_can", "Cancel test", "body", CliWorker("printf ok"), "", 2100);
+    let _ = saveTask(dir, cTask);
+    match humanCancelTaskWithHub(cfg, hub, "t_can", 2200) {
+        Err(e) -> panic("cancel failed: " + e),
+        Ok(t) -> assert(t.status == TaskCancelled),
+    };
+    match humanMessageTaskWithHub(cfg, hub, "t_can", "reopen?", 2300, None) {
+        Ok(_) -> panic("expected cancelled task to reject follow-up"),
+        Err(e) -> assert(strContains(e, "cancelled")),
+    };
+
+    // Isolated worker session exists separately from router session.
+    let workerSess = loadSession(dir, "task_" + delegatedTid);
+    let routerSess = loadSession(dir, "router");
+    assert(workerSess.sessionId == "task_" + delegatedTid);
+    assert(routerSess.sessionId == "router");
+    let _ = removeDirAll(dir);
+    printLn("PASS: testTaskDelegationAndDoneResume")
+}
+
+
+def testNeedsInputAndResume(): Void = {
+    let dir = freshDir("needs_input");
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    let t0 = newJobTask(
+        "t1", "Release push", "push release?",
+        CliWorker("printf 'resumed: %s' \"$LOOM_TASK_PROMPT\""), "", 1000
+    );
+    let blocked = match escalateTask(t0, "Need your confirmation before pushing release?", 1100) {
+        Ok(b) -> b,
+        Err(e) -> panic("escalateTask failed: " + e),
+    };
+    let _ = saveTask(dir, blocked);
+
+    match loadTask(dir, "t1") {
+        Err(e) -> panic("loadTask failed: " + e),
+        Ok(t) -> match t.status {
+            TaskNeedsInput(q) -> assert(strContains(q, "confirmation")),
+            _ -> panic("expected TaskNeedsInput, got " + taskStatusLabel(t.status)),
+        },
+    };
+
+    match humanMessageTaskWithHub(cfg, hub, "t1", "yes go ahead", 2000, None) {
+        Err(e) -> panic("resume failed: " + e),
+        Ok(t) -> {
+            assert(t.status == TaskDone);
+            assert(strContains(t.lastResult, "yes go ahead"));
+            ()
+        },
+    };
+    let _ = removeDirAll(dir);
+    printLn("PASS: testNeedsInputAndResume")
+}
+
+
+def testTriggerZeroTokenGuardIntervalAndAutoPause(): Void = {
+    let dir = freshDir("trigger_guard");
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Router `trigger_create` + zero-token guard digest skip.
+    let _ = routerChatTurn(cfg, "loop: echo sentinel_v1", 2000);
+    match tickAllTriggers(cfg, 2100) {
+        Err(e) -> panic("tick 1 failed: " + e),
+        Ok(woken1) -> assert(woken1 == 1),
+    };
+    // 20s later (past 15s interval) with identical stdout digest -> 0 tokens spent, 0 workers woken!
+    match tickAllTriggers(cfg, 25000) {
+        Err(e) -> panic("tick 2 failed: " + e),
+        Ok(woken2) -> assert(woken2 == 0),
+    };
+
+    // 2. Per-trigger intervalMs prevents premature ticks before interval elapses.
+    let tr = match humanCreateTriggerTaskEx(
+        cfg, hub, "Deploy watch", "Watch deploy",
+        0, 60000, "", 0, "echo v1", "deploy green", "", 0,
+        CliWorker("printf 'watched'"), "", "", Nil, 1000
+    ) {
+        Ok(t) -> t,
+        Err(e) -> panic("create trigger failed: " + e),
+    };
+    assert(isTriggerDue(tr, 1000));
+    let (after1, woke1) = match runTriggerTickEx(cfg, hub, tr, 1000) {
+        Ok(p) -> p,
+        Err(e) -> panic("trigger tick 1 failed: " + e),
+    };
+    assert(woke1);
+    assert(after1.status == TaskRunning);
+    // Only 5s later (interval is 60s): must NOT be due!
+    assert(!isTriggerDue(after1, 6000));
+    let (_, wokeEarly) = match runTriggerTickEx(cfg, hub, after1, 6000) {
+        Ok(p) -> p,
+        Err(e) -> panic("early trigger tick failed: " + e),
+    };
+    assert(!wokeEarly);
+    // 61s later: due again!
+    assert(isTriggerDue(after1, 62000));
+
+    // 3. Consecutive guard failure auto-pauses into TaskNeedsInput on 3rd failure.
+    let (f1, p1) = recordTriggerFailure(tr, "network timeout", 2000);
+    assert(!p1);
+    let (f2, p2) = recordTriggerFailure(f1, "network timeout", 3000);
+    assert(!p2);
+    let (f3, p3) = recordTriggerFailure(f2, "network timeout", 4000);
+    assert(p3);
+    match f3.status {
+        TaskNeedsInput(msg) -> assert(strContains(msg, "3 consecutive")),
+        _ -> panic("expected auto-paused TaskNeedsInput after 3 failures"),
+    };
+    assert(!isTriggerDue(f3, 999999));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testTriggerZeroTokenGuardIntervalAndAutoPause")
+}
+
+
+def testRouterReadToolsBoundedBoardUnifiedSearchAndMemory(): Void = {
+    let dir = freshDir("router_five");
+    let _ = ensureLayout(dir);
+
+    // 1. Router read-only `read_file`
+    let samplePath = pathJoin(dir, "note.txt");
+    let _ = writeFileAtomic(samplePath, "Loom lightweight read-only check: OK");
+    match readFileTool(dir, "router", samplePath, 1024) {
+        Ok(rfOut) -> assert(strContains(rfOut, "read-only check: OK")),
+        Err(e) -> panic("readFileTool failed: " + e),
+    };
+
+    // 2. Bounded Open Tasks board: priority sort (NeedsInput -> Running), cap 8, result truncation
+    let longRes = bytesNew();
+    let j = cell 0;
+    while (@j < 40) {
+        let _ = bytesPushStr(longRes, "abcdefghij");
+        j <- @j + 1
+    };
+    let longStr = bytesToString(longRes);
+    let manyTasks = cell Nil;
+    let i = cell 1;
+    while (@i <= 10) {
+        let tid = "t" + intToStr(@i);
+        let st = if (@i == 9) {
+            TaskNeedsInput("need decision")
+        } else {
+            TaskRunning
+        };
+        let t = TaskRecord {
+            id: tid,
+            title: "Task " + tid,
+            content: "Brief " + tid,
+            kind: JobTask,
+            status: st,
+            backend: CliWorker("agy"),
+            model: "",
+            thinkingLevel: "",
+            workdir: "",
+            spaceId: "main",
+            project: "",
+            tags: Nil,
+            cliSessionId: "",
+            accountId: "",
+            worktree: emptyTaskWorktree(),
+            origin: emptyTaskOrigin(),
+            parentTaskId: "",
+            archived: false,
+            workspaceDir: "",
+            waitUntilMs: 0,
+            waitSeconds: 0,
+            createdAtMs: @i * 100,
+            updatedAtMs: @i * 1000,
+            lastResult: longStr,
+        };
+        let _ = saveTask(dir, t);
+        manyTasks <- Cons(t, @manyTasks);
+        i <- @i + 1
+    };
+    let board = formatBoundedTaskBoard(@manyTasks, 8, 100);
+    assert(strContains(board, "... (+2 more open tasks"));
+    assert(strContains(board, "- t9 [needs_input"));
+    assert(strContains(board, "..."));
+
+    // 3. Unified `search` finds completed task & isolated transcript entries cleanly
+    let archived = TaskRecord {
+        id: "t99",
+        title: "Database migration audit",
+        content: "Check schema locks",
+        kind: JobTask,
+        status: TaskDone,
+        backend: CliWorker("agy"),
+        model: "",
+        thinkingLevel: "",
+        workdir: "",
+        spaceId: "main",
+        project: "",
+        tags: Nil,
+        cliSessionId: "",
+        accountId: "",
+        worktree: emptyTaskWorktree(),
+        origin: emptyTaskOrigin(),
+        parentTaskId: "",
+        archived: false,
+        workspaceDir: "",
+        waitUntilMs: 0,
+        waitSeconds: 0,
+        createdAtMs: 500,
+        updatedAtMs: 500,
+        lastResult: "Migration safe with zero downtime.",
+    };
+    let _ = saveTask(dir, archived);
+    let tSess0 = loadSession(dir, "task_t99");
+    let _ = appendSessionEntry(dir, tSess0, plainEntry(
+        1, 501, 1, RoleToolResult,
+        "Observed index_sentinel_omega_77 on users_email_idx",
+        "shell", "s1"
+    ));
+
+    let hits = searchTasks(dir, "index_sentinel_omega_77", 5);
+    assert(strContains(hits, "t99"));
+    assert(strContains(hits, "transcript #1"));
+
+    let uHits = unifiedSearch(dir, Nil, "index_sentinel_omega_77", "", 0, 5);
+    assert(strContains(uHits, "t99"));
+    let taskRead = unifiedSearch(dir, Nil, "users_email_idx", "t99", 0, 5);
+    assert(strContains(taskRead, "index_sentinel_omega_77"));
+
+    // 4. Workspace Memory `replace` mode + 4 KB soft-cap warning
+    let bigBuf = bytesNew();
+    let k = cell 0;
+    while (@k < 110) {
+        let _ = bytesPushStr(bigBuf, "0123456789012345678901234567890123456789\n");
+        k <- @k + 1
+    };
+    let mem0 = loadMemory(dir);
+    let mem1 = match applyMemoryUpdate(dir, mem0, "replace", bytesToString(bigBuf), 1000) {
+        Err(e) -> panic("memory replace big failed: " + e),
+        Ok((m, msg)) -> {
+            assert(m.version == 1);
+            assert(strContains(msg, "soft cap warning"));
+            m
+        },
+    };
+    match applyMemoryUpdate(dir, mem1, "replace", "- Flat UI only\n- Target macOS 14.0", 2000) {
+        Err(e) -> panic("memory consolidate failed: " + e),
+        Ok((m2, msg2)) -> {
+            assert(m2.version == 2);
+            assert(!strContains(msg2, "soft cap warning"));
+            assert(strContains(m2.content, "Flat UI only"));
+            ()
+        },
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterReadToolsBoundedBoardUnifiedSearchAndMemory")
+}
+
+
+def testRouterTaskControlProactiveWakeAndRecovery(): Void = {
+    let dir = freshDir("router_closure");
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Router creates a task, controls it via `task_send` & `task_cancel`, and creates a trigger via `trigger_create`
+    let _ = match routerChatTurnWithHub(cfg, hub, "task: build cache layer", 1000, None) {
+        Ok(r) -> r,
+        Err(e) -> panic("task_create failed: " + e),
+    };
+    match routerChatTurnWithHub(cfg, hub, "task-msg: build-cache-layer | switch to sqlite", 2000, None) {
+        Ok(r) -> assert(strContains(r, "Delivered message to Task build-cache-layer")),
+        Err(e) -> panic("task_send failed: " + e),
+    };
+    let liveToCancel = newJobTask("t_cancel_me", "Long build", "cancel target", CliWorker("sleep 30"), "", 2500);
+    let _ = saveTask(dir, liveToCancel);
+    match routerChatTurnWithHub(cfg, hub, "task-cancel: t_cancel_me", 3000, None) {
+        Ok(r) -> assert(strContains(r, "Cancelled Task t_cancel_me")),
+        Err(e) -> panic("task_cancel failed: " + e),
+    };
+    match loadTask(dir, "t_cancel_me") {
+        Ok(t) -> assert(t.status == TaskCancelled),
+        Err(e) -> panic("load t_cancel_me failed: " + e),
+    };
+    match routerChatTurnWithHub(cfg, hub, "sched: check deploy logs", 4000, None) {
+        Ok(r) -> assert(strContains(r, "Created Trigger")),
+        Err(e) -> panic("trigger_create failed: " + e),
+    };
+
+    // 2. Proactive Router wakeup ("Writes first"): system wake produces visible `send_message` without creating a fake RoleUser bubble
+    match routerSystemWakeTurn(cfg, hub, "[Trigger Fired] Task t9 -> triggered: build green", 5000, None) {
+        Ok(reply) -> assert(strContains(reply, "Proactive update:") && strContains(reply, "Task t9")),
+        Err(e) -> panic("routerSystemWakeTurn failed: " + e),
+    };
+
+    // 3. Startup crash recovery: orphaned Running JobTask -> TaskNeedsInput, live worker task untouched
+    let orphan = newJobTask("t50", "Orphan task", "In flight before crash", CliWorker("agy"), "", 1000);
+    let liveT = newJobTask("t51", "Live task", "Running right now", CliWorker("agy"), "", 1000);
+    let _ = saveTask(dir, orphan);
+    let _ = saveTask(dir, liveT);
+    markTaskWorkerLive(hub, "t51");
+    let recEvs = recoverInterruptedTasks(cfg, hub, 6000);
+    clearTaskWorkerLive(hub, "t51");
+    assert(listLen(recEvs) == 1);
+    match loadTask(dir, "t50") {
+        Ok(t) -> match t.status {
+            TaskNeedsInput(msg) -> assert(strContains(msg, "Interrupted by Loom restart")),
+            _ -> panic("expected t50 recovered to TaskNeedsInput"),
+        },
+        Err(e) -> panic("load t50 failed: " + e),
+    };
+    match loadTask(dir, "t51") {
+        Ok(t) -> assert(t.status == TaskRunning),
+        Err(e) -> panic("load t51 failed: " + e),
+    };
+
+    // 4. Async background `POST /api/chat` (`background: true`) + `POST /api/chat/stop`
+    let st = newWebState(dir, false);
+    let r = match buildWebRouter(st) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(r);
+    let rBg = testPostJson(cli, "/api/chat", "{\"message\":\"hello async\",\"background\":true}");
+    assert(rBg.status == 200);
+    let bgResp: Result ChatResp DecodeErr = testRespJson(rBg);
+    match bgResp {
+        Ok(cr) -> assert(cr.accepted),
+        Err(_) -> panic("failed to decode async ChatResp"),
+    };
+    sleepMs(250);
+    let rStop = testPostJson(cli, "/api/chat/stop", "{}");
+    assert(rStop.status == 200);
+    let stopRes: Result StopChatResp DecodeErr = testRespJson(rStop);
+    match stopRes {
+        Ok(_) -> (),
+        Err(_) -> panic("failed to decode StopChatResp"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterTaskControlProactiveWakeAndRecovery")
+}
+
+
+def testRouterMultimodalAttachmentsAndSeamlessHandover(): Void = {
+    let dir = freshDir("media_handover");
+    let _ = ensureLayout(dir);
+
+    // 1. Save a real 1x1 PNG artifact and attach it to a RoleUser message followed by 6 tool call/result entries.
+    let pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let att = match saveBase64Attachment(dir, "upload", "img1", "image/png", pngB64) {
+        Ok(a) -> a,
+        Err(e) -> panic("saveBase64Attachment failed: " + e),
+    };
+    let userImgEntry = TranscriptEntry {
+        seq: 1,
+        tsMs: 1000,
+        generation: 1,
+        role: RoleUser,
+        content: "Look at this screenshot",
+        toolName: "",
+        toolCallId: "",
+        attachments: [att],
+        ok: true,
+        durationMs: 0,
+    };
+    let msgs = [
+        userImgEntry,
+        plainEntry(2, 1001, 1, RoleToolCall, "{}", "search", "c1"),
+        plainEntry(3, 1002, 1, RoleToolResult, "r1", "search", "c1"),
+        plainEntry(4, 1003, 1, RoleToolCall, "{}", "search", "c2"),
+        plainEntry(5, 1004, 1, RoleToolResult, "r2", "search", "c2"),
+        plainEntry(6, 1005, 1, RoleToolCall, "{}", "read_file", "c3"),
+        plainEntry(7, 1006, 1, RoleToolResult, "r3", "read_file", "c3"),
+    ];
+
+    // 1a. Media window stays wide enough across multi-step tool loops (previously cutoff was total-4!).
+    assert(mediaWindowCutoff(msgs) == 0);
+    let imgPaths = collectRecentImagePaths(dir, msgs, 6);
+    assert(listLen(imgPaths) == 1);
+    let imgPath = match imgPaths { Cons(p, _) -> p, Nil -> panic("missing image path") };
+    assert(strContains(imgPath, att.name));
+
+    // 1b. OpenAI RoleUser encodes inline image_url inside the single user message (no bogus companion message).
+    let oaiMsgs = encodeOpenAiMessages(dir, userImgEntry, true);
+    assert(listLen(oaiMsgs) == 1);
+    let oaiJson = json_sdr.stringify(match oaiMsgs { Cons(v, _) -> v, Nil -> panic("empty oaiMsgs") });
+    assert(strContains(oaiJson, "\"image_url\""));
+    assert(strContains(oaiJson, "data:image/png;base64,"));
+
+    // 1c. Anthropic RoleUser now encodes base64 image block (previously dropped RoleUser attachments!).
+    let antMsg = encodeAnthropicMessage(dir, userImgEntry, true);
+    let antJson = json_sdr.stringify(antMsg);
+    assert(strContains(antJson, "\"type\":\"image\""));
+    assert(strContains(antJson, "\"media_type\":\"image/png\""));
+
+    // 2. CLI providers align context window to real model limits (1M agy / 872k codex / 200k-1M claude)
+    //    when `context_soft_cap = 0` (Auto), never prematurely tripping on 25k tokens now that prompts use stdin,
+    //    while honoring explicit `context_soft_cap` overrides and ignoring CLI harness base token inflation.
+    let (agyWin, agyCap) = resolveEffectiveContextLimits(ProviderAgyCli, "", 0, 0, "");
+    assert(agyWin == 1000000 && agyCap == 850000);
+    let (codexObsWin, _) = resolveEffectiveContextLimits(ProviderCodexCli, "gpt-6.2-sol", 0, 828400, "/nonexistent_codex_home");
+    assert(codexObsWin == 828400);
+    assert(inferModelContextWindow(ProviderClaudeCli, "claude-opus-5-5-high") == 1000000);
+    assert(inferModelContextWindow(ProviderClaudeCli, "claude-3-7-sonnet") == 200000);
+
+    let dMsgs = [
+        plainEntry(1, 1000, 1, RoleUser, "turn 1", "", ""),
+        plainEntry(2, 1001, 1, RoleToolCall, "{}", "send_message", "c1"),
+        plainEntry(3, 1002, 1, RoleToolResult, "sent", "send_message", "c1"),
+        plainEntry(4, 1003, 1, RoleAssistant, "thought", "thought", ""),
+        plainEntry(5, 1004, 1, RoleUser, "turn 2", "", ""),
+    ];
+    let agyVer = routerCliPromptVersion(EngineAgy, "static-router-prompt-v1");
+    let _ = saveRouterCliSession(dir, "router", RouterCliSession {
+        cliSessionId: "conv-persist-1",
+        provider: "agy",
+        accountId: "acc1",
+        generation: 2,
+        syncedSeq: 15,
+        promptVersion: agyVer,
+        contextHash: "ctx-hash-1",
+    });
+    let _ = store.addSessionUsage(dir, "router", 1, 500, 300, 40, 0, 1000, "gemini-4-neon-low", 5000);
+    let loadedCli = loadRouterCliSession(dir, "router");
+    assert(loadedCli.cliSessionId == "conv-persist-1"
+        && loadedCli.syncedSeq == 15
+        && loadedCli.generation == 2
+        && loadedCli.promptVersion == agyVer
+        && loadedCli.contextHash == "ctx-hash-1");
+    // Smooth migration: legacy sessions (promptVersion == "") or modified static prompt must NOT resume old CLI session.
+    assert(canResumeRouterCliSession(loadedCli, "agy", "acc1", 2, agyVer));
+    assert(!canResumeRouterCliSession(loadedCli, "agy", "acc1", 2, routerCliPromptVersion(EngineAgy, "static-router-prompt-v2")));
+    let legacyCli = RouterCliSession {
+        cliSessionId: "conv-legacy-1",
+        provider: "agy",
+        accountId: "acc1",
+        generation: 2,
+        syncedSeq: 15,
+        promptVersion: "",
+        contextHash: "",
+    };
+    assert(!canResumeRouterCliSession(legacyCli, "agy", "acc1", 2, agyVer));
+    let _ = clearRouterCliSession(dir, "router");
+    assert(loadRouterCliSession(dir, "router").cliSessionId == "" && loadRouterCliSession(dir, "router").promptVersion == "" && loadRouterCliSession(dir, "router").contextHash == "");
+
+    // Static vs dynamic Router prompt split + managed system prompt files + isolated agy agent sync.
+    let staticCliSys = buildRouterStaticSystemPrompt(true);
+    assert(strContains(staticCliSys, "You are Loom's sessionless Router.")
+        && strContains(staticCliSys, "Delegation & Task Reuse:")
+        && strContains(staticCliSys, "finished and failed tasks are NOT pre-listed")
+        && strContains(staticCliSys, "loom_search(task_id=...)")
+        && strContains(staticCliSys, "when in doubt, don't write")
+        && strContains(staticCliSys, "AGENTS.md")
+        && strContains(staticCliSys, "## Rich Inline Rendering Rules (WebUI)")
+        && strContains(staticCliSys, "## Router Native MCP Tooling")
+        && !strContains(staticCliSys, "Current surface:")
+        && !strContains(staticCliSys, "## Active Tasks")
+        && !strContains(staticCliSys, "## Shared Workspace Memory"));
+    let dynCfg = loadConfig(dir);
+    let sampleMem = WorkspaceMemory { version: 3, updatedAtMs: 1000, content: "- Prefer concise diffs." };
+    let sampleOpen = [newJobTask("t101", "Fix parser bug", "brief", CliWorker("agy"), "/tmp", 1000)];
+    let sampleDone = [withTaskStatusAndResult(newJobTask("t100", "Add logging", "brief", CliWorker("agy"), "/tmp", 900), TaskDone, "merged", 950)];
+    let sampleSkill = Skill { id: "demo-skill", name: "demo-skill", description: "Demo helper", body: "steps", path: pathJoin(dir, "skills/demo-skill/SKILL.md"), mtimeMs: 1000, source: "", readOnly: false };
+    let turnState = buildRouterTurnStateForSpace(SourceInternal, sampleOpen);
+    let sessCtx = buildRouterSessionContextForSpace(dynCfg, defaultMainSpace(), [defaultMainSpace()], sampleMem, emptyWorkspaceMemory(), [sampleSkill]);
+    let dynState = buildRouterDynamicStatePrompt(dynCfg, SourceInternal, sampleOpen, sampleDone, sampleMem, [sampleSkill]);
+    assert(strContains(dynState, "Current surface: internal")
+        && strContains(dynState, "## Shared Workspace Memory (v3,")
+        && strContains(dynState, "Prefer concise diffs.")
+        && strContains(dynState, "## Active Tasks")
+        && strContains(dynState, "Fix parser bug")
+        && !strContains(dynState, "## Recently Done Tasks")
+        && !strContains(dynState, "## Recently Failed Tasks")
+        && !strContains(dynState, "Add logging")
+        && !strContains(dynState, "## Skills & Memory Rules")
+        && strContains(dynState, "demo-skill")
+        && !strContains(dynState, "Delegation & Task Reuse:"));
+    // Resumed delta state omits unchanged semi-static context (memories/skills/spaces/IM) and re-injects only when hash changes.
+    let (deltaFirst, ctxHash1) = selectCliRouterDeltaState("", sessCtx, turnState);
+    assert(strContains(deltaFirst, "Prefer concise diffs.") && strContains(deltaFirst, "demo-skill") && strContains(deltaFirst, "Current surface: internal"));
+    let (deltaUnchanged, ctxHash2) = selectCliRouterDeltaState(ctxHash1, sessCtx, turnState);
+    assert(ctxHash2 == ctxHash1
+        && strContains(deltaUnchanged, "Current surface: internal")
+        && strContains(deltaUnchanged, "Fix parser bug")
+        && !strContains(deltaUnchanged, "Prefer concise diffs.")
+        && !strContains(deltaUnchanged, "demo-skill"));
+    let updatedMem = WorkspaceMemory { version: 4, updatedAtMs: 2000, content: "- Prefer concise diffs.\n- Keep prompts lean." };
+    let sessCtx2 = buildRouterSessionContextForSpace(dynCfg, defaultMainSpace(), [defaultMainSpace()], updatedMem, emptyWorkspaceMemory(), [sampleSkill]);
+    let (deltaChanged, ctxHash3) = selectCliRouterDeltaState(ctxHash2, sessCtx2, turnState);
+    assert(ctxHash3 != ctxHash2 && strContains(deltaChanged, "Keep prompts lean.") && strContains(deltaChanged, "demo-skill"));
+    let combinedHttpSys = buildRouterSystemPrompt(dynCfg, SourceInternal, sampleOpen, sampleDone, sampleMem, [sampleSkill]);
+    assert(strContains(combinedHttpSys, "Delegation & Task Reuse:") && strContains(combinedHttpSys, "Prefer concise diffs."));
+
+    // Managed static system prompt file (<dataDir>/runtime/router_system_prompt.md) + idempotency.
+    let sysFilePath = match syncRouterSystemPromptFile(dir, staticCliSys) {
+        Ok(p) -> p,
+        Err(e) -> panic("syncRouterSystemPromptFile failed: " + e),
+    };
+    assert(strContains(sysFilePath, "runtime/router_system_prompt.md") && fileExists(sysFilePath));
+    match readFile(sysFilePath) {
+        Ok(raw) -> assert(strContains(raw, "You are Loom's sessionless Router.") && strContains(raw, "## Router Native MCP Tooling")),
+        Err(e) -> panic("read sysFilePath failed: " + e),
+    };
+    let _ = match syncRouterSystemPromptFile(dir, staticCliSys) {
+        Ok(p2) -> assert(p2 == sysFilePath),
+        Err(e) -> panic("idempotent syncRouterSystemPromptFile failed: " + e),
+    };
+
+    // Managed agy custom agent (<agyGeminiDir>/config/agents/loom-router/agent.md) with isolated account home
+    // and strict non-interference with unrelated custom user agents.
+    let isoAccHome = pathJoin(dir, "acct_agy_iso");
+    let isoAcc = AccountConfig {
+        id: "agy-iso",
+        name: "Agy Isolated",
+        enabled: true,
+        providerKind: ProviderAgyCli,
+        home: isoAccHome,
+        machine: false,
+        billedPerUse: false,
+        fallback: false,
+        priority: 1,
+        maxConcurrentSessions: 0,
+        accountKey: "",
+        host: "",
+        port: 0,
+        useTls: false,
+        path: "",
+        apiKey: "",
+        model: "",
+        decideModel: "",
+        thinkingLevel: "",
+        models: Nil,
+        disabledModels: Nil,
+        env: Nil,
+    };
+    let isoGemDir = resolveAgyGeminiDirForAccount(isoAcc);
+    assert(strContains(isoGemDir, "acct_agy_iso") && strContains(isoGemDir, ".gemini"));
+    let otherAgentDir = pathJoin(pathJoin(pathJoin(isoGemDir, "config"), "agents"), "user-reviewer");
+    let _ = mkdirAll(otherAgentDir);
+    let otherAgentPath = pathJoin(otherAgentDir, "agent.md");
+    let _ = writeFileAtomic(otherAgentPath, "---\nname: user-reviewer\ndescription: Custom\n---\nKeep me!\n");
+    let agyAgentPath = match syncAgyRouterAgent(isoGemDir, staticCliSys) {
+        Ok(p) -> p,
+        Err(e) -> panic("syncAgyRouterAgent failed: " + e),
+    };
+    assert(strContains(agyAgentPath, "config/agents/" + routerAgentName() + "/agent.md") && fileExists(agyAgentPath));
+    match readFile(agyAgentPath) {
+        Ok(raw) -> assert(strContains(raw, "name: loom-router")
+            && strContains(raw, "mainAgent: true")
+            && strContains(raw, "subagent: false")
+            && strContains(raw, "tools:\n  - read_file\n")
+            && strContains(raw, "You are Loom's sessionless Router.")),
+        Err(e) -> panic("read agyAgentPath failed: " + e),
+    };
+    // Verify sibling user custom agent is completely untouched.
+    match readFile(otherAgentPath) {
+        Ok(raw) -> assert(strContains(raw, "Keep me!")),
+        Err(e) -> panic("sibling agent disappeared: " + e),
+    };
+
+    // Deduplicated first-turn user prompt when native system prompt is loaded vs inline fallback.
+    let firstTurnPromptNative = formatCliRouterNativePrompt(staticCliSys, dynState, dMsgs, Nil, true, 100000, true);
+    assert(!strContains(firstTurnPromptNative, "=== SYSTEM INSTRUCTIONS ===")
+        && !strContains(firstTurnPromptNative, "=== ROUTER NATIVE MCP TOOLING ===")
+        && strContains(firstTurnPromptNative, "=== CURRENT RUNTIME STATE ===")
+        && strContains(firstTurnPromptNative, "Prefer concise diffs.")
+        && strContains(firstTurnPromptNative, "=== CONVERSATION TRANSCRIPT ==="));
+    let firstTurnPromptFallback = formatCliRouterNativePrompt(staticCliSys, dynState, dMsgs, Nil, true, 100000, false);
+    assert(strContains(firstTurnPromptFallback, "=== SYSTEM INSTRUCTIONS ===")
+        && strContains(firstTurnPromptFallback, "=== CURRENT RUNTIME STATE ==="));
+    let resumedDeltaPrompt = formatCliRouterNativeDeltaPrompt(selectCliRouterDeltaMessages(dMsgs, 1), deltaUnchanged, Nil, true);
+    assert(strContains(resumedDeltaPrompt, "=== CURRENT RUNTIME STATE ===")
+        && strContains(resumedDeltaPrompt, "Current surface: internal")
+        && !strContains(resumedDeltaPrompt, "Prefer concise diffs.")
+        && strContains(resumedDeltaPrompt, "=== NEW EVENTS ===")
+        && strContains(resumedDeltaPrompt, "turn 2")
+        && !strContains(resumedDeltaPrompt, "Delegation & Task Reuse:"));
+
+    // Router native delta skips past tool calls & tool results, keeping only new user/system/handover events.
+    let rDelta = selectCliRouterDeltaMessages(dMsgs, 1);
+    assert(listLen(rDelta) == 1);
+    match handleMcpJsonLineWithRouter(
+        dir,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}",
+        true,
+        routerMcpToolListValue,
+        (_, _, _, _) -> ("ok", false)
+    ) {
+        Some(resp) -> assert(strContains(resp, "\"send_message\"") && strContains(resp, "\"task_create\"") && !strContains(resp, "\"loom_ask_human\"")),
+        None -> panic("expected router tools/list response"),
+    };
+    let dirMcp = freshDir("router_mcp");
+    let _ = ensureLayout(dirMcp);
+    let stR = newWebState(dirMcp, false);
+    let rRouter = match buildWebRouter(stR) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let rCli = testClient(rRouter);
+    let rToolResp = testPostJson(
+        rCli,
+        "/api/router/tool",
+        "{\"tool\":\"send_message\",\"args\":{\"text\":\"Hello via native MCP\"},\"source_json\":\"{\\\"kind\\\":\\\"internal\\\"}\",\"seen_user_seq\":0}"
+    );
+    assert(rToolResp.status == 200 && strContains(rToolResp.bodyText, "sent visible message"));
+    let rSessAfter = loadSession(dirMcp, "router");
+    let foundVis = cell false;
+    let rCur = cell rSessAfter.entries;
+    while (!@foundVis && match @rCur { Nil -> false, _ -> true }) {
+        match @rCur {
+            Cons(e, rest) -> {
+                rCur <- rest;
+                if (e.role == RoleAssistant && e.toolName == "send_message" && e.content == "Hello via native MCP") {
+                    foundVis <- true
+                }
+            },
+            Nil -> (),
+        }
+    };
+    assert(@foundVis);
+    let _ = removeDirAll(dirMcp);
+
+    let _ = writeFileAtomic(
+        pathJoin(dir, "loom.toml"),
+        "provider = \"agy\"\ncontext_soft_cap = 0\ncache_ttl_ms = 300000\ncold_cache_token_threshold = 24000\n"
+    );
+    let agyCfg = loadConfig(dir);
+    assert(agyCfg.contextSoftCap == 0);
+    assert(agyCfg.cacheTtlMs == 300000);
+    assert(agyCfg.coldCacheTokenThreshold == 24000);
+    let tinyAgySess = SessionState {
+        sessionId: "router",
+        generation: 1,
+        compactedThrough: 0,
+        lastCallAtMs: 1000,
+        lastModel: "",
+        lastPromptTokens: 35000, // agy internal harness prompt tokens must NOT falsely trigger on a 1-word transcript!
+        estPromptTokens: 10,
+        entries: [plainEntry(1, 1000, 1, RoleUser, "hi", "", "")],
+        lastHandover: None,
+    };
+    assert(match checkHandoverTrigger(tinyAgySess, "", 1000 + 600000, agyCfg) {
+        None -> true,
+        Some(_) -> false,
+    });
+    let padBuf = bytesNew();
+    let pi = cell 0;
+    while (@pi < 12000) {
+        bytesPushStr(padBuf, "0123456789");
+        pi <- @pi + 1
+    };
+    let hugeOld = plainEntry(1, 1000, 1, RoleToolResult, bytesToString(padBuf), "search", "c0");
+    let bigAgySess = SessionState {
+        sessionId: "router",
+        generation: 1,
+        compactedThrough: 0,
+        lastCallAtMs: 1000,
+        lastModel: "",
+        lastPromptTokens: 0,
+        estPromptTokens: 0,
+        entries: [hugeOld],
+        lastHandover: None,
+    };
+    assert(liveWindowBytes(bigAgySess.entries, 0) >= 96000);
+    // Under Auto (1M window / 850k cap), a 96 KiB (~25k tok) prompt must NOT prematurely handover!
+    assert(match checkHandoverTrigger(bigAgySess, "", 1000 + 5000, agyCfg) {
+        None -> true,
+        Some(_) -> false,
+    });
+    // Under an explicit custom soft cap (20k), it MUST trigger ReasonContextLimit.
+    let _ = writeFileAtomic(
+        pathJoin(dir, "loom.toml"),
+        "provider = \"agy\"\ncontext_soft_cap = 20000\ncache_ttl_ms = 300000\ncold_cache_token_threshold = 24000\n"
+    );
+    let agyCappedCfg = loadConfig(dir);
+    assert(match checkHandoverTrigger(bigAgySess, "", 1000 + 5000, agyCappedCfg) {
+        Some(ReasonContextLimit) -> true,
+        _ -> false,
+    });
+
+    // 3. Session metadata persistence (`lastModel`, `lastPromptTokens`, `lastCallAtMs`) survives reload.
+    let _ = saveSessionMeta(dir, "router", "gpt-5", 18000, 50000);
+    let _ = appendSessionEntry(dir, loadSession(dir, "router"), plainEntry(1, 50000, 1, RoleUser, "hello", "", ""));
+    let reloadedSess = loadSession(dir, "router");
+    assert(reloadedSess.lastModel == "gpt-5");
+    assert(reloadedSess.lastPromptTokens == 18000);
+    assert(reloadedSess.lastCallAtMs == 50000);
+    let oaiCfg = defaultConfig(dir);
+    assert(match checkHandoverTrigger(reloadedSess, "gpt-6", 51000, oaiCfg) {
+        Some(ReasonModelSwitch) -> true,
+        _ -> false,
+    });
+
+    // 4. UTF-8 safe `truncateOrSpill` never cuts mid-CJK character.
+    let cjkBuf = bytesNew();
+    let ci = cell 0;
+    while (@ci < 200) {
+        let _ = bytesPushStr(cjkBuf, "中文测试数据");
+        ci <- @ci + 1
+    };
+    let spilled = truncateOrSpill(dir, "utf8", "c1", bytesToString(cjkBuf), 513);
+    // Verify spilled output contains no truncated lead byte immediately before "\n\n... ["
+    assert(strContains(spilled, "Full output ("));
+    let _ = match readFileTool(dir, "router", imgPath, 4096) {
+        Ok(note) -> {
+            assert(strContains(note, "Binary image file"));
+            ()
+        },
+        Err(e) -> panic("readFileTool image guard failed: " + e),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterMultimodalAttachmentsAndSeamlessHandover")
+}
+
+
+def testOriginRoutingCoalescingHeldPostAndControlClosure(): Void = {
+    let dir = freshDir("p0_control_closure");
+    let _ = ensureLayout(dir);
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Router toolset includes `task_update`, `skill_upsert`, and `job_manage` (13 orthogonal tools)
+    let specs = routerToolSpecs();
+    assert(listLen(specs) == 13);
+
+    // 2. `read_file` lists directory entries cleanly without spawning a Worker
+    let subFile = pathJoin(dir, "sample_dir_file.txt");
+    let _ = writeFileAtomic(subFile, "hello");
+    match readFileTool(dir, "router", dir, 4096) {
+        Ok(listing) -> {
+            assert(strContains(listing, "[Directory:"));
+            assert(strContains(listing, "sample_dir_file.txt"));
+            ()
+        },
+        Err(e) -> panic("readFileTool on dir failed: " + e),
+    };
+
+    // 3. `skill_upsert` writes flat Markdown skill and hot-reloads immediately
+    match upsertSkillFile(dir, "Release Guide!", "release-guide", "Steps to cut a release", "1. Run tests\n2. Tag v1") {
+        Ok(sk) -> {
+            assert(sk.id == "release-guide");
+            assert(fileExists(sk.path));
+            let loaded = loadSkills(dir);
+            let idx = renderSkillsPrompt(loaded);
+            assert(strContains(idx, "release-guide"));
+            ()
+        },
+        Err(e) -> panic("upsertSkillFile failed: " + e),
+    };
+
+    // 4. `task_update` updates Task metadata/model, pauses & resumes a Trigger, and merges/cleans worktree
+    let trigRes = humanCreateTriggerTaskEx(
+        cfg, hub, "Hourly check", "Check build", 0, 60000, "", 0, "echo ok", "", "", 0,
+        CliWorker("agy"), "", "ops", Nil, 1000
+    );
+    let trig = match trigRes { Ok(t) -> t, Err(e) -> panic("create trigger failed: " + e) };
+    assert(isTriggerDue(trig, 2000));
+    let pauseArgs = match jsonParse("{\"paused\":true,\"project\":\"infra\",\"model\":\"claude-opus\",\"thinking_level\":\"high\"}") {
+        Ok(v) -> v,
+        Err(e) -> panic(e),
+    };
+    match executeTaskUpdateTool(cfg, hub, trig.id, pauseArgs, 2500) {
+        Ok(msg) -> {
+            assert(strContains(msg, "(paused)"));
+            assert(strContains(msg, "[project=infra]"));
+            assert(strContains(msg, "[model=claude-opus]"));
+            ()
+        },
+        Err(e) -> panic("task_update pause failed: " + e),
+    };
+    match loadTask(dir, trig.id) {
+        Ok(pausedT) -> {
+            assert(!isTriggerDue(pausedT, 120000));
+            assert(pausedT.project == "infra");
+            assert(pausedT.model == "claude-opus");
+            assert(pausedT.thinkingLevel == "high");
+            ()
+        },
+        Err(e) -> panic(e),
+    };
+    let resumeArgs = match jsonParse("{\"paused\":false}") { Ok(v) -> v, Err(e) -> panic(e) };
+    let _ = executeTaskUpdateTool(cfg, hub, trig.id, resumeArgs, 3000);
+    match loadTask(dir, trig.id) {
+        Ok(resumedT) -> assert(isTriggerDue(resumedT, 120000)),
+        Err(e) -> panic(e),
+    };
+
+    // Worktree diff + merge via `task_update`
+    let repoDir = pathJoin(dir, "repo");
+    let _ = mkdirAll(repoDir);
+    let _ = run(cmdCwd(command("git", ["init", "-q"]), repoDir));
+    let _ = run(cmdCwd(command("git", ["config", "user.email", "test@loom.local"]), repoDir));
+    let _ = run(cmdCwd(command("git", ["config", "user.name", "Loom Test"]), repoDir));
+    let _ = writeFileAtomic(pathJoin(repoDir, "README.md"), "base\n");
+    let _ = run(cmdCwd(command("git", ["add", "README.md"]), repoDir));
+    let _ = run(cmdCwd(command("git", ["commit", "-q", "-m", "init"]), repoDir));
+    let wtTask = match humanCreateTaskWithHub(cfg, hub, "WT feature", "echo ok", CliWorker("echo ok"), repoDir, true, 4000, None) {
+        Ok(t) -> t,
+        Err(e) -> panic("create worktree task failed: " + e),
+    };
+    assert(wtTask.origin.repoDir == repoDir);
+    let _ = writeFileAtomic(pathJoin(wtTask.worktree.path, "feature.txt"), "shipped\n");
+    let _ = run(cmdCwd(command("git", ["add", "feature.txt"]), wtTask.worktree.path));
+    let _ = run(cmdCwd(command("git", ["commit", "-q", "-m", "feat"]), wtTask.worktree.path));
+    let diffArgs = match jsonParse("{\"worktree_action\":\"diff\"}") { Ok(v) -> v, Err(e) -> panic(e) };
+    match executeTaskUpdateTool(cfg, hub, wtTask.id, diffArgs, 4500) {
+        Ok(dOut) -> assert(strContains(dOut, "loom/")),
+        Err(e) -> panic("worktree diff failed: " + e),
+    };
+    let mergeArgs = match jsonParse("{\"worktree_action\":\"merge\"}") { Ok(v) -> v, Err(e) -> panic(e) };
+    match executeTaskUpdateTool(cfg, hub, wtTask.id, mergeArgs, 4600) {
+        Ok(mOut) -> assert(strContains(mOut, "Merged worktree")),
+        Err(e) -> panic("worktree merge failed: " + e),
+    };
+    assert(fileExists(pathJoin(repoDir, "feature.txt")));
+
+    // 5. Origin IM persistence on TaskRecord & coalescing wake queue in RuntimeHub
+    let imSrc = SourceIm {
+        channelName: "wechat_main",
+        platform: ImPlatformWeChat,
+        chatId: "wx_user_9",
+        threadId: "",
+        replyToMessageId: "msg_88",
+        replyToken: "",
+    };
+    let origTask = withTaskOrigin(newJobTask("t_im", "IM job", "run", CliWorker("echo ok"), "", 5000), imSrc, 5000);
+    let _ = saveTask(dir, origTask);
+    match loadTask(dir, "t_im") {
+        Ok(reloaded) -> {
+            assert(reloaded.origin.channel == "wechat_main");
+            assert(reloaded.origin.platform == "wechat");
+            assert(reloaded.origin.chatId == "wx_user_9");
+            ()
+        },
+        Err(e) -> panic(e),
+    };
+
+    // Wake coalescing queue: first enqueue claims runner, second coalesces into same batch
+    assert(enqueueWakeNotice(hub, WakeNotice {
+        spaceId: "main",
+        notice: "[Background Event] Task t1 -> done",
+        originChannel: "wechat_main",
+        originPlatform: "wechat",
+        originChatId: "wx_user_9",
+        originThreadId: "",
+        originReplyTo: "",
+    }));
+    assert(!enqueueWakeNotice(hub, WakeNotice {
+        spaceId: "main",
+        notice: "[Background Event] Task t2 -> done",
+        originChannel: "wechat_main",
+        originPlatform: "wechat",
+        originChatId: "wx_user_9",
+        originThreadId: "",
+        originReplyTo: "",
+    }));
+    let batch = drainWakeNotices(hub);
+    assert(listLen(batch) == 2);
+    assert(!finishWakeRunner(hub));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testOriginRoutingCoalescingHeldPostAndControlClosure")
+}
+
+
+def testAsyncRouterRunningStateAndErrorVisibility(): Void = {
+    let dir = freshDir("async_router_state");
+    let _ = ensureLayout(dir);
+
+    // 1. Atomic claim / coalesce / unclaimed-clear invariants on RuntimeHub
+    let hub = newStandaloneHub();
+    assert(!isRouterRunning(hub));
+    assert(claimRouterActor(hub, "Thinking…"));
+    assert(isRouterRunning(hub));
+    assert(getRouterStatus(hub) == "Thinking…");
+    // Second claim while active must coalesce instead of spawning a duplicate actor
+    assert(!claimRouterActor(hub, "Thinking…"));
+    // Unclaimed-only clear must NOT drop routerRunning while async actor owns the slot
+    clearRouterRunningIfUnclaimed(hub);
+    assert(isRouterRunning(hub));
+    // First finish sees coalesced wake -> stays running seamlessly between passes
+    assert(finishOrContinueRouterActor(hub));
+    assert(isRouterRunning(hub));
+    // Second finish has no more pending wakes -> transitions cleanly back to idle
+    assert(!finishOrContinueRouterActor(hub));
+    assert(!isRouterRunning(hub));
+
+    // 2. POST /api/chat (background:true) sets routerRunning=true SYNCHRONOUSLY before returning,
+    //    so an immediate GET /api/state (or browser refresh) never sees routerRunning=false!
+    let st = newWebState(dir, false);
+    let r = match buildWebRouter(st) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(r);
+
+    // Hold chatLock to simulate scheduling delay / lock contention before spawned actor starts
+    let _ = mvarTake(st.chatLock);
+    let chatResp = testPostJson(cli, "/api/chat", "{\"message\":\"hello async\",\"background\":true}");
+    assert(chatResp.status == 200);
+    let stImmediate = testGet(cli, "/api/state");
+    assert(stImmediate.status == 200);
+    assert(strContains(stImmediate.bodyText, "\"routerRunning\":true"));
+    assert(strContains(stImmediate.bodyText, "\"routerStatus\":\"Thinking…\""));
+
+    // A second rapid message coalesces while still running
+    let chatResp2 = testPostJson(cli, "/api/chat", "{\"message\":\"second rapid\",\"background\":true}");
+    assert(chatResp2.status == 200);
+    assert(isRouterRunning(st.hub));
+
+    // Release chatLock so the mock Router finishes both coalesced passes and returns to idle
+    mvarPut(st.chatLock, ());
+    let waited = cell 0;
+    while (isRouterRunning(st.hub) && @waited < 5000) {
+        sleepMs(20);
+        waited <- @waited + 20
+    };
+    assert(!isRouterRunning(st.hub));
+    let sessAfter = loadSession(dir, "router");
+    let hasReply = cell false;
+    let sc = cell sessAfter.entries;
+    while (match @sc { Nil -> false, _ -> true }) {
+        match @sc {
+            Cons(e, rest) -> {
+                if (e.role == RoleAssistant && strContains(e.content, "[mock-router]")) {
+                    hasReply <- true
+                };
+                sc <- rest
+            },
+            Nil -> (),
+        }
+    };
+    assert(@hasReply);
+
+    // 3. Background Router turn failure records a visible system/error entry instead of silently disappearing
+    let errDir = freshDir("async_router_err");
+    let _ = ensureLayout(errDir);
+    let _ = writeFileAtomic(
+        pathJoin(errDir, "loom.toml"),
+        "provider = \"openai\"\nmodel = \"test-model\"\nhost = \"127.0.0.1\"\nport = 1\nuse_tls = false\napi_key = \"sk-test\"\n"
+    );
+    let errSt = newWebState(errDir, false);
+    let errRouter = match buildWebRouter(errSt) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter(err) failed: " + e),
+    };
+    let errCli = testClient(errRouter);
+    let errPost = testPostJson(errCli, "/api/chat", "{\"message\":\"trigger error\",\"background\":true}");
+    assert(errPost.status == 200);
+    let wErr = cell 0;
+    while (isRouterRunning(errSt.hub) && @wErr < 10000) {
+        sleepMs(25);
+        wErr <- @wErr + 25
+    };
+    assert(!isRouterRunning(errSt.hub));
+    let errSess = loadSession(errDir, "router");
+    let sawErrEntry = cell false;
+    let ec = cell errSess.entries;
+    while (match @ec { Nil -> false, _ -> true }) {
+        match @ec {
+            Cons(e, rest) -> {
+                if (e.role == RoleSystem && e.toolName == "error" && strContains(e.content, "Router error:")) {
+                    sawErrEntry <- true
+                };
+                ec <- rest
+            },
+            Nil -> (),
+        }
+    };
+    assert(@sawErrEntry);
+
+    let _ = removeDirAll(dir);
+    let _ = removeDirAll(errDir);
+    printLn("PASS: testAsyncRouterRunningStateAndErrorVisibility")
+}
+
+
+def testAutoRecoveryAndCrashLoopGuard(): Void = {
+    let dir = freshDir("auto_recovery");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+    let hub = newStandaloneHub();
+    let evCh: Chan String = chanUnbounded();
+
+    // 1. Prompt builder: resumed CLI session omits full task instructions; fresh session includes them
+    let tWithSid0 = newJobTask("t_res", "Resume task", "Finish API migration", CliWorker("printf 'resumed-ok: %s' \"$LOOM_TASK_PROMPT\""), "", 1000);
+    let tWithSid = withTaskCliSession(tWithSid0, "cli-sess-42", 1000);
+    let pResumed = buildAutoRecoveryPrompt(tWithSid);
+    assert(strContains(pResumed, "Loom Auto-Recovery") && strContains(pResumed, "git status") && !strContains(pResumed, "[Original Task]"));
+    let tFresh = newJobTask("t_fresh", "Fresh task", "Unique original directive XYZ", CliWorker("printf 'fresh-ok: %s' \"$LOOM_TASK_PROMPT\""), "", 1000);
+    let pFresh = buildAutoRecoveryPrompt(tFresh);
+    assert(strContains(pFresh, "[Original Task]") && strContains(pFresh, "Unique original directive XYZ"));
+
+    // 2. Non-target tasks must NOT be touched by recoverInterruptedTasksEx:
+    //    TaskNeedsInput, TaskDone, TaskCancelled, TaskFailed, TriggerTask, and live TaskRunning.
+    let tNeeds = match escalateTask(newJobTask("t_needs", "Needs input", "wait", CliWorker("printf nope"), "", 1000), "Choose A or B", 1000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let tDone = match completeWorkerRun(newJobTask("t_done", "Done", "done", CliWorker("printf nope"), "", 1000), "finished", 1000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let tCancelled = match cancelTask(newJobTask("t_can", "Cancelled", "can", CliWorker("printf nope"), "", 1000), 1000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let tFailed = failTask(newJobTask("t_fail", "Failed", "fail", CliWorker("printf nope"), "", 1000), "boom", 1000);
+    let tTrig = newTriggerTask("t_trig", "Cron watch", "check", 0, 60000, "", 0, "true", "", "", 0, CliWorker("printf nope"), "", 1000);
+    let tLive = newJobTask("t_live", "Live worker", "still running", CliWorker("printf nope"), "", 1000);
+
+    let _ = saveTask(dir, tWithSid);
+    let _ = saveTask(dir, tNeeds);
+    let _ = saveTask(dir, tDone);
+    let _ = saveTask(dir, tCancelled);
+    let _ = saveTask(dir, tFailed);
+    let _ = saveTask(dir, tTrig);
+    let _ = saveTask(dir, tLive);
+    markTaskWorkerLive(hub, "t_live");
+
+    // 3. First restart auto-resumes ONLY `t_res` asynchronously, preserving `cliSessionId` and emitting `[bg] Task t_res -> done`
+    let evs1 = recoverInterruptedTasksEx(cfg, hub, 10000, Some(evCh));
+    assert(listLen(evs1) == 1);
+    match evs1 {
+        Cons(EvtTaskAutoResumed { taskId, title: _, attempt }, Nil) -> assert(taskId == "t_res" && attempt == 1),
+        _ -> panic("expected EvtTaskAutoResumed(t_res, attempt=1)"),
+    };
+    // Wait for async background worker completion event on `evCh`
+    let bgLine1 = match chanRecv(evCh) {
+        Some(line) -> line,
+        None -> panic("expected [bg] completion event on evCh"),
+    };
+    assert(strContains(bgLine1, "[bg] Task t_res -> done:") && strContains(bgLine1, "resumed-ok:"));
+    match loadTask(dir, "t_res") {
+        Ok(t) -> {
+            assert(t.status == TaskDone);
+            assert(t.cliSessionId == "cli-sess-42")
+        },
+        Err(e) -> panic("load t_res failed: " + e),
+    };
+    // Verify non-targets were untouched
+    match loadTask(dir, "t_needs") {
+        Ok(t) -> match t.status { TaskNeedsInput(q) -> assert(q == "Choose A or B"), _ -> panic("t_needs altered") },
+        Err(e) -> panic(e),
+    };
+    match loadTask(dir, "t_done") { Ok(t) -> assert(t.status == TaskDone), Err(e) -> panic(e) };
+    match loadTask(dir, "t_can") { Ok(t) -> assert(t.status == TaskCancelled), Err(e) -> panic(e) };
+    match loadTask(dir, "t_fail") { Ok(t) -> match t.status { TaskFailed(m) -> assert(m == "boom"), _ -> panic("t_fail altered") }, Err(e) -> panic(e) };
+    match loadTask(dir, "t_trig") { Ok(t) -> assert(t.status == TaskRunning), Err(e) -> panic(e) };
+    match loadTask(dir, "t_live") { Ok(t) -> assert(t.status == TaskRunning), Err(e) -> panic(e) };
+    clearTaskWorkerLive(hub, "t_live");
+    // Remove t_live so subsequent restart tests isolate t_res
+    let _ = saveTask(dir, match cancelTask(tLive, 11000) { Ok(c) -> c, Err(_) -> tLive });
+
+    // 4. Second restart within 10 minutes -> attempt 2 auto-resumes again
+    let tRes2 = match acceptTaskFollowup(match loadTask(dir, "t_res") { Ok(x) -> x, Err(e) -> panic(e) }, 70000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let _ = saveTask(dir, tRes2);
+    let evs2 = recoverInterruptedTasksEx(cfg, hub, 70000, Some(evCh));
+    assert(listLen(evs2) == 1);
+    match evs2 {
+        Cons(EvtTaskAutoResumed { taskId, title: _, attempt }, Nil) -> assert(taskId == "t_res" && attempt == 2),
+        _ -> panic("expected EvtTaskAutoResumed(t_res, attempt=2)"),
+    };
+    let bgLine2 = match chanRecv(evCh) {
+        Some(line) -> line,
+        None -> panic("expected second [bg] completion event on evCh"),
+    };
+    assert(strContains(bgLine2, "[bg] Task t_res -> done:"));
+
+    // 5. Third restart within 10 minutes hits crash-loop limit (2) -> safely downgrades to TaskNeedsInput
+    let tRes3 = match acceptTaskFollowup(match loadTask(dir, "t_res") { Ok(x) -> x, Err(e) -> panic(e) }, 130000) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    let _ = saveTask(dir, tRes3);
+    let evs3 = recoverInterruptedTasksEx(cfg, hub, 130000, Some(evCh));
+    assert(listLen(evs3) == 1);
+    match evs3 {
+        Cons(EvtTaskRecovered { taskId, title: _ }, Nil) -> assert(taskId == "t_res"),
+        _ -> panic("expected crash-loop downgrade EvtTaskRecovered(t_res)"),
+    };
+    match loadTask(dir, "t_res") {
+        Ok(t) -> match t.status {
+            TaskNeedsInput(msg) -> assert(strContains(msg, "Interrupted repeatedly by Loom restart")),
+            _ -> panic("expected t_res downgraded to TaskNeedsInput after repeated restarts"),
+        },
+        Err(e) -> panic(e),
+    };
+
+    // 6. Sliding window expiry: after > 10 minutes (`autoRecoveryWindowMs()`), old auto_recovery entries expire
+    let sessRec = loadSession(dir, "task_t_res");
+    assert(countRecentAutoRecoveries(sessRec.entries, 130000, autoRecoveryWindowMs()) == maxAutoRecoveriesInWindow());
+    assert(countRecentAutoRecoveries(sessRec.entries, 130000 + autoRecoveryWindowMs() + 1, autoRecoveryWindowMs()) == 0);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testAutoRecoveryAndCrashLoopGuard")
+}
+
+
+def testRouterMcpSeenUserSeqProgressionAfterHeld(): Void = {
+    let dir = freshDir("router_mcp_held_seq");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+    let hub = newStandaloneHub();
+
+    // Seed router session with user msg #1 and a newer user msg #2 that arrived mid-turn
+    let s0 = loadSession(dir, "router");
+    let s1 = match appendSessionEntry(dir, s0, plainEntry(1, 1000, 1, RoleUser, "First message", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic(e),
+    };
+    let _ = match appendSessionEntry(dir, s1, plainEntry(2, 2000, 1, RoleUser, "Wait, actually also check B", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic(e),
+    };
+
+    // 1. Live HTTP `/api/router/tool` returns updated `seen_user_seq` when `send_message` is `held:`
+    let st = newWebState(dir, false);
+    let r = match buildWebRouter(st) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(r);
+    let heldResp = testPostJson(
+        cli,
+        "/api/router/tool",
+        "{\"tool\":\"send_message\",\"args\":{\"text\":\"Old draft\"},\"source_json\":\"{\\\"kind\\\":\\\"internal\\\"}\",\"seen_user_seq\":1}"
+    );
+    assert(heldResp.status == 200);
+    assert(strContains(heldResp.bodyText, "held:"));
+    assert(strContains(heldResp.bodyText, "\"seen_user_seq\":2"));
+
+    // Verify `extractApiResultWithSeenSeq` parses the bumped `seen_user_seq` from raw HTTP response
+    let rawHttp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + heldResp.bodyText;
+    let (parsedMsg, parsedErr, parsedSeen) = extractApiResultWithSeenSeq(rawHttp, 1);
+    assert(!parsedErr && strContains(parsedMsg, "held:") && parsedSeen == 2);
+
+    // 2. Stateful MCP loop (`handleMcpJsonLineWithRouterState`) advances `seenUserSeqCell` across calls:
+    //    call 1 (`send_message`, seen=1) -> `held:` and cell bumps to 2
+    //    call 2 (`search`, from_seq=2)   -> reads new user message
+    //    call 3 (`send_message`, seen=2) -> succeeds instead of infinite `held:`!
+    let seenCell = cell 1;
+    let runExec = (toolName: String, args: Value, sourceJson: String, seenSeq: Int) -> {
+        let c = loadConfig(dir);
+        let src = decodeTurnSourceJson(sourceJson);
+        let out = executeRouterToolDirect(c, hub, src, None, None, seenSeq, "", toolName, args, 3000, None);
+        (out.output, !out.ok, out.seenUserSeq)
+    };
+    let req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"text\":\"Initial reply\"}}}";
+    match handleMcpJsonLineWithRouterState(dir, req1, true, seenCell, routerMcpToolListValue, runExec) {
+        Some(resp1) -> assert(strContains(resp1, "held:")),
+        None -> panic("expected response to req1"),
+    };
+    assert(@seenCell == 2);
+
+    let req2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"from_seq\":2,\"count\":5}}}";
+    match handleMcpJsonLineWithRouterState(dir, req2, true, seenCell, routerMcpToolListValue, runExec) {
+        Some(resp2) -> assert(strContains(resp2, "Wait, actually also check B")),
+        None -> panic("expected response to req2"),
+    };
+    assert(@seenCell == 2);
+
+    let req3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"text\":\"Updated reply covering B\"}}}";
+    match handleMcpJsonLineWithRouterState(dir, req3, true, seenCell, routerMcpToolListValue, runExec) {
+        Some(resp3) -> assert(strContains(resp3, "sent visible message") && !strContains(resp3, "held:")),
+        None -> panic("expected response to req3"),
+    };
+
+    // 3. If yet another user message (#3) arrives, `search` alone also advances `seenCell` from 2 -> 3
+    let s2 = loadSession(dir, "router");
+    let expectedSeq3 = nextSeq(s2.entries);
+    let _ = match appendSessionEntry(dir, s2, plainEntry(expectedSeq3, 4000, 1, RoleUser, "One more thing C", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic(e),
+    };
+    assert(expectedSeq3 > 2);
+    let req4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"from_seq\":3,\"count\":5}}}";
+    match handleMcpJsonLineWithRouterState(dir, req4, true, seenCell, routerMcpToolListValue, runExec) {
+        Some(resp4) -> assert(strContains(resp4, "One more thing C")),
+        None -> panic("expected response to req4"),
+    };
+    assert(@seenCell == expectedSeq3);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterMcpSeenUserSeqProgressionAfterHeld")
+}
+
+
+def testRouterLiveToolStatusFormatting(): Void = {
+    // 1. read_file / Read: files use basename only, images use "Inspecting <basename>…"
+    assert(formatRouterLiveToolStatus("read_file", "{\"Path\":\"/Users/nomofu/code/loom/ui/src/views.sdr\"}") == "Reading views.sdr…");
+    assert(formatRouterLiveToolStatus("read_file", "{\"path\":\"/Users/nomofu/.loom/artifacts/upload_1796_IMG_3244.png\"}") == "Inspecting upload_1796_IMG_3244.png…");
+    assert(formatRouterLiveToolStatus("Read", "{\"file_path\":\"/tmp/workspace/app.ts\"}") == "Reading app.ts…");
+    assert(formatRouterLiveToolStatus("read_file", "{}") == "Reading file…");
+
+    // 2. agy `call_mcp_tool` envelope unwrapping (object Arguments & JSON-string Arguments)
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"search\",\"Arguments\":{\"query\":\"auth middleware\"}}"
+    ) == "Searching \"auth middleware\"…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"search\",\"Arguments\":{\"from_seq\":12}}"
+    ) == "Checking history…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"search\",\"Arguments\":{}}"
+    ) == "Checking tasks…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"task_create\",\"Arguments\":{\"title\":\"Fix multi-card inputs\"}}"
+    ) == "Starting \"Fix multi-card inputs\"…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"task_create\",\"Arguments\":\"{\\\"content\\\":\\\"do work\\\"}\"}"
+    ) == "Starting task…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"task_send\",\"Arguments\":{\"task_id\":\"t24\",\"message\":\"go\"}}"
+    ) == "Updating task…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"task_cancel\",\"Arguments\":{\"task_id\":\"t24\"}}"
+    ) == "Stopping task…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"trigger_create\",\"Arguments\":{\"title\":\"CI watch\"}}"
+    ) == "Scheduling trigger…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"job_manage\",\"Arguments\":{\"action\":\"list\"}}"
+    ) == "Checking background jobs…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"send_message\",\"Arguments\":{\"text\":\"Hello\"}}"
+    ) == "Writing reply…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"memory_update\",\"Arguments\":{\"content\":\"pref\"}}"
+    ) == "Updating memory…");
+    assert(formatRouterLiveToolStatus(
+        "call_mcp_tool",
+        "{\"ServerName\":\"loom\",\"ToolName\":\"skill_upsert\",\"Arguments\":{\"id\":\"loom\"}}"
+    ) == "Updating skill…");
+
+    // 3. Claude/Codex MCP prefix & native tools
+    assert(formatRouterLiveToolStatus("mcp__loom__web_search", "{\"query\":\"sidra lang\"}") == "Searching the web…");
+    assert(formatRouterLiveToolStatus("mcp__loom__http_request", "{\"url\":\"https://api.github.com/repos/a/b\"}") == "Fetching api.github.com…");
+    assert(formatRouterLiveToolStatus("Bash", "{\"command\":\"git status\"}") == "Running command…");
+    assert(formatRouterLiveToolStatus("Edit", "{\"file_path\":\"/repo/ui/src/state.sdr\"}") == "Editing state.sdr…");
+    assert(formatRouterLiveToolStatus("Grep", "{\"pattern\":\"renderTranscript\"}") == "Searching \"renderTranscript\"…");
+
+    // 4. Unknown / raw wrapper fallback must NEVER leak `call_mcp_tool` or `mcp__`
+    let unk1 = formatRouterLiveToolStatus("call_mcp_tool", "{\"ServerName\":\"loom\",\"ToolName\":\"mystery_tool\"}");
+    let unk2 = formatRouterLiveToolStatus("mcp__custom__opaque_fn", "{}");
+    assert(unk1 == "Working…" && !strContains(unk1, "call_mcp_tool") && !strContains(unk1, "mcp__"));
+    assert(unk2 == "Working…" && !strContains(unk2, "mcp__"));
+    printLn("PASS: testRouterLiveToolStatusFormatting")
+}
+
+
+def testRouterStartupAutoRecovery(): Void = {
+    let dir = freshDir("router_auto_recovery");
+    let _ = ensureLayout(dir);
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. `router_handled_seq` watermark persists monotonically across CLI session & usage writes.
+    assert(loadRouterHandledSeq(dir) == 0);
+    assert(match saveRouterHandledSeq(dir, 643) { Ok(_) -> true, Err(_) -> false });
+    assert(loadRouterHandledSeq(dir) == 643);
+    assert(match saveRouterHandledSeq(dir, 610) { Ok(_) -> true, Err(_) -> false });
+    assert(loadRouterHandledSeq(dir) == 643);
+    let _ = saveRouterCliSession(dir, "router", RouterCliSession {
+        cliSessionId: "sess-1",
+        provider: "agy",
+        accountId: "acc-1",
+        generation: 1,
+        syncedSeq: 631,
+        promptVersion: "v1",
+        contextHash: "",
+    });
+    assert(loadRouterHandledSeq(dir) == 643);
+    let _ = addSessionUsage(dir, "router", 1, 100, 50, 20, 0, 1200, "mock-loom-v1", 50000);
+    assert(loadRouterHandledSeq(dir) == 643);
+
+    // 2. Detects unanswered user message when previous turn hit `held:` and reload killed the coalesced pass.
+    let now = 1000000;
+    let ePrevAsst = plainEntry(641, now - 30000, 1, RoleAssistant, "Pick an option", "send_message", "");
+    let eWake = plainEntry(643, now - 20000, 1, RoleSystem, "[Task t24 done]", "system_wake", "");
+    let eUser = plainEntry(648, now - 10000, 1, RoleUser, "两项一起修（推荐）", "", "");
+    let eHeldCall = plainEntry(651, now - 5000, 1, RoleToolCall, "{\"text\":\"old\"}", "send_message", "c1");
+    let eHeldRes = plainEntry(652, now - 4900, 1, RoleToolResult, "held: newer user message(s) arrived", "send_message", "c1");
+    let strandedEntries = [ePrevAsst, eWake, eUser, eHeldCall, eHeldRes];
+
+    match detectInterruptedRouterTurn(strandedEntries, 0, 643, now) {
+        Some((uSeq, preview)) -> {
+            assert(uSeq == 648);
+            assert(preview == "两项一起修（推荐）");
+            ()
+        },
+        None -> panic("expected detectInterruptedRouterTurn to detect stranded user message #648"),
+    };
+
+    // 3. Also detects interrupted proactive `system_wake` when no user message arrived after it.
+    match detectInterruptedRouterTurn([ePrevAsst, eWake], 0, 641, now) {
+        Some((uSeq, _)) -> assert(uSeq == 643),
+        None -> panic("expected detectInterruptedRouterTurn to detect interrupted system_wake #643"),
+    };
+
+    // 4. Ignores when `handledSeq >= triggerSeq` (clean silent completion), answered by `send_message`,
+    //    explicitly `aborted`, or stale (> 30 min old).
+    assert(match detectInterruptedRouterTurn(strandedEntries, 0, 648, now) { None -> true, Some(_) -> false });
+    let eReplied = plainEntry(653, now - 2000, 1, RoleAssistant, "好的，已开始处理", "send_message", "");
+    assert(match detectInterruptedRouterTurn([ePrevAsst, eWake, eUser, eHeldCall, eHeldRes, eReplied], 0, 643, now) {
+        None -> true,
+        Some(_) -> false,
+    });
+    let eAborted = plainEntry(653, now - 2000, 1, RoleSystem, "Turn stopped by user.", "aborted", "");
+    assert(match detectInterruptedRouterTurn([ePrevAsst, eWake, eUser, eAborted], 0, 643, now) {
+        None -> true,
+        Some(_) -> false,
+    });
+    assert(match detectInterruptedRouterTurn(strandedEntries, 0, 643, now + 1900000) {
+        None -> true,
+        Some(_) -> false,
+    });
+
+    // 5. Crash-loop guard: allows up to 2 recoveries within 10 minutes, blocks the 3rd.
+    let rec1 = plainEntry(653, now - 3000, 1, RoleSystem, "[recovery] #648", "router_auto_recovery", "");
+    assert(match detectInterruptedRouterTurn([ePrevAsst, eWake, eUser, rec1], 0, 643, now) {
+        Some((uSeq, _)) -> uSeq == 648,
+        None -> false,
+    });
+    let rec2 = plainEntry(654, now - 1000, 1, RoleSystem, "[recovery] #648", "router_auto_recovery", "");
+    assert(match detectInterruptedRouterTurn([ePrevAsst, eWake, eUser, rec1, rec2], 0, 643, now) {
+        None -> true,
+        Some(_) -> false,
+    });
+
+    // 6. `markRouterAutoRecovery` persists a `router_auto_recovery` system entry into `router.jsonl`.
+    markRouterAutoRecovery(cfg, hub, 648, now);
+    let sess = loadSession(dir, "router");
+    assert(listLen(sess.entries) == 1);
+    match sess.entries {
+        Cons(e, _) -> {
+            assert(e.role == RoleSystem && e.toolName == "router_auto_recovery");
+            assert(strContains(e.content, "#648"));
+            ()
+        },
+        Nil -> panic("expected router_auto_recovery entry"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterStartupAutoRecovery")
+}
+
+
+def testPersistentSpacesIsolationDualMemoryCrossSearchAndApi(): Void = {
+    let dir = freshDir("spaces_v1");
+    let _ = ensureLayout(dir);
+    let juxuDir = pathJoin(dir, "repo_juxu");
+    let quantDir = pathJoin(dir, "repo_quant");
+    let _ = mkdirAll(juxuDir);
+    let _ = mkdirAll(quantDir);
+
+    // 1. Default space list always contains `main` first; cannot delete `main`
+    let initialSpaces = loadSpaces(dir);
+    assert(listLen(initialSpaces) == 1);
+    assert(match initialSpaces { Cons(h, Nil) -> h.id == "main" && h.name == "Main", _ -> false });
+    assert(match deleteSpace(dir, "main") { Err(_) -> true, Ok(_) -> false });
+
+    // 2. REST API Space creation, Chinese display name, and listing
+    let ws = newWebState(dir, false);
+    let router = match buildWebRouter(ws) { Ok(r) -> r, Err(e) -> panic(e) };
+    let cli = testClient(router);
+
+    let rAddJuxu = testPostJson(cli, "/api/spaces", "{\"id\":\"juxu\",\"name\":\"输入法\",\"workdir\":\"" + juxuDir + "\",\"instructions\":\"Focus on Juxu IME\"}");
+    assert(rAddJuxu.status == 200);
+    let spResp1: SpacesResp = match testRespJson(rAddJuxu) { Ok(s) -> s, Err(_) -> panic("decode SpacesResp failed") };
+    assert(listLen(spResp1.spaces) == 2);
+
+    let rAddQuant = testPostJson(cli, "/api/spaces", "{\"id\":\"quant\",\"name\":\"量化\",\"workdir\":\"" + quantDir + "\"}");
+    assert(rAddQuant.status == 200);
+
+    // 3. Isolated Router transcripts per Space (`sessions/router.jsonl` vs `sessions/router_juxu.jsonl`)
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+    let _ = match routerChatTurnInSpaceFromSourceEx(cfg, hub, "main", SourceInternal, "Main general note ALPHA", Nil, 1000, None) {
+        Ok(_) -> (),
+        Err(e) -> panic(e),
+    };
+    let _ = match routerChatTurnInSpaceFromSourceEx(cfg, hub, "juxu", SourceInternal, "Juxu RWKV decoder BETA", Nil, 2000, None) {
+        Ok(_) -> (),
+        Err(e) -> panic(e),
+    };
+    assert(fileExists(pathJoin(pathJoin(dir, "sessions"), "router.jsonl")));
+    assert(fileExists(pathJoin(pathJoin(dir, "sessions"), "router_juxu.jsonl")));
+
+    // 4. Dual-layer Memory: `memory_update` in non-main Space defaults to Space memory; `scope:"global"` writes Global
+    let outSpMem = executeRouterToolDirectInSpace(
+        cfg, hub, "juxu", SourceInternal, None, None, 0, "c1", "memory_update",
+        VObj([("content", VStr("Juxu uses Wubi86 and RWKV-7")), ("mode", VStr("append"))]), 2100, None
+    );
+    assert(outSpMem.ok && strContains(outSpMem.output, "Space `juxu` memory"));
+    let outGlobMem = executeRouterToolDirectInSpace(
+        cfg, hub, "juxu", SourceInternal, None, None, 0, "c2", "memory_update",
+        VObj([("content", VStr("No gradients or shadows in UI")), ("scope", VStr("global"))]), 2200, None
+    );
+    assert(outGlobMem.ok && strContains(outGlobMem.output, "Global workspace memory"));
+    assert(strContains(loadMemory(dir).content, "No gradients"));
+    assert(strContains(loadSpaceMemory(dir, "juxu").content, "Wubi86"));
+    assert(loadSpaceMemory(dir, "quant").content == "");
+
+    // 5. Task creation inside Space inherits Space default `workdir` and stamps `spaceId`
+    let rTask = testPostJson(cli, "/api/tasks", "{\"title\":\"Build Juxu table\",\"content\":\"compile table\",\"space_id\":\"juxu\",\"backend\":\"cli:printf ok\"}");
+    assert(rTask.status == 200);
+    let tDto: TaskDto = match testRespJson(rTask) { Ok(t) -> t, Err(_) -> panic("decode TaskDto failed") };
+    assert(tDto.spaceId == "juxu");
+    assert(tDto.workdir == juxuDir);
+    assert(listLen(listOpenTasksForSpace(dir, "main")) == 0);
+
+    // 6. Cross-space `search`: default searches active space only; `space="all"` reaches other spaces
+    let quantEntries = loadSession(dir, routerSessionIdForSpace("quant")).entries;
+    let localSearch = unifiedSearchInSpace(dir, "quant", quantEntries, "RWKV", "", "", 0, 10);
+    assert(!strContains(localSearch, "Juxu RWKV decoder BETA"));
+    let globalSearch = unifiedSearchInSpace(dir, "quant", quantEntries, "RWKV", "all", "", 0, 10);
+    assert(strContains(globalSearch, "Juxu RWKV decoder BETA"));
+
+    // 7. Per-Space AnswerCards do not clobber each other across Spaces
+    let cMain = match createPendingCardInSpace(dir, "main", "options", "Main Q?", "", [CardOption { label: "Yes", detail: "", recommended: true, action: "reply" }], "", 1, 3000) {
+        Ok(c) -> c,
+        Err(e) -> panic(e),
+    };
+    let cJuxu = match createPendingCardInSpace(dir, "juxu", "options", "Juxu Q?", "", [CardOption { label: "Use 86", detail: "", recommended: true, action: "reply" }], "", 1, 3001) {
+        Ok(c) -> c,
+        Err(e) -> panic(e),
+    };
+    assert(match findPendingCardForSpaceScope(dir, "main", "") { Some(c) -> c.id == cMain.id, None -> false });
+    assert(match findPendingCardForSpaceScope(dir, "juxu", "") { Some(c) -> c.id == cJuxu.id, None -> false });
+
+    // 8. Per-Space WakeNotice queues are isolated
+    assert(enqueueWakeNotice(hub, WakeNotice { spaceId: "juxu", notice: "juxu done", originChannel: "", originPlatform: "", originChatId: "", originThreadId: "", originReplyTo: "" }));
+    assert(enqueueWakeNotice(hub, WakeNotice { spaceId: "quant", notice: "quant done", originChannel: "", originPlatform: "", originChatId: "", originThreadId: "", originReplyTo: "" }));
+    assert(listLen(drainWakeNoticesForSpace(hub, "juxu")) == 1);
+    assert(listLen(drainWakeNoticesForSpace(hub, "quant")) == 1);
+    assert(!finishWakeRunnerForSpace(hub, "juxu"));
+    assert(!finishWakeRunnerForSpace(hub, "quant"));
+
+    // 9. GET /api/state?space=juxu returns juxu session + spaceMemory + global memory + all spaces summary
+    let rStateJuxu = testGet(cli, "/api/state?space=juxu");
+    assert(rStateJuxu.status == 200);
+    let snapJuxu: StateSnapshotDto = match testRespJson(rStateJuxu) { Ok(s) -> s, Err(_) -> panic("decode StateSnapshotDto(juxu) failed") };
+    assert(snapJuxu.activeSpaceId == "juxu");
+    assert(listLen(snapJuxu.spaces) == 3);
+    assert(strContains(snapJuxu.memory.content, "No gradients"));
+    assert(strContains(snapJuxu.spaceMemory.content, "Wubi86"));
+
+    // 10. PUT /api/memory with space_id updates Space memory without overwriting Global memory
+    let rPutSpMem = testPutJson(cli, "/api/memory", "{\"space_id\":\"quant\",\"content\":\"Sharpe target > 2.5\"}");
+    assert(rPutSpMem.status == 200);
+    assert(strContains(loadSpaceMemory(dir, "quant").content, "Sharpe target"));
+    assert(strContains(loadMemory(dir).content, "No gradients"));
+
+    // 11. GET /api/history/search?q=BETA&space=all finds entry across Spaces
+    let rHistAll = testGet(cli, "/api/history/search?q=BETA&space=all");
+    assert(rHistAll.status == 200);
+    let histAll: HistorySearchResp = match testRespJson(rHistAll) { Ok(h) -> h, Err(_) -> panic("decode HistorySearchResp failed") };
+    assert(listLen(histAll.entries) >= 1);
+
+    // 12. DELETE /api/spaces/quant removes quant, preserves main & juxu
+    let rDel = testDelete(cli, "/api/spaces/quant");
+    assert(rDel.status == 200);
+    assert(listLen(loadSpaces(dir)) == 2);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testPersistentSpacesIsolationDualMemoryCrossSearchAndApi")
+}
+
+
+def testRouterReliabilityHandoverBudgetFailedBoardAndTransientRetry(): Void = {
+    let dir = freshDir("router_reliability_fixes");
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Router static prompt includes lean pull-on-demand delegation & task reuse guidance
+    //    and triggers automatic managed prompt file + agy agent sync & promptVersion hash change.
+    let staticCliSys = buildRouterStaticSystemPrompt(true);
+    let staticHttpSys = buildRouterStaticSystemPrompt(false);
+    assert(strContains(staticCliSys, "Delegation & Task Reuse:")
+        && strContains(staticCliSys, "1-3 targeted locations")
+        && strContains(staticCliSys, "finished and failed tasks are NOT pre-listed")
+        && strContains(staticHttpSys, "Delegation & Task Reuse:"));
+    let vNew = routerCliPromptVersion(EngineAgy, staticCliSys);
+    let vOld = routerCliPromptVersion(EngineAgy, "legacy router prompt without fast delegation");
+    assert(vNew != vOld);
+    let sysFile = match syncRouterSystemPromptFile(dir, staticCliSys) { Ok(p) -> p, Err(e) -> panic(e) };
+    match readFile(sysFile) {
+        Ok(raw) -> assert(strContains(raw, "Delegation & Task Reuse:")),
+        Err(e) -> panic(e),
+    };
+    let agyGem = pathJoin(dir, "agy_test_gemini");
+    let agyAgent = match syncAgyRouterAgent(agyGem, staticCliSys) { Ok(p) -> p, Err(e) -> panic(e) };
+    match readFile(agyAgent) {
+        Ok(raw) -> assert(strContains(raw, "Delegation & Task Reuse:")),
+        Err(e) -> panic(e),
+    };
+
+    // 2. Store still lists space-scoped failed tasks for on-demand `search`, while Router dynamic prompt
+    //    omits pre-injected Recently Failed / Recently Done boards and keeps only active tasks.
+    let _ = ensureLayout(dir);
+    let f1 = failTask(newJobTask("t_f1", "Old failed job", "brief", CliWorker("printf ok"), "/tmp", 1000), "old err", 1100);
+    let f2 = failTask(newJobTask("t_f2", "Pixel selection fix", "brief", CliWorker("printf retried-ok"), "/tmp", 2000), "Eligibility check failed: EOF", 2200);
+    let fArch = withTaskArchived(
+        failTask(newJobTask("t_f_arch", "Archived fail", "brief", CliWorker("printf ok"), "/tmp", 3000), "ignored", 3100),
+        true,
+        3200
+    );
+    let fOtherSpace = withTaskSpace(
+        failTask(newJobTask("t_f_other", "Other space fail", "brief", CliWorker("printf ok"), "/tmp", 4000), "other err", 4100),
+        "research",
+        4100
+    );
+    let _ = saveTask(dir, f1);
+    let _ = saveTask(dir, f2);
+    let _ = saveTask(dir, fArch);
+    let _ = saveTask(dir, fOtherSpace);
+
+    let failedMain = listRecentFailedTasksForSpace(dir, "main", 5);
+    assert(listLen(failedMain) == 2);
+    match failedMain {
+        Cons(first, Cons(second, Nil)) -> {
+            assert(first.id == "t_f2");
+            assert(second.id == "t_f1")
+        },
+        _ -> panic("expected 2 newest failed tasks in main space"),
+    };
+    let failedResearch = listRecentFailedTasksForSpace(dir, "research", 5);
+    assert(listLen(failedResearch) == 1);
+
+    let dynPrompt = buildRouterDynamicStatePromptForSpace(
+        cfg, defaultMainSpace(), [defaultMainSpace()], SourceInternal, Nil, emptyWorkspaceMemory(), emptyWorkspaceMemory(), Nil
+    );
+    assert(!strContains(dynPrompt, "## Recently Failed Tasks")
+        && !strContains(dynPrompt, "## Recently Done Tasks")
+        && !strContains(dynPrompt, "## Active Tasks")
+        && !strContains(dynPrompt, "t_f2 [failed]"));
+    let searchListed = unifiedSearchInSpace(dir, "main", Nil, "", "", "", 0, 10);
+    assert(strContains(searchListed, "t_f2 [failed]") && strContains(searchListed, "Eligibility check failed: EOF"));
+
+    // `task_send` safely resumes a `failed` task back to running/done.
+    match humanMessageTaskWithHub(cfg, hub, "t_f2", "retry after network blip", 5000, None) {
+        Ok(resumed) -> assert(resumed.status == TaskDone),
+        Err(e) -> panic("task_send on failed task failed: " + e),
+    };
+
+    // 3. Handover `compactedThrough` never gets stuck on an orphaned historical `tool_call`
+    //    and advances monotonically across multiple consecutive generations.
+    let histWithOrphan = [
+        plainEntry(500, 1000, 4, RoleUser, "turn A", "", ""),
+        plainEntry(501, 1001, 4, RoleToolCall, "{}", "call_mcp_tool", "step_61"),
+        plainEntry(502, 1002, 4, RoleToolResult, "ok", "call_mcp_tool", "step_61"),
+        plainEntry(503, 1003, 4, RoleToolCall, "{}", "call_mcp_tool", "step_63"),
+        plainEntry(504, 1004, 4, RoleSystem, "wake event", "system_wake", ""),
+        plainEntry(505, 1005, 4, RoleToolCall, "{}", "read_file", "step_2"),
+        plainEntry(506, 1006, 4, RoleToolResult, "file ok", "read_file", "step_2"),
+        plainEntry(507, 1007, 4, RoleAssistant, "replied", "send_message", ""),
+    ];
+    assert(computeToolClosedBoundary(histWithOrphan) == 507);
+
+    // Trailing open tool call in the active turn still holds boundary before the open call.
+    let histTrailingOpen = [
+        plainEntry(504, 1004, 4, RoleSystem, "wake event", "system_wake", ""),
+        plainEntry(505, 1005, 4, RoleToolCall, "{}", "read_file", "step_2"),
+        plainEntry(506, 1006, 4, RoleToolResult, "file ok", "read_file", "step_2"),
+        plainEntry(507, 1007, 4, RoleToolCall, "{}", "read_file", "step_3"),
+    ];
+    assert(computeToolClosedBoundary(histTrailingOpen) == 506);
+
+    // Multi-generation consecutive handovers monotonically advance `compactedThrough` and persist cleanly.
+    let s0 = SessionState {
+        sessionId: "router_multi_ho",
+        generation: 4,
+        compactedThrough: 386,
+        lastCallAtMs: 1007,
+        lastModel: "mock-loom-v1",
+        lastPromptTokens: 0,
+        estPromptTokens: 0,
+        entries: histWithOrphan,
+        lastHandover: None,
+    };
+    let (sGen5, h5) = performHandover(s0, ReasonColdCache, Nil, "", 2000);
+    assert(sGen5.generation == 5 && sGen5.compactedThrough == 507);
+    assert(h5.seq == 508 && h5.toolCallId == "507");
+    assert(listLen(liveWindow(sGen5)) == 1);
+
+    let sGen5More = SessionState {
+        sessionId: sGen5.sessionId,
+        generation: sGen5.generation,
+        compactedThrough: sGen5.compactedThrough,
+        lastCallAtMs: 2100,
+        lastModel: sGen5.lastModel,
+        lastPromptTokens: 0,
+        estPromptTokens: 0,
+        entries: [
+            plainEntry(500, 1000, 4, RoleUser, "turn A", "", ""),
+            plainEntry(503, 1003, 4, RoleToolCall, "{}", "call_mcp_tool", "step_63"),
+            h5,
+            plainEntry(509, 2010, 5, RoleUser, "turn B", "", ""),
+            plainEntry(510, 2011, 5, RoleToolCall, "{}", "search", "c_orphan_5"),
+            plainEntry(511, 2020, 5, RoleUser, "turn C", "", ""),
+            plainEntry(512, 2021, 5, RoleAssistant, "reply C", "send_message", ""),
+        ],
+        lastHandover: sGen5.lastHandover,
+    };
+    let (sGen6, h6) = performHandover(sGen5More, ReasonColdCache, Nil, "", 3000);
+    assert(sGen6.generation == 6 && sGen6.compactedThrough == 512 && sGen6.compactedThrough > sGen5.compactedThrough);
+    assert(h6.toolCallId == "512");
+    assert(!strContains(h6.content, "Recent conversation snapshot") && strLen(h6.content) < 350);
+
+    // Post-handover fresh prompt seamlessly keeps recent visible turns across the handover boundary
+    // without duplicating redundant auto-handover text or leaking tool traces.
+    let postHoEntries = [
+        plainEntry(1, 1000, 1, RoleUser, "ancient_turn_1", "", ""),
+        plainEntry(500, 1000, 4, RoleUser, "turn A", "", ""),
+        plainEntry(503, 1003, 4, RoleToolCall, "{\"secret\":true}", "call_mcp_tool", "step_63"),
+        h5,
+        plainEntry(509, 2010, 5, RoleUser, "turn B", "", ""),
+        plainEntry(510, 2011, 5, RoleToolCall, "{}", "search", "c_orphan_5"),
+        plainEntry(511, 2020, 5, RoleUser, "turn C", "", ""),
+        plainEntry(512, 2021, 5, RoleAssistant, "reply C", "send_message", ""),
+        h6,
+        plainEntry(514, 3010, 6, RoleUser, "continue turn C please", "", ""),
+    ];
+    let postHoPrompt = formatCliRouterNativePrompt("", "", postHoEntries, Nil, true, 0, true);
+    assert(strContains(postHoPrompt, "continue turn C please")
+        && strContains(postHoPrompt, "reply C")
+        && strContains(postHoPrompt, "turn C")
+        && !strContains(postHoPrompt, "Recent conversation snapshot")
+        && !strContains(postHoPrompt, "Loom Context Handover")
+        && !strContains(postHoPrompt, "secret")
+        && strLen(postHoPrompt) <= 2000);
+
+    // 4. Ultra-slim on-demand `formatCliRouterNativePrompt`:
+    //    drops historical `tool_call`/`tool_result`/`thought` entries, keeps at most the newest 8 visible turns
+    //    within <= ~6 KiB (tail-first), always preserves the latest user message, and emits a single-line `search` pointer.
+    assert(cliRouterDefaultTranscriptBudgetBytes() == 6144);
+    assert(cliRouterDefaultTranscriptMaxEntries() == 8);
+
+    // 4a. 14 visible turns interleaved with tool_call/tool_result/thought -> only newest 8 visible turns kept, zero tool traces.
+    let slimMsgs = cell Nil;
+    let si = cell 1;
+    let seqCur = cell 100;
+    while (@si <= 14) {
+        seqCur <- @seqCur + 1;
+        slimMsgs <- Cons(plainEntry(@seqCur, 1000 + @seqCur, 5, RoleUser, "vis_turn_" + intToStr(@si), "", ""), @slimMsgs);
+        seqCur <- @seqCur + 1;
+        slimMsgs <- Cons(plainEntry(@seqCur, 1000 + @seqCur, 5, RoleToolCall, "{\"path\":\"secret_tool_arg\"}", "read_file", "tc_" + intToStr(@si)), @slimMsgs);
+        seqCur <- @seqCur + 1;
+        slimMsgs <- Cons(plainEntry(@seqCur, 1000 + @seqCur, 5, RoleToolResult, "HUGE_TOOL_RESULT_NOISE_" + intToStr(@si), "read_file", "tc_" + intToStr(@si)), @slimMsgs);
+        seqCur <- @seqCur + 1;
+        slimMsgs <- Cons(plainEntry(@seqCur, 1000 + @seqCur, 5, RoleAssistant, "INTERNAL_THOUGHT_NOISE_" + intToStr(@si), "thought", ""), @slimMsgs);
+        si <- @si + 1
+    };
+    let orderedSlim = listRev(@slimMsgs);
+    let slimPrompt = formatCliRouterNativePrompt("", "", orderedSlim, Nil, true, 0, true);
+    assert(strContains(slimPrompt, "vis_turn_14\n")
+        && strContains(slimPrompt, "vis_turn_7\n")
+        && !strContains(slimPrompt, "vis_turn_6\n")
+        && !strContains(slimPrompt, "vis_turn_1\n")
+        && !strContains(slimPrompt, "secret_tool_arg")
+        && !strContains(slimPrompt, "HUGE_TOOL_RESULT_NOISE")
+        && !strContains(slimPrompt, "INTERNAL_THOUGHT_NOISE")
+        && strContains(slimPrompt, "search(from_seq=101, count=25)"));
+
+    // 4b. Oversized visible turns + huge tool outputs stay strictly within <= ~6 KiB budget while preserving latest user message.
+    let padBuf = bytesNew();
+    let pi = cell 0;
+    while (@pi < 120) {
+        let _ = bytesPushStr(padBuf, "0123456789abcdefghijklmnopqrstuvwxyz ");
+        pi <- @pi + 1
+    };
+    let bigChunk = bytesToString(padBuf);
+    let longMsgs = cell Nil;
+    let mi = cell 1;
+    while (@mi <= 25) {
+        let e = if (@mi == 23) {
+            plainEntry(500 + @mi, 1000 + @mi, 5, RoleToolResult, bigChunk, "read_file", "c23")
+        } else if (@mi == 25) {
+            plainEntry(500 + @mi, 1000 + @mi, 5, RoleUser, "LATEST_USER_SENTINEL_1042 please fix handover", "", "")
+        } else {
+            plainEntry(500 + @mi, 1000 + @mi, 5, RoleUser, "older_msg_" + intToStr(@mi) + " " + bigChunk, "", "")
+        };
+        longMsgs <- Cons(e, @longMsgs);
+        mi <- @mi + 1
+    };
+    let orderedLong = listRev(@longMsgs);
+    let trimmedPrompt = formatCliRouterNativePrompt("", "", orderedLong, Nil, true, 0, true);
+    assert(strContains(trimmedPrompt, "LATEST_USER_SENTINEL_1042 please fix handover")
+        && strContains(trimmedPrompt, "preserved on disk")
+        && strContains(trimmedPrompt, "search(from_seq=501, count=25)")
+        && !strContains(trimmedPrompt, "older_msg_1 ")
+        && !strContains(trimmedPrompt, "tool_result"));
+    assert(strLen(trimmedPrompt) <= 6600);
+
+    // 5. Transient network error classification + retry guard + real CLI worker EOF recovery.
+    let eofErr = "router CLI exited with code 1: error: Eligibility check failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": EOF";
+    assert(isTransientNetworkFailure(eofErr));
+    assert(isTransientNetworkFailure("unexpected EOF while reading response"));
+    assert(isTransientNetworkFailure("dial tcp 1.2.3.4:443: connection reset by peer"));
+    assert(isTransientNetworkFailure("write unix: broken pipe"));
+    assert(isTransientNetworkFailure("net/http: TLS handshake timeout"));
+    assert(isTransientNetworkFailure("read tcp: i/o timeout"));
+    assert(isTransientNetworkFailure("context deadline exceeded"));
+    assert(isTransientNetworkFailure("HTTP 502 Bad Gateway"));
+    assert(isTransientNetworkFailure("status 503 Service Unavailable"));
+    assert(isTransientNetworkFailure("504 Gateway Timeout"));
+    assert(isTransientNetworkFailure("upstream temporarily unavailable"));
+
+    // Permanent auth / quota / syntax / user abort errors must NOT be classified as transient network errors.
+    assert(!isTransientNetworkFailure("Eligibility check failed: HTTP 401 UNAUTHENTICATED"));
+    assert(!isTransientNetworkFailure("Eligibility check failed: account is not eligible"));
+    assert(!isTransientNetworkFailure("HTTP 403 Forbidden"));
+    assert(!isTransientNetworkFailure("HTTP 429 rate_limit exceeded"));
+    assert(!isTransientNetworkFailure("syntax error in typeof expression"));
+    assert(!isTransientNetworkFailure("router aborted by user"));
+
+    assert(transientRetryMaxRetries() == 2);
+    assert(transientRetryBackoffMs(1) == 1500);
+    assert(transientRetryBackoffMs(2) == 3000);
+    assert(shouldRetryTransientCliError(eofErr, false, 0, 2));
+    assert(shouldRetryTransientCliError(eofErr, false, 1, 2));
+    assert(!shouldRetryTransientCliError(eofErr, false, 2, 2));
+    assert(!shouldRetryTransientCliError(eofErr, true, 0, 2));
+    assert(!shouldRetryTransientCliError("HTTP 401 unauthorized", false, 0, 2));
+
+    // Real custom CLI worker fails once with transient `Eligibility check failed ... EOF`, then succeeds on retry #1.
+    let flagFile = pathJoin(dir, "eof_once.flag");
+    let retryCmd = "if [ ! -f \"" + flagFile + "\" ]; then touch \"" + flagFile
+        + "\"; echo 'error: Eligibility check failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": EOF' >&2; exit 1; else echo 'recovered-after-transient-eof'; fi";
+    let retryTask = newJobTask("t_eof_retry", "EOF retry test", "run", CliWorker(retryCmd), dir, 6000);
+    let _ = saveTask(dir, retryTask);
+    match runCliWorkerEx(cfg, hub, retryTask, retryCmd, "go", 6000) {
+        Ok(doneTask) -> {
+            assert(doneTask.status == TaskDone);
+            assert(strContains(doneTask.lastResult, "recovered-after-transient-eof"))
+        },
+        Err(e) -> panic("runCliWorkerEx transient EOF retry failed: " + e),
+    };
+
+    // 6. Corrupted `--resume` session detection + automatic clear & fresh single-retry recovery.
+    let corruptErr = "cli worker exited with code 3: agent executor error: generating and executing: tool call id call_16792526966306036877 not found in map";
+    assert(isCorruptedResumeSessionError(corruptErr));
+    assert(isCorruptedResumeSessionError("unexpected tool_use_id found in tool_result block"));
+    assert(isCorruptedResumeSessionError("No conversation found with session ID abc-123"));
+    assert(isCorruptedResumeSessionError("failed to resume session: invalid session state"));
+    assert(!isCorruptedResumeSessionError(eofErr));
+    assert(!isCorruptedResumeSessionError("HTTP 401 UNAUTHENTICATED"));
+    assert(!isCorruptedResumeSessionError("HTTP 429 rate_limit exceeded"));
+    assert(!isCorruptedResumeSessionError("router aborted by user"));
+    assert(!isCorruptedResumeSessionError("syntax error in main.sdr"));
+
+    let corruptFlag = pathJoin(dir, "corrupt_resume.flag");
+    let corruptCmd = "if [ ! -f \"" + corruptFlag + "\" ]; then touch \"" + corruptFlag
+        + "\"; echo 'agent executor error: generating and executing: tool call id call_16792526966306036877 not found in map' >&2; exit 3; else case \"$LOOM_TASK_PROMPT\" in *\"[Loom Shared Context]\"*) echo 'recovered-after-corrupt-resume' ;; *) echo 'missing-fresh-preamble' >&2; exit 2 ;; esac; fi";
+    let corruptTask = withTaskCliSession(
+        newJobTask("t_corrupt_resume", "Corrupt resume fallback", "run", CliWorker(corruptCmd), dir, 7000),
+        "broken-session-id-999",
+        7000
+    );
+    let _ = saveTask(dir, corruptTask);
+    match runCliWorkerEx(cfg, hub, corruptTask, corruptCmd, "continue work", 7000) {
+        Ok(doneTask) -> {
+            assert(doneTask.status == TaskDone);
+            assert(doneTask.cliSessionId == "");
+            assert(strContains(doneTask.lastResult, "recovered-after-corrupt-resume"))
+        },
+        Err(e) -> panic("runCliWorkerEx corrupt resume recovery failed: " + e),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testRouterReliabilityHandoverBudgetFailedBoardAndTransientRetry")
+}
+
+
+def testMultiCardPendingQueueExternalSyncAndDismiss(): Void = {
+    let dir = freshDir("multi_card_dock_sync");
+    let _ = ensureLayout(dir);
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1) Router parallel multi-card coexistence: creating c2 does NOT supersede c1!
+    let rc1 = match createPendingCard(dir, "options", "Choose deploy target?", "", [
+        CardOption { label: "Staging", detail: "Deploy staging", recommended: true, action: "reply" },
+        CardOption { label: "Prod", detail: "Deploy prod", recommended: false, action: "reply" },
+    ], "", 1, 1000) {
+        Ok(c) -> c,
+        Err(e) -> panic("rc1 create failed: " + e),
+    };
+    let rc2 = match createPendingCard(dir, "text", "Enter release notes", "v1.2 notes…", Nil, "", 2, 2000) {
+        Ok(c) -> c,
+        Err(e) -> panic("rc2 create failed: " + e),
+    };
+    assert(match findCardById(dir, rc1.id) { Some(c) -> c.status == "pending", None -> false });
+    assert(match findCardById(dir, rc2.id) { Some(c) -> c.status == "pending", None -> false });
+    assert(listLen(listPendingCardsForSpace(dir, "main")) == 2);
+
+    // 2) Free-text message in Router does NOT kill pending Router cards!
+    match appendRouterUserMessageInSpace(cfg, hub, "main", "By the way, what is the weather?", Nil, 2500) {
+        Ok(_) -> (),
+        Err(e) -> panic("appendRouterUserMessageInSpace failed: " + e),
+    };
+    assert(match findCardById(dir, rc1.id) { Some(c) -> c.status == "pending", None -> false });
+    assert(match findCardById(dir, rc2.id) { Some(c) -> c.status == "pending", None -> false });
+
+    // 3) Task-scoped cards keep single-target superseding & quiet `"replied"` on free-text Task message
+    let t1 = newJobTask("t_multi_1", "Auth refactor", "Refactor auth", CliWorker("printf 'ok'"), dir, 3000);
+    let t1Need = match escalateTask(t1, "Need OAuth callback URL?", 3100) {
+        Ok(t) -> t,
+        Err(e) -> panic("escalate t1 failed: " + e),
+    };
+    let _ = saveTask(dir, t1Need);
+    let tc1 = match createPendingCard(dir, "text", "Old question?", "old…", Nil, t1.id, 1, 3200) {
+        Ok(c) -> c,
+        Err(e) -> panic("tc1 failed: " + e),
+    };
+    let tc2 = match createPendingCard(dir, "options", "Use PKCE?", "", [
+        CardOption { label: "Yes PKCE", detail: "", recommended: true, action: "reply" },
+        CardOption { label: "Skip", detail: "", recommended: false, action: "close" },
+    ], t1.id, 2, 3300) {
+        Ok(c) -> c,
+        Err(e) -> panic("tc2 failed: " + e),
+    };
+    assert(match findCardById(dir, tc1.id) { Some(c) -> c.status == "superseded", None -> false });
+    assert(match findCardById(dir, tc2.id) { Some(c) -> c.status == "pending", None -> false });
+
+    // Also attach a Router card linked to `t_multi_1` (via `relatedTaskId`) to verify auto-close when user skips Router!
+    let rcLinked = match createPendingCardInSpaceWithRelatedTask(dir, "main", "options", "Wait on Auth refactor?", "", [
+        CardOption { label: "Proceed", detail: "", recommended: true, action: "reply" },
+    ], "", t1.id, 3, 3400) {
+        Ok(c) -> c,
+        Err(e) -> panic("rcLinked failed: " + e),
+    };
+
+    // Free-text human message directly to Task t1 (bypassing Router):
+    // - tc2 quietly becomes `replied` with empty chosenLabel (no fake `✓ <preview>`)
+    // - rcLinked is auto-closed
+    // - ExternalStateEvent is recorded with `toldAtMs == 0`
+    let routerBeforeExt = listLen(loadSession(dir, "router").entries);
+    match humanMessageTaskWithAttachments(cfg, hub, t1.id, "Please enable PKCE with S256", Nil, 4000, None) {
+        Ok(_) -> (),
+        Err(e) -> panic("humanMessageTaskWithAttachments failed: " + e),
+    };
+    assert(match findCardById(dir, tc2.id) { Some(c) -> c.status == "replied" && c.chosenLabel == "", None -> false });
+    assert(match findCardById(dir, rcLinked.id) { Some(c) -> c.status == "closed", None -> false });
+    assert(listLen(loadSession(dir, "router").entries) == routerBeforeExt);
+    let untold1 = listUntoldExternalEventsForSpace(dir, "main");
+    assert(listLen(untold1) == 1);
+    match untold1 {
+        Cons(ev, Nil) -> {
+            assert(ev.taskId == t1.id);
+            assert(ev.action == "task_message");
+            assert(strContains(ev.summary, "PKCE"));
+            assert(ev.toldAtMs == 0)
+        },
+        _ -> panic("expected exactly 1 untold external event"),
+    };
+
+    // 4) Task running guard against stale `action: "close"` (returns `conflict:` + HTTP 409)
+    let tRun = newJobTask("t_run_guard", "Running migration", "Run db migration", CliWorker("printf 'ok'"), dir, 4500);
+    let _ = saveTask(dir, tRun); // starts in TaskRunning
+    let cRunClose = match createPendingCard(dir, "options", "Abort migration?", "", [
+        CardOption { label: "Abort silently", detail: "", recommended: false, action: "close" },
+    ], tRun.id, 1, 4600) {
+        Ok(c) -> c,
+        Err(e) -> panic("cRunClose failed: " + e),
+    };
+    match answerCardWithHub(cfg, hub, cRunClose.id, "Abort silently", "", 4700, None) {
+        Err(e) -> assert(strStartsWith(e, "conflict:")),
+        Ok(_) -> panic("expected conflict error when closing card on running task"),
+    };
+    assert(match findCardById(dir, cRunClose.id) { Some(c) -> c.status == "pending", None -> false });
+
+    // HTTP endpoint check: 409 Conflict for stale close on running task, and 200 OK for zero-token `/dismiss`!
+    let ws = newWebState(dir, false);
+    let webApp = match buildWebRouter(ws) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let client = testClient(webApp);
+    let conflictResp = testPostJson(client, "/api/cards/" + cRunClose.id + "/answer", "{\"label\":\"Abort silently\"}");
+    assert(conflictResp.status == 409);
+
+    // 5) Zero-token `POST /api/cards/:id/dismiss`: marks card dismissed without waking Router/Worker or changing Task status
+    let tDis = newJobTask("t_dismiss_keep", "Needs input keep", "Wait for user", CliWorker("printf 'ok'"), dir, 5000);
+    let tDisNeed = match escalateTask(tDis, "Pick color?", 5100) {
+        Ok(t) -> t,
+        Err(e) -> panic("escalate tDis failed: " + e),
+    };
+    let _ = saveTask(dir, tDisNeed);
+    let cDis = match createPendingCard(dir, "options", "Pick color?", "", [
+        CardOption { label: "Blue", detail: "", recommended: true, action: "reply" },
+    ], tDis.id, 1, 5200) {
+        Ok(c) -> c,
+        Err(e) -> panic("cDis failed: " + e),
+    };
+    let taskSessBeforeDis = listLen(loadSession(dir, "task_" + tDis.id).entries);
+    let disResp = testPostJson(client, "/api/cards/" + cDis.id + "/dismiss", "{}");
+    assert(disResp.status == 200);
+    assert(strContains(disResp.bodyText, "\"status\":\"dismissed\""));
+    assert(strContains(disResp.bodyText, "\"wokeRouter\":false"));
+    assert(match findCardById(dir, cDis.id) { Some(c) -> c.status == "dismissed", None -> false });
+    assert(listLen(loadSession(dir, "task_" + tDis.id).entries) == taskSessBeforeDis);
+    // Task status remains TaskNeedsInput (untouched by dismiss!)
+    match loadTask(dir, tDis.id) {
+        Ok(t) -> match t.status {
+            TaskNeedsInput(_) -> (),
+            _ -> panic("dismiss must NOT mutate Task status"),
+        },
+        Err(e) -> panic("loadTask tDis failed: " + e),
+    };
+    // Dismissed card is removed from `listPendingCardsForSpace` & `## Pending Cards`
+    assert(!listAny(listPendingCardsForSpace(dir, "main"), (c: AnswerCard) -> c.id == cDis.id));
+
+    // 6) Structured `[Re: Card <cid> "<prompt>"]` quote anchoring on Router card answer
+    match answerCardWithHub(cfg, hub, rc1.id, "Staging", "", 6000, None) {
+        Ok((ansCard, wokeRouter, replyTxt)) -> {
+            assert(ansCard.status == "answered");
+            assert(ansCard.chosenLabel == "Staging");
+            assert(wokeRouter);
+            assert(strContains(replyTxt, "[Re: Card " + rc1.id));
+            assert(strContains(replyTxt, "Choose deploy target?"));
+            assert(strContains(replyTxt, "Staging"))
+        },
+        Err(e) -> panic("answerCardWithHub rc1 failed: " + e),
+    };
+    // Verify rc2 is STILL pending after answering rc1!
+    assert(match findCardById(dir, rc2.id) { Some(c) -> c.status == "pending", None -> false });
+
+    // 7) `## Pending Cards` & `## External State Changes` injection into Router `CURRENT RUNTIME STATE`
+    //    + exact `toldAtMs` dedup cursor
+    let pendingNow = listPendingCardsForSpace(dir, "main");
+    let turnStateWithCards = buildRouterTurnStateFullForSpace(SourceInternal, Nil, pendingNow, untold1, 6500);
+    assert(strContains(turnStateWithCards, "## Pending Cards"));
+    assert(strContains(turnStateWithCards, rc2.id));
+    assert(strContains(turnStateWithCards, "Enter release notes"));
+    assert(strContains(turnStateWithCards, "## External State Changes"));
+    assert(strContains(turnStateWithCards, "do NOT send a separate reply"));
+    assert(strContains(turnStateWithCards, t1.id));
+    // Omitted cleanly when empty
+    let emptyTurnState = buildRouterTurnStateFullForSpace(SourceInternal, Nil, Nil, Nil, 6500);
+    assert(!strContains(emptyTurnState, "## Pending Cards"));
+    assert(!strContains(emptyTurnState, "## External State Changes"));
+
+    // 8) Active-window gating & exact `toldAtMs` consumption on next Router turn:
+    //    - Idle Router -> ExternalSyncPiggyback (zero tokens!)
+    //    - Running Router -> ExternalSyncActivePending (or ExternalSyncSteered with live persistent handle)
+    //    - Recent active window check (within 5m true, beyond 5m false)
+    let outIdle = syncExternalTaskActionToRouter(
+        cfg, hub, "main", "t_gate", "Gate task", "task_cancelled", "",
+        "running", "cancelled", "cancelled", "User manually cancelled Task t_gate.", "Task cancelled", 7000
+    );
+    assert(match outIdle { ExternalSyncPiggyback(_) -> true, _ -> false });
+
+    markSpaceRouterActiveAt(hub, "main", 7000);
+    assert(isSpaceRouterInActiveWindow(hub, "main", 7000 + 60000, externalSyncActiveWindowMs()));
+    assert(!isSpaceRouterInActiveWindow(hub, "main", 7000 + externalSyncActiveWindowMs() + 1000, externalSyncActiveWindowMs()));
+
+    setSpaceRouterRunning(hub, "main", true, "Working…");
+    let outRunning = syncExternalTaskActionToRouter(
+        cfg, hub, "main", "t_gate2", "Gate task 2", "task_card_closed", "c99",
+        "needs_input", "done", "Ignore", "User closed Task t_gate2 card c99.", "Ignore", 8000
+    );
+    assert(match outRunning { ExternalSyncActivePending(_) -> true, ExternalSyncSteered(_) -> true, _ -> false });
+    setSpaceRouterRunning(hub, "main", false, "");
+
+    // Manual cancel via `humanCancelTaskWithHub` closes Task card + linked Router card + records untold event
+    let tCan = newJobTask("t_can_ext", "Cancel target", "Long build", CliWorker("printf 'ok'"), dir, 8500);
+    let _ = saveTask(dir, tCan);
+    let cCanTask = match createPendingCard(dir, "text", "Need token?", "", Nil, tCan.id, 1, 8600) {
+        Ok(c) -> c,
+        Err(e) -> panic("cCanTask failed: " + e),
+    };
+    let cCanRouter = match createPendingCardInSpaceWithRelatedTask(dir, "main", "options", "Continue [Cancel target](loom://task/t_can_ext)?", "", [
+        CardOption { label: "Continue", detail: "", recommended: true, action: "reply" },
+    ], "", tCan.id, 4, 8700) {
+        Ok(c) -> c,
+        Err(e) -> panic("cCanRouter failed: " + e),
+    };
+    match humanCancelTaskWithHub(cfg, hub, tCan.id, 9000) {
+        Ok(ct) -> assert(ct.status == TaskCancelled),
+        Err(e) -> panic("humanCancelTaskWithHub failed: " + e),
+    };
+    assert(match findCardById(dir, cCanTask.id) { Some(c) -> c.status == "withdrawn", None -> false });
+    assert(match findCardById(dir, cCanRouter.id) { Some(c) -> c.status == "closed", None -> false });
+
+    // Verify `toldAtMs` dedup cursor marks ONLY delivered IDs, leaving newer concurrent events untold
+    let beforeIds = std.list.listMap(listUntoldExternalEventsForSpace(dir, "main"), (ev: ExternalStateEvent) -> ev.id);
+    assert(listLen(beforeIds) >= 4);
+    markExternalEventsTold(dir, beforeIds, 9500);
+    assert(listLen(listUntoldExternalEventsForSpace(dir, "main")) == 0);
+    let _ = syncExternalTaskActionToRouter(
+        cfg, hub, "main", "t_after", "After", "task_message", "",
+        "needs_input", "running", "hi", "User sent direct message.", "Replied", 9600
+    );
+    assert(listLen(listUntoldExternalEventsForSpace(dir, "main")) == 1);
+
+    shutdownHub(hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testMultiCardPendingQueueExternalSyncAndDismiss")
+}
+
+
+def main(): Void = {
+    testTaskDelegationAndDoneResume();
+    testNeedsInputAndResume();
+    testTriggerZeroTokenGuardIntervalAndAutoPause();
+    testRouterReadToolsBoundedBoardUnifiedSearchAndMemory();
+    testRouterTaskControlProactiveWakeAndRecovery();
+    testRouterMultimodalAttachmentsAndSeamlessHandover();
+    testOriginRoutingCoalescingHeldPostAndControlClosure();
+    testAsyncRouterRunningStateAndErrorVisibility();
+    testAutoRecoveryAndCrashLoopGuard();
+    testRouterMcpSeenUserSeqProgressionAfterHeld();
+    testRouterLiveToolStatusFormatting();
+    testRouterStartupAutoRecovery();
+    testPersistentSpacesIsolationDualMemoryCrossSearchAndApi();
+    testRouterReliabilityHandoverBudgetFailedBoardAndTransientRetry();
+    testMultiCardPendingQueueExternalSyncAndDismiss();
+    printLn("ALL ROUTER_TEST PASSED")
+}

@@ -1,0 +1,1293 @@
+/// WebUI core state, auth middleware, query types, shared DTO builders, and static asset handlers (`webui.static`).
+
+use std.codec.{Value, VBool, VObj, VStr}
+use std.conc.{AtomicInt, Chan, MVar, atomicNew, chanUnbounded, mvarNew, mvarPut, mvarTake}
+use std.control.{findMap, forEach, tryFoldl}
+use std.list.{listAny, listAppend, listFilter, listLen, listMap, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strEndsWith, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{chmod, fileExists, fileSize, mkdirAll, readFile, writeFileAtomicMode}
+use sys.time.{nowMs}
+use loom_wire.*
+use web_sdr.core.{ApiError, BadRequest, BodyBytes, BodyEmpty, FromQuery, FromRequest, Get, Head, Internal, IntoResponse, Layer, NotFound, Request, RequestParts, Response, State, headersEmpty, headersGet, headersSet, responseBytes, responseJsonRaw, responseSetHeader, responseText, scope, stringToImmBytes}
+use web_sdr.layer.{etagMatchesIfNoneMatch, requestAcceptsGzip, servePrecompressedBytes}
+use types.*
+use util.{hexDigitLower, toLowerAscii, truncateUtf8}
+use schedule.{detectLocalTzOffsetMin}
+use store.{loadConfig, redactApiKeyPreview}
+use media.{artifactFullPath, artifactNameStr, base64DecodeBytes, mimeTypeFromName, parseArtifactName, stripInternalMediaNotesForDisplay}
+use runtime.{RuntimeHub, bumpHubVersion, getTaskLastActivityMs, getTaskPhaseKind, getTaskPhaseSinceMs, getTaskProgress, getTaskStartedAtMs, hasLiveTaskWorker, hubAccountPool, hubTzOffsetMin, newRuntimeHubWithTz, spaceChatLockFor}
+use shim.{randomHexToken}
+use dev_supervisor.{readDevReloadStatus}
+use accounts.{AccountRuntimeInfo, QuotaWindow, effectiveAccounts, getStickyAccountId}
+use im_send.{mergeSavedWeChatChannels}
+use im.{ImChannelStatus, ImHub, inspectImChannels, newImHub}
+use ui_assets.{uiAppleTouchIconBase64, uiAssetsEtag, uiGlueMjs, uiGlueMjsBrotliBase64, uiGlueMjsGzipBase64, uiHostJs, uiHostJsBrotliBase64, uiHostJsGzipBase64, uiIcon192Base64, uiIcon512Base64, uiIndexHtml, uiIndexHtmlBrotliBase64, uiIndexHtmlGzipBase64, uiManifestJson, uiP2pJs, uiP2pJsBrotliBase64, uiP2pJsGzipBase64, uiWasmBase64, uiWasmBrotliBase64, uiWasmGzipBase64}
+use p2p.{P2pHub, newP2pHub}
+use quic_p2p.{QuicP2pHub, newQuicP2pHub}
+
+pub data WebState {
+    dataDir: String,
+    eventCh: Chan String,
+    drainCh: Chan Void,
+    supervisorToken: String,
+    workerToken: String,
+    chatLock: MVar Void,
+    stateVersion: AtomicInt,
+    shutdownFlag: AtomicInt,
+    uploadSeq: AtomicInt,
+    asyncTasks: Bool,
+    hub: RuntimeHub,
+    imHub: ImHub,
+    p2p: P2pHub,
+    quicP2p: QuicP2pHub,
+    assetCache: MVar (List (String, ImmArray Int)),
+}
+
+
+def loadOrInitWorkerToken(dataDir: String): String = {
+    let tokDir = pathJoin(dataDir, "runtime");
+    let tokPath = pathJoin(tokDir, "worker_token");
+    let _ = mkdirAll(tokDir);
+    let _ = chmod(tokDir, 448);
+    let existing = if (fileExists(tokPath)) {
+        match readFile(tokPath) {
+            Ok(raw) -> strTrim(raw),
+            Err(_) -> "",
+        }
+    } else {
+        ""
+    };
+    if (existing != "") {
+        existing
+    } else {
+        let fresh = "lwk_" + randomHexToken(32);
+        let _ = writeFileAtomicMode(tokPath, fresh + "\n", 384);
+        fresh
+    }
+}
+
+
+pub def newWebState(dataDir: String, asyncTasks: Bool): WebState = {
+    let ver = atomicNew(1);
+    let tzOff = detectLocalTzOffsetMin();
+    let hub = newRuntimeHubWithTz(ver, tzOff);
+    let chatLk = spaceChatLockFor(hub, "main");
+    let supTok = match getEnv("LOOM_SUPERVISOR_TOKEN") {
+        Some(t) -> strTrim(t),
+        None -> "",
+    };
+    let wTok = loadOrInitWorkerToken(dataDir);
+    WebState {
+        dataDir: dataDir,
+        eventCh: chanUnbounded(),
+        drainCh: chanUnbounded(),
+        supervisorToken: supTok,
+        workerToken: wTok,
+        chatLock: chatLk,
+        stateVersion: ver,
+        shutdownFlag: atomicNew(0),
+        uploadSeq: atomicNew(0),
+        asyncTasks: asyncTasks,
+        hub: hub,
+        imHub: newImHub(dataDir, chatLk),
+        p2p: newP2pHub(),
+        quicP2p: newQuicP2pHub(),
+        assetCache: mvarNew(Nil),
+    }
+}
+
+
+pub def ctStrEq(a: String, b: String): Bool = {
+    let la = strLen(a);
+    let lb = strLen(b);
+    let maxL = if (la > lb) la else lb;
+    let diff = cell (la ^ lb);
+    let i = cell 0;
+    while (@i < maxL) {
+        let ba = if (@i < la) strByteAt(a, @i) else 0;
+        let bb = if (@i < lb) strByteAt(b, @i) else 0;
+        diff <- @diff | (ba ^ bb);
+        i <- @i + 1
+    };
+    @diff == 0
+}
+
+
+def extractCookieValue(cookieHeader: String, targetName: String): String = {
+    let prefix = targetName + "=";
+    match findMap(strSplitChar(cookieHeader, ';'), (item: String) -> {
+        let t = strTrim(item);
+        if (strStartsWith(t, prefix)) {
+            Some(strTrim(strSlice(t, strLen(prefix), strLen(t))))
+        } else {
+            None
+        }
+    }) {
+        Some(v) -> v,
+        None -> "",
+    }
+}
+
+
+pub def isRequestAuthorized(req: Request, expectedToken: String): Bool = {
+    let tok = strTrim(expectedToken);
+    if (tok == "") {
+        true
+    } else {
+        let bearerOk = match headersGet(req.parts.headers, "authorization") {
+            Some(v) -> {
+                let tv = strTrim(v);
+                if (strStartsWith(tv, "Bearer ") || strStartsWith(tv, "bearer ")) {
+                    ctStrEq(strTrim(strSlice(tv, 7, strLen(tv))), tok)
+                } else {
+                    false
+                }
+            },
+            None -> false,
+        };
+        if (bearerOk) {
+            true
+        } else {
+            match headersGet(req.parts.headers, "cookie") {
+                Some(c) -> ctStrEq(extractCookieValue(c, "loom_token"), tok),
+                None -> false,
+            }
+        }
+    }
+}
+
+
+def isPublicPath(path: String): Bool =
+    path == "/"
+    || path == "/host.js"
+    || path == "/p2p.js"
+    || path == "/loom_ui.mjs"
+    || path == "/loom_ui.wasm"
+    || path == "/manifest.json"
+    || path == "/apple-touch-icon.png"
+    || path == "/icon-192.png"
+    || path == "/icon-512.png"
+    || path == "/__hmr"
+    || path == "/__hmr/status"
+    || path == "/api/health"
+    || path == "/api/auth/status"
+    || path == "/api/auth/login"
+    || path == "/api/auth/logout"
+    || strStartsWith(path, "/api/im/webhook/")
+    || strStartsWith(path, "/api/im/feishu/")
+
+
+def isSupervisorControlPath(path: String): Bool =
+    path == "/api/dev/busy"
+    || path == "/api/dev/drain"
+    || path == "/api/dev/notify"
+
+
+def isSupervisorAuthorized(req: Request, expectedSupToken: String): Bool = {
+    let tok = strTrim(expectedSupToken);
+    if (tok == "") {
+        false
+    } else {
+        match headersGet(req.parts.headers, "x-loom-supervisor") {
+            Some(v) -> ctStrEq(strTrim(v), tok),
+            None -> false,
+        }
+    }
+}
+
+
+def isWorkerMcpPath(path: String): Bool =
+    strStartsWith(path, "/api/worker/")
+
+
+def isWorkerAuthorized(req: Request, expectedWorkerToken: String): Bool = {
+    let tok = strTrim(expectedWorkerToken);
+    if (tok == "") {
+        false
+    } else {
+        match headersGet(req.parts.headers, "x-loom-worker") {
+            Some(v) -> ctStrEq(strTrim(v), tok),
+            None -> false,
+        }
+    }
+}
+
+
+pub data LoomAuthLayer { LoomAuthLayer }
+
+instance Layer LoomAuthLayer WebState {
+    def applyLayer(_layer: LoomAuthLayer, next: (Request, WebState) -> Response): (Request, WebState) -> Response =
+        (req: Request, st: WebState) -> {
+            if (isPublicPath(req.parts.path)) {
+                next(req, st)
+            } else if (isSupervisorControlPath(req.parts.path) && isSupervisorAuthorized(req, st.supervisorToken)) {
+                next(req, st)
+            } else if (isWorkerMcpPath(req.parts.path) && isWorkerAuthorized(req, st.workerToken)) {
+                next(req, st)
+            } else {
+                let cfg = loadConfig(st.dataDir);
+                if (isRequestAuthorized(req, cfg.authToken)) {
+                    next(req, st)
+                } else {
+                    let r0 = responseJsonRaw(401, "{\"error\":\"unauthorized\",\"auth_required\":true}");
+                    responseSetHeader(r0, "www-authenticate", "Bearer realm=\"Loom\"")
+                }
+            }
+        }
+}
+
+
+pub def bumpVersion(st: WebState): Int = bumpHubVersion(st.hub)
+
+
+pub data WireJson a {
+    WireJson(a),
+}
+
+instance (WireToVal a) => IntoResponse (WireJson a) {
+    def intoResponse(WireJson(x): WireJson a): Response =
+        responseJsonRaw(200, json_sdr.stringify(wireToVal(x)))
+}
+
+instance (WireFromVal a) => FromRequest WebState (WireJson a) {
+    def fromRequest(req: Request, _st: WebState): Result (WireJson a) ApiError =
+        match json_sdr.parse(req.body) {
+            Err(e) -> Err(BadRequest("invalid JSON: " + e)),
+            Ok(v) -> match wireFromVal(v) {
+                Ok(x) -> Ok(WireJson(x)),
+                Err(e) -> Err(BadRequest("invalid JSON at " + e.path + ": " + e.message)),
+            },
+        }
+}
+
+
+pub data TasksQuery : FromQuery {
+    space: Option String,
+    archived: Option String,
+    status: Option String,
+    project: Option String,
+    q: Option String,
+    limit: Option Int,
+    cursor: Option String,
+}
+
+
+pub data BgJobLogQuery : FromQuery {
+    lines: Option Int,
+}
+
+
+pub data TaskDetailQuery : FromQuery {
+    after_seq: Option Int,
+    before_seq: Option Int,
+    limit: Option Int,
+    gen: Option Int,
+    session_id: Option String,
+}
+
+
+pub data ExecutionQuery : FromQuery {
+    target: Option String,
+    kind: Option String,
+    id: Option String,
+    after_seq: Option Int,
+    after_count: Option Int,
+    event_count: Option Int,
+    gen: Option Int,
+    session_id: Option String,
+    updated_at_ms: Option Int,
+}
+
+
+pub data StateQuery : FromQuery {
+    space: Option String,
+    limit: Option Int,
+    after_seq: Option Int,
+    before_seq: Option Int,
+    min_seq: Option Int,
+    gen: Option Int,
+    slice_sigs: Option String,
+    etag: Option String,
+}
+
+
+pub data EventsQuery : FromQuery {
+    last_event_id: Option Int,
+}
+
+
+pub data ArtifactQuery : FromQuery {
+    thumb: Option String,
+}
+
+
+pub data RouterHistoryQuery : FromQuery {
+    space: Option String,
+    before_seq: Option Int,
+    limit: Option Int,
+    min_seq: Option Int,
+}
+
+
+pub data HistorySearchQuery : FromQuery {
+    q: String,
+    space: Option String,
+    limit: Option Int,
+    mode: Option String,
+}
+
+
+pub data UsageQuery : FromQuery {
+    range: Option String,
+    space: Option String,
+    provider: Option String,
+    account: Option String,
+    model: Option String,
+    now_ms: Option Int,
+}
+
+
+pub def attachmentToDto(a: AttachmentRef): AttachmentDto = AttachmentDto {
+    name: a.name,
+    displayName: if (a.displayName != "") a.displayName else a.name,
+    mimeType: a.mimeType,
+    sizeBytes: a.sizeBytes,
+    url: "/api/artifacts/" + a.name,
+}
+
+
+pub def composerDraftToDto(d: ComposerDraft): ComposerDraftDto = ComposerDraftDto {
+    targetKey: d.targetKey,
+    text: d.text,
+    attachments: listMap(d.attachments, attachmentToDto),
+    quoteAuthor: d.quoteAuthor,
+    quoteText: d.quoteText,
+    updatedAtMs: d.updatedAtMs,
+}
+
+
+pub def draftAttachmentDtosToRefs(optDtos: Option (List AttachmentDto)): List AttachmentRef = match optDtos {
+    None -> Nil,
+    Some(dtos) -> listMap(dtos, (d: AttachmentDto) -> AttachmentRef {
+        name: strTrim(d.name),
+        displayName: strTrim(d.displayName),
+        mimeType: strTrim(d.mimeType),
+        sizeBytes: d.sizeBytes,
+    }),
+}
+
+
+pub def resolveUploadedAttachments(dataDir: String, optDtos: Option (List AttachmentDto)): Result (List AttachmentRef) String =
+    match optDtos {
+        None -> Ok(Nil),
+        Some(dtos) -> {
+            let accRev = tryFoldl(dtos, Nil, (acc: List AttachmentRef, d: AttachmentDto) ->
+                match parseArtifactName(d.name) {
+                    Err(e) -> Err("invalid attachment name: " + e),
+                    Ok(safeName) -> {
+                        let fullPath = artifactFullPath(dataDir, safeName);
+                        if (!fileExists(fullPath)) {
+                            Err("uploaded attachment not found: " + d.name)
+                        } else {
+                            let sz = match fileSize(fullPath) {
+                                Some(n) -> n,
+                                None -> d.sizeBytes,
+                            };
+                            let stored = artifactNameStr(safeName);
+                            let disp = if (strTrim(d.displayName) != "") strTrim(d.displayName) else stored;
+                            let mm = if (strTrim(d.mimeType) != "") strTrim(d.mimeType) else mimeTypeFromName(disp);
+                            Ok(Cons(AttachmentRef {
+                                name: stored,
+                                displayName: disp,
+                                mimeType: mm,
+                                sizeBytes: sz,
+                            }, acc))
+                        }
+                    },
+                }
+            )?;
+            Ok(listRev(accRev))
+        },
+    }
+
+
+pub def entryToDto(e: TranscriptEntry): EntryDto = {
+    let hasAtts = match e.attachments { Nil -> false, Cons(_, _) -> true };
+    let displayContent = match e.role {
+        RoleUser -> stripInternalMediaNotesForDisplay(e.content, hasAtts),
+        RoleAssistant -> stripInternalMediaNotesForDisplay(e.content, hasAtts),
+        _ -> e.content,
+    };
+    EntryDto {
+        seq: e.seq,
+        tsMs: e.tsMs,
+        generation: e.generation,
+        role: entryRoleLabel(e.role),
+        content: displayContent,
+        toolName: e.toolName,
+        toolCallId: e.toolCallId,
+        attachments: listMap(e.attachments, attachmentToDto),
+        ok: e.ok,
+        durationMs: e.durationMs,
+    }
+}
+
+
+def isRouterStateVisibleTool(toolName: String): Bool =
+    toolName == "task_create"
+    || toolName == "trigger_create"
+    || toolName == "loop_create"
+    || toolName == "task_send"
+    || toolName == "task_message"
+    || toolName == "task_reply"
+    || toolName == "memory_update"
+
+
+def isRouterStateHiddenSystem(toolName: String): Bool =
+    toolName == "system_wake"
+    || toolName == "router_auto_recovery"
+    || toolName == "auto_recovery"
+    || toolName == "cli_recovery"
+    || toolName == "external_state_sync"
+
+
+def isRouterStateVisibleEntry(e: TranscriptEntry): Bool = match e.role {
+    RoleToolCall -> isRouterStateVisibleTool(e.toolName),
+    RoleToolResult -> isRouterStateVisibleTool(e.toolName),
+    RoleSystem -> !isRouterStateHiddenSystem(e.toolName),
+    RoleAssistant -> e.toolName != "thought",
+    _ -> true,
+}
+
+
+def takeTailEntriesWithMinSeq(entries: List TranscriptEntry, limit: Int, minSeq: Int): (List TranscriptEntry, Bool) = {
+    let n = listLen(entries);
+    if (limit <= 0) {
+        (entries, false)
+    } else {
+        let dropTarget = if (n > limit) n - limit else 0;
+        let hardMax = if (limit > 120) limit else 120;
+        let hardDropTarget = if (n > hardMax) n - hardMax else 0;
+        let idx = cell 0;
+        let dropped = cell false;
+        let keptRev: Cell (List TranscriptEntry) = cell Nil;
+        let cur = cell entries;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(e, rest) -> {
+                    cur <- rest;
+                    let shouldDrop = @idx < hardDropTarget || (@idx < dropTarget && (minSeq <= 0 || e.seq < minSeq));
+                    if (shouldDrop) {
+                        dropped <- true
+                    } else {
+                        keptRev <- Cons(e, @keptRev)
+                    };
+                    idx <- @idx + 1
+                },
+                Nil -> (),
+            }
+        };
+        (listRev(@keptRev), @dropped)
+    }
+}
+
+
+pub def entriesMaxSeqAndTailMonotonic(entries: List TranscriptEntry, afterSeq: Int): (Int, Int, Bool) = {
+    let prevSeq = cell 0;
+    let maxSeq = cell 0;
+    let count = cell 0;
+    let monoAll = cell true;
+    let sawAfter = cell false;
+    let afterCount = cell 0;
+    let tailMono = cell true;
+    forEach(entries, (e: TranscriptEntry) -> {
+        count <- @count + 1;
+        if (e.seq <= @prevSeq) {
+            monoAll <- false
+        };
+        if (afterSeq > 0) {
+            if (e.seq == afterSeq) {
+                afterCount <- @afterCount + 1;
+                if (@afterCount > 1 || (@sawAfter && @prevSeq > afterSeq)) {
+                    tailMono <- false
+                };
+                sawAfter <- true
+            } else if (e.seq > afterSeq) {
+                if (@sawAfter && e.seq <= @prevSeq) {
+                    tailMono <- false
+                };
+                sawAfter <- true
+            } else if (@sawAfter) {
+                tailMono <- false
+            }
+        };
+        prevSeq <- e.seq;
+        if (e.seq > @maxSeq) {
+            maxSeq <- e.seq
+        }
+    });
+    (@maxSeq, @count, if (afterSeq > 0) @tailMono else @monoAll)
+}
+
+
+def entriesMaxSeqAndMonotonic(entries: List TranscriptEntry): (Int, Int, Bool) =
+    entriesMaxSeqAndTailMonotonic(entries, 0)
+
+
+def isTaskDetailVisibleTool(toolName: String): Bool =
+    strEndsWith(toolName, "task_send")
+    || strEndsWith(toolName, "task_create")
+    || strEndsWith(toolName, "task_cancel")
+    || strEndsWith(toolName, "task_message")
+    || strEndsWith(toolName, "task_reply")
+
+
+def isTaskDetailVisibleEntry(e: TranscriptEntry): Bool = match e.role {
+    RoleToolCall -> isTaskDetailVisibleTool(e.toolName),
+    RoleToolResult -> isTaskDetailVisibleTool(e.toolName),
+    RoleSystem -> !isRouterStateHiddenSystem(e.toolName),
+    RoleAssistant -> e.toolName != "thought",
+    _ -> true,
+}
+
+
+pub def sessionToDtoDeltaPaged(
+    s: SessionState,
+    limitOpt: Option Int,
+    afterSeqOpt: Option Int,
+    beforeSeqOpt: Option Int,
+    genOpt: Option Int,
+    sessionIdOpt: Option String,
+): SessionDto = {
+    let afterSeq = match afterSeqOpt { Some(a) if (a > 0) -> a, _ -> 0 };
+    let beforeSeq = match beforeSeqOpt { Some(b) if (b > 0) -> b, _ -> 0 };
+    let usePaging = match limitOpt { Some(l) if (l > 0) -> true, _ -> beforeSeq > 0 };
+    let pool = if (usePaging) listFilter(s.entries, isTaskDetailVisibleEntry) else s.entries;
+    let (maxSeq, totalCnt, isMono) = entriesMaxSeqAndTailMonotonic(s.entries, afterSeq);
+    let genOk = match genOpt {
+        Some(g) if (g > 0) -> g == s.generation,
+        _ -> true,
+    };
+    let sidOk = match sessionIdOpt {
+        Some(sid) if (strTrim(sid) != "") -> strTrim(sid) == s.sessionId,
+        _ -> true,
+    };
+    let canDelta = afterSeq > 0
+        && beforeSeq <= 0
+        && isMono
+        && genOk
+        && sidOk
+        && afterSeq <= maxSeq
+        && s.compactedThrough <= afterSeq;
+    let (selected, hasMore, isIncremental) = if (canDelta) {
+        (listFilter(pool, (e: TranscriptEntry) -> e.seq > afterSeq), false, true)
+    } else if (beforeSeq > 0) {
+        let olderPool = listFilter(pool, (e: TranscriptEntry) -> e.seq < beforeSeq);
+        let lim0 = match limitOpt { Some(l) if (l > 0) -> l, _ -> 40 };
+        let lim = if (lim0 > 500) 500 else lim0;
+        let (page, more) = takeTailEntriesWithMinSeq(olderPool, lim, 0);
+        (page, more, false)
+    } else {
+        match limitOpt {
+            Some(l) if (l > 0) -> {
+                let lim = if (l > 500) 500 else l;
+                let (page, more) = takeTailEntriesWithMinSeq(pool, lim, 0);
+                (page, more, false)
+            },
+            _ -> if (afterSeq > 0) {
+                let (page, more) = takeTailEntriesWithMinSeq(pool, 60, 0);
+                (page, more, false)
+            } else {
+                (pool, false, false)
+            },
+        }
+    };
+    SessionDto {
+        sessionId: s.sessionId,
+        generation: s.generation,
+        compactedThrough: s.compactedThrough,
+        estPromptTokens: s.estPromptTokens,
+        lastPromptTokens: s.lastPromptTokens,
+        totalEntries: totalCnt,
+        hasMore: hasMore,
+        incremental: isIncremental,
+        entries: listMap(selected, entryToDto),
+    }
+}
+
+
+def sessionToDtoDelta(
+    s: SessionState,
+    afterSeqOpt: Option Int,
+    genOpt: Option Int,
+    sessionIdOpt: Option String,
+): SessionDto = sessionToDtoDeltaPaged(s, None, afterSeqOpt, None, genOpt, sessionIdOpt)
+
+
+def sessionToDto(s: SessionState): SessionDto =
+    sessionToDtoDelta(s, None, None, None)
+
+
+pub def routerStateSessionToDtoPaged(
+    s: SessionState,
+    limitOpt: Option Int,
+    afterSeqOpt: Option Int,
+    beforeSeqOpt: Option Int,
+    minSeqOpt: Option Int,
+    genOpt: Option Int,
+): SessionDto = {
+    let visible = listFilter(s.entries, isRouterStateVisibleEntry);
+    let minSeq = match minSeqOpt { Some(m) -> if (m > 0) m else 0, None -> 0 };
+    let afterSeq = match afterSeqOpt { Some(a) -> if (a > 0) a else 0, None -> 0 };
+    let beforeSeq = match beforeSeqOpt { Some(b) -> if (b > 0) b else 0, None -> 0 };
+    let (maxRawSeq, totalRawCnt, isMono) = entriesMaxSeqAndTailMonotonic(s.entries, afterSeq);
+    let genOk = match genOpt {
+        Some(g) if (g > 0) -> g == s.generation,
+        _ -> true,
+    };
+    let canDelta = afterSeq > 0
+        && isMono
+        && genOk
+        && afterSeq <= maxRawSeq
+        && s.compactedThrough <= afterSeq;
+    let (selected, hasMore, isIncremental) = if (canDelta) {
+        let delta = listFilter(visible, (e: TranscriptEntry) -> e.seq > afterSeq);
+        (delta, false, true)
+    } else if (beforeSeq > 0) {
+        let olderPool = listFilter(visible, (e: TranscriptEntry) -> e.seq < beforeSeq);
+        let lim0 = match limitOpt { Some(l) -> if (l > 0) l else 60, None -> 60 };
+        let lim = if (lim0 > 500) 500 else lim0;
+        let (page, more) = takeTailEntriesWithMinSeq(olderPool, lim, minSeq);
+        (page, more, false)
+    } else {
+        match limitOpt {
+            Some(l) if (l > 0) -> {
+                let lim = if (l > 500) 500 else l;
+                let (page, more) = takeTailEntriesWithMinSeq(visible, lim, minSeq);
+                (page, more, false)
+            },
+            _ -> if (afterSeq > 0) {
+                let (page, more) = takeTailEntriesWithMinSeq(visible, 60, minSeq);
+                (page, more, false)
+            } else {
+                (visible, false, false)
+            },
+        }
+    };
+    SessionDto {
+        sessionId: s.sessionId,
+        generation: s.generation,
+        compactedThrough: s.compactedThrough,
+        estPromptTokens: s.estPromptTokens,
+        lastPromptTokens: s.lastPromptTokens,
+        totalEntries: totalRawCnt,
+        hasMore: hasMore,
+        incremental: isIncremental,
+        entries: listMap(selected, entryToDto),
+    }
+}
+
+
+def routerStateSessionToDto(s: SessionState): SessionDto =
+    routerStateSessionToDtoPaged(s, None, None, None, None, None)
+
+
+def taskToDtoEx(hub: RuntimeHub, t: TaskRecord, jobs: List BgJobRecord, truncatePreview: Bool): TaskDto = {
+    let (stTag, stDetail) = match t.status {
+        TaskRunning -> ("running", ""),
+        TaskWaiting(r) -> ("waiting", r),
+        TaskNeedsInput(q) -> ("needs_input", q),
+        TaskDone -> ("done", ""),
+        TaskFailed(err) -> ("failed", err),
+        TaskCancelled -> ("cancelled", ""),
+    };
+    let (kindTag, guardCmd, cronExpr, tzOff, fireAtMs, channel, untilCond, maxRuns, runCount, intervalMs, paused) = match t.kind {
+        JobTask -> ("job", "", "", 0, 0, "", "", 0, 0, 0, false),
+        TriggerTask(tr) ->
+            ("trigger", tr.guardCmd, tr.cronExpr, tr.tzOffsetMin, tr.fireAtMs, tr.channel, tr.until, tr.maxRuns, tr.runCount, tr.intervalMs, tr.paused),
+    };
+    let isRun = match t.status { TaskRunning -> true, _ -> false };
+    let isWait = match t.status { TaskWaiting(_) -> true, _ -> false };
+    let hasWatchJob = listAny(jobs, (j: BgJobRecord) -> j.taskId == t.id && j.status == "running" && j.watch);
+    let isIdleTriggerWatch = match t.kind {
+        TriggerTask(tr) -> !tr.paused && isRun && !hasLiveTaskWorker(hub, t.id),
+        JobTask -> false,
+    };
+    let watching = hasWatchJob || isIdleTriggerWatch;
+    let liveProg0 = getTaskProgress(hub, t.id);
+    let phaseKind = if (isRun) {
+        if (isIdleTriggerWatch) "watching"
+        else {
+            let pk = getTaskPhaseKind(hub, t.id);
+            if (pk != "") pk else "working"
+        }
+    } else if (isWait) {
+        if (hasWatchJob) "watching" else "waiting"
+    } else {
+        stTag
+    };
+    let started0 = if (isRun) getTaskStartedAtMs(hub, t.id) else 0;
+    let effStarted = if (isRun) { if (started0 > 0) started0 else t.updatedAtMs } else if (isWait) t.updatedAtMs else 0;
+    let phase0 = if (isRun) getTaskPhaseSinceMs(hub, t.id) else 0;
+    let effPhase = if (isRun) { if (phase0 > 0) phase0 else effStarted } else if (isWait) t.updatedAtMs else 0;
+    let act0 = getTaskLastActivityMs(hub, t.id);
+    let effAct = if (act0 > t.updatedAtMs) act0 else t.updatedAtMs;
+    TaskDto {
+        id: t.id,
+        title: t.title,
+        content: if (truncatePreview) truncateUtf8(t.content, 240, "") else t.content,
+        kind: kindTag,
+        guardCmd: guardCmd,
+        cronExpr: cronExpr,
+        tzOffsetMin: tzOff,
+        fireAtMs: fireAtMs,
+        channel: channel,
+        until: untilCond,
+        maxRuns: maxRuns,
+        runCount: runCount,
+        intervalMs: intervalMs,
+        paused: paused,
+        status: stTag,
+        statusDetail: stDetail,
+        backend: backendLabel(t.backend),
+        model: t.model,
+        thinkingLevel: t.thinkingLevel,
+        workdir: t.workdir,
+        spaceId: normalizeSpaceId(t.spaceId),
+        project: t.project,
+        tags: t.tags,
+        cliSessionId: t.cliSessionId,
+        accountId: t.accountId,
+        worktreeBranch: t.worktree.branch,
+        parentTaskId: t.parentTaskId,
+        archived: t.archived,
+        workspaceDir: t.workspaceDir,
+        liveProgress: liveProg0,
+        phaseKind: phaseKind,
+        watching: watching,
+        startedAtMs: effStarted,
+        phaseSinceMs: effPhase,
+        lastActivityMs: effAct,
+        createdAtMs: t.createdAtMs,
+        updatedAtMs: t.updatedAtMs,
+        lastResult: if (truncatePreview) truncateUtf8(t.lastResult, 240, "") else t.lastResult,
+    }
+}
+
+
+pub def taskToDtoWithJobs(hub: RuntimeHub, t: TaskRecord, jobs: List BgJobRecord): TaskDto = taskToDtoEx(hub, t, jobs, false)
+
+
+pub def taskToDto(hub: RuntimeHub, t: TaskRecord): TaskDto = taskToDtoEx(hub, t, Nil, false)
+
+
+pub def taskToStateSummaryDtoWithJobs(hub: RuntimeHub, t: TaskRecord, jobs: List BgJobRecord): TaskDto = taskToDtoEx(hub, t, jobs, true)
+
+
+pub def configToDto(st: WebState, cfg: LoomConfig): ConfigDto = ConfigDto {
+    provider: providerKindLabel(cfg.providerKind),
+    model: cfg.model,
+    decideModel: cfg.decideModel,
+    thinkingLevel: cfg.thinkingLevel,
+    dataDir: cfg.dataDir,
+    contextSoftCap: cfg.contextSoftCap,
+    cacheTtlMs: cfg.cacheTtlMs,
+    coldCacheTokenThreshold: cfg.coldCacheTokenThreshold,
+    cliWorkerTimeoutMs: cfg.cliWorkerTimeoutMs,
+    notifyMacOs: cfg.notifyMacOs,
+    notifyWebhook: cfg.notifyWebhook,
+    notifyWebhookConfigured: strTrim(cfg.notifyWebhook) != "",
+    uiLang: cfg.uiLang,
+    authEnabled: strTrim(cfg.authToken) != "",
+    tzOffsetMin: hubTzOffsetMin(st.hub),
+    searchCli: cfg.searchCli,
+    defaultWorkerBackend: backendLabel(cfg.defaultWorkerBackend),
+    mcpServerCount: listLen(cfg.mcpServers),
+    imChannelCount: listLen(mergeSavedWeChatChannels(st.dataDir, cfg.imChannels)),
+    accountCount: listLen(effectiveAccounts(cfg)),
+    activeAccount: getStickyAccountId(hubAccountPool(st.hub), "router"),
+}
+
+
+pub def imBindingToDto(b: ImTaskBinding): ImBindingDto = ImBindingDto {
+    channelName: b.channelName,
+    chatId: b.chatId,
+    threadId: b.threadId,
+    taskId: b.taskId,
+    spaceId: b.spaceId,
+    createdAtMs: b.createdAtMs,
+}
+
+
+pub def memoryToDto(m: WorkspaceMemory): MemoryDto = MemoryDto {
+    version: m.version,
+    updatedAtMs: m.updatedAtMs,
+    content: m.content,
+}
+
+
+def cardOptionToDto(o: CardOption): CardOptionDto = CardOptionDto {
+    label: o.label,
+    detail: o.detail,
+    recommended: o.recommended,
+    action: o.action,
+}
+
+
+pub def cardToDto(c: AnswerCard): AnswerCardDto = AnswerCardDto {
+    id: c.id,
+    cardType: c.cardType,
+    prompt: c.prompt,
+    placeholder: c.placeholder,
+    options: listMap(c.options, cardOptionToDto),
+    spaceId: normalizeSpaceId(c.spaceId),
+    taskId: c.taskId,
+    relatedTaskId: c.relatedTaskId,
+    entrySeq: c.entrySeq,
+    status: c.status,
+    chosenLabel: c.chosenLabel,
+    createdAtMs: c.createdAtMs,
+    resolvedAtMs: c.resolvedAtMs,
+}
+
+
+def emptyImmBytes(): ImmArray Int = arrayFreeze(arrayNew(0, 0))
+
+
+def lookupCachedAsset(entries: List (String, ImmArray Int), key: String): Option (ImmArray Int) =
+    findMap(entries, (pair: (String, ImmArray Int)) -> match pair {
+        (k, bs) if (k == key) -> Some(bs),
+        _ -> None,
+    })
+
+def getOrDecodeAsset(
+    cache: MVar (List (String, ImmArray Int)),
+    key: String,
+    b64Fn: () -> String,
+    label: String,
+): Result (ImmArray Int) ApiError = {
+    let entries = mvarTake(cache);
+    match lookupCachedAsset(entries, key) {
+        Some(bs) -> {
+            mvarPut(cache, entries);
+            Ok(bs)
+        },
+        None -> match base64DecodeBytes(b64Fn()) {
+            Ok(bs) -> {
+                mvarPut(cache, Cons((key, bs), entries));
+                Ok(bs)
+            },
+            Err(e) -> {
+                mvarPut(cache, entries);
+                Err(Internal("failed to decode embedded " + label + ": " + e))
+            },
+        },
+    }
+}
+
+def getOrDecodeOptionalAsset(
+    cache: MVar (List (String, ImmArray Int)),
+    key: String,
+    b64Fn: () -> String,
+): ImmArray Int = {
+    let entries = mvarTake(cache);
+    match lookupCachedAsset(entries, key) {
+        Some(bs) -> {
+            mvarPut(cache, entries);
+            bs
+        },
+        None -> {
+            let b64 = b64Fn();
+            if (strLen(strTrim(b64)) == 0) {
+                let empty = emptyImmBytes();
+                mvarPut(cache, Cons((key, empty), entries));
+                empty
+            } else match base64DecodeBytes(b64) {
+                Ok(bs) -> {
+                    mvarPut(cache, Cons((key, bs), entries));
+                    bs
+                },
+                Err(_) -> {
+                    mvarPut(cache, entries);
+                    emptyImmBytes()
+                },
+            }
+        },
+    }
+}
+
+def requestAcceptsEncoding(parts: RequestParts, target: String): Bool = {
+    let want = toLowerAscii(strTrim(target));
+    match headersGet(parts.headers, "accept-encoding") {
+        None -> false,
+        Some(ae) -> {
+            let items = strSplitChar(toLowerAscii(ae), ',');
+            listAny(items, (rawItem: String) -> {
+                let item = strTrim(rawItem);
+                match strSplitChar(item, ';') {
+                    Nil -> false,
+                    Cons(coding, rest) -> {
+                        let c = strTrim(coding);
+                        if (c != want) {
+                            false
+                        } else {
+                            let qZero = listAny(rest, (p: String) -> {
+                                let tp = strTrim(p);
+                                tp == "q=0" || tp == "q=0.0" || tp == "q=0.00" || tp == "q=0.000"
+                            });
+                            !qZero
+                        }
+                    },
+                }
+            })
+        },
+    }
+}
+
+
+def deriveBrotliEtag(etag: String): String = {
+    let t = strTrim(etag);
+    let inner = if (strStartsWith(t, "W/") || strStartsWith(t, "w/")) {
+        strSlice(t, 2, strLen(t))
+    } else {
+        t
+    };
+    let n = strLen(inner);
+    if (n >= 2 && strByteAt(inner, 0) == 34 && strByteAt(inner, n - 1) == 34) {
+        "W/\"" + strSlice(inner, 1, n - 1) + "-br\""
+    } else {
+        "W/\"" + inner + "-br\""
+    }
+}
+
+
+def serveBrotliBytes(
+    parts: RequestParts,
+    mime: String,
+    baseEtag: String,
+    cacheCtrl: String,
+    brBytes: ImmArray Int,
+): Response = {
+    let brEtag = if (strLen(baseEtag) > 0) deriveBrotliEtag(baseEtag) else "";
+    let h0 = headersSet(headersEmpty(), "content-type", mime);
+    let h1 = if (strLen(brEtag) > 0) headersSet(h0, "etag", brEtag) else h0;
+    let h2 = if (strLen(cacheCtrl) > 0) headersSet(h1, "cache-control", cacheCtrl) else h1;
+    let h3 = headersSet(h2, "vary", "Accept-Encoding");
+    let h4 = headersSet(h3, "content-encoding", "br");
+    if ((parts.method == Get || parts.method == Head) && strLen(brEtag) > 0 && etagMatchesIfNoneMatch(parts.headers, brEtag)) {
+        Response {
+            status: 304,
+            headers: h4,
+            body: BodyEmpty,
+        }
+    } else {
+        let h5 = headersSet(h4, "content-length", intToStr(immArrayLen(brBytes)));
+        if (parts.method == Head) {
+            Response { status: 200, headers: h5, body: BodyEmpty }
+        } else {
+            Response { status: 200, headers: h5, body: BodyBytes(brBytes) }
+        }
+    }
+}
+
+
+def serveEmbeddedTextPrecompressed(
+    parts: RequestParts,
+    cache: MVar (List (String, ImmArray Int)),
+    assetKey: String,
+    mime: String,
+    etag: String,
+    cacheCtrl: String,
+    rawFn: () -> String,
+    brB64Fn: () -> String,
+    gzB64Fn: () -> String,
+): Response = {
+    let brBytes = if (requestAcceptsEncoding(parts, "br")) {
+        getOrDecodeOptionalAsset(cache, assetKey + ":br", brB64Fn)
+    } else {
+        emptyImmBytes()
+    };
+    if (immArrayLen(brBytes) > 0) {
+        serveBrotliBytes(parts, mime, etag, cacheCtrl, brBytes)
+    } else {
+        let gzBytes = match getOrDecodeAsset(cache, assetKey + ":gz", gzB64Fn, assetKey + ".gz") {
+            Ok(bs) -> bs,
+            Err(_) -> emptyImmBytes(),
+        };
+        let rawBytes = if (requestAcceptsGzip(parts) && immArrayLen(gzBytes) > 0) {
+            emptyImmBytes()
+        } else {
+            stringToImmBytes(rawFn())
+        };
+        servePrecompressedBytes(parts, mime, etag, cacheCtrl, rawBytes, gzBytes)
+    }
+}
+
+def serveEmbeddedJs(
+    parts: RequestParts,
+    cache: MVar (List (String, ImmArray Int)),
+    assetKey: String,
+    rawFn: () -> String,
+    brB64Fn: () -> String,
+    gzB64Fn: () -> String,
+): Response =
+    serveEmbeddedTextPrecompressed(
+        parts,
+        cache,
+        assetKey,
+        "application/javascript; charset=utf-8",
+        uiAssetsEtag(),
+        "no-cache",
+        rawFn,
+        brB64Fn,
+        gzB64Fn,
+    )
+
+pub def handleIndex(State(st): State WebState, parts: RequestParts): Response =
+    serveEmbeddedTextPrecompressed(
+        parts, st.assetCache, "index.html", "text/html; charset=utf-8", uiAssetsEtag(), "no-store",
+        () -> uiIndexHtml(), () -> uiIndexHtmlBrotliBase64(), () -> uiIndexHtmlGzipBase64(),
+    )
+
+pub def handleUiHostJs(State(st): State WebState, parts: RequestParts): Response =
+    serveEmbeddedJs(parts, st.assetCache, "host.js", () -> uiHostJs(), () -> uiHostJsBrotliBase64(), () -> uiHostJsGzipBase64())
+
+pub def handleUiP2pJs(State(st): State WebState, parts: RequestParts): Response =
+    serveEmbeddedJs(parts, st.assetCache, "p2p.js", () -> uiP2pJs(), () -> uiP2pJsBrotliBase64(), () -> uiP2pJsGzipBase64())
+
+pub def handleUiGlueMjs(State(st): State WebState, parts: RequestParts): Response =
+    serveEmbeddedJs(parts, st.assetCache, "loom_ui.mjs", () -> uiGlueMjs(), () -> uiGlueMjsBrotliBase64(), () -> uiGlueMjsGzipBase64())
+
+pub def handleManifestJson(): Response = {
+    let r0 = responseText(200, uiManifestJson());
+    let r1 = responseSetHeader(r0, "content-type", "application/manifest+json; charset=utf-8");
+    responseSetHeader(r1, "cache-control", "public, max-age=3600")
+}
+
+
+def decodeEmbeddedPng(b64: String, name: String): Result Response ApiError =
+    match base64DecodeBytes(b64) {
+        Ok(bs) -> {
+            let r0 = responseBytes(200, "image/png", bs);
+            Ok(responseSetHeader(r0, "cache-control", "public, max-age=86400"))
+        },
+        Err(e) -> Err(Internal("failed to decode embedded " + name + ": " + e)),
+    }
+
+
+pub def handleAppleTouchIcon(): Result Response ApiError =
+    decodeEmbeddedPng(uiAppleTouchIconBase64(), "apple-touch-icon.png")
+
+
+pub def handleIcon192(): Result Response ApiError =
+    decodeEmbeddedPng(uiIcon192Base64(), "icon-192.png")
+
+
+pub def handleIcon512(): Result Response ApiError =
+    decodeEmbeddedPng(uiIcon512Base64(), "icon-512.png")
+
+
+pub def handleUiWasm(State(st): State WebState, parts: RequestParts): Result Response ApiError = {
+    let brBytes = if (requestAcceptsEncoding(parts, "br")) {
+        getOrDecodeOptionalAsset(st.assetCache, "loom_ui.wasm:br", () -> uiWasmBrotliBase64())
+    } else {
+        emptyImmBytes()
+    };
+    if (immArrayLen(brBytes) > 0) {
+        Ok(serveBrotliBytes(parts, "application/wasm", uiAssetsEtag(), "no-cache", brBytes))
+    } else if (requestAcceptsGzip(parts)) {
+        let gz = getOrDecodeAsset(st.assetCache, "loom_ui.wasm:gz", () -> uiWasmGzipBase64(), "ui wasm.gz")?;
+        Ok(servePrecompressedBytes(parts, "application/wasm", uiAssetsEtag(), "no-cache", emptyImmBytes(), gz))
+    } else {
+        let bs = getOrDecodeAsset(st.assetCache, "loom_ui.wasm:raw", () -> uiWasmBase64(), "ui wasm")?;
+        let resp = servePrecompressedBytes(parts, "application/wasm", uiAssetsEtag(), "no-cache", bs, emptyImmBytes());
+        Ok(responseSetHeader(resp, "vary", "Accept-Encoding"))
+    }
+}
+
+pub def currentDevReloadStatus(dataDir: String): DevReloadStatus =
+    match readDevReloadStatus(dataDir) {
+        Some(s) -> s,
+        None -> inactiveDevReloadStatus(),
+    }
+
+
+pub def bgJobToDto(j: BgJobRecord): BgJobDto = BgJobDto {
+    id: j.id,
+    name: j.name,
+    taskId: j.taskId,
+    command: j.command,
+    cwd: j.cwd,
+    watch: j.watch,
+    status: j.status,
+    exitCode: j.exitCode,
+    logPath: j.logPath,
+    createdAtMs: j.createdAtMs,
+    updatedAtMs: j.updatedAtMs,
+    endedAtMs: j.endedAtMs,
+}
+
+
+/// Fast deterministic 64-bit FNV-1a hex digest (`16` lowercase hex chars) for ETag & slice fingerprinting.
+pub def fnv64Hex(s: String): String = {
+    let n = strLen(s);
+    let h = cell (-3750763034362895579);
+    let prime = 1099511628211;
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i) & 255;
+        h <- (@h ^ b) * prime;
+        i <- @i + 1
+    };
+    let out = std.bytes.bytesNew();
+    let k = cell 15;
+    let val = @h;
+    while (@k >= 0) {
+        let _ = std.bytes.bytesPushByte(out, hexDigitLower((val >>> (@k * 4)) & 15));
+        k <- @k - 1
+    };
+    std.bytes.bytesToString(out)
+}
+
+
+pub def resolveAccountDisplayName(cfg: LoomConfig, accountId: String): String = {
+    let aid = strTrim(accountId);
+    if (aid == "") {
+        ""
+    } else {
+        match findMap(effectiveAccounts(cfg), (a: AccountConfig) ->
+            if (a.id == aid) {
+                let nm = strTrim(a.name);
+                Some(if (nm != "") nm else aid)
+            } else {
+                None
+            }
+        ) {
+            Some(name) -> name,
+            None -> aid,
+        }
+    }
+}
+
+
+pub def lookupAccountHome(cfg: LoomConfig, accountId: String): String = {
+    let aid = strTrim(accountId);
+    if (aid == "") {
+        ""
+    } else {
+        match findMap(effectiveAccounts(cfg), (a: AccountConfig) ->
+            if (a.id == aid) Some(strTrim(a.home)) else None
+        ) {
+            Some(home) -> home,
+            None -> "",
+        }
+    }
+}
+
+
+pub def providerKindForBackend(backend: WorkerBackend, fallback: ProviderKind): ProviderKind = match backend {
+    CliWorker(nm) -> {
+        let s = strTrim(nm);
+        if (s == "agy" || s == "antigravity") ProviderAgyCli
+        else if (s == "codex") ProviderCodexCli
+        else if (s == "claude") ProviderClaudeCli
+        else fallback
+    },
+}
+
+
+pub def taskErrToApi(e: String): ApiError =
+    if (strStartsWith(e, "task not found")) NotFound(e) else BadRequest(e)
+
+
+pub def okWorkerJson(extra: List (String, Value), msg: String): Result (WireJson Value) ApiError =
+    Ok(WireJson(VObj(listAppend(Cons(("ok", VBool(true)), extra), [("message", VStr(msg))]))))
+
+
+pub def buildAccountsOverviewDto(st: WebState, infos: List AccountRuntimeInfo): AccountsOverviewDto =
+    AccountsOverviewDto {
+        routerAccountId: getStickyAccountId(hubAccountPool(st.hub), "router"),
+        serverNowMs: nowMs(),
+        accounts: listMap(infos, accountInfoToDto),
+    }
+
+
+pub def buildImOverviewDto(st: WebState): ImOverviewDto = {
+    let cfg = loadConfig(st.dataDir);
+    ImOverviewDto {
+        channels: listMap(inspectImChannels(st.imHub, st.hub, cfg.imChannels), imStatusToDto),
+    }
+}
+
+
+def imStatusToDto(s: ImChannelStatus): ImChannelDto = ImChannelDto {
+    name: s.name,
+    platform: s.platform,
+    mode: s.mode,
+    enabled: s.enabled,
+    status: s.status,
+    rxCount: s.rxCount,
+    txCount: s.txCount,
+    allowedCount: s.allowedCount,
+    allowAll: s.allowAll,
+    defaultSpace: s.defaultSpace,
+    lastError: s.lastError,
+    lastEventAtMs: s.lastEventAtMs,
+}
+
+
+def quotaWindowToDto(w: QuotaWindow): QuotaWindowDto = QuotaWindowDto {
+    label: w.label,
+    scope: w.scope,
+    usedPercent: w.usedPercent,
+    resetsAtMs: w.resetsAtMs,
+    minutes: w.minutes,
+}
+
+
+pub def accountInfoToDto(info: AccountRuntimeInfo): AccountDto = {
+    let a = info.account;
+    let email = if (strTrim(info.check.email) != "") strTrim(info.check.email) else strTrim(info.quota.email);
+    AccountDto {
+        id: a.id,
+        name: a.name,
+        provider: providerKindLabel(a.providerKind),
+        enabled: a.enabled,
+        home: a.home,
+        machine: a.machine,
+        billedPerUse: a.billedPerUse,
+        fallback: a.fallback,
+        priority: a.priority,
+        maxConcurrentSessions: a.maxConcurrentSessions,
+        resolvedKey: info.resolvedKey,
+        model: a.model,
+        decideModel: a.decideModel,
+        thinkingLevel: a.thinkingLevel,
+        host: a.host,
+        port: a.port,
+        useTls: a.useTls,
+        path: a.path,
+        hasApiKey: strTrim(a.apiKey) != "",
+        apiKeyPreview: redactApiKeyPreview(a.apiKey),
+        email: email,
+        checkState: info.check.state,
+        checkDetail: info.check.detail,
+        quotaState: info.quota.state,
+        quotaDetail: info.quota.detail,
+        checkedAtMs: info.quota.checkedAtMs,
+        activeLoad: info.activeLoad,
+        spentUntilMs: info.spentUntilMs,
+        scopeSpent: info.scopeSpent,
+        crowded: info.urgency.crowded,
+        weight: info.urgency.weight,
+        usableNow: info.usableNow,
+        windows: listMap(info.quota.windows, quotaWindowToDto),
+    }
+}
+
+
+pub def accountErrToApi(e: String): ApiError =
+    if (strStartsWith(e, "account not found")) NotFound(e) else BadRequest(e)
+

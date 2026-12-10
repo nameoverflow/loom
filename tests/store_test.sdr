@@ -1,0 +1,1966 @@
+/// Persistence, memory, skills, handover, codec/wire, cron, semantic IDs, and subprocess env tests.
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{DecodeErr, VInt, VObj, VStr}
+use std.conc.{atomicLoad, mvarNew, spawn}
+use std.list.{listAny, listLen, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains}
+use sys.fs.{fileExists, isDir, mkdirAll, readFile, removeDirAll, removeFile, writeFileAtomic}
+use sys.proc.{Command, Exited, Output, OverrideEnv, ReplaceEnv, cmdCwd, cmdEnv, cmdEnvMode, cmdOwnGroup, command, run, runTimeout}
+use sys.time.{nowMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use codec.{fieldToJsonKey, fromVal, toVal}
+use types.*
+use util.{stripSidraThreadEnv}
+use schedule.{cronMatchesEpochMs, epochMsToCivil, isCronDue, nextCronFireMs, parseTzOffsetMin, validateCronExpr}
+use handover.{checkHandoverTrigger, computeToolClosedBoundary, estimateLiveTokens, resolveEffectiveColdCachePolicy}
+use store.{ConfigPatch, SessionAppendCursor, allocateSemanticTaskId, appendSessionEntry, appendSessionEntryWithCursor, ensureLayout, extractTitleTaskSlug, fallbackPairTaskSlug, formatExternalMemoriesSection, loadBgJob, loadConfig, loadDrafts, loadExternalMemories, loadMemory, loadSession, loadSessionLastTsAndSeq, loadTask, newSessionAppendCursor, partitionSpaceTasks, saveEditableConfig, saveTask, sanitizeTaskSlug, truncateOrSpill, upsertDraft, upsertSpace}
+use skills.{loadSkills, loadSkillsForConfig, matchSkillGlob, parseSkillFile, renderSkillsPrompt, renderSkillsSection, syncCliSkillLinks}
+use runtime.{hubVersion, newStandaloneHub, shutdownHub}
+use shim.{ShimServerOpts, loadShimMeta, runnerLogPath, runnerMetaPath, runnerSockPath, runShimServer, shimAckDone}
+use accounts.{buildAgyEnvCommand, buildClaudeEnvCommand, buildCodexEnvCommand}
+use dev_tools.{cleanupGitWorktree, createGitWorktree}
+use cli_worker.{buildWorkerContextPreamble, buildWorkerContextPreambleForTask}
+use jobs.{readBgJobLog, startBgJob}
+use worker_mcp.{workerMcpToolListValue, workerTaskCreateOfflineCore, workerTriggerCreateCore}
+use im_send.{formatImTaskRefs, parseImTaskRefUrl}
+use im.{ImDispatched, ImInboundMsg, handleImInbound, newImHub}
+use daemon.{runDaemonTickEx}
+use router.{buildRouterStaticSystemPrompt, executeRouterToolDirectInSpace, routerMcpToolListValue, routerToolSpecs}
+use loom_wire.{BatchArchiveTasksResp, ChatReq, DeleteTaskResp, DevReloadStatus, DraftsResp, HealthResp, SpaceSummaryDto, StateSnapshotDto, TaskDto, UploadResp, UpsertDraftResp, inactiveDevReloadStatus, wireFromVal, wireToVal}
+use web_sdr.core.{Delete}
+use web_sdr.test.{testClient, testDelete, testGet, testPostJson, testPutJson}
+use webui.{buildWebRouter, newWebState}
+use test_support.{testRespJson, freshDir, buildRouterDynamicStatePrompt, routerChatTurn, manualHandover, humanCreateTriggerTaskEx, waitCond, spawnShimServerBg}
+
+def makeExactAsciiSession(tokens: Int, lastCallAtMs: Int64): SessionState = {
+    let targetBytes = if (tokens * 4 > 16) tokens * 4 - 16 else 0;
+    let b = bytesNew();
+    let chunk100 = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+    let chunk1000 = chunk100 + chunk100 + chunk100 + chunk100 + chunk100
+        + chunk100 + chunk100 + chunk100 + chunk100 + chunk100;
+    let rem = cell targetBytes;
+    while (@rem >= 1000) {
+        let _ = bytesPushStr(b, chunk1000);
+        rem <- @rem - 1000
+    };
+    while (@rem >= 100) {
+        let _ = bytesPushStr(b, chunk100);
+        rem <- @rem - 100
+    };
+    while (@rem > 0) {
+        let _ = bytesPushStr(b, "x");
+        rem <- @rem - 1
+    };
+    SessionState {
+        sessionId: "router",
+        generation: 1,
+        compactedThrough: 0,
+        lastCallAtMs: lastCallAtMs,
+        lastModel: "",
+        lastPromptTokens: 0,
+        estPromptTokens: 0,
+        entries: [plainEntry(1, lastCallAtMs, 1, RoleUser, bytesToString(b), "", "")],
+        lastHandover: None,
+    }
+}
+
+
+def isValidSemanticTaskId(id: String): Bool = {
+    let n = strLen(id);
+    if (n < 3 || n > 32) {
+        false
+    } else if (strByteAt(id, 0) == 45 || strByteAt(id, n - 1) == 45) {
+        false
+    } else {
+        let ok = cell true;
+        let prevDash = cell false;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let b = strByteAt(id, @i) & 255;
+            if ((b >= 97 && b <= 122) || (b >= 48 && b <= 57)) {
+                prevDash <- false
+            } else if (b == 45) {
+                if (@prevDash) { ok <- false };
+                prevDash <- true
+            } else {
+                ok <- false
+            };
+            i <- @i + 1
+        };
+        @ok
+    }
+}
+
+
+def hasEnvUnsetPair(args: List String, varName: String): Bool = {
+    let cur = cell args;
+    let found = cell false;
+    while (!@found && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons("-u", Cons(v, rest)) -> {
+                if (v == varName) {
+                    found <- true
+                } else {
+                    cur <- rest
+                }
+            },
+            Cons(_, rest) -> cur <- rest,
+            Nil -> (),
+        }
+    };
+    @found
+}
+
+
+def testZeroLlmHandoverAndRecall(): Void = {
+    // 1. Verify tool-closed boundary never splits an open ToolCall from its ToolResult.
+    let e1 = plainEntry(1, 1, 1, RoleUser, "hi", "", "");
+    let e2 = plainEntry(2, 2, 1, RoleToolCall, "{}", "search", "c1");
+    let e3 = plainEntry(3, 3, 1, RoleToolResult, "ok", "search", "c1");
+    let e4 = plainEntry(4, 4, 1, RoleToolCall, "{}", "search", "c2");
+    assert(computeToolClosedBoundary([e1, e2, e3, e4]) == 3);
+    assert(computeToolClosedBoundary([e1, e2, e3]) == 3);
+
+    // 2. Small idle session below coldCacheTokenThreshold does NOT trigger unnecessary handover;
+    //    substantial idle session (>= coldCacheTokenThreshold after cacheTtlMs) triggers ReasonColdCache.
+    let dir = freshDir("handover");
+    let cfg = defaultConfig(dir);
+    let _ = routerChatTurn(cfg, "alpha_secret_codename is Orion", 1000);
+    let sessIdle = loadSession(dir, "router");
+    let idleSmall = checkHandoverTrigger(sessIdle, cfg.model, 1000 + 7200000, cfg);
+    assert(match idleSmall { None -> true, Some(_) -> false });
+
+    // Large live context after cache TTL triggers ReasonColdCache automatically.
+    let bigChunk = "design_feedback_context_window_padding_0123456789 ";
+    let bigBuf = bytesNew();
+    let bi = cell 0;
+    while (@bi < 4200) {
+        let _ = bytesPushStr(bigBuf, bigChunk);
+        bi <- @bi + 1
+    };
+    let bigText = bytesToString(bigBuf);
+    let sessLarge = SessionState {
+        sessionId: "router",
+        generation: 1,
+        compactedThrough: 0,
+        lastCallAtMs: 1000,
+        lastModel: "mock-loom-v1",
+        lastPromptTokens: 0,
+        estPromptTokens: 0,
+        entries: [plainEntry(1, 1000, 1, RoleUser, bigText, "", "")],
+        lastHandover: None,
+    };
+    assert(match checkHandoverTrigger(sessLarge, "mock-loom-v1", 1000 + 300001, cfg) {
+        Some(ReasonColdCache) -> true,
+        _ -> false,
+    });
+    // Before TTL expires, cold-cache must NOT fire.
+    assert(match checkHandoverTrigger(sessLarge, "mock-loom-v1", 1000 + 60000, cfg) {
+        None -> true,
+        _ -> false,
+    });
+
+    // 3. Full manual handover writes an ultra-slim on-demand history pointer (no bloated Recent conversation snapshot,
+    //    no stale history_search/history_read), preserves Pending focus, and supports cross-generation recall via `search`.
+    match manualHandover(cfg, "continue Orion work", 2000) {
+        Err(e) -> panic("manualHandover failed: " + e),
+        Ok(rec) -> {
+            assert(rec.generation == 2);
+            assert(rec.compactedThrough >= 2);
+            assert(strContains(rec.preamble, "Generation 2"));
+            assert(strContains(rec.preamble, "Earlier history #1..#"));
+            assert(strContains(rec.preamble, "search(query=...)"));
+            assert(strContains(rec.preamble, "Pending focus: continue Orion work"));
+            assert(!strContains(rec.preamble, "history_search"));
+            assert(!strContains(rec.preamble, "history_read"));
+            assert(!strContains(rec.preamble, "Recent conversation snapshot"));
+            assert(strLen(rec.preamble) < 400);
+            ()
+        },
+    };
+    // Freshly handed-over session (no new live non-handover entries) must not re-trigger handover.
+    let sessFresh = loadSession(dir, "router");
+    assert(match checkHandoverTrigger(sessFresh, cfg.model, 2000 + 7200000, cfg) {
+        None -> true,
+        Some(_) -> false,
+    });
+    match routerChatTurn(cfg, "recall: Orion", 3000) {
+        Err(e) -> panic("recall failed: " + e),
+        Ok(reply) -> {
+            assert(strContains(reply, "alpha_secret_codename"));
+            ()
+        },
+    };
+    let _ = removeDirAll(dir);
+    printLn("PASS: testZeroLlmHandoverAndRecall")
+}
+
+
+def testWorkspaceMemoryAndFlatSkillHotReload(): Void = {
+    let dir = freshDir("skills_mem");
+    let cfg = defaultConfig(dir);
+    let _ = ensureLayout(dir);
+
+    // Memory update
+    let _ = routerChatTurn(cfg, "remember: prefer flat UI without gradients", 1000);
+    let mem = loadMemory(dir);
+    assert(mem.version == 1);
+    assert(strContains(mem.content, "flat UI"));
+
+    // Create two flat skills in `<dataDir>/skills/<id>/SKILL.md`
+    let styleDir = pathJoin(pathJoin(dir, "skills"), "core-style");
+    let sqlDir = pathJoin(pathJoin(dir, "skills"), "sql-helper");
+    let _ = mkdirAll(styleDir);
+    let _ = mkdirAll(sqlDir);
+    let _ = writeFileAtomic(
+        pathJoin(styleDir, "SKILL.md"),
+        "---\nname: core-style\ndescription: Global style rules\n---\nAlways be concise.\n"
+    );
+    let _ = writeFileAtomic(
+        pathJoin(sqlDir, "SKILL.md"),
+        "---\nname: sql-helper\ndescription: Postgres query tuning\n---\nUse EXPLAIN ANALYZE.\n"
+    );
+
+    // Flat index renders `(name, path, description)` without dumping full bodies into prompt.
+    let sks = loadSkills(dir);
+    let rendered = renderSkillsPrompt(sks);
+    assert(strContains(rendered, "core-style"));
+    assert(strContains(rendered, "Global style rules"));
+    assert(strContains(rendered, "sql-helper"));
+    assert(strContains(rendered, "Postgres query tuning"));
+    assert(strContains(rendered, "office-docs"));
+    assert(!strContains(rendered, "Use EXPLAIN ANALYZE."));
+
+    // Hot reload picks up edited description on disk immediately.
+    let _ = writeFileAtomic(
+        pathJoin(styleDir, "SKILL.md"),
+        "---\nname: core-style\ndescription: Updated style rules v2\n---\nUpdated rule v2.\n"
+    );
+    let sks2 = loadSkills(dir);
+    let rendered2 = renderSkillsPrompt(sks2);
+    assert(strContains(rendered2, "Updated style rules v2"));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testWorkspaceMemoryAndFlatSkillHotReload")
+}
+
+
+def testLargeOutputTruncationAndArtifactSpill(): Void = {
+    let dir = freshDir("spill");
+    let _ = ensureLayout(dir);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < 200) {
+        let _ = bytesPushStr(b, "line_payload_0123456789\n");
+        i <- @i + 1
+    };
+    let huge = bytesToString(b);
+    let truncated = truncateOrSpill(dir, "t99", "c1", huge, 512);
+    assert(strLen(truncated) < strLen(huge));
+    assert(strContains(truncated, "t99_c1.txt"));
+    let artifactPath = pathJoin(pathJoin(dir, "artifacts"), "t99_c1.txt");
+    assert(fileExists(artifactPath));
+    match readFile(artifactPath) {
+        Ok(full) -> assert(full == huge),
+        Err(e) -> panic("failed to read spilled artifact: " + e),
+    };
+    let _ = removeDirAll(dir);
+    printLn("PASS: testLargeOutputTruncationAndArtifactSpill")
+}
+
+
+def testCronScheduleEngineAndTimezone(): Void = {
+    let dir = freshDir("cron_schedule");
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Civil calendar & timezone offsets
+    // 2026-12-04 01:00:00 UTC == 2026-12-04 09:00:00 UTC+8 (Friday = dow 5)
+    let utc0100 = 1796346000000;
+    let cUtc = epochMsToCivil(utc0100, 0);
+    assert(cUtc.year == 2026 && cUtc.month == 12 && cUtc.day == 4 && cUtc.hour == 1 && cUtc.minute == 0 && cUtc.dow == 5);
+    let cSh = epochMsToCivil(utc0100, 480);
+    assert(cSh.year == 2026 && cSh.month == 12 && cSh.day == 4 && cSh.hour == 9 && cSh.minute == 0 && cSh.dow == 5);
+    assert(parseTzOffsetMin("Asia/Shanghai") == Some(480));
+    assert(parseTzOffsetMin("-05:00") == Some(-300));
+    assert(parseTzOffsetMin("UTC") == Some(0));
+
+    // 2. Cron validation & matching + same-minute dedup
+    assert(match validateCronExpr("0 9 * * 1-5") { Ok(_) -> true, Err(_) -> false });
+    assert(match validateCronExpr("@daily") { Ok(_) -> true, Err(_) -> false });
+    assert(match validateCronExpr("61 * * * *") { Ok(_) -> false, Err(_) -> true });
+    assert(cronMatchesEpochMs("0 9 * * 1-5", utc0100, 480));
+    assert(!cronMatchesEpochMs("0 9 * * 1-5", utc0100, 0));
+    assert(isCronDue("0 9 * * 1-5", 480, 0, utc0100));
+    assert(!isCronDue("0 9 * * 1-5", 480, utc0100 + 15000, utc0100 + 30000));
+    match nextCronFireMs("0 9 * * *", 480, utc0100) {
+        Some(nextMs) -> assert(nextMs == utc0100 + 86400000),
+        None -> panic("expected nextCronFireMs"),
+    };
+
+    // 3. One-shot `at` Trigger + `cron` Trigger firing via unified runDaemonTickEx
+    let sched = match humanCreateTriggerTaskEx(
+        cfg, hub, "Standup reminder", "Time for standup",
+        utc0100, 0, "", 480, "", "", "", 1,
+        CliWorker("agy"), "", "ops", ["daily"], utc0100 - 60000
+    ) {
+        Ok(t) -> t,
+        Err(e) -> panic("at trigger create failed: " + e),
+    };
+    let cronTrig = match humanCreateTriggerTaskEx(
+        cfg, hub, "Morning digest", "Generate 9am summary",
+        0, 0, "0 9 * * 1-5", 480, "", "", "", 0,
+        CliWorker("agy"), "", "ops", Nil, utc0100 - 60000
+    ) {
+        Ok(t) -> t,
+        Err(e) -> panic("cron trigger create failed: " + e),
+    };
+    assert(sched.project == "ops");
+    assert(cronTrig.project == "ops");
+
+    // Before fire time -> 0 events
+    let evBefore = match runDaemonTickEx(cfg, hub, utc0100 - 60000, 300000) {
+        Ok(es) -> es,
+        Err(e) -> panic("tick before failed: " + e),
+    };
+    assert(listLen(evBefore) == 0);
+
+    // At 09:00 UTC+8 -> both triggers fire!
+    let evDue = match runDaemonTickEx(cfg, hub, utc0100, 300000) {
+        Ok(es) -> es,
+        Err(e) -> panic("tick due failed: " + e),
+    };
+    assert(listLen(evDue) == 2);
+    // One-shot `at` trigger auto-completes to TaskDone after firing once
+    match loadTask(dir, sched.id) {
+        Ok(t) -> assert(t.status == TaskDone),
+        Err(e) -> panic("reload sched failed: " + e),
+    };
+    // Running again within the same minute must NOT double-fire cron trigger
+    let evAgain = match runDaemonTickEx(cfg, hub, utc0100 + 20000, 300000) {
+        Ok(es) -> es,
+        Err(e) -> panic("tick again failed: " + e),
+    };
+    assert(listLen(evAgain) == 0);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testCronScheduleEngineAndTimezone")
+}
+
+
+def testSkillNativeProjectionAndWorkerPreamble(): Void = {
+    let dir = freshDir("skill_proj");
+    let _ = ensureLayout(dir);
+
+    // 1. Multi-line YAML frontmatter (`description: >-`) parses cleanly
+    let foldedRaw = "---\nname: sidra-workflow\ndescription: >-\n  Build and test Sidra projects\n  with zero-hallucination checks.\n---\n# Sidra\nAlways run sidra check first.\n";
+    let parsed = parseSkillFile("sidra-workflow", pathJoin(pathJoin(pathJoin(dir, "skills"), "sidra-workflow"), "SKILL.md"), 0i64, foldedRaw);
+    assert(parsed.name == "sidra-workflow");
+    assert(strContains(parsed.description, "Build and test Sidra projects with zero-hallucination checks."));
+
+    // 2. Write a custom skill + workspace memory and verify Worker preamble & Router section
+    let customSkillDir = pathJoin(pathJoin(dir, "skills"), "sidra-workflow");
+    let _ = mkdirAll(customSkillDir);
+    let _ = writeFileAtomic(pathJoin(customSkillDir, "SKILL.md"), foldedRaw);
+    let _ = writeFileAtomic(pathJoin(dir, "WORKSPACE_MEMORY.md"), "- Keep UI purely flat, zero gradients.\n");
+    let cfg = loadConfig(dir);
+
+    let preamble = buildWorkerContextPreamble(cfg, "Fix the parser bug");
+    assert(strContains(preamble, "[Loom Shared Context]"));
+    assert(strContains(preamble, "Keep UI purely flat, zero gradients."));
+    assert(strContains(preamble, "sidra-workflow"));
+    assert(strContains(preamble, "SKILL.md"));
+    assert(strContains(preamble, "AGENTS.md"));
+    assert(strContains(preamble, "Use ordinary file read/edit/write tools directly"));
+    assert(strContains(preamble, "no dedicated memory MCP tool is needed"));
+    assert(strContains(preamble, "when in doubt, don't write"));
+    assert(strContains(preamble, "NEVER edit `[read-only]` external files"));
+    assert(!strContains(preamble, "loom_memory_update") && !strContains(preamble, "loom_skill_upsert"));
+    assert(strContains(preamble, "Large media guardrails"));
+    assert(strContains(preamble, "stat") && strContains(preamble, "sips") && strContains(preamble, "ffprobe"));
+    assert(strContains(preamble, "downscale/compress") && strContains(preamble, "crop targeted regions"));
+    assert(strContains(preamble, "keyframes") && strContains(preamble, "ffmpeg"));
+    assert(strContains(preamble, "chunk/trim") && strContains(preamble, "transcribe"));
+    assert(strContains(preamble, "[Task Instruction]\nFix the parser bug"));
+
+    let routerSec = renderSkillsSection(dir, loadSkills(dir), false);
+    assert(strContains(routerSec, "via `read_file`"));
+    assert(strContains(routerSec, "AGENTS.md"));
+    assert(strContains(routerSec, "skill_upsert"));
+    assert(strContains(routerSec, "when in doubt, don't write"));
+    assert(strContains(routerSec, "NEVER edit `[read-only]` external files"));
+
+    // 3. Native CLI skill projection symlinks Loom skills without clobbering existing skills
+    let cliSkillsDir = pathJoin(dir, "cli_skills");
+    let existingDir = pathJoin(cliSkillsDir, ".system");
+    let _ = mkdirAll(existingDir);
+    let _ = writeFileAtomic(pathJoin(existingDir, "keep.txt"), "hands-off");
+    syncCliSkillLinks(dir, cliSkillsDir);
+    assert(fileExists(pathJoin(pathJoin(cliSkillsDir, "sidra-workflow"), "SKILL.md")));
+    assert(fileExists(pathJoin(existingDir, "keep.txt")));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testSkillNativeProjectionAndWorkerPreamble")
+}
+
+
+def testExternalReadOnlyMemoriesAndSkills(): Void = {
+    let dir = freshDir("ext_mem_skills");
+    let _ = ensureLayout(dir);
+
+    // 1. Glob helper checks (exact, prefix, suffix, middle, case-insensitive).
+    assert(matchSkillGlob("stillfail-*", "stillfail-chats"));
+    assert(matchSkillGlob("stillfail-*", "STILLFAIL-VIZ"));
+    assert(!matchSkillGlob("stillfail-*", "still.fail"));
+    assert(matchSkillGlob("*hermes*", "debugging-hermes-tui-commands"));
+    assert(matchSkillGlob("people", "people"));
+    assert(!matchSkillGlob("people", "people-ops"));
+
+    // 2. Build mock still.fail + Hermes external directories.
+    let sfRoot = pathJoin(dir, "mock_stillfail");
+    let sfSkills = pathJoin(sfRoot, "skills");
+    let hermesRoot = pathJoin(dir, "mock_hermes");
+    let hermesMemDir = pathJoin(hermesRoot, "memories");
+    let hermesSkills = pathJoin(hermesRoot, "skills");
+    let _ = mkdirAll(pathJoin(sfSkills, "arbitero"));
+    let _ = mkdirAll(pathJoin(sfSkills, "stillfail-chats"));
+    let _ = mkdirAll(pathJoin(sfSkills, "people"));
+    let _ = mkdirAll(pathJoin(pathJoin(sfSkills, "legacy-cat"), "stale-nested"));
+    let _ = mkdirAll(hermesMemDir);
+    let _ = mkdirAll(pathJoin(pathJoin(hermesSkills, "productivity"), "maxconv"));
+    let _ = mkdirAll(pathJoin(pathJoin(pathJoin(hermesSkills, "mlops"), "research"), "dspy"));
+    let _ = mkdirAll(pathJoin(pathJoin(hermesSkills, "data-science"), "arbitero"));
+    let _ = mkdirAll(pathJoin(pathJoin(hermesSkills, "software-development"), "debugging-hermes-tui"));
+    let _ = mkdirAll(pathJoin(pathJoin(hermesSkills, ".archive"), "archived-old"));
+
+    let sfMemPath = pathJoin(sfRoot, "MEMORY.md");
+    let sfPersonPath = pathJoin(pathJoin(sfSkills, "people"), "user.md");
+    let hermesMemPath = pathJoin(hermesMemDir, "MEMORY.md");
+    let hermesUserPath = pathJoin(hermesMemDir, "USER.md");
+
+    let _ = writeFileAtomic(sfMemPath, "- Use `-target arm64-apple-macosx14.0` on Darwin 26.\n- Throttle downloads > 1GB.\n");
+    let _ = writeFileAtomic(sfPersonPath, "# User\n- Pure flat UI: no gradients, no drop shadows.\n");
+    let _ = writeFileAtomic(hermesMemPath, "4090 box at 192.168.2.122:8190\n§\nHermes lifecycle guard blocks && one-liners\n§\nAdmiral v1 lives at ~/code/admiral");
+    let _ = writeFileAtomic(hermesUserPath, "User prefers「主人」address + reliable catgirl-maid style\n§\nUser keeps code projects under ~/code.\n§\nArbitero research expects exact universe counts.");
+
+    // Local Loom skill overrides same-named external skill ("maxconv").
+    let localOverride = pathJoin(pathJoin(dir, "skills"), "maxconv");
+    let _ = mkdirAll(localOverride);
+    let _ = writeFileAtomic(
+        pathJoin(localOverride, "SKILL.md"),
+        "---\nname: maxconv\ndescription: Loom local maxconv override\n---\nLocal wins.\n"
+    );
+
+    // still.fail top-level skills (plus excluded platform skill & stale nested skill).
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(sfSkills, "arbitero"), "SKILL.md"),
+        "---\nname: arbitero\ndescription: still.fail arbitero canonical memory\n---\nCanonical arbitero.\n"
+    );
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(sfSkills, "stillfail-chats"), "SKILL.md"),
+        "---\nname: stillfail-chats\ndescription: Platform only\n---\nSkip me.\n"
+    );
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(sfSkills, "people"), "SKILL.md"),
+        "---\nname: people\ndescription: People index\n---\nSkip me.\n"
+    );
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(pathJoin(sfSkills, "legacy-cat"), "stale-nested"), "SKILL.md"),
+        "---\nname: stale-nested\ndescription: Old nested skill\n---\nMust not load at max_depth=1.\n"
+    );
+
+    // Hermes nested skills (including quoted frontmatter, 3-level nesting, duplicate arbitero, excluded internal, archived).
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(pathJoin(hermesSkills, "productivity"), "maxconv"), "SKILL.md"),
+        "---\nname: maxconv\ndescription: \"Hermes maxconv (should lose to Loom local)\"\n---\nExternal.\n"
+    );
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(pathJoin(pathJoin(hermesSkills, "mlops"), "research"), "dspy"), "SKILL.md"),
+        "---\nname: dspy\ndescription: \"DSPy declarative LM programs\"\nmetadata:\n  name: wrong-nested-name\n---\nBody.\n"
+    );
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(pathJoin(hermesSkills, "data-science"), "arbitero"), "SKILL.md"),
+        "---\nname: arbitero\ndescription: Hermes older arbitero (should lose to still.fail)\n---\nOlder.\n"
+    );
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(pathJoin(hermesSkills, "software-development"), "debugging-hermes-tui"), "SKILL.md"),
+        "---\nname: debugging-hermes-tui\ndescription: Hermes internal\n---\nExcluded.\n"
+    );
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(pathJoin(hermesSkills, ".archive"), "archived-old"), "SKILL.md"),
+        "---\nname: archived-old\ndescription: Archived skill\n---\nMust skip hidden dir.\n"
+    );
+
+    // 3. Configure loom.toml with [[external_memories]] and [[external_skills]].
+    let toml = "provider = \"mock\"\n\n"
+        + "[[external_memories]]\n"
+        + "name = \"still.fail Global\"\n"
+        + "path = \"" + sfMemPath + "\"\n"
+        + "max_bytes = 2048\n\n"
+        + "[[external_memories]]\n"
+        + "name = \"still.fail Person\"\n"
+        + "path = \"" + sfPersonPath + "\"\n"
+        + "max_bytes = 1024\n\n"
+        + "[[external_memories]]\n"
+        + "name = \"Hermes Memory\"\n"
+        + "path = \"" + hermesMemPath + "\"\n"
+        + "format = \"hermes\"\n"
+        + "exclude_contains = [\"Hermes lifecycle guard\"]\n"
+        + "max_bytes = 2048\n\n"
+        + "[[external_memories]]\n"
+        + "name = \"Hermes User\"\n"
+        + "path = \"" + hermesUserPath + "\"\n"
+        + "format = \"hermes\"\n"
+        + "exclude_contains = [\"catgirl\", \"主人\"]\n"
+        + "max_bytes = 2048\n\n"
+        + "[[external_memories]]\n"
+        + "name = \"Missing Optional\"\n"
+        + "path = \"" + pathJoin(dir, "does_not_exist.md") + "\"\n\n"
+        + "[[external_skills]]\n"
+        + "name = \"still.fail\"\n"
+        + "path = \"" + sfSkills + "\"\n"
+        + "max_depth = 1\n"
+        + "exclude = [\"stillfail-*\", \"people\"]\n\n"
+        + "[[external_skills]]\n"
+        + "name = \"hermes\"\n"
+        + "path = \"" + hermesSkills + "\"\n"
+        + "max_depth = 4\n"
+        + "exclude = [\"debugging-hermes-*\"]\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), toml);
+
+    let cfg = loadConfig(dir);
+    assert(listLen(cfg.externalMemories) == 5);
+    assert(listLen(cfg.externalSkills) == 2);
+
+    // 4. Verify external memories: missing file skipped, Hermes `§` split to bullets, persona & lifecycle guard filtered.
+    let extMems = loadExternalMemories(cfg.externalMemories);
+    assert(listLen(extMems) == 4);
+    let extMemSec = formatExternalMemoriesSection(extMems);
+    assert(strContains(extMemSec, "External Reference Memories (read-only"));
+    assert(strContains(extMemSec, "-target arm64-apple-macosx14.0"));
+    assert(strContains(extMemSec, "Pure flat UI: no gradients"));
+    assert(strContains(extMemSec, "- 4090 box at 192.168.2.122:8190"));
+    assert(strContains(extMemSec, "- Admiral v1 lives at ~/code/admiral"));
+    assert(!strContains(extMemSec, "Hermes lifecycle guard"));
+    assert(!strContains(extMemSec, "catgirl"));
+    assert(!strContains(extMemSec, "主人"));
+    assert(strContains(extMemSec, "- User keeps code projects under ~/code."));
+    assert(strContains(extMemSec, "- Arbitero research expects exact universe counts."));
+
+    // 5. Verify multi-source skills: priority dedup (Loom > still.fail > hermes), depth=1 guard, hidden skip, exclude, quoted YAML & nested metadata guard.
+    let allSks = loadSkillsForConfig(cfg);
+    let skPrompt = renderSkillsSection(dir, allSks, false);
+    assert(strContains(skPrompt, "Loom local maxconv override"));
+    assert(!strContains(skPrompt, "should lose to Loom local"));
+    assert(strContains(skPrompt, "arbitero [still.fail, read-only]"));
+    assert(strContains(skPrompt, "still.fail arbitero canonical memory"));
+    assert(!strContains(skPrompt, "should lose to still.fail"));
+    assert(strContains(skPrompt, "dspy [hermes, read-only]"));
+    assert(strContains(skPrompt, "DSPy declarative LM programs"));
+    assert(!strContains(skPrompt, "wrong-nested-name"));
+    assert(!strContains(skPrompt, "stillfail-chats"));
+    assert(!strContains(skPrompt, "stale-nested"));
+    assert(!strContains(skPrompt, "debugging-hermes-tui"));
+    assert(!strContains(skPrompt, "archived-old"));
+    assert(strContains(skPrompt, "External read-only skills"));
+
+    // 6. Verify both Router dynamic prompt and Worker preamble include external read-only memories & skills.
+    let dyn = buildRouterDynamicStatePrompt(cfg, SourceInternal, Nil, Nil, emptyWorkspaceMemory(), allSks);
+    assert(strContains(dyn, "External Reference Memories") && strContains(dyn, "dspy [hermes, read-only]") && !strContains(dyn, "catgirl"));
+    let workerPre = buildWorkerContextPreamble(cfg, "do task");
+    assert(strContains(workerPre, "External Reference Memories") && strContains(workerPre, "arbitero [still.fail, read-only]") && strContains(workerPre, "dspy [hermes, read-only]"));
+
+    // 7. Verify `syncCliSkillLinks` strictly projects ONLY Loom local skills (zero pollution from external sources).
+    let cliSkillsDir = pathJoin(dir, "cli_skills");
+    syncCliSkillLinks(dir, cliSkillsDir);
+    assert(fileExists(pathJoin(cliSkillsDir, "maxconv")));
+    assert(!fileExists(pathJoin(cliSkillsDir, "dspy")));
+    assert(!fileExists(pathJoin(cliSkillsDir, "arbitero")));
+
+    // 8. Verify `saveEditableConfig` preserves [[external_memories]] and [[external_skills]] verbatim.
+    match saveEditableConfig(dir, ConfigPatch {
+        provider: None, model: Some("test-model"), decideModel: None, thinkingLevel: None,
+        defaultWorkerBackend: None, searchCli: None, notifyMacOs: None, notifyWebhook: None, uiLang: None,
+        contextSoftCap: None, cacheTtlMs: None, coldCacheTokenThreshold: None,
+        cliWorkerTimeoutMs: None, authToken: None,
+    }) {
+        Err(e) -> panic("saveEditableConfig failed: " + e),
+        Ok(reloaded) -> {
+            assert(reloaded.model == "test-model");
+            assert(listLen(reloaded.externalMemories) == 5);
+            assert(listLen(reloaded.externalSkills) == 2);
+        },
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testExternalReadOnlyMemoriesAndSkills")
+}
+
+
+def testPerProviderColdCacheHandoverPolicy(): Void = {
+    // 1. Direct policy resolution: Auto (0, 0) defaults per provider.
+    let (agyTtl, agyThr) = resolveEffectiveColdCachePolicy(ProviderAgyCli, 0i64, 0);
+    assert(agyTtl == 43200000i64 && agyThr == 200000);
+
+    let (codexTtl, codexThr) = resolveEffectiveColdCachePolicy(ProviderCodexCli, 0i64, 0);
+    assert(codexTtl == 0i64 && codexThr == 0);
+    // Even if a threshold is specified while TTL is 0 (Auto), Codex keeps cold-cache disabled.
+    let (codexAutoTtl2, codexAutoThr2) = resolveEffectiveColdCachePolicy(ProviderCodexCli, 0i64, 90000);
+    assert(codexAutoTtl2 == 0i64 && codexAutoThr2 == 0);
+
+    let (claudeTtl, claudeThr) = resolveEffectiveColdCachePolicy(ProviderClaudeCli, 0i64, 0);
+    assert(claudeTtl == 3600000i64 && claudeThr == 80000);
+
+    let (anthTtl, anthThr) = resolveEffectiveColdCachePolicy(ProviderAnthropic, 0i64, 0);
+    assert(anthTtl == 300000i64 && anthThr == 50000);
+
+    let (oaiTtl, oaiThr) = resolveEffectiveColdCachePolicy(ProviderOpenAI, 0i64, 0);
+    assert(oaiTtl == 3600000i64 && oaiThr == 120000);
+
+    let (mockTtl, mockThr) = resolveEffectiveColdCachePolicy(ProviderMock, 0i64, 0);
+    assert(mockTtl == 300000i64 && mockThr == 50000);
+
+    // 2. Explicit negative TTL (-1) disables cold-cache handover across all providers.
+    let (d1, t1) = resolveEffectiveColdCachePolicy(ProviderAgyCli, -1i64, 50000);
+    assert(d1 == 0i64 && t1 == 0);
+    let (d2, t2) = resolveEffectiveColdCachePolicy(ProviderCodexCli, -1i64, 50000);
+    assert(d2 == 0i64 && t2 == 0);
+    let (d3, t3) = resolveEffectiveColdCachePolicy(ProviderClaudeCli, -1i64, 50000);
+    assert(d3 == 0i64 && t3 == 0);
+    let (d4, t4) = resolveEffectiveColdCachePolicy(ProviderAnthropic, -1i64, 50000);
+    assert(d4 == 0i64 && t4 == 0);
+    let (d5, t5) = resolveEffectiveColdCachePolicy(ProviderOpenAI, -1i64, 50000);
+    assert(d5 == 0i64 && t5 == 0);
+    let (d6, t6) = resolveEffectiveColdCachePolicy(ProviderMock, -1i64, 50000);
+    assert(d6 == 0i64 && t6 == 0);
+
+    // 3. Explicit positive overrides (including enabling Codex with fallback threshold 150000).
+    let (cxOvTtl1, cxOvThr1) = resolveEffectiveColdCachePolicy(ProviderCodexCli, 600000i64, 0);
+    assert(cxOvTtl1 == 600000i64 && cxOvThr1 == 150000);
+    let (cxOvTtl2, cxOvThr2) = resolveEffectiveColdCachePolicy(ProviderCodexCli, 600000i64, 90000);
+    assert(cxOvTtl2 == 600000i64 && cxOvThr2 == 90000);
+    let (agyOvTtl, agyOvThr) = resolveEffectiveColdCachePolicy(ProviderAgyCli, 0i64, 100000);
+    assert(agyOvTtl == 43200000i64 && agyOvThr == 100000);
+    let (agyOvTtl2, agyOvThr2) = resolveEffectiveColdCachePolicy(ProviderAgyCli, 900000i64, 0);
+    assert(agyOvTtl2 == 900000i64 && agyOvThr2 == 200000);
+
+    // 4. End-to-end checkHandoverTrigger boundaries under Auto, explicit override, and -1 disable.
+    let dir = freshDir("cold_cache_policy");
+    let defCfg = defaultConfig(dir);
+    assert(defCfg.cacheTtlMs == 0);
+    assert(defCfg.coldCacheTokenThreshold == 0);
+
+    let cfgWith = (prov: ProviderKind, ttl: Int, thr: Int) -> {
+        let base = defaultConfig(dir);
+        LoomConfig {
+            dataDir: base.dataDir,
+            providerKind: prov,
+            host: base.host,
+            port: base.port,
+            useTls: base.useTls,
+            path: base.path,
+            apiKey: base.apiKey,
+            model: "",
+            decideModel: "",
+            thinkingLevel: "",
+            contextSoftCap: 0,
+            cacheTtlMs: ttl,
+            coldCacheTokenThreshold: thr,
+            maxToolOutputBytes: base.maxToolOutputBytes,
+            notifyMacOs: base.notifyMacOs,
+            notifyWebhook: base.notifyWebhook,
+            uiLang: base.uiLang,
+            searchCli: base.searchCli,
+            defaultWorkerBackend: base.defaultWorkerBackend,
+            cliWorkerTimeoutMs: base.cliWorkerTimeoutMs,
+            authToken: base.authToken,
+            mcpServers: Nil,
+            imChannels: Nil,
+            accounts: Nil,
+            externalMemories: Nil,
+            externalSkills: Nil,
+            usagePricing: Nil,
+        }
+    };
+
+    let t0 = 10000i64;
+    let s49999 = makeExactAsciiSession(49999, t0);
+    let s50000 = makeExactAsciiSession(50000, t0);
+    let s79999 = makeExactAsciiSession(79999, t0);
+    let s80000 = makeExactAsciiSession(80000, t0);
+    let s119999 = makeExactAsciiSession(119999, t0);
+    let s120000 = makeExactAsciiSession(120000, t0);
+    let s149999 = makeExactAsciiSession(149999, t0);
+    let s150000 = makeExactAsciiSession(150000, t0);
+    let s199999 = makeExactAsciiSession(199999, t0);
+    let s200000 = makeExactAsciiSession(200000, t0);
+    assert(estimateLiveTokens(s50000.entries, 0) == 50000);
+    assert(estimateLiveTokens(s200000.entries, 0) == 200000);
+
+    // agy Auto (12h = 43200000ms, 200000 tokens)
+    let agyAuto = cfgWith(ProviderAgyCli, 0, 0);
+    assert(match checkHandoverTrigger(s200000, "", t0 + 43200000i64, agyAuto) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s199999, "", t0 + 43200001i64, agyAuto) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s200000, "", t0 + 43200001i64, agyAuto) { Some(ReasonColdCache) -> true, _ -> false });
+    // agy explicit override & explicit -1 disable
+    let agyExplicit = cfgWith(ProviderAgyCli, 600000, 50000);
+    assert(match checkHandoverTrigger(s50000, "", t0 + 600001i64, agyExplicit) { Some(ReasonColdCache) -> true, _ -> false });
+    let agyDisabled = cfgWith(ProviderAgyCli, -1, 0);
+    assert(match checkHandoverTrigger(s200000, "", t0 + 86400000i64, agyDisabled) { None -> true, _ -> false });
+
+    // codex Auto (disabled) vs explicit positive TTL override (fallback 150000)
+    let codexAuto = cfgWith(ProviderCodexCli, 0, 0);
+    assert(match checkHandoverTrigger(s200000, "", t0 + 86400000i64, codexAuto) { None -> true, _ -> false });
+    let codexExplicit = cfgWith(ProviderCodexCli, 600000, 0);
+    assert(match checkHandoverTrigger(s149999, "", t0 + 600001i64, codexExplicit) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s150000, "", t0 + 600001i64, codexExplicit) { Some(ReasonColdCache) -> true, _ -> false });
+    let codexDisabled = cfgWith(ProviderCodexCli, -1, 50000);
+    assert(match checkHandoverTrigger(s200000, "", t0 + 86400000i64, codexDisabled) { None -> true, _ -> false });
+
+    // claude Auto (1h = 3600000ms, 80000 tokens)
+    let claudeAuto = cfgWith(ProviderClaudeCli, 0, 0);
+    assert(match checkHandoverTrigger(s80000, "", t0 + 3600000i64, claudeAuto) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s79999, "", t0 + 3600001i64, claudeAuto) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s80000, "", t0 + 3600001i64, claudeAuto) { Some(ReasonColdCache) -> true, _ -> false });
+    let claudeDisabled = cfgWith(ProviderClaudeCli, -1, 0);
+    assert(match checkHandoverTrigger(s80000, "", t0 + 86400000i64, claudeDisabled) { None -> true, _ -> false });
+
+    // anthropic Auto (5m = 300000ms, 50000 tokens)
+    let anthAuto = cfgWith(ProviderAnthropic, 0, 0);
+    assert(match checkHandoverTrigger(s50000, "", t0 + 300000i64, anthAuto) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s49999, "", t0 + 300001i64, anthAuto) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s50000, "", t0 + 300001i64, anthAuto) { Some(ReasonColdCache) -> true, _ -> false });
+    let anthDisabled = cfgWith(ProviderAnthropic, -1, 0);
+    assert(match checkHandoverTrigger(s50000, "", t0 + 86400000i64, anthDisabled) { None -> true, _ -> false });
+
+    // openai Auto (1h = 3600000ms, 120000 tokens)
+    let oaiAuto = cfgWith(ProviderOpenAI, 0, 0);
+    assert(match checkHandoverTrigger(s120000, "", t0 + 3600000i64, oaiAuto) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s119999, "", t0 + 3600001i64, oaiAuto) { None -> true, _ -> false });
+    assert(match checkHandoverTrigger(s120000, "", t0 + 3600001i64, oaiAuto) { Some(ReasonColdCache) -> true, _ -> false });
+    let oaiDisabled = cfgWith(ProviderOpenAI, -1, 0);
+    assert(match checkHandoverTrigger(s120000, "", t0 + 86400000i64, oaiDisabled) { None -> true, _ -> false });
+
+    // 5. loom.toml persistence & saveEditableConfig must preserve 0 and -1 (never revert to 300000/50000/24000).
+    let cfgPath = pathJoin(dir, "loom.toml");
+    let _ = writeFileAtomic(cfgPath, "provider = \"agy\"\n");
+    let omittedCfg = loadConfig(dir);
+    assert(omittedCfg.cacheTtlMs == 0);
+    assert(omittedCfg.coldCacheTokenThreshold == 0);
+
+    let _ = writeFileAtomic(
+        cfgPath,
+        "provider = \"agy\"\ncache_ttl_ms = 300000\ncold_cache_token_threshold = 50000\n"
+    );
+    let legacyCfg = loadConfig(dir);
+    assert(legacyCfg.cacheTtlMs == 300000);
+    assert(legacyCfg.coldCacheTokenThreshold == 50000);
+
+    let mkColdPatch = (ttlOpt: Option Int, thrOpt: Option Int) -> ConfigPatch {
+        provider: None,
+        model: None,
+        decideModel: None,
+        thinkingLevel: None,
+        defaultWorkerBackend: None,
+        searchCli: None,
+        notifyMacOs: None,
+        notifyWebhook: None,
+        uiLang: None,
+        contextSoftCap: None,
+        cacheTtlMs: ttlOpt,
+        coldCacheTokenThreshold: thrOpt,
+        cliWorkerTimeoutMs: None,
+        authToken: None,
+    };
+
+    match saveEditableConfig(dir, mkColdPatch(Some(0), Some(0))) {
+        Ok(c0) -> {
+            assert(c0.cacheTtlMs == 0);
+            assert(c0.coldCacheTokenThreshold == 0);
+            let reloaded0 = loadConfig(dir);
+            assert(reloaded0.cacheTtlMs == 0);
+            assert(reloaded0.coldCacheTokenThreshold == 0);
+            ()
+        },
+        Err(e) -> panic("saveEditableConfig(0, 0) failed: " + e),
+    };
+
+    match saveEditableConfig(dir, mkColdPatch(Some(-1), Some(0))) {
+        Ok(cNeg) -> {
+            assert(cNeg.cacheTtlMs == -1);
+            assert(cNeg.coldCacheTokenThreshold == 0);
+            let reloadedNeg = loadConfig(dir);
+            assert(reloadedNeg.cacheTtlMs == -1);
+            assert(reloadedNeg.coldCacheTokenThreshold == 0);
+            ()
+        },
+        Err(e) -> panic("saveEditableConfig(-1, 0) failed: " + e),
+    };
+
+    match saveEditableConfig(dir, mkColdPatch(Some(900000), Some(75000))) {
+        Ok(cPos) -> {
+            assert(cPos.cacheTtlMs == 900000);
+            assert(cPos.coldCacheTokenThreshold == 75000);
+            let reloadedPos = loadConfig(dir);
+            assert(reloadedPos.cacheTtlMs == 900000);
+            assert(reloadedPos.coldCacheTokenThreshold == 75000);
+            ()
+        },
+        Err(e) -> panic("saveEditableConfig(900000, 75000) failed: " + e),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testPerProviderColdCacheHandoverPolicy")
+}
+
+
+def testTaskLifecycleArchiveBatchDeleteAndQuery(): Void = {
+    let dir = freshDir("task_lifecycle_archive_delete");
+    let _ = ensureLayout(dir);
+    let _ = upsertSpace(dir, SpaceConfig {
+        id: "quant",
+        name: "Quant",
+        workdir: "",
+        model: "",
+        thinkingLevel: "",
+        instructions: "",
+        createdAtMs: 1000,
+    });
+    let st = newWebState(dir, false);
+    let hub = st.hub;
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+
+    // Prepare a real temporary git repo + clean worktree to verify auto-cleanup on archive & delete.
+    let gitRepo = pathJoin(dir, "repo");
+    let _ = mkdirAll(gitRepo);
+    let _ = writeFileAtomic(pathJoin(gitRepo, "README.md"), "hello\n");
+    let _ = run(cmdCwd(command("git", ["init", "-q"]), gitRepo));
+    let _ = run(cmdCwd(command("git", ["config", "user.email", "test@loom.local"]), gitRepo));
+    let _ = run(cmdCwd(command("git", ["config", "user.name", "Loom Test"]), gitRepo));
+    let _ = run(cmdCwd(command("git", ["add", "README.md"]), gitRepo));
+    let _ = run(cmdCwd(command("git", ["commit", "-q", "-m", "init"]), gitRepo));
+
+    let wtArch = pathJoin(pathJoin(dir, "worktrees"), "t_done_main");
+    let _ = mkdirAll(pathJoin(dir, "worktrees"));
+    let _ = run(cmdCwd(command("git", ["worktree", "add", "-q", "-b", "loom/t_done_main", wtArch]), gitRepo));
+    assert(isDir(wtArch));
+
+    let wtDel = pathJoin(pathJoin(dir, "worktrees"), "t_cancel_main");
+    let _ = run(cmdCwd(command("git", ["worktree", "add", "-q", "-b", "loom/t_cancel_main", wtDel]), gitRepo));
+    assert(isDir(wtDel));
+
+    let wsDel = pathJoin(pathJoin(dir, "workspaces"), "t_cancel_main");
+    let _ = mkdirAll(wsDel);
+    let _ = writeFileAtomic(pathJoin(wsDel, "scratch.txt"), "temp");
+
+    let mkTask = (tid: String, sp: String, status: TaskStatus, arch: Bool, wt: String, ws: String, upd: Int) -> TaskRecord {
+        id: tid,
+        title: "Task " + tid,
+        content: "Body " + tid,
+        kind: JobTask,
+        status: status,
+        backend: CliWorker("echo ok"),
+        model: "",
+        thinkingLevel: "",
+        workdir: gitRepo,
+        spaceId: sp,
+        project: "loom",
+        tags: Nil,
+        cliSessionId: "",
+        accountId: "",
+        worktree: TaskWorktree { path: wt, branch: if (wt != "") "loom/" + tid else "" },
+        parentTaskId: "",
+        archived: arch,
+        workspaceDir: ws,
+        origin: emptyTaskOrigin(),
+        waitUntilMs: 0,
+        waitSeconds: 0,
+        createdAtMs: 1000,
+        updatedAtMs: upd,
+        lastResult: "res",
+    };
+
+    let _ = saveTask(dir, mkTask("t_run_main", "main", TaskRunning, false, "", "", 1010));
+    let _ = saveTask(dir, mkTask("t_ni_main", "main", TaskNeedsInput("Pick A/B"), false, "", "", 1020));
+    let _ = saveTask(dir, mkTask("t_done_main", "main", TaskDone, false, wtArch, "", 1030));
+    let _ = saveTask(dir, mkTask("t_fail_main", "main", TaskFailed("boom"), false, "", "", 1040));
+    let _ = saveTask(dir, mkTask("t_cancel_main", "main", TaskCancelled, false, wtDel, wsDel, 1050));
+    let _ = saveTask(dir, mkTask("t_done_quant", "quant", TaskDone, false, "", "", 1060));
+    let _ = saveTask(dir, mkTask("t_fail_quant", "quant", TaskFailed("quant boom"), false, "", "", 1070));
+    let _ = saveTask(dir, mkTask("t_arch_old", "main", TaskDone, true, "", "", 1005));
+
+    // Seed session transcripts so delete cleanup is verified end-to-end.
+    let _ = writeFileAtomic(pathJoin(pathJoin(dir, "sessions"), "task_t_cancel_main.jsonl"), "{\"seq\":1}\n");
+    let _ = writeFileAtomic(pathJoin(pathJoin(dir, "sessions"), "task_t_run_main.jsonl"), "{\"seq\":1}\n");
+    assert(fileExists(pathJoin(pathJoin(dir, "sessions"), "task_t_cancel_main.jsonl")));
+
+    // 1. Single archive & unarchive + worktree auto-cleanup + SSE version bump
+    let v0 = hubVersion(hub);
+    let rArch1 = testPostJson(cli, "/api/tasks/t_done_main/archive", "{\"archived\":true}");
+    assert(rArch1.status == 200);
+    assert(strContains(rArch1.bodyText, "\"archived\":true"));
+    assert(hubVersion(hub) > v0);
+    assert(!isDir(wtArch));
+    match loadTask(dir, "t_done_main") {
+        Ok(t) -> assert(t.archived && t.worktree.path == ""),
+        Err(e) -> panic("loadTask t_done_main failed: " + e),
+    };
+
+    // Unarchive back to false
+    let v1 = hubVersion(hub);
+    let rUnarch1 = testPostJson(cli, "/api/tasks/t_done_main/archive", "{\"archived\":false}");
+    assert(rUnarch1.status == 200);
+    assert(strContains(rUnarch1.bodyText, "\"archived\":false"));
+    assert(hubVersion(hub) > v1);
+
+    // 2. Query /api/tasks (all, archived=true, archived=false, space=quant, status=failed) & /api/state
+    let rAllTasks = testGet(cli, "/api/tasks");
+    assert(rAllTasks.status == 200);
+    assert(strContains(rAllTasks.bodyText, "\"t_arch_old\""));
+    assert(strContains(rAllTasks.bodyText, "\"t_done_quant\""));
+
+    let rOnlyArch = testGet(cli, "/api/tasks?archived=true");
+    assert(rOnlyArch.status == 200);
+    assert(strContains(rOnlyArch.bodyText, "\"t_arch_old\""));
+    assert(!strContains(rOnlyArch.bodyText, "\"t_done_main\""));
+
+    let rQuantFailed = testGet(cli, "/api/tasks?space=quant&status=failed&archived=false");
+    assert(rQuantFailed.status == 200);
+    assert(strContains(rQuantFailed.bodyText, "\"t_fail_quant\""));
+    assert(!strContains(rQuantFailed.bodyText, "\"t_fail_main\""));
+    assert(!strContains(rQuantFailed.bodyText, "\"t_done_quant\""));
+
+    let rSnap = testGet(cli, "/api/state?space=main");
+    assert(rSnap.status == 200);
+    assert(!strContains(rSnap.bodyText, "\"t_arch_old\""));
+    assert(strContains(rOnlyArch.bodyText, "\"archived\":true"));
+
+    // 3. Batch archive: only main's done tasks (leaves quant's done, main's failed, running, needs_input untouched)
+    let v2 = hubVersion(hub);
+    let rBatchMainDone = testPostJson(cli, "/api/tasks/archive-batch", "{\"statuses\":[\"done\"],\"space_id\":\"main\"}");
+    assert(rBatchMainDone.status == 200);
+    let batchMainResp: BatchArchiveTasksResp = match testRespJson(rBatchMainDone) {
+        Ok(b) -> b,
+        Err(e) -> panic("decode BatchArchiveTasksResp failed: " + e.message),
+    };
+    assert(batchMainResp.archivedCount == 1);
+    assert(batchMainResp.version > v2);
+    assert(match loadTask(dir, "t_done_main") { Ok(t) -> t.archived, Err(_) -> false });
+    assert(match loadTask(dir, "t_done_quant") { Ok(t) -> !t.archived, Err(_) -> false });
+    assert(match loadTask(dir, "t_fail_main") { Ok(t) -> !t.archived, Err(_) -> false });
+
+    // Batch archive across all spaces for failed + attempted running/needs_input (active ones MUST be ignored!)
+    let v3 = hubVersion(hub);
+    let rBatchFailed = testPostJson(cli, "/api/tasks/archive-batch", "{\"statuses\":[\"running\",\"needs_input\",\"failed\"],\"space_id\":\"all\"}");
+    assert(rBatchFailed.status == 200);
+    let batchFailedResp: BatchArchiveTasksResp = match testRespJson(rBatchFailed) {
+        Ok(b) -> b,
+        Err(e) -> panic("decode BatchArchiveTasksResp failed: " + e.message),
+    };
+    assert(batchFailedResp.archivedCount == 2);
+    assert(batchFailedResp.version > v3);
+    assert(match loadTask(dir, "t_fail_main") { Ok(t) -> t.archived, Err(_) -> false });
+    assert(match loadTask(dir, "t_fail_quant") { Ok(t) -> t.archived, Err(_) -> false });
+    assert(match loadTask(dir, "t_run_main") { Ok(t) -> !t.archived, Err(_) -> false });
+    assert(match loadTask(dir, "t_ni_main") { Ok(t) -> !t.archived, Err(_) -> false });
+
+    // Repeat batch archive is idempotent (0 archived)
+    let rBatchRepeat = testPostJson(cli, "/api/tasks/archive-batch", "{\"statuses\":[\"failed\"],\"space_id\":\"all\"}");
+    assert(rBatchRepeat.status == 200);
+    let batchRepResp: BatchArchiveTasksResp = match testRespJson(rBatchRepeat) {
+        Ok(b) -> b,
+        Err(e) -> panic("decode repeat BatchArchiveTasksResp failed: " + e.message),
+    };
+    assert(batchRepResp.archivedCount == 0);
+
+    // 4. Permanent delete: strictly refuse running & needs_input; delete cancelled/archived & clean files
+    let rDelRun = testDelete(cli, "/api/tasks/t_run_main");
+    assert(rDelRun.status == 400);
+    assert(fileExists(pathJoin(pathJoin(dir, "tasks"), "t_run_main.json")));
+    assert(fileExists(pathJoin(pathJoin(dir, "sessions"), "task_t_run_main.jsonl")));
+
+    let rDelNi = testDelete(cli, "/api/tasks/t_ni_main");
+    assert(rDelNi.status == 400);
+    assert(fileExists(pathJoin(pathJoin(dir, "tasks"), "t_ni_main.json")));
+
+    let v4 = hubVersion(hub);
+    let rDelCancel = testDelete(cli, "/api/tasks/t_cancel_main");
+    assert(rDelCancel.status == 200);
+    let delResp: DeleteTaskResp = match testRespJson(rDelCancel) {
+        Ok(d) -> d,
+        Err(e) -> panic("decode DeleteTaskResp failed: " + e.message),
+    };
+    assert(delResp.deleted && delResp.taskId == "t_cancel_main" && delResp.version > v4);
+    assert(!fileExists(pathJoin(pathJoin(dir, "tasks"), "t_cancel_main.json")));
+    assert(!fileExists(pathJoin(pathJoin(dir, "sessions"), "task_t_cancel_main.jsonl")));
+    assert(!isDir(wtDel));
+    assert(!isDir(wsDel));
+
+    // Delete archived task succeeds; missing task returns 404
+    let rDelArch = testDelete(cli, "/api/tasks/t_arch_old");
+    assert(rDelArch.status == 200);
+    let rDelMissing = testDelete(cli, "/api/tasks/t_nonexistent_999");
+    assert(rDelMissing.status == 404);
+
+    // 5. acceptTaskFollowup on an archived failed task clears `archived` back to false
+    match loadTask(dir, "t_fail_main") {
+        Ok(tf) -> {
+            assert(tf.archived);
+            match acceptTaskFollowup(tf, 2000) {
+                Ok(resumed) -> {
+                    assert(!resumed.archived);
+                    assert(match resumed.status { TaskRunning -> true, _ -> false })
+                },
+                Err(e) -> panic("acceptTaskFollowup failed: " + e),
+            }
+        },
+        Err(e) -> panic("loadTask t_fail_main failed: " + e),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testTaskLifecycleArchiveBatchDeleteAndQuery")
+}
+
+
+def testComposerDraftsPersistenceAndApi(): Void = {
+    let dir = freshDir("composer_drafts");
+    let _ = ensureLayout(dir);
+    let _ = saveEditableConfig(dir, ConfigPatch {
+        provider: Some("mock"),
+        model: Some("mock-1"),
+        decideModel: None,
+        thinkingLevel: None,
+        defaultWorkerBackend: None,
+        searchCli: None,
+        notifyMacOs: None,
+        notifyWebhook: None,
+        uiLang: None,
+        contextSoftCap: None,
+        cacheTtlMs: None,
+        coldCacheTokenThreshold: None,
+        cliWorkerTimeoutMs: None,
+        authToken: None,
+    });
+    let st = newWebState(dir, false);
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+
+    // 1. Upload a real artifact via POST /api/uploads
+    let upResp = testPostJson(cli, "/api/uploads", "{\"filename\":\"notes.png\",\"mime_type\":\"image/png\",\"content_base64\":\"iVBORw0KGgo=\"}");
+    assert(upResp.status == 200);
+    let upDto: UploadResp = match testRespJson(upResp) {
+        Ok(u) -> u,
+        Err(e) -> panic("decode UploadResp failed: " + e.message),
+    };
+    let storedName = upDto.attachment.name;
+    assert(storedName != "");
+
+    // 2. PUT /api/drafts with valid + missing attachments + quote -> persists only valid artifact & serves in GET /api/drafts and GET /api/state
+    let putMainBody = "{\"target_key\":\"router:main\",\"text\":\"Half-written reply\",\"attachments\":[{\"name\":\"" + storedName + "\",\"displayName\":\"notes.png\",\"mimeType\":\"image/png\",\"sizeBytes\":8,\"url\":\"/api/artifacts/" + storedName + "\"},{\"name\":\"ghost_missing.png\",\"displayName\":\"ghost.png\",\"mimeType\":\"image/png\",\"sizeBytes\":99,\"url\":\"/api/artifacts/ghost_missing.png\"}],\"quote_author\":\"Loom\",\"quote_text\":\"Previous finding\"}";
+    let rPutMain = testPutJson(cli, "/api/drafts", putMainBody);
+    assert(rPutMain.status == 200);
+    let putMainDto: UpsertDraftResp = match testRespJson(rPutMain) {
+        Ok(d) -> d,
+        Err(e) -> panic("decode UpsertDraftResp failed: " + e.message),
+    };
+    assert(putMainDto.targetKey == "router:main" && !putMainDto.cleared);
+    assert(putMainDto.text == "Half-written reply");
+    assert(listLen(putMainDto.attachments) == 1);
+    assert(putMainDto.quoteAuthor == "Loom" && putMainDto.quoteText == "Previous finding");
+
+    // Verify drafts.json exists on disk and contains router:main without ghost_missing.png
+    let draftsPath = pathJoin(dir, "drafts.json");
+    assert(fileExists(draftsPath));
+    let rawDraftsFile = match readFile(draftsPath) { Ok(s) -> s, Err(e) -> panic(e) };
+    assert(strContains(rawDraftsFile, "router:main"));
+    assert(strContains(rawDraftsFile, storedName));
+    assert(!strContains(rawDraftsFile, "ghost_missing.png"));
+
+    // Invalid target_key is rejected with 400
+    let rBadKey = testPutJson(cli, "/api/drafts", "{\"target_key\":\"invalid:foo\",\"text\":\"oops\"}");
+    assert(rBadKey.status == 400);
+
+    // 3. Create a second Space ("work") and save isolated drafts for router:work and task:t1
+    let rCreateSp = testPostJson(cli, "/api/spaces", "{\"id\":\"work\",\"name\":\"Work\"}");
+    assert(rCreateSp.status == 200);
+    let rPutWork = testPostJson(cli, "/api/drafts", "{\"target_key\":\"router:work\",\"text\":\"Work space note\"}");
+    assert(rPutWork.status == 200);
+
+    let t1 = TaskRecord {
+        id: "t1",
+        title: "Draft target task",
+        content: "Check drafts",
+        kind: JobTask,
+        status: TaskNeedsInput("Need confirmation"),
+        backend: CliWorker("printf 'ok'"),
+        model: "",
+        thinkingLevel: "",
+        workdir: dir,
+        spaceId: "main",
+        project: "",
+        tags: Nil,
+        cliSessionId: "",
+        accountId: "",
+        worktree: emptyTaskWorktree(),
+        parentTaskId: "",
+        archived: false,
+        workspaceDir: "",
+        origin: emptyTaskOrigin(),
+        waitUntilMs: 0,
+        waitSeconds: 0,
+        createdAtMs: 1000,
+        updatedAtMs: 1000,
+        lastResult: "",
+    };
+    let _ = match saveTask(dir, t1) { Ok(()) -> (), Err(e) -> panic(e) };
+    let tDel = TaskRecord {
+        id: "t_del",
+        title: "Deletable task",
+        content: "Cleanup test",
+        kind: JobTask,
+        status: TaskDone,
+        backend: CliWorker("printf 'done'"),
+        model: "",
+        thinkingLevel: "",
+        workdir: dir,
+        spaceId: "main",
+        project: "",
+        tags: Nil,
+        cliSessionId: "",
+        accountId: "",
+        worktree: emptyTaskWorktree(),
+        parentTaskId: "",
+        archived: false,
+        workspaceDir: "",
+        origin: emptyTaskOrigin(),
+        waitUntilMs: 0,
+        waitSeconds: 0,
+        createdAtMs: 1000,
+        updatedAtMs: 1000,
+        lastResult: "done",
+    };
+    let _ = match saveTask(dir, tDel) { Ok(()) -> (), Err(e) -> panic(e) };
+    let rPutT1 = testPutJson(cli, "/api/drafts", "{\"target_key\":\"task:t1\",\"text\":\"Follow-up for t1\"}");
+    assert(rPutT1.status == 200);
+    let rPutTDel = testPutJson(cli, "/api/drafts", "{\"target_key\":\"task:t_del\",\"text\":\"Draft to delete\"}");
+    assert(rPutTDel.status == 200);
+
+    // GET /api/drafts and GET /api/state both return all 4 valid drafts with full attachment URLs
+    let rGetDrafts = testGet(cli, "/api/drafts");
+    assert(rGetDrafts.status == 200);
+    let gdResp: DraftsResp = match testRespJson(rGetDrafts) {
+        Ok(d) -> d,
+        Err(e) -> panic("decode DraftsResp failed: " + e.message),
+    };
+    assert(listLen(gdResp.drafts) == 4);
+
+    let rSnap = testGet(cli, "/api/state?space=main");
+    assert(rSnap.status == 200);
+    let snapDto: StateSnapshotDto = match testRespJson(rSnap) {
+        Ok(s) -> s,
+        Err(e) -> panic("decode StateSnapshotDto failed: " + e.message),
+    };
+    assert(listLen(snapDto.drafts) == 4);
+    assert(strContains(rSnap.bodyText, "\"/api/artifacts/" + storedName + "\""));
+
+    // 4. Sending router message on main atomically clears router:main draft (leaving router:work & task:t1 intact)
+    let rChat = testPostJson(cli, "/api/chat", "{\"message\":\"Send final\",\"space_id\":\"main\",\"background\":false}");
+    assert(rChat.status == 200);
+    let afterChatDrafts = loadDrafts(dir);
+    assert(listLen(afterChatDrafts) == 3);
+    assert(!strContains(match readFile(draftsPath) { Ok(s) -> s, Err(_) -> "" }, "\"router:main\""));
+
+    // 5. Sending task follow-up on t1 atomically clears task:t1 draft (leaving router:work & task:t_del intact)
+    let rTaskMsg = testPostJson(cli, "/api/tasks/t1/message", "{\"message\":\"Proceed now\"}");
+    assert(rTaskMsg.status == 200);
+    let afterTaskMsgDrafts = loadDrafts(dir);
+    assert(listLen(afterTaskMsgDrafts) == 2);
+    assert(!strContains(match readFile(draftsPath) { Ok(s) -> s, Err(_) -> "" }, "\"task:t1\""));
+
+    // 6. Deleting task t_del cleans up task:t_del draft
+    let rDelT = testDelete(cli, "/api/tasks/t_del");
+    assert(rDelT.status == 200);
+    assert(listLen(loadDrafts(dir)) == 1);
+    assert(!strContains(match readFile(draftsPath) { Ok(s) -> s, Err(_) -> "" }, "\"task:t_del\""));
+
+    // 7. Deleting space "work" cleans up router:work draft
+    let rDelSp = testDelete(cli, "/api/spaces/work");
+    assert(rDelSp.status == 200);
+    assert(listLen(loadDrafts(dir)) == 0);
+
+    // 8. Saving attachment-only draft, then deleting the artifact file on disk -> loadDrafts prunes missing artifact cleanly
+    let rPutAttOnly = testPutJson(cli, "/api/drafts", "{\"target_key\":\"router:main\",\"text\":\"\",\"attachments\":[{\"name\":\"" + storedName + "\",\"displayName\":\"notes.png\",\"mimeType\":\"image/png\",\"sizeBytes\":8,\"url\":\"/api/artifacts/" + storedName + "\"}]}");
+    assert(rPutAttOnly.status == 200);
+    assert(listLen(loadDrafts(dir)) == 1);
+    let _ = removeFile(pathJoin(pathJoin(dir, "artifacts"), storedName));
+    assert(listLen(loadDrafts(dir)) == 0);
+
+    // 9. Saving non-empty text draft then clearing via empty PUT removes entry cleanly
+    let _ = match upsertDraft(dir, "router:main", "temp note", Nil, "", "", 2000) { Ok(_) -> (), Err(e) -> panic(e) };
+    assert(listLen(loadDrafts(dir)) == 1);
+    let rClear = testPutJson(cli, "/api/drafts", "{\"target_key\":\"router:main\",\"text\":\"   \",\"attachments\":[],\"quote_author\":\"\",\"quote_text\":\"\"}");
+    assert(rClear.status == 200);
+    let clrDto: UpsertDraftResp = match testRespJson(rClear) {
+        Ok(d) -> d,
+        Err(e) -> panic("decode clear UpsertDraftResp failed: " + e.message),
+    };
+    assert(clrDto.cleared);
+    assert(listLen(loadDrafts(dir)) == 0);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testComposerDraftsPersistenceAndApi")
+}
+
+
+def testGenericCodecProxySchemaAndSinglePassPartition(): Void = {
+    let dir = freshDir("codec_proxy_partition");
+    let _ = ensureLayout(dir);
+
+    // 1. fieldToJsonKey camelCase -> snake_case + keyword escape stripping
+    assert(fieldToJsonKey("taskId") == "task_id");
+    assert(fieldToJsonKey("replyToMessageId") == "reply_to_message_id");
+    assert(fieldToJsonKey("type_") == "type");
+    assert(fieldToJsonKey("for_") == "for");
+    assert(fieldToJsonKey("plain") == "plain");
+
+    // 2. LenientFromVal / ToVal disk backward compatibility (missing fields -> zero defaults)
+    let partialSpace: SpaceConfig = fromVal(VObj([("id", VStr("quant")), ("name", VStr("Quant"))]));
+    assert(partialSpace.id == "quant" && partialSpace.name == "Quant" && partialSpace.createdAtMs == 0 && partialSpace.model == "");
+    let encSpace = jsonStringify(toVal(partialSpace));
+    assert(strContains(encSpace, "\"thinking_level\":\"\""));
+    assert(strContains(encSpace, "\"created_at_ms\":0"));
+
+    // 3. Proxy-derived MCP JsonSchema for Router (13 tools) & Worker (11 tools) preserves types, nesting, required, and descriptions
+    let rToolsJson = jsonStringify(routerMcpToolListValue());
+    assert(listLen(routerToolSpecs()) == 13);
+    assert(strContains(rToolsJson, "\"send_message\"") && strContains(rToolsJson, "\"withdraw_card_id\"") && strContains(rToolsJson, "\"reply_to_message_id\""));
+    assert(strContains(rToolsJson, "\"type\":{\"type\":\"string\"}"));
+    assert(strContains(rToolsJson, "\"headers\":{\"type\":\"object\"}"));
+    assert(strContains(rToolsJson, "\"max_results\":{\"type\":\"integer\"}"));
+
+    let wToolsJson = jsonStringify(workerMcpToolListValue());
+    assert(strContains(wToolsJson, "\"loom_ask_human\"") && strContains(wToolsJson, "\"required\":[\"question\"]"));
+    assert(strContains(wToolsJson, "\"required\":[\"label\"]"));
+    assert(strContains(wToolsJson, "Clear, self-contained question for the human."));
+    assert(strContains(wToolsJson, "\"loom_task_create\"") && strContains(wToolsJson, "\"for\":{\"type\":\"string\",\"description\":"));
+    assert(strContains(wToolsJson, "\"required\":[\"title\",\"content\"]"));
+    assert(strContains(wToolsJson, "\"loom_job_start\"") && strContains(wToolsJson, "\"required\":[\"command\"]"));
+
+    // 4. Single-pass partitionSpaceTasks matches open / recentDone / recentFailed with space & archived isolation
+    let mkT = (id: String, sp: String, st: TaskStatus, arch: Bool, upd: Int) -> {
+        let t0 = newJobTask(id, "T " + id, "body", CliWorker("agy"), dir, upd);
+        let t1 = withTaskSpace(t0, sp, upd);
+        let t2 = withTaskStatusAndResult(t1, st, "res-" + id, upd);
+        withTaskArchived(t2, arch, upd)
+    };
+    let _ = saveTask(dir, mkT("t1", "main", TaskRunning, false, 100));
+    let _ = saveTask(dir, mkT("t2", "main", TaskNeedsInput("q?"), false, 200));
+    let _ = saveTask(dir, mkT("t3", "main", TaskDone, false, 300));
+    let _ = saveTask(dir, mkT("t4", "main", TaskDone, false, 500));
+    let _ = saveTask(dir, mkT("t5", "main", TaskDone, false, 400));
+    let _ = saveTask(dir, mkT("t6", "main", TaskDone, true, 900));
+    let _ = saveTask(dir, mkT("t7", "main", TaskFailed("e1"), false, 350));
+    let _ = saveTask(dir, mkT("t8", "main", TaskFailed("e2"), false, 600));
+    let _ = saveTask(dir, mkT("t9", "other", TaskRunning, false, 700));
+    let _ = saveTask(dir, mkT("t10", "other", TaskDone, false, 800));
+
+    let part = partitionSpaceTasks(dir, "main", 2, 1);
+    assert(listLen(part.open) == 2);
+    assert(listLen(part.recentDone) == 2);
+    assert(listLen(part.recentFailed) == 1);
+    match part.recentDone {
+        Cons(firstDone, Cons(secondDone, Nil)) -> assert(firstDone.id == "t4" && secondDone.id == "t5"),
+        _ -> panic("expected 2 newest non-archived done tasks"),
+    };
+    match part.recentFailed {
+        Cons(firstFail, Nil) -> assert(firstFail.id == "t8"),
+        _ -> panic("expected 1 newest failed task"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testGenericCodecProxySchemaAndSinglePassPartition")
+}
+
+
+def testIncrementalSessionAppendCursorNoQuadraticRescan(): Void = {
+    let dir = freshDir("session_cursor");
+    let _ = ensureLayout(dir);
+    let sessId = "task_t_cursor";
+    let cursor: SessionAppendCursor = newSessionAppendCursor();
+
+    // Append 20 streaming tool events using the cursor -> only 1 initial cold-start resync!
+    let i = cell 1;
+    while (@i <= 20) {
+        let idx = @i;
+        let res = appendSessionEntryWithCursor(dir, sessId, cursor, (sq, gn) -> plainEntry(
+            sq, 1000 + idx, gn, RoleToolCall, "{\"step\":" + intToStr(idx) + "}", "read_file", "c" + intToStr(idx)
+        ));
+        match res {
+            Ok(e) -> assert(e.seq == idx && e.generation == 1),
+            Err(e) -> panic("cursor append failed: " + e),
+        };
+        i <- @i + 1
+    };
+    assert(@(cursor.resyncCount) == 1);
+    assert(@(cursor.lastSeq) == 20);
+
+    // Simulate an external writer (e.g. concurrent `loom_post` or human follow-up) appending seq 21
+    let extSess = loadSession(dir, sessId);
+    assert(listLen(extSess.entries) == 20);
+    let _ = match appendSessionEntry(dir, extSess, plainEntry(21, 2000, 1, RoleUser, "external msg", "", "")) {
+        Ok(_) -> (),
+        Err(e) -> panic("external append failed: " + e),
+    };
+
+    // Next cursor append automatically detects disk size change, resyncs ONCE, and writes seq 22!
+    match appendSessionEntryWithCursor(dir, sessId, cursor, (sq, gn) -> plainEntry(sq, 2001, gn, RoleToolResult, "ok", "read_file", "c20")) {
+        Ok(e) -> assert(e.seq == 22 && e.generation == 1),
+        Err(e) -> panic("post-external cursor append failed: " + e),
+    };
+    assert(@(cursor.resyncCount) == 2);
+
+    // Subsequent cursor append hits O(1) fast path again (resyncCount stays 2)
+    match appendSessionEntryWithCursor(dir, sessId, cursor, (sq, gn) -> plainEntry(sq, 2002, gn, RoleAssistant, "thought", "thought", "")) {
+        Ok(e) -> assert(e.seq == 23 && e.generation == 1),
+        Err(e) -> panic("steady cursor append failed: " + e),
+    };
+    assert(@(cursor.resyncCount) == 2);
+    assert(listLen(loadSession(dir, sessId).entries) == 23);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testIncrementalSessionAppendCursorNoQuadraticRescan")
+}
+
+
+def testLoomWireGoldenJsonCompatibility(): Void = {
+    // 1. HealthResp exact camelCase wire keys + round-trip
+    let h = HealthResp { ok: true, version: 42, provider: "agy", model: "gemini-4" };
+    let hJson = jsonStringify(wireToVal(h));
+    assert(strContains(hJson, "\"ok\":true"));
+    assert(strContains(hJson, "\"version\":42"));
+    assert(strContains(hJson, "\"provider\":\"agy\""));
+    match jsonParse(hJson) {
+        Ok(v) -> match wireFromVal(v) {
+            Ok(h2) -> assert(h2 == h),
+            Err(_) -> panic("HealthResp decode failed"),
+        },
+        Err(_) -> panic("HealthResp parse failed"),
+    };
+
+    // 2. TaskDto (36-field manual codec) round-trip + Eq + camelCase keys
+    let td = TaskDto {
+        id: "t99",
+        title: "Wire parity",
+        content: "Verify JSON contract",
+        kind: "job",
+        guardCmd: "",
+        cronExpr: "",
+        tzOffsetMin: 480,
+        fireAtMs: 0,
+        channel: "",
+        until: "",
+        maxRuns: 0,
+        runCount: 1,
+        intervalMs: 0,
+        paused: false,
+        status: "running",
+        statusDetail: "",
+        backend: "cli:agy",
+        model: "gemini-4-neon",
+        thinkingLevel: "high",
+        workdir: "/tmp/repo",
+        spaceId: "main",
+        project: "loom",
+        tags: ["wire", "phase2"],
+        cliSessionId: "sess-1",
+        accountId: "acc-1",
+        worktreeBranch: "loom/t99",
+        parentTaskId: "",
+        archived: false,
+        workspaceDir: "/tmp/ws",
+        liveProgress: "Testing",
+        phaseKind: "tool",
+        watching: false,
+        startedAtMs: 1000,
+        phaseSinceMs: 1100,
+        lastActivityMs: 1200,
+        createdAtMs: 900,
+        updatedAtMs: 1200,
+        lastResult: "ok",
+    };
+    let tdJson = jsonStringify(wireToVal(td));
+    assert(strContains(tdJson, "\"thinkingLevel\":\"high\""));
+    assert(strContains(tdJson, "\"worktreeBranch\":\"loom/t99\""));
+    assert(strContains(tdJson, "\"lastActivityMs\":1200"));
+    match jsonParse(tdJson) {
+        Ok(v) -> match wireFromVal(v) {
+            Ok(td2) -> assert(td2 == td),
+            Err(_) -> panic("TaskDto decode failed"),
+        },
+        Err(_) -> panic("TaskDto parse failed"),
+    };
+
+    // 3. Request DTO snake_case keys + Option missing -> None + missing required -> Err
+    match jsonParse("{\"message\":\"hello\"}") {
+        Ok(v) -> match wireFromVal(v) {
+            Ok(ChatReq { message, space_id, async_mode, background, attachments, client_msg_id }) -> {
+                assert(message == "hello");
+                assert(match space_id { None -> true, Some(_) -> false });
+                assert(match async_mode { None -> true, Some(_) -> false });
+                assert(match background { None -> true, Some(_) -> false });
+                assert(match attachments { None -> true, Some(_) -> false });
+                assert(match client_msg_id { None -> true, Some(_) -> false })
+            },
+            Err(_) -> panic("ChatReq optional decode failed"),
+        },
+        Err(_) -> panic("ChatReq parse failed"),
+    };
+    match jsonParse("{\"space_id\":\"main\"}") {
+        Ok(v) -> {
+            let bad: Result ChatReq DecodeErr = wireFromVal(v);
+            assert(match bad { Err(_) -> true, Ok(_) -> false })
+        },
+        Err(_) -> panic("parse failed"),
+    };
+
+    // 4. DevReloadStatus exact camelCase wire keys + inactive helper
+    let dr = inactiveDevReloadStatus();
+    let drJson = jsonStringify(wireToVal(dr));
+    assert(strContains(drJson, "\"buildMs\":0"));
+    assert(strContains(drJson, "\"pendingWorkers\":0"));
+    assert(strContains(drJson, "\"updatedAtMs\":0"));
+    match jsonParse(drJson) {
+        Ok(v) -> match wireFromVal(v) {
+            Ok(dr2) -> assert(dr2 == dr),
+            Err(_) -> panic("DevReloadStatus decode failed"),
+        },
+        Err(_) -> panic("DevReloadStatus parse failed"),
+    };
+
+    printLn("PASS: testLoomWireGoldenJsonCompatibility")
+}
+
+
+def testSemanticShortTaskIds(): Void = {
+    let dir = freshDir("semantic_ids");
+    let _ = ensureLayout(dir);
+    let cfg = defaultConfig(dir);
+    let hub = newStandaloneHub();
+
+    // 1. Explicit slug sanitization, collapsing dashes, length clamping, path traversal & reserved word rejection
+    assert(match sanitizeTaskSlug("Fix_Scroll--Jump!!") { Some(s) -> s == "fix-scroll-jump", None -> false });
+    assert(match sanitizeTaskSlug("  ---iOS QUIC_gzip--- ") { Some(s) -> s == "ios-quic-gzip", None -> false });
+    assert(match sanitizeTaskSlug("fix-scroll-jump-when-loading-history") { Some(s) -> strLen(s) <= 28 && isValidSemanticTaskId(s) && s == "fix-scroll-jump-when-loading", None -> false });
+    assert(match sanitizeTaskSlug("ab") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("12345") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("../etc/passwd") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("foo/bar") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("foo\\bar") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("main") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("all") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("new") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("tasks") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("task") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("router") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("active") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("failed") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("archived") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("settings") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("accounts") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("im") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("search") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("api") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("health") { None -> true, Some(_) -> false });
+    assert(match sanitizeTaskSlug("archive-batch") { None -> true, Some(_) -> false });
+
+    // 2. English title extraction (stopwords removed, 2-4 words <= 28, avoids lone short tokens like "ios")
+    assert(match extractTitleTaskSlug("Fix the scroll jump in WebUI") { Some(s) -> s == "fix-scroll-jump-webui", None -> false });
+    assert(match extractTitleTaskSlug("修复 iOS 问题") { None -> true, Some(_) -> false });
+    assert(match extractTitleTaskSlug("修复 404 错误") { None -> true, Some(_) -> false });
+    assert(match extractTitleTaskSlug("优化 WebSocket 重连") { Some(s) -> s == "websocket", None -> false });
+    assert(match extractTitleTaskSlug("Settings") { None -> true, Some(_) -> false });
+
+    // 3. Chinese-only title fallback (<adj>-<noun>, deterministic, valid short slug)
+    let cnSlug1 = fallbackPairTaskSlug("修复移动端滚动回弹", 1000);
+    let cnSlug2 = fallbackPairTaskSlug("优化后台任务列表查询", 1000);
+    assert(isValidSemanticTaskId(cnSlug1) && strContains(cnSlug1, "-"));
+    assert(isValidSemanticTaskId(cnSlug2) && strContains(cnSlug2, "-"));
+    assert(cnSlug1 != cnSlug2);
+    assert(allocateSemanticTaskId(dir, "修复 iOS 问题", "", 1000) == fallbackPairTaskSlug("修复 iOS 问题", 1000));
+
+    // 4. Priority order + collision resolution across archived tasks & disk artifacts (-2, -3, <= 32 chars)
+    let tLegacy = withTaskStatusAndResult(newJobTask("t1", "Legacy numeric task", "old body", CliWorker("printf 'legacy_ok'"), "", 900), TaskDone, "legacy done", 950);
+    let _ = saveTask(dir, tLegacy);
+    let tArch = withTaskArchived(newJobTask("fix-scroll-jump", "Archived scroll fix", "old", CliWorker("echo ok"), "", 960), true, 960);
+    let _ = saveTask(dir, tArch);
+    // Create disk-only session/workspace/worktree blockers for -2, -3, -4!
+    let _ = writeFileAtomic(pathJoin(pathJoin(dir, "sessions"), "task_fix-scroll-jump-2.jsonl"), "{}\n");
+    let _ = mkdirAll(pathJoin(pathJoin(dir, "workspaces"), "fix-scroll-jump-3"));
+    let _ = mkdirAll(pathJoin(pathJoin(dir, "worktrees"), "fix-scroll-jump-4"));
+    let nextScroll = allocateSemanticTaskId(dir, "Fix scroll jump", "fix-scroll-jump", 1000);
+    assert(nextScroll == "fix-scroll-jump-5");
+
+    // Near-limit base (28 chars) + collision suffix still stays <= 32 chars without trailing dash
+    let maxBase = "alpha-bravo-charlie-delta-28";
+    assert(strLen(maxBase) == 28);
+    let _ = saveTask(dir, newJobTask(maxBase, "Max len", "body", CliWorker("echo ok"), "", 1000));
+    let collidedMax = allocateSemanticTaskId(dir, "Alpha", maxBase, 1000);
+    assert(collidedMax == "alpha-bravo-charlie-delta-28-2");
+    assert(strLen(collidedMax) <= 32 && isValidSemanticTaskId(collidedMax));
+
+    // 5. Router & Worker MCP schemas expose `slug` and static prompts instruct it
+    let rToolsJson = jsonStringify(routerMcpToolListValue());
+    assert(strContains(rToolsJson, "\"task_create\"") && strContains(rToolsJson, "\"slug\""));
+    let wToolsJson = jsonStringify(workerMcpToolListValue());
+    assert(strContains(wToolsJson, "\"loom_task_create\"") && strContains(wToolsJson, "\"loom_trigger_create\"") && strContains(wToolsJson, "\"slug\""));
+    assert(strContains(buildRouterStaticSystemPrompt(false), "`slug`"));
+    assert(strContains(buildWorkerContextPreambleForTask(cfg, "fix-scroll-jump", "do work"), "`slug`"));
+
+    // 6. Router `task_create` & `trigger_create` with explicit `slug` + Worker offline `loom_task_create` / `loom_trigger_create`
+    let outRtCreate = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "c_rtc",
+        "task_create",
+        VObj([
+            ("title", VStr("Implement gzip on iOS QUIC")),
+            ("content", VStr("Enable gzip")),
+            ("slug", VStr("ios-quic-gzip")),
+            ("backend", VStr("cli:printf 'quic_ok'")),
+        ]),
+        1100, None
+    );
+    assert(outRtCreate.ok && strContains(outRtCreate.output, "Task ios-quic-gzip"));
+    assert(match loadTask(dir, "ios-quic-gzip") { Ok(t) -> t.status == TaskDone, Err(_) -> false });
+
+    let outRtTrig = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "c_rtrig",
+        "trigger_create",
+        VObj([
+            ("title", VStr("Watch PR checks")),
+            ("content", VStr("Check CI")),
+            ("slug", VStr("watch-pr-ci")),
+            ("interval_ms", VInt(30000)),
+            ("guard_cmd", VStr("echo green")),
+        ]),
+        1200, None
+    );
+    assert(outRtTrig.ok && strContains(outRtTrig.output, "Created Trigger watch-pr-ci"));
+
+    let childRes = workerTaskCreateOfflineCore(
+        dir, "ios-quic-gzip",
+        VObj([("title", VStr("Chunked upload")), ("content", VStr("Upload chunks")), ("slug", VStr("chunked-upload"))]),
+        1300
+    );
+    match childRes {
+        Ok(ct) -> assert(ct.id == "chunked-upload" && ct.parentTaskId == "ios-quic-gzip"),
+        Err(e) -> panic("workerTaskCreateOfflineCore failed: " + e),
+    };
+    let wTrigRes = workerTriggerCreateCore(
+        dir, Some(hub),
+        VObj([("title", VStr("Nightly audit")), ("content", VStr("Audit")), ("slug", VStr("nightly-audit")), ("in_minutes", VInt(15))]),
+        1400
+    );
+    match wTrigRes {
+        Ok(wt) -> assert(wt.id == "nightly-audit"),
+        Err(e) -> panic("workerTriggerCreateCore failed: " + e),
+    };
+
+    // 7. REST `POST /api/tasks` with `slug`, legacy `t1` coexistence, `loom://task/<slug>` preservation, and cursor pagination
+    let _ = appendSessionEntry(dir, loadSession(dir, "router"), plainEntry(1, 1450, 1, RoleAssistant, "Fixed [Scroll Jump](loom://task/fix-scroll-jump) and [Legacy](loom://task/t1).", "", ""));
+    let st = newWebState(dir, false);
+    let webRouter = match buildWebRouter(st) { Ok(r) -> r, Err(e) -> panic(e) };
+    let cli = testClient(webRouter);
+
+    let rRestSlug = testPostJson(
+        cli, "/api/tasks",
+        "{\"title\":\"移动端性能优化\",\"content\":\"优化列表滚动\",\"slug\":\"mobile-scroll-perf\",\"backend\":\"cli:printf 'mobile_ok'\"}"
+    );
+    assert(rRestSlug.status == 200);
+    let restDto: TaskDto = match testRespJson(rRestSlug) { Ok(x) -> x, Err(_) -> panic("decode REST slug task") };
+    assert(restDto.id == "mobile-scroll-perf");
+
+    // Legacy `t1` remains accessible and resumable
+    let rLegacyMsg = testPostJson(cli, "/api/tasks/t1/message", "{\"message\":\"check legacy\"}");
+    assert(rLegacyMsg.status == 200);
+
+    // `/api/state` preserves both archived `fix-scroll-jump` (via `loom://task/fix-scroll-jump`) and legacy `t1`
+    let rState = testGet(cli, "/api/state?space=main");
+    assert(rState.status == 200);
+    let sn: StateSnapshotDto = match testRespJson(rState) { Ok(x) -> x, Err(_) -> panic("decode state") };
+    assert(listAny(sn.tasks, (t: TaskDto) -> t.id == "fix-scroll-jump"));
+    assert(listAny(sn.tasks, (t: TaskDto) -> t.id == "t1"));
+    assert(listAny(sn.tasks, (t: TaskDto) -> t.id == "mobile-scroll-perf"));
+
+    // 8. IM `loom://task/fix-scroll-jump` formatting & IM `/bind` + `/cancel` with hyphenated semantic ID
+    assert(match parseImTaskRefUrl("loom://task/fix-scroll-jump") { Some(id) -> id == "fix-scroll-jump", None -> false });
+    let imFormatted = formatImTaskRefs("See [Fix Scroll Jump](loom://task/fix-scroll-jump) and [t1](loom://task/t1).");
+    assert(strContains(imFormatted, "Fix Scroll Jump (fix-scroll-jump)") && !strContains(imFormatted, "loom://task/"));
+
+    let imHub = newImHub(dir, mvarNew(()));
+    let chCfg = ImChannelConfig {
+        name: "feishu",
+        platform: ImPlatformFeishu,
+        enabled: true,
+        botToken: "",
+        appToken: "",
+        appId: "app1",
+        appSecret: "sec1",
+        domain: "",
+        verificationToken: "",
+        allowedChatIds: ["oc_sem"],
+        allowAll: false,
+        defaultSpace: "",
+    };
+    let liveSem = newJobTask("sem-live-check", "Live check", "run check", CliWorker("printf 'sem_im_ok: %s' \"$LOOM_TASK_PROMPT\""), "", 1500);
+    let _ = saveTask(dir, liveSem);
+    let bindMsg = ImInboundMsg {
+        platform: ImPlatformFeishu, channelName: "feishu", chatId: "oc_sem", threadId: "th_1",
+        messageId: "m_sem_1", sender: "alice", text: "/bind sem-live-check", replyToken: "", files: Nil,
+    };
+    match handleImInbound(cfg, hub, imHub, chCfg, bindMsg, None, false) {
+        ImDispatched { reply, commandHandled } -> assert(commandHandled && strContains(reply, "sem-live-check")),
+        _ -> panic("expected /bind sem-live-check to succeed"),
+    };
+    let cancelMsg = ImInboundMsg {
+        platform: ImPlatformFeishu, channelName: "feishu", chatId: "oc_sem", threadId: "th_1",
+        messageId: "m_sem_2", sender: "alice", text: "/cancel sem-live-check", replyToken: "", files: Nil,
+    };
+    match handleImInbound(cfg, hub, imHub, chCfg, cancelMsg, None, false) {
+        ImDispatched { reply, commandHandled } -> assert(commandHandled && strContains(reply, "Cancelled sem-live-check.")),
+        _ -> panic("expected /cancel sem-live-check to succeed"),
+    };
+    assert(match loadTask(dir, "sem-live-check") { Ok(t) -> t.status == TaskCancelled, Err(_) -> false });
+
+    // 9. Git worktree branch `loom/fix-scroll-jump` safety & residual `loom/<slug>` branch collision guard
+    let repoDir = pathJoin(dir, "git_repo");
+    let _ = mkdirAll(repoDir);
+    let _ = runTimeout(cmdCwd(command("git", ["init"]), repoDir), 5000);
+    let _ = runTimeout(cmdCwd(command("git", ["config", "user.email", "test@loom.local"]), repoDir), 5000);
+    let _ = runTimeout(cmdCwd(command("git", ["config", "user.name", "Test"]), repoDir), 5000);
+    let _ = writeFileAtomic(pathJoin(repoDir, "README.md"), "# repo\n");
+    let _ = runTimeout(cmdCwd(command("git", ["add", "."]), repoDir), 5000);
+    let _ = runTimeout(cmdCwd(command("git", ["commit", "-m", "init"]), repoDir), 5000);
+    match createGitWorktree(dir, "fix-scroll-jump-wt", repoDir) {
+        Ok((wtPath, wtBranch)) -> {
+            assert(wtBranch == "loom/fix-scroll-jump-wt");
+            assert(isDir(wtPath));
+            cleanupGitWorktree(wtPath)
+        },
+        Err(e) -> panic("createGitWorktree semantic id failed: " + e),
+    };
+
+    // Delete isolated task (keeping `refs/heads/loom/iso-reuse`), then create another with slug `iso-reuse` -> auto-bumps to `iso-reuse-2`
+    let outIso1 = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "c_iso1",
+        "task_create",
+        VObj([
+            ("title", VStr("Isolated task one")),
+            ("content", VStr("Run in worktree")),
+            ("slug", VStr("iso-reuse")),
+            ("workdir", VStr(repoDir)),
+            ("isolate_branch", toVal(true)),
+            ("backend", VStr("cli:printf 'iso1_ok'")),
+        ]),
+        1600, None
+    );
+    assert(outIso1.ok && strContains(outIso1.output, "Task iso-reuse"));
+    let iso1 = match loadTask(dir, "iso-reuse") { Ok(t) -> t, Err(e) -> panic(e) };
+    assert(iso1.worktree.branch == "loom/iso-reuse");
+    assert(match router.humanDeleteTask(cfg, hub, "iso-reuse") { Ok(_) -> true, Err(_) -> false });
+    match runTimeout(cmdCwd(command("git", ["show-ref", "--verify", "refs/heads/loom/iso-reuse"]), repoDir), 5000) {
+        Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> (),
+        _ -> panic("expected residual refs/heads/loom/iso-reuse to persist after task delete"),
+    };
+    let outIso2 = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "c_iso2",
+        "task_create",
+        VObj([
+            ("title", VStr("Isolated task two")),
+            ("content", VStr("Run in worktree again")),
+            ("slug", VStr("iso-reuse")),
+            ("workdir", VStr(repoDir)),
+            ("isolate_branch", toVal(true)),
+            ("backend", VStr("cli:printf 'iso2_ok'")),
+        ]),
+        1700, None
+    );
+    assert(outIso2.ok && strContains(outIso2.output, "Task iso-reuse-2"));
+    let iso2 = match loadTask(dir, "iso-reuse-2") { Ok(t) -> t, Err(e) -> panic(e) };
+    assert(iso2.worktree.branch == "loom/iso-reuse-2");
+    if (isDir(iso2.worktree.path)) { cleanupGitWorktree(iso2.worktree.path) };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testSemanticShortTaskIds")
+}
+
+
+/// Verify O(last-line) `loadSessionLastTsAndSeq` matches `loadSession` across multi-entry sessions,
+/// trailing blank/corrupt lines, and non-active Spaces returned by `GET /api/state`.
+def testLoadSessionLastTsAndSeqAndNonActiveSpaceSummary(): Void = {
+    let dir = freshDir("session_tail_ts_seq");
+    let _ = ensureLayout(dir);
+
+    // 1. Missing session -> (0, 0)
+    let (zTs, zSeq) = loadSessionLastTsAndSeq(dir, "router_research");
+    assert(zTs == 0 && zSeq == 0);
+
+    // 2. Multi-entry non-active Space session + trailing blank/corrupt lines
+    let _ = upsertSpace(dir, SpaceConfig {
+        id: "research",
+        name: "Research",
+        workdir: "",
+        model: "",
+        thinkingLevel: "",
+        instructions: "",
+        createdAtMs: 1000,
+    });
+    let s0 = loadSession(dir, "router_research");
+    let s1 = match appendSessionEntry(dir, s0, plainEntry(1, 111000, 1, RoleUser, "first", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic("append 1 failed: " + e),
+    };
+    let s2 = match appendSessionEntry(dir, s1, plainEntry(2, 222000, 1, RoleAssistant, "second", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic("append 2 failed: " + e),
+    };
+    let _ = match appendSessionEntry(dir, s2, plainEntry(7, 333456, 1, RoleUser, "latest entry", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic("append 3 failed: " + e),
+    };
+    let (t1, q1) = loadSessionLastTsAndSeq(dir, "router_research");
+    assert(t1 == 333456 && q1 == 7);
+
+    // Trailing blank lines + truncated corrupt JSON line must be skipped cleanly, matching `loadSession`.
+    let sessPath = pathJoin(pathJoin(dir, "sessions"), "router_research.jsonl");
+    let rawBefore = match readFile(sessPath) { Ok(r) -> r, Err(e) -> panic("readFile: " + e) };
+    let _ = writeFileAtomic(sessPath, rawBefore + "\n  \n{\"seq\":999,\"ts_ms\":999999\n\n");
+    let (t2, q2) = loadSessionLastTsAndSeq(dir, "router_research");
+    let fullSess = loadSession(dir, "router_research");
+    let (fullTs, fullSeq) = match listRev(fullSess.entries) {
+        Cons(h, _) -> (h.tsMs, h.seq),
+        Nil -> (0, 0),
+    };
+    assert(t2 == fullTs && q2 == fullSeq && t2 == 333456 && q2 == 7);
+
+    // 3. End-to-end `GET /api/state?space=main`: non-active `research` space summary carries exact (tsMs, seq)
+    let st = newWebState(dir, false);
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+    let resp = testGet(cli, "/api/state?space=main");
+    assert(resp.status == 200);
+    let snap: StateSnapshotDto = match testRespJson(resp) {
+        Ok(s) -> s,
+        Err(e) -> panic("decode state snapshot failed: " + e.message),
+    };
+    let resSp = match std.control.findMap(snap.spaces, (sp: SpaceSummaryDto) ->
+        if (sp.id == "research") Some(sp) else None
+    ) {
+        Some(sp) -> sp,
+        None -> panic("missing research space in /api/state"),
+    };
+    assert(resSp.lastMessageAtMs == 333456 && resSp.lastEntrySeq == 7);
+
+    shutdownHub(st.hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testLoadSessionLastTsAndSeqAndNonActiveSpaceSummary")
+}
+
+
+def testStripSidraThreadEnvSubprocessIsolation(): Void = {
+    // 1) Plain Command wrapping, cwd/ownGroup preservation, and idempotence
+    let c0 = cmdOwnGroup(cmdCwd(command("/bin/sh", ["-c", "echo ok"]), "/tmp"), true);
+    let c1 = stripSidraThreadEnv(c0);
+    assert(c1.program == "/usr/bin/env");
+    assert(c1.cwd == Some("/tmp"));
+    assert(c1.ownGroup);
+    assert(hasEnvUnsetPair(c1.args, "SIDRA_THREADS"));
+    assert(hasEnvUnsetPair(c1.args, "SIDRA_MAX_THREADS"));
+    let c2 = stripSidraThreadEnv(c1);
+    assert(c2.program == c1.program && c2.args == c1.args);
+
+    // 2) OverrideEnv filters SIDRA_THREADS & SIDRA_MAX_THREADS while keeping LOOM_* intact
+    let ov0 = cmdEnv(command("/bin/sh", ["-c", "true"]), [
+        ("SIDRA_THREADS", "96"),
+        ("LOOM_TASK_ID", "t_keep"),
+        ("SIDRA_MAX_THREADS", "384"),
+        ("LOOM_WORKSPACE", "/tmp/ws"),
+    ]);
+    let ov1 = stripSidraThreadEnv(ov0);
+    assert(ov1.program == "/usr/bin/env");
+    assert(hasEnvUnsetPair(ov1.args, "SIDRA_THREADS"));
+    assert(hasEnvUnsetPair(ov1.args, "SIDRA_MAX_THREADS"));
+    match ov1.env {
+        OverrideEnv(vs) -> {
+            assert(listLen(vs) == 2);
+            assert(listAny(vs, (kv: (String, String)) -> match kv { (k, v) -> k == "LOOM_TASK_ID" && v == "t_keep" }));
+            assert(listAny(vs, (kv: (String, String)) -> match kv { (k, v) -> k == "LOOM_WORKSPACE" && v == "/tmp/ws" }));
+            assert(!listAny(vs, (kv: (String, String)) -> match kv { (k, _) -> k == "SIDRA_THREADS" || k == "SIDRA_MAX_THREADS" }))
+        },
+        _ -> panic("expected OverrideEnv after stripSidraThreadEnv"),
+    };
+
+    // 3) ReplaceEnv filters SIDRA_* directly without needing /usr/bin/env wrapper
+    let rep0 = cmdEnvMode(command("/bin/sh", ["-c", "true"]), ReplaceEnv([
+        ("PATH", "/usr/bin:/bin"),
+        ("SIDRA_THREADS", "96"),
+        ("SIDRA_MAX_THREADS", "256"),
+    ]));
+    let rep1 = stripSidraThreadEnv(rep0);
+    assert(rep1.program == "/bin/sh");
+    match rep1.env {
+        ReplaceEnv(vs) -> {
+            assert(listLen(vs) == 1);
+            assert(listAny(vs, (kv: (String, String)) -> match kv { (k, v) -> k == "PATH" && v == "/usr/bin:/bin" }))
+        },
+        _ -> panic("expected ReplaceEnv after stripSidraThreadEnv"),
+    };
+
+    // 4) Existing /usr/bin/env command gets -u prepended cleanly without double-wrapping
+    let envCmd0 = command("/usr/bin/env", ["-u", "FOO", "BAR=1", "echo", "hi"]);
+    let envCmd1 = stripSidraThreadEnv(envCmd0);
+    assert(envCmd1.program == "/usr/bin/env");
+    assert(hasEnvUnsetPair(envCmd1.args, "SIDRA_THREADS"));
+    assert(hasEnvUnsetPair(envCmd1.args, "SIDRA_MAX_THREADS"));
+    assert(!listAny(envCmd1.args, (a: String) -> a == "/usr/bin/env"));
+    assert(stripSidraThreadEnv(envCmd1).args == envCmd1.args);
+
+    // 5) Empty program stays untouched so sys.proc.spawn reports its standard error
+    let emptyCmd = stripSidraThreadEnv(command("", Nil));
+    assert(emptyCmd.program == "");
+
+    // 6) CLI account env builders (agy / claude / codex) explicitly scrub SIDRA_* and are idempotent
+    let acc = AccountConfig {
+        id: "default",
+        name: "Default",
+        enabled: true,
+        providerKind: ProviderAgyCli,
+        home: "",
+        machine: true,
+        billedPerUse: false,
+        fallback: false,
+        priority: 1,
+        maxConcurrentSessions: 2,
+        accountKey: "",
+        host: "",
+        port: 0,
+        useTls: false,
+        path: "",
+        apiKey: "",
+        model: "",
+        decideModel: "",
+        thinkingLevel: "",
+        models: Nil,
+        disabledModels: Nil,
+        env: Nil,
+    };
+    let agyCmd = buildAgyEnvCommand(acc, ["acp"]);
+    let claudeCmd = buildClaudeEnvCommand(acc, ["-p", "hi"]);
+    let codexCmd = buildCodexEnvCommand(acc, ["app-server"]);
+    assert(hasEnvUnsetPair(agyCmd.args, "SIDRA_THREADS") && hasEnvUnsetPair(agyCmd.args, "SIDRA_MAX_THREADS"));
+    assert(hasEnvUnsetPair(claudeCmd.args, "SIDRA_THREADS") && hasEnvUnsetPair(claudeCmd.args, "SIDRA_MAX_THREADS"));
+    assert(hasEnvUnsetPair(codexCmd.args, "SIDRA_THREADS") && hasEnvUnsetPair(codexCmd.args, "SIDRA_MAX_THREADS"));
+    assert(stripSidraThreadEnv(agyCmd).args == agyCmd.args);
+    assert(stripSidraThreadEnv(claudeCmd).args == claudeCmd.args);
+    assert(stripSidraThreadEnv(codexCmd).args == codexCmd.args);
+
+    // 7) Live OS subprocess proof: inject SIDRA_THREADS=96 & SIDRA_MAX_THREADS=384 into /usr/bin/env's
+    //    inherited process environment (via cmdEnv AFTER stripSidraThreadEnv) and verify the child shell
+    //    sees both completely UNSET while LOOM_KEEP is preserved.
+    let probeScript = "printf '%s|%s|%s' \"${SIDRA_THREADS-<unset>}\" \"${SIDRA_MAX_THREADS-<unset>}\" \"${LOOM_KEEP-<unset>}\"";
+    let liveCmd = cmdEnv(
+        stripSidraThreadEnv(command("/bin/sh", ["-c", probeScript])),
+        [("SIDRA_THREADS", "96"), ("SIDRA_MAX_THREADS", "384"), ("LOOM_KEEP", "preserved")]
+    );
+    match runTimeout(liveCmd, 5000) {
+        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) ->
+            assert(stdout == "<unset>|<unset>|preserved"),
+        other -> panic("unexpected live stripSidraThreadEnv result"),
+    };
+
+    // 8) Background job (`startBgJob`) & Shim server (`runShimServer`) never leak SIDRA_THREADS/SIDRA_MAX_THREADS
+    let dir = freshDir("strip_sidra_env");
+    let _ = ensureLayout(dir);
+    let hub = newStandaloneHub();
+    let jobRes = startBgJob(
+        dir,
+        hub,
+        "",
+        "env-probe",
+        "printf 'JOB=%s|%s|%s\\n' \"${SIDRA_THREADS-<unset>}\" \"${SIDRA_MAX_THREADS-<unset>}\" \"${LOOM_JOB_ID-<unset>}\"",
+        dir,
+        false,
+        None,
+        nowMs()
+    );
+    let jobRec = match jobRes {
+        Ok(r) -> r,
+        Err(e) -> panic("startBgJob failed: " + e),
+    };
+    assert(waitCond(5000, () -> match loadBgJob(dir, jobRec.id) {
+        Ok(r) -> r.status == "exited",
+        Err(_) -> false,
+    }));
+    let jobLog = match readBgJobLog(dir, jobRec.id, 20) {
+        Ok(s) -> s,
+        Err(e) -> panic("readBgJobLog failed: " + e),
+    };
+    assert(strContains(jobLog, "JOB=<unset>|<unset>|" + jobRec.id));
+
+    let shimId = "env_probe_shim";
+    let sockP = runnerSockPath(dir, shimId);
+    let logP = runnerLogPath(dir, shimId);
+    let metaP = runnerMetaPath(dir, shimId);
+    let shimDone = spawnShimServerBg(ShimServerOpts {
+        id: shimId,
+        sockPath: sockP,
+        logPath: logP,
+        metaPath: metaP,
+        cwd: dir,
+        orphanTtlMs: 10000,
+        program: "/bin/sh",
+        args: ["-c", "printf 'SHIM=%s|%s\\n' \"${SIDRA_THREADS-<unset>}\" \"${SIDRA_MAX_THREADS-<unset>}\""],
+    });
+    assert(waitCond(5000, () -> match loadShimMeta(metaP) {
+        Some(m) -> !m.alive,
+        None -> false,
+    }));
+    let shimLog = match readFile(logP) { Ok(s) -> s, Err(_) -> "" };
+    assert(strContains(shimLog, "SHIM=<unset>|<unset>"));
+    let _ = shimAckDone(sockP, true);
+    assert(waitCond(3000, () -> atomicLoad(shimDone) != 0));
+
+    shutdownHub(hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testStripSidraThreadEnvSubprocessIsolation")
+}
+
+
+def main(): Void = {
+    testZeroLlmHandoverAndRecall();
+    testWorkspaceMemoryAndFlatSkillHotReload();
+    testLargeOutputTruncationAndArtifactSpill();
+    testCronScheduleEngineAndTimezone();
+    testSkillNativeProjectionAndWorkerPreamble();
+    testExternalReadOnlyMemoriesAndSkills();
+    testPerProviderColdCacheHandoverPolicy();
+    testTaskLifecycleArchiveBatchDeleteAndQuery();
+    testComposerDraftsPersistenceAndApi();
+    testGenericCodecProxySchemaAndSinglePassPartition();
+    testIncrementalSessionAppendCursorNoQuadraticRescan();
+    testLoomWireGoldenJsonCompatibility();
+    testSemanticShortTaskIds();
+    testLoadSessionLastTsAndSeqAndNonActiveSpaceSummary();
+    testStripSidraThreadEnvSubprocessIsolation();
+    printLn("ALL STORE_TEST PASSED")
+}

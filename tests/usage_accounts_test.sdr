@@ -1,0 +1,1417 @@
+/// Multi-account load balancing, failover, CRUD TOML persistence, usage pricing, and Phase 4B ADT tests.
+
+use std.codec.{DecodeErr}
+use std.conc.{atomicNew, atomicStore}
+use std.list.{listAny, listLen}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strJoin, strTrim}
+use sys.fs.{fileExists, isDir, mkdirAll, readFile, removeDirAll, writeFileAtomic}
+use sys.proc.{SigKill, SigTerm, childSignal, childWaitTimeout, cmdCwd, cmdOwnGroup, command, run, spawn as procSpawn}
+use sys.time.{nowMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use codec.{toVal}
+use types.*
+use usage.{PricingEstimated, PricingExact, PricingUnpriced, buildUsageOverview, computeTokenCostUsd, mergePricingStatus, pricingStatusToWire, epochMsToDayKey, normalizeUsageModelName, normalizeUsageTokensForProvider, recordUsageWithHub, resolveModelPricing}
+use store.{ConfigPatch, addSessionUsage, appendUsageLedgerEntry, ensureLayout, isAgyUsageBackfillV2Done, isUsageLedgerBackfilled, loadConfig, loadTask, parseAccountBaseUrl, redactApiKeyPreview, saveEditableConfig, saveRouterCliSession, saveTask, upsertSpace, usageLedgerPath, usageShardPath}
+use provider.{ToolSpec}
+use runtime.{ProtoAgyAcp, HandleBusy, HandleDetached, HandleIdle, HandleLifecycle, IdleTurnStall, NoStall, OpenToolStall, SpaceIdle, SpaceRunState, SpaceRunning, SpaceTurnPhase, lifecycleClearToolNudged, lifecycleClose, lifecycleDetach, lifecycleEndTurn, lifecycleIsAborted, lifecycleIsBusy, lifecycleIsClosed, lifecycleIsDetached, lifecycleIsSteerable, lifecycleRequestAbort, lifecycleStallKind, lifecycleStartTurn, lifecycleTryMarkToolNudged, spaceRunStateIsAborted, spaceRunStateIsRunning, spaceRunStateLastActivityMs, spaceRunStatePhaseKind, spaceRunStatePhaseSinceMs, spaceRunStateSetAborted, spaceRunStateSetShimHosted, spaceRunStateShimHosted, spaceRunStateStatus, spaceRunStateTurnStartedAtMs, spaceRunStateUpdateStatus, disposePersistentSession, getPersistentCurrentModelId, hubAccountPool, newRuntimeHubWithTz, newStandaloneHub, notifyVersionWaitersShutdown, shutdownHub}
+use persistent_cli.{PEvModel, PEvUsage, POpenReady, PTurnOk, PersistentEvent, PersistentOpenSpec, acquireOrOpenPersistentSessionWithCmd, extractAvailableAcpModels, parseAcpPromptResultUsage, parseAcpUpdateFrames, parseClaudeStreamLine, runTurnOnPersistentHandle}
+use shim.{ActiveTurnCtx, mapActiveTurn, runnerCtxPath, saveShimCtx}
+use accounts.{AccountCheck, AccountQuota, FailAuth, FailOther, FailRateLimit, QuotaWindow, acquireAccount, agyScopeForModel, classifyProviderFailure, computeUrgency, effectiveAccounts, getStickyAccountId, inspectAccounts, markAccountSpent, parseAgyUsageJson, parseClaudeUsageJson, parseCodexUsageJson, parseDurationHintMs, parseIsoTimeMs, releaseAccount, resetAccountCooldown, setAccountHealth}
+use failover.{FailoverDowngradeModel, FailoverRetryAuth, FailoverRetryModelOnNextAccount, FailoverRetryRateLimit, FailoverStop, decideFailoverAction}
+use cli_worker.{EngineAgy, EngineClaude, EngineCodex, LiveToolBrowser, LiveToolOther, LiveToolRead, LiveToolSearch, LiveToolTaskCreate, classifyRouterLiveTool, mapThinkingLevelForCli, resolveTaskModel, resolveTaskThinkingLevel}
+use worker_mcp.{WToolAskHuman, WToolJobList, WToolTaskCancel, WToolTaskCreate, WToolWait, parseWorkerMcpTool}
+use im.{tryHandleImCommand}
+use router.{RToolJobManage, RToolSearch, RToolSendMessage, RToolTaskSend, parseRouterTool, routerToolSpecs}
+use loom_wire.{AccountActionResp, AccountMutationResp, AccountsOverviewDto, ConfigDto, StateSnapshotDto, TaskDto, UsageDailyPointDto, UsageModelRowDto, UsageOverviewDto, wireLenient}
+use web_sdr.core.{call}
+use web_sdr.test.{testClient, testDelete, testGet, testPostJson, testPutJson}
+use webui.{buildWebRouter, newWebState}
+use test_support.{testRespJson, freshDir, routerChatTurnWithHub, humanCreateTaskWithOptions, humanCreateTriggerTaskWithOptions, mkTestShimCtx}
+
+def approxEq(a: Float, b: Float, eps: Float): Bool =
+    (if (a > b) a - b else b - a) <= eps
+
+
+def testCliProviderEnvelopesAndConfig(): Void = {
+    // Verify `loom.toml` parses `provider = "agy"`, `"codex"`, `"claude"` and derives matching default CLI worker.
+    let dir = freshDir("cli_cfg");
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), "provider = \"agy\"\nmodel = \"gemini-3-pro\"\n");
+    let cfgAgy = loadConfig(dir);
+    assert(cfgAgy.providerKind == ProviderAgyCli);
+    assert(cfgAgy.model == "gemini-3-pro");
+    assert(cfgAgy.defaultWorkerBackend == CliWorker("agy"));
+
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), "provider = \"codex\"\nmodel = \"o3\"\n");
+    let cfgCodex = loadConfig(dir);
+    assert(cfgCodex.providerKind == ProviderCodexCli);
+    assert(cfgCodex.defaultWorkerBackend == CliWorker("codex"));
+
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), "provider = \"claude\"\nmodel = \"claude-sonnet-4-5\"\n");
+    let cfgClaude = loadConfig(dir);
+    assert(cfgClaude.providerKind == ProviderClaudeCli);
+    assert(cfgClaude.defaultWorkerBackend == CliWorker("claude"));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testCliProviderEnvelopesAndConfig")
+}
+
+
+def testMultiAccountLoadBalanceAndUrgency(): Void = {
+    let dir = freshDir("accounts_pool");
+    let _ = ensureLayout(dir);
+
+    // 1. Default config without [[accounts]] synthesizes a single default account.
+    let defCfg = defaultConfig(dir);
+    assert(listLen(effectiveAccounts(defCfg)) == 1);
+
+    // 2. Parse [[accounts]] with subscriptions, capped concurrency, model allowlist, and billed-per-use fallback.
+    let tomlCfg = "provider = \"agy\"\nmodel = \"gemini-2.5-pro\"\n\n[[accounts]]\nid = \"sub_a\"\nname = \"Sub A\"\nprovider = \"agy\"\nhome = \"homes/sub_a\"\nmax_concurrent_sessions = 2\n\n[[accounts]]\nid = \"sub_b\"\nname = \"Sub B\"\nprovider = \"agy\"\nhome = \"homes/sub_b\"\n\n[[accounts]]\nid = \"api_fb\"\nname = \"API Fallback\"\nprovider = \"openai\"\nhost = \"127.0.0.1\"\nport = 18080\nuse_tls = false\napi_key = \"sk-fb\"\nmodel = \"gpt-4o\"\nbilled_per_use = true\nfallback = true\npriority = 1\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), tomlCfg);
+    let cfg = loadConfig(dir);
+    assert(listLen(cfg.accounts) == 3);
+
+    // 3. Quota parsers (agy scoped, claude OAuth, codex wham) + ISO timestamp & duration parsing.
+    assert(parseIsoTimeMs("2026-12-04T06:00:00Z") > 1700000000000);
+    assert(parseDurationHintMs("Resets in 56m33s.") == 3393000);
+    assert(agyScopeForModel("gemini-2.5-pro") == "gemini");
+    assert(agyScopeForModel("claude-sonnet-4-6") == "3p");
+
+    let agyRaw = "{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[{\"displayName\":\"Gemini Models\",\"buckets\":[{\"bucketId\":\"gemini-5h\",\"refreshWindowLabel\":\"5h\",\"remainingFraction\":0.8,\"resetTime\":\"2026-12-04T10:00:00Z\"},{\"bucketId\":\"gemini-weekly\",\"refreshWindowLabel\":\"weekly\",\"remainingFraction\":0.6,\"resetTime\":\"2026-12-08T10:00:00Z\"}]},{\"displayName\":\"Claude / GPT\",\"buckets\":[{\"bucketId\":\"3p-5h\",\"refreshWindowLabel\":\"5h\",\"remainingFraction\":0.25,\"resetTime\":\"2026-12-04T10:00:00Z\"}]}]}}}";
+    let agyQ = parseAgyUsageJson(agyRaw, 1000, "u@example.com");
+    assert(agyQ.state == "ok");
+    assert(listLen(agyQ.windows) == 3);
+
+    let claudeRaw = "{\"five_hour\":{\"utilization\":22.5,\"resets_at\":\"2026-12-04T10:00:00Z\"},\"seven_day\":{\"utilization\":40.0,\"resets_at\":\"2026-12-09T10:00:00Z\"}}";
+    let claudeQ = parseClaudeUsageJson(claudeRaw, 1000);
+    assert(claudeQ.state == "ok");
+    assert(listLen(claudeQ.windows) == 2);
+
+    let codexRaw = "{\"rate_limit\":{\"primary_window\":{\"used_percent\":15,\"limit_window_seconds\":18000,\"reset_at\":1796370000},\"secondary_window\":{\"used_percent\":35,\"limit_window_seconds\":604800,\"reset_at\":1796800000}}}";
+    let codexQ = parseCodexUsageJson(codexRaw, 1000);
+    assert(codexQ.state == "ok");
+    assert(listLen(codexQ.windows) == 2);
+
+    // 4. Crowded 5h window (>= 80%) is avoided in favor of uncrowded account; expiring weekly quota gets higher weight.
+    let hub = newStandaloneHub();
+    let pool = hubAccountPool(hub);
+    let now = 1000000000000;
+    let day = 86400000;
+    setAccountHealth(pool, "sub_a",
+        AccountCheck { state: "ok", detail: "a@g.com", checkedAtMs: now, email: "a@g.com" },
+        AccountQuota {
+            state: "ok",
+            windows: [
+                QuotaWindow { label: "5h", scope: "gemini", usedPercent: 85, resetsAtMs: now + 3600000, minutes: 300 },
+                QuotaWindow { label: "weekly", scope: "gemini", usedPercent: 10, resetsAtMs: now + 2 * day, minutes: 10080 },
+            ],
+            detail: "",
+            checkedAtMs: now,
+            email: "a@g.com",
+        }
+    );
+    setAccountHealth(pool, "sub_b",
+        AccountCheck { state: "ok", detail: "b@g.com", checkedAtMs: now, email: "b@g.com" },
+        AccountQuota {
+            state: "ok",
+            windows: [
+                QuotaWindow { label: "5h", scope: "gemini", usedPercent: 10, resetsAtMs: now + 3600000, minutes: 300 },
+                QuotaWindow { label: "weekly", scope: "gemini", usedPercent: 20, resetsAtMs: now + 2 * day, minutes: 10080 },
+            ],
+            detail: "",
+            checkedAtMs: now,
+            email: "b@g.com",
+        }
+    );
+    setAccountHealth(pool, "api_fb",
+        AccountCheck { state: "ok", detail: "api", checkedAtMs: now, email: "" },
+        AccountQuota { state: "unsupported", windows: Nil, detail: "", checkedAtMs: now, email: "" }
+    );
+
+    match acquireAccount(pool, cfg, "task_t1", "", ProviderAgyCli, "gemini-2.5-pro", true, Nil, now) {
+        Some(l1) -> {
+            assert(l1.account.id == "sub_b");
+            releaseAccount(pool, l1.account.id)
+        },
+        None -> panic("expected sub_b"),
+    };
+
+    setAccountHealth(pool, "sub_a",
+        AccountCheck { state: "ok", detail: "a@g.com", checkedAtMs: now, email: "a@g.com" },
+        AccountQuota {
+            state: "ok",
+            windows: [
+                QuotaWindow { label: "5h · Gemini", scope: "gemini", usedPercent: 0, resetsAtMs: now + 3600000, minutes: 300 },
+                QuotaWindow { label: "weekly · Gemini", scope: "gemini", usedPercent: 0, resetsAtMs: now + 2 * day, minutes: 10080 },
+                QuotaWindow { label: "5h · Claude", scope: "3p", usedPercent: 0, resetsAtMs: now + 3600000, minutes: 300 },
+            ],
+            detail: "",
+            checkedAtMs: now,
+            email: "a@g.com",
+        }
+    );
+    setAccountHealth(pool, "sub_b",
+        AccountCheck { state: "ok", detail: "b@g.com", checkedAtMs: now, email: "b@g.com" },
+        AccountQuota {
+            state: "ok",
+            windows: [
+                QuotaWindow { label: "5h · Gemini", scope: "gemini", usedPercent: 0, resetsAtMs: now + 3600000, minutes: 300 },
+                QuotaWindow { label: "weekly · Gemini", scope: "gemini", usedPercent: 60, resetsAtMs: now + 6 * day, minutes: 10080 },
+                QuotaWindow { label: "5h · Claude", scope: "3p", usedPercent: 0, resetsAtMs: now + 3600000, minutes: 300 },
+            ],
+            detail: "",
+            checkedAtMs: now,
+            email: "b@g.com",
+        }
+    );
+    let lA = match acquireAccount(pool, cfg, "task_t2", "", ProviderAgyCli, "gemini-2.5-pro", true, Nil, now) {
+        Some(x) -> x,
+        None -> panic("expected lA"),
+    };
+    assert(lA.account.id == "sub_a");
+    setAccountHealth(pool, "sub_b",
+        AccountCheck { state: "ok", detail: "b@g.com", checkedAtMs: now, email: "b@g.com" },
+        AccountQuota {
+            state: "ok",
+            windows: [
+                QuotaWindow { label: "5h · Gemini", scope: "gemini", usedPercent: 0, resetsAtMs: now + 3600000, minutes: 300 },
+                QuotaWindow { label: "weekly · Gemini", scope: "gemini", usedPercent: 0, resetsAtMs: now + 2 * day, minutes: 10080 },
+                QuotaWindow { label: "5h · Claude", scope: "3p", usedPercent: 0, resetsAtMs: now + 3600000, minutes: 300 },
+            ],
+            detail: "",
+            checkedAtMs: now,
+            email: "b@g.com",
+        }
+    );
+    let lB = match acquireAccount(pool, cfg, "task_t3", "", ProviderAgyCli, "gemini-2.5-pro", true, Nil, now) {
+        Some(x) -> x,
+        None -> panic("expected lB"),
+    };
+    assert(lB.account.id == "sub_b");
+    releaseAccount(pool, lA.account.id);
+    releaseAccount(pool, lB.account.id);
+
+    // 5. Scoped rate-limit (`3p` on sub_a): blocks `claude-sonnet-4-6` on sub_a, while `gemini-2.5-pro` still runs on sub_a!
+    markAccountSpent(pool, cfg, lA.account, "claude-sonnet-4-6", "⚠ Third-party quota reached. Resets in 30m0s.", now);
+    match acquireAccount(pool, cfg, "task_claude", "", ProviderAgyCli, "claude-sonnet-4-6", true, Nil, now + 1000) {
+        Some(lc) -> {
+            assert(lc.account.id == "sub_b");
+            releaseAccount(pool, lc.account.id)
+        },
+        None -> panic("expected sub_b for 3p scope"),
+    };
+    match acquireAccount(pool, cfg, "task_t2", "", ProviderAgyCli, "gemini-2.5-pro", true, Nil, now + 1000) {
+        Some(lg) -> {
+            assert(lg.account.id == "sub_a");
+            releaseAccount(pool, lg.account.id)
+        },
+        None -> panic("expected sticky sub_a for gemini scope"),
+    };
+
+    // 6. Exhaust both subscriptions -> falls back to billed-per-use `api_fb`, then returns to `sub_a` once reset!
+    markAccountSpent(pool, cfg, lA.account, "gemini-2.5-pro", "429 resource_exhausted", now);
+    markAccountSpent(pool, cfg, lB.account, "gemini-2.5-pro", "429 resource_exhausted", now);
+    markAccountSpent(pool, cfg, lB.account, "claude-sonnet-4-6", "429 resource_exhausted", now);
+    match acquireAccount(pool, cfg, "router", "", ProviderAgyCli, "gemini-2.5-pro", true, Nil, now + 2000) {
+        Some(lFb) -> {
+            assert(lFb.account.id == "api_fb");
+            assert(lFb.account.billedPerUse);
+            releaseAccount(pool, lFb.account.id)
+        },
+        None -> panic("expected api_fb fallback"),
+    };
+    assert(resetAccountCooldown(pool, cfg, "sub_a"));
+    match acquireAccount(pool, cfg, "router", "", ProviderAgyCli, "gemini-2.5-pro", true, Nil, now + 3000) {
+        Some(lRet) -> {
+            assert(lRet.account.id == "sub_a");
+            releaseAccount(pool, lRet.account.id)
+        },
+        None -> panic("expected router to return from api_fb back to sub_a"),
+    };
+
+    // 7. Error classification checks.
+    assert(classifyProviderFailure("openai HTTP 429: rate_limit") == FailRateLimit);
+    assert(classifyProviderFailure("⚠ Individual quota reached. Resets in 5m.") == FailRateLimit);
+    assert(classifyProviderFailure("⚠ UNAUTHENTICATED (code 401)") == FailAuth);
+    assert(classifyProviderFailure("syntax error in JSON") == FailOther);
+    assert(computeUrgency(agyQ, now, false).weight >= 0.01);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testMultiAccountLoadBalanceAndUrgency")
+}
+
+
+def testMultiAccountFailoverExecutionAndApi(): Void = {
+    let dir = freshDir("accounts_e2e");
+    let _ = ensureLayout(dir);
+
+    // Start a tiny local HTTP server that returns 429 for key_1 and OpenAI tool_call/reply for key_2.
+    let portFile = pathJoin(dir, "mock_port.txt");
+    let srvPy = pathJoin(dir, "mock_openai.py");
+    let pyCode = "import json, sys, http.server, socketserver\nport_file = sys.argv[1]\ncalls = {'k1': 0, 'k2': 0}\nclass H(http.server.BaseHTTPRequestHandler):\n  def log_message(self, *a): pass\n  def do_POST(self):\n    n = int(self.headers.get('Content-Length', '0'))\n    _ = self.rfile.read(n)\n    auth = self.headers.get('Authorization', '')\n    if 'key_1' in auth:\n      calls['k1'] += 1\n      self.send_response(429)\n      self.send_header('Content-Type', 'application/json')\n      self.end_headers()\n      self.wfile.write(b'{\"error\":{\"message\":\"rate_limit_exceeded\"}}')\n    else:\n      calls['k2'] += 1\n      body = {'choices':[{'message':{'content':'','tool_calls':[{'id':'c1','type':'function','function':{'name':'send_message','arguments':json.dumps({'text':'served_by_key_2 k1=' + str(calls['k1'])})}}]}}],'usage':{'prompt_tokens':10,'completion_tokens':5}}\n      raw = json.dumps(body).encode()\n      self.send_response(200)\n      self.send_header('Content-Type', 'application/json')\n      self.send_header('Content-Length', str(len(raw)))\n      self.end_headers()\n      self.wfile.write(raw)\nwith socketserver.TCPServer(('127.0.0.1', 0), H) as srv:\n  with open(port_file, 'w') as f: f.write(str(srv.server_address[1]))\n  srv.serve_forever()\n";
+    let _ = writeFileAtomic(srvPy, pyCode);
+    let hub = newStandaloneHub();
+    let srvChild = match procSpawn(cmdCwd(cmdOwnGroup(command("python3", [srvPy, portFile]), true), dir)) {
+        Ok(c) -> c,
+        Err(e) -> panic("failed to start mock openai server: " + e),
+    };
+    let tries = cell 0;
+    while (!fileExists(portFile) && @tries < 40) {
+        sleepMs(50);
+        tries <- @tries + 1
+    };
+    let portStr = match readFile(portFile) {
+        Ok(s) -> strTrim(s),
+        Err(e) -> panic("failed to read port file: " + e),
+    };
+
+    let tomlCfg = "provider = \"openai\"\nhost = \"127.0.0.1\"\nport = " + portStr + "\nuse_tls = false\npath = \"/v1/chat/completions\"\nmodel = \"gpt-4o\"\n\n[[accounts]]\nid = \"acc1\"\nname = \"Account One\"\nprovider = \"openai\"\napi_key = \"key_1\"\nbilled_per_use = false\n\n[[accounts]]\nid = \"acc2\"\nname = \"Account Two\"\nprovider = \"openai\"\napi_key = \"key_2\"\nbilled_per_use = false\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), tomlCfg);
+    let cfg = loadConfig(dir);
+
+    // 1. Router turn hits 429 on acc1 -> marks acc1 spent -> immediately fails over to acc2 and succeeds!
+    match routerChatTurnWithHub(cfg, hub, "hello failover", 1000, None) {
+        Err(e) -> panic("routerChatTurnWithHub failover failed: " + e),
+        Ok(reply) -> assert(strContains(reply, "served_by_key_2")),
+    };
+    let _ = childSignal(srvChild, SigTerm);
+    let _ = childWaitTimeout(srvChild, 500);
+    let _ = childSignal(srvChild, SigKill);
+
+    let infos = inspectAccounts(hubAccountPool(hub), cfg, 2000);
+    assert(listLen(infos) == 2);
+
+    // 2. IM `/accounts` slash command works with zero tokens.
+    match tryHandleImCommand(cfg, hub, "/accounts", 2000) {
+        Some(summary) -> {
+            assert(strContains(summary, "acc1"));
+            assert(strContains(summary, "acc2"))
+        },
+        None -> panic("expected /accounts IM command reply"),
+    };
+
+    // 3. WebUI routes: GET /api/accounts, POST /api/accounts/:aid/reset, and GET /api/state accountCount.
+    let st = newWebState(dir, false);
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+    let rAcc = testGet(cli, "/api/accounts");
+    assert(rAcc.status == 200);
+    let ov: AccountsOverviewDto = match testRespJson(rAcc) {
+        Ok(x) -> x,
+        Err(_) -> panic("decode AccountsOverviewDto failed"),
+    };
+    assert(listLen(ov.accounts) == 2);
+
+    let rReset = testPostJson(cli, "/api/accounts/acc1/reset", "{}");
+    assert(rReset.status == 200);
+    let actResp: AccountActionResp = match testRespJson(rReset) {
+        Ok(x) -> x,
+        Err(_) -> panic("decode AccountActionResp failed"),
+    };
+    assert(actResp.ok && actResp.id == "acc1");
+
+    let rState = testGet(cli, "/api/state");
+    assert(rState.status == 200);
+    let snap: StateSnapshotDto = match testRespJson(rState) {
+        Ok(s) -> s,
+        Err(_) -> panic("decode StateSnapshotDto failed"),
+    };
+    assert(snap.config.accountCount == 2);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testMultiAccountFailoverExecutionAndApi")
+}
+
+
+def testModelAndThinkingLevelOverrides(): Void = {
+    let dir = freshDir("model_thinking");
+    let _ = ensureLayout(dir);
+
+    // 1. Backward compatibility: legacy loom.toml without thinking_level defaults to ""
+    let legacyToml = "provider = \"agy\"\nmodel = \"gemini-4-neon-high\"\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), legacyToml);
+    let legacyCfg = loadConfig(dir);
+    assert(legacyCfg.model == "gemini-4-neon-high");
+    assert(legacyCfg.thinkingLevel == "");
+
+    // 2. Global thinking_level in loom.toml + per-account inheritance & override
+    let fullToml = "provider = \"agy\"\nmodel = \"gemini-4-neon-high\"\nthinking_level = \"HIGH\"\n\n[[accounts]]\nid = \"acc_inherit\"\nprovider = \"agy\"\nhome = \"homes/a\"\n\n[[accounts]]\nid = \"acc_custom\"\nprovider = \"codex\"\nhome = \"homes/b\"\nmodel = \"gpt-6.2-sol\"\nthinking_level = \"xhigh\"\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), fullToml);
+    let cfg = loadConfig(dir);
+    assert(cfg.thinkingLevel == "high");
+    match cfg.accounts {
+        Cons(a1, Cons(a2, Nil)) -> {
+            assert(a1.id == "acc_inherit");
+            assert(a1.thinkingLevel == "high");
+            assert(a2.id == "acc_custom");
+            assert(a2.model == "gpt-6.2-sol");
+            assert(a2.thinkingLevel == "xhigh");
+        },
+        _ -> panic("expected 2 accounts in loom.toml"),
+    };
+
+    // 3. saveEditableConfig updates thinking_level while preserving [[accounts]] and supports resetting via "default"
+    let cfgAfterPatch = match saveEditableConfig(dir, ConfigPatch {
+        provider: None,
+        model: Some("claude-opus-5-5-high"),
+        decideModel: None,
+        thinkingLevel: Some("Medium"),
+        defaultWorkerBackend: None,
+        searchCli: None,
+        notifyMacOs: None,
+        notifyWebhook: None,
+        uiLang: None,
+        contextSoftCap: None,
+        cacheTtlMs: None,
+        coldCacheTokenThreshold: None,
+        cliWorkerTimeoutMs: None,
+        authToken: None,
+    }) {
+        Ok(c) -> c,
+        Err(e) -> panic("saveEditableConfig failed: " + e),
+    };
+    assert(cfgAfterPatch.model == "claude-opus-5-5-high");
+    assert(cfgAfterPatch.thinkingLevel == "medium");
+    assert(listLen(cfgAfterPatch.accounts) == 2);
+
+    // 4. Backward compatibility: legacy task JSON without `model`/`thinking_level` loads cleanly as ""
+    let legacyTaskJson = "{\"id\":\"t_old\",\"title\":\"Legacy\",\"content\":\"Do work\",\"kind\":\"job\",\"status\":\"done\",\"backend\":\"cli:agy\",\"workdir\":\"\",\"created_at_ms\":1,\"updated_at_ms\":2,\"last_result\":\"ok\"}\n";
+    let _ = writeFileAtomic(pathJoin(pathJoin(dir, "tasks"), "t_old.json"), legacyTaskJson);
+    let oldTask = match loadTask(dir, "t_old") {
+        Ok(t) -> t,
+        Err(e) -> panic("legacy task load failed: " + e),
+    };
+    assert(oldTask.model == "");
+    assert(oldTask.thinkingLevel == "");
+
+    // 5. TaskRecord save/load round-trip preserves model and normalized thinkingLevel
+    let tBase = newJobTask("t_new", "Audit", "Check code", CliWorker("codex"), "", 100);
+    let tMod = withTaskModelOptions(tBase, "gpt-6.2-sol", " XHigh ", 110);
+    let _ = saveTask(dir, tMod);
+    let reloaded = match loadTask(dir, "t_new") {
+        Ok(t) -> t,
+        Err(e) -> panic("reloaded task failed: " + e),
+    };
+    assert(reloaded.model == "gpt-6.2-sol");
+    assert(reloaded.thinkingLevel == "xhigh");
+    assert(normalizeThinkingLevel("default") == "");
+    assert(normalizeThinkingLevel("AUTO") == "");
+
+    // 6. Resolution precedence: task override > global config > empty
+    assert(resolveTaskModel(cfgAfterPatch, oldTask) == "claude-opus-5-5-high");
+    assert(resolveTaskThinkingLevel(cfgAfterPatch, oldTask) == "medium");
+    assert(resolveTaskModel(cfgAfterPatch, reloaded) == "gpt-6.2-sol");
+    assert(resolveTaskThinkingLevel(cfgAfterPatch, reloaded) == "xhigh");
+    let blankCfg = defaultConfig(dir);
+    assert(resolveTaskModel(blankCfg, oldTask) == "");
+    assert(resolveTaskThinkingLevel(blankCfg, oldTask) == "");
+    assert(mapThinkingLevelForCli(EngineAgy, "minimal") == "low");
+    assert(mapThinkingLevelForCli(EngineClaude, "none") == "low");
+    assert(mapThinkingLevelForCli(EngineCodex, "max") == "xhigh");
+
+    // 9. Router tool schemas (`task_create` & `trigger_create`) expose `model` and `thinking_level`
+    let hasTaskCreateProps = cell false;
+    let hasTriggerCreateProps = cell false;
+    let sc = cell routerToolSpecs();
+    let sdone = cell false;
+    while (!@sdone) {
+        match @sc {
+            Nil -> sdone <- true,
+            Cons(ToolSpec { name, description: _, paramsSchema }, rest) -> {
+                let sStr = json_sdr.stringify(paramsSchema);
+                if (name == "task_create") {
+                    assert(strContains(sStr, "\"model\""));
+                    assert(strContains(sStr, "\"thinking_level\""));
+                    hasTaskCreateProps <- true
+                } else if (name == "trigger_create") {
+                    assert(strContains(sStr, "\"model\""));
+                    assert(strContains(sStr, "\"thinking_level\""));
+                    hasTriggerCreateProps <- true
+                };
+                sc <- rest
+            },
+        }
+    };
+    assert(@hasTaskCreateProps);
+    assert(@hasTriggerCreateProps);
+
+    // 10. End-to-end custom CLI worker receives resolved LOOM_TASK_MODEL / LOOM_TASK_THINKING_LEVEL
+    let hub = newStandaloneHub();
+    let envCmd = CliWorker("printf 'M=%s|T=%s' \"${LOOM_TASK_MODEL:-}\" \"${LOOM_TASK_THINKING_LEVEL:-}\"");
+    let tGlobal = match humanCreateTaskWithOptions(
+        cfgAfterPatch, hub, "Global defaults", "run", envCmd, "", "", "", false, "", Nil, 2000, None
+    ) {
+        Ok(t) -> t,
+        Err(e) -> panic("global task failed: " + e),
+    };
+    assert(tGlobal.lastResult == "M=claude-opus-5-5-high|T=medium");
+
+    let tOverride = match humanCreateTaskWithOptions(
+        cfgAfterPatch, hub, "Task override", "run", envCmd, "gpt-6.2-sol", "xhigh", "", false, "", Nil, 2100, None
+    ) {
+        Ok(t) -> t,
+        Err(e) -> panic("override task failed: " + e),
+    };
+    assert(tOverride.lastResult == "M=gpt-6.2-sol|T=xhigh");
+
+    // 11. Trigger creation persists model & thinking_level
+    let trig = match humanCreateTriggerTaskWithOptions(
+        cfgAfterPatch, hub, "Nightly", "audit", 0, 60000, "", 0, "", "", "", 1,
+        CliWorker("codex"), "gpt-6.2-sol", "high", "", "ops", Nil, 2200
+    ) {
+        Ok(t) -> t,
+        Err(e) -> panic("trigger create with options failed: " + e),
+    };
+    assert(trig.model == "gpt-6.2-sol");
+    assert(trig.thinkingLevel == "high");
+
+    // 12. REST API: PUT /api/config, POST /api/tasks (job & trigger), POST /api/tasks/:tid/meta
+    let st = newWebState(dir, false);
+    let r = match buildWebRouter(st) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(r);
+
+    let rCfg = testPutJson(cli, "/api/config", "{\"model\":\"gemini-4-neon-high\",\"thinking_level\":\"high\"}");
+    assert(rCfg.status == 200);
+    let cfgDtoRes: Result ConfigDto DecodeErr = testRespJson(rCfg);
+    match cfgDtoRes {
+        Ok(cd) -> {
+            assert(cd.model == "gemini-4-neon-high");
+            assert(cd.thinkingLevel == "high");
+        },
+        Err(_) -> panic("failed decoding ConfigDto from PUT /api/config"),
+    };
+
+    let rTask = testPostJson(
+        cli,
+        "/api/tasks",
+        "{\"title\":\"API Model Task\",\"content\":\"ping\",\"backend\":\"cli:printf 'M=%s|T=%s' \\\"${LOOM_TASK_MODEL:-}\\\" \\\"${LOOM_TASK_THINKING_LEVEL:-}\\\"\",\"model\":\"claude-sonnet-5-5-high\",\"thinking_level\":\"max\"}"
+    );
+    assert(rTask.status == 200);
+    let tDtoRes: Result TaskDto DecodeErr = testRespJson(rTask);
+    let apiTid = match tDtoRes {
+        Ok(td) -> {
+            assert(td.model == "claude-sonnet-5-5-high");
+            assert(td.thinkingLevel == "max");
+            assert(td.lastResult == "M=claude-sonnet-5-5-high|T=max");
+            td.id
+        },
+        Err(_) -> panic("failed decoding TaskDto from POST /api/tasks"),
+    };
+
+    let rMeta = testPostJson(cli, "/api/tasks/" + apiTid + "/meta", "{\"model\":\"gpt-6.2-sol\",\"thinking_level\":\"low\"}");
+    assert(rMeta.status == 200);
+    let mDtoRes: Result TaskDto DecodeErr = testRespJson(rMeta);
+    match mDtoRes {
+        Ok(td) -> {
+            assert(td.model == "gpt-6.2-sol");
+            assert(td.thinkingLevel == "low");
+        },
+        Err(_) -> panic("failed decoding TaskDto from POST /api/tasks/:tid/meta"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testModelAndThinkingLevelOverrides")
+}
+
+
+def testAccountsCrudTomlPersistenceAndRedaction(): Void = {
+    let dir = freshDir("accounts_crud");
+    let _ = ensureLayout(dir);
+
+    // 0. Unit check Base URL parser and API key redaction
+    match parseAccountBaseUrl("https://api.openai.com/v1/chat/completions", ProviderOpenAI) {
+        Ok((h, p, tls, pth)) -> assert(h == "api.openai.com" && p == 443 && tls && pth == "/v1/chat/completions"),
+        Err(e) -> panic("parseAccountBaseUrl openai failed: " + e),
+    };
+    match parseAccountBaseUrl("https://api.anthropic.com", ProviderAnthropic) {
+        Ok((h, p, tls, pth)) -> assert(h == "api.anthropic.com" && p == 443 && tls && pth == "/v1/messages"),
+        Err(e) -> panic("parseAccountBaseUrl anthropic failed: " + e),
+    };
+    match parseAccountBaseUrl("http://127.0.0.1:8080/v1", ProviderOpenAI) {
+        Ok((h, p, tls, pth)) -> assert(h == "127.0.0.1" && p == 8080 && !tls && pth == "/v1/chat/completions"),
+        Err(e) -> panic("parseAccountBaseUrl local failed: " + e),
+    };
+    assert(redactApiKeyPreview("sk-supersecret-9988a1b2") == "sk-...a1b2");
+    assert(redactApiKeyPreview("sk-ant-1234567890wxyz") == "sk-ant-...wxyz");
+    assert(redactApiKeyPreview("short") == "****");
+    assert(redactApiKeyPreview("") == "");
+
+    // 1. Seed loom.toml with comments, unrelated sections, and an existing account with advanced fields + subtable
+    let initialToml = "# Top-level Loom config comment\n"
+        + "provider = \"mock\"\n"
+        + "model = \"mock-loom-v1\"\n\n"
+        + "# Unrelated MCP server section\n"
+        + "[[mcp_servers]]\n"
+        + "name = \"docs\"\n"
+        + "command = \"echo\"\n"
+        + "args = [\"ok\"]\n\n"
+        + "# Unrelated IM channel comment\n"
+        + "[[im_channels]]\n"
+        + "name = \"tg-main\"\n"
+        + "platform = \"telegram\"\n"
+        + "enabled = false\n"
+        + "bot_token = \"tok_keep\"\n\n"
+        + "# Primary OpenAI API account comment\n"
+        + "[[accounts]]\n"
+        + "id = \"existing-api\"\n"
+        + "name = \"Existing OpenAI\"\n"
+        + "provider = \"openai\"\n"
+        + "# keep this inline account comment\n"
+        + "host = \"api.openai.com\"\n"
+        + "port = 443\n"
+        + "use_tls = true\n"
+        + "path = \"/v1/chat/completions\"\n"
+        + "api_key = \"sk-supersecret-9988a1b2\"\n"
+        + "account_key = \"org-keep-123\"\n"
+        + "models = [\"gpt-5\", \"gpt-4.1\"]\n"
+        + "disabled_models = [\"o1-mini\"]\n"
+        + "[accounts.env]\n"
+        + "CUSTOM_HEADER = \"keep-me\"\n";
+    let cfgPath = pathJoin(dir, "loom.toml");
+    let _ = match writeFileAtomic(cfgPath, initialToml) {
+        Ok(_) -> (),
+        Err(e) -> panic("write loom.toml failed: " + e),
+    };
+
+    let st = newWebState(dir, false);
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+
+    // 2. GET /api/accounts must redact apiKey and never leak plaintext
+    let rGet0 = testGet(cli, "/api/accounts");
+    assert(rGet0.status == 200);
+    assert(!strContains(rGet0.bodyText, "sk-supersecret"));
+    assert(!strContains(rGet0.bodyText, "9988a1b2"));
+    let ov0: AccountsOverviewDto = match testRespJson(rGet0) {
+        Ok(x) -> x,
+        Err(e) -> panic("decode ov0 failed: " + e.message),
+    };
+    assert(ov0.serverNowMs > 0);
+    assert(listLen(ov0.accounts) == 1);
+    let firstAcc = match ov0.accounts { Cons(a, _) -> a, Nil -> panic("missing firstAcc") };
+    assert(firstAcc.id == "existing-api");
+    assert(firstAcc.hasApiKey);
+    assert(firstAcc.apiKeyPreview == "sk-...a1b2");
+    assert(firstAcc.host == "api.openai.com" && firstAcc.port == 443 && firstAcc.useTls);
+
+    // 3. POST /api/accounts: create isolated CLI account with blank home -> auto-allocates <dataDir>/homes/<id>
+    let rPostCli = testPostJson(cli, "/api/accounts", "{\"provider\":\"agy\",\"name\":\"中文主号\",\"machine\":false,\"home\":\"\",\"model\":\"gemini-4-pro\",\"thinkingLevel\":\"high\"}");
+    assert(rPostCli.status == 200);
+    let postCliResp: AccountMutationResp = match testRespJson(rPostCli) {
+        Ok(x) -> x,
+        Err(e) -> panic("decode postCliResp failed: " + e.message),
+    };
+    assert(postCliResp.ok);
+    assert(postCliResp.id == "agy");
+    let expectedHome = pathJoin(pathJoin(dir, "homes"), "agy");
+    assert(isDir(expectedHome));
+    match postCliResp.account {
+        Some(a) -> {
+            assert(a.provider == "agy" && a.name == "中文主号" && !a.machine);
+            assert(a.home == expectedHome);
+            assert(a.model == "gemini-4-pro" && a.thinkingLevel == "high")
+        },
+        None -> panic("expected created CLI account dto"),
+    };
+
+    // 4. POST /api/accounts: create Anthropic API account via baseUrl
+    let rPostApi = testPostJson(cli, "/api/accounts", "{\"provider\":\"anthropic\",\"name\":\"Claude Backup\",\"baseUrl\":\"https://api.anthropic.com/v1\",\"apiKey\":\"sk-ant-secretvalue12345678wxyz\",\"priority\":5,\"maxConcurrentSessions\":3,\"fallback\":true}");
+    assert(rPostApi.status == 200);
+    assert(!strContains(rPostApi.bodyText, "secretvalue12345678"));
+    let postApiResp: AccountMutationResp = match testRespJson(rPostApi) {
+        Ok(x) -> x,
+        Err(e) -> panic("decode postApiResp failed: " + e.message),
+    };
+    assert(postApiResp.ok && postApiResp.id == "claude-backup");
+    match postApiResp.account {
+        Some(a) -> {
+            assert(a.host == "api.anthropic.com" && a.port == 443 && a.useTls && a.path == "/v1/messages");
+            assert(a.hasApiKey && a.apiKeyPreview == "sk-ant-...wxyz");
+            assert(a.priority == 5 && a.maxConcurrentSessions == 3 && a.fallback);
+            assert(a.checkState == "ok")
+        },
+        None -> panic("expected created API account dto"),
+    };
+
+    // 5. Mark existing-api spent/cooldown + sticky, then PUT with blank apiKey -> preserves apiKey, advanced fields, comments, AND clears cooldown!
+    let pool = hubAccountPool(st.hub);
+    let cfgBeforePut = loadConfig(dir);
+    let exAccCfg = match cfgBeforePut.accounts { Cons(a, _) -> a, Nil -> panic("missing existing-api") };
+    let tNow = nowMs();
+    let _ = acquireAccount(pool, cfgBeforePut, "router", "", ProviderOpenAI, "gpt-5", false, Nil, tNow);
+    markAccountSpent(pool, cfgBeforePut, exAccCfg, "gpt-5", "rate limited", tNow);
+    assert(getStickyAccountId(pool, "router") == "existing-api");
+
+    let rPutKeep = testPutJson(cli, "/api/accounts/existing-api", "{\"name\":\"Existing OpenAI v2\",\"enabled\":false,\"model\":\"gpt-5\",\"apiKey\":\"\"}");
+    assert(rPutKeep.status == 200);
+    assert(!strContains(rPutKeep.bodyText, "sk-supersecret"));
+    let putKeepResp: AccountMutationResp = match testRespJson(rPutKeep) {
+        Ok(x) -> x,
+        Err(e) -> panic("decode putKeepResp failed: " + e.message),
+    };
+    match putKeepResp.account {
+        Some(a) -> {
+            assert(a.name == "Existing OpenAI v2");
+            assert(!a.enabled);
+            assert(a.model == "gpt-5");
+            assert(a.hasApiKey && a.apiKeyPreview == "sk-...a1b2");
+            assert(a.spentUntilMs == 0)
+        },
+        None -> panic("expected updated existing-api dto"),
+    };
+
+    // Verify loom.toml preserved comments, unrelated sections, apiKey, models, disabled_models, account_key, and [accounts.env]
+    let tomlAfterPut = match readFile(cfgPath) { Ok(s) -> s, Err(e) -> panic("read loom.toml failed: " + e) };
+    assert(strContains(tomlAfterPut, "# Top-level Loom config comment"));
+    assert(strContains(tomlAfterPut, "# Unrelated MCP server section"));
+    assert(strContains(tomlAfterPut, "# Unrelated IM channel comment"));
+    assert(strContains(tomlAfterPut, "# Primary OpenAI API account comment"));
+    assert(strContains(tomlAfterPut, "# keep this inline account comment"));
+    let cfgAfterPut = loadConfig(dir);
+    assert(listLen(cfgAfterPut.mcpServers) == 1);
+    assert(listLen(cfgAfterPut.imChannels) == 1);
+    let exReloaded = match cfgAfterPut.accounts { Cons(a, _) -> a, Nil -> panic("missing exReloaded") };
+    assert(exReloaded.apiKey == "sk-supersecret-9988a1b2");
+    assert(exReloaded.accountKey == "org-keep-123");
+    assert(listLen(exReloaded.models) == 2);
+    assert(listLen(exReloaded.disabledModels) == 1);
+    assert(listLen(exReloaded.env) == 1);
+
+    // 6. PUT with new apiKey updates key and re-enables account
+    let rPutKey = testPutJson(cli, "/api/accounts/existing-api", "{\"enabled\":true,\"apiKey\":\"sk-rotated-key-0000z9y8\"}");
+    assert(rPutKey.status == 200);
+    assert(!strContains(rPutKey.bodyText, "rotated-key"));
+    let putKeyResp: AccountMutationResp = match testRespJson(rPutKey) {
+        Ok(x) -> x,
+        Err(e) -> panic("decode putKeyResp failed: " + e.message),
+    };
+    match putKeyResp.account {
+        Some(a) -> assert(a.enabled && a.hasApiKey && a.apiKeyPreview == "sk-...z9y8"),
+        None -> panic("expected rotated key dto"),
+    };
+
+    // 7. DELETE /api/accounts/existing-api removes block + [accounts.env], cleans sticky, preserves other accounts & comments
+    let rDel = testDelete(cli, "/api/accounts/existing-api");
+    assert(rDel.status == 200);
+    let delResp: AccountMutationResp = match testRespJson(rDel) {
+        Ok(x) -> x,
+        Err(e) -> panic("decode delResp failed: " + e.message),
+    };
+    assert(delResp.ok && delResp.id == "existing-api");
+    assert(listLen(delResp.overview.accounts) == 2);
+    assert(getStickyAccountId(pool, "router") == "");
+
+    let tomlAfterDel = match readFile(cfgPath) { Ok(s) -> s, Err(e) -> panic("read loom.toml after del failed: " + e) };
+    assert(strContains(tomlAfterDel, "# Top-level Loom config comment"));
+    assert(strContains(tomlAfterDel, "# Unrelated IM channel comment"));
+    assert(!strContains(tomlAfterDel, "CUSTOM_HEADER"));
+    assert(!strContains(tomlAfterDel, "existing-api"));
+    let cfgAfterDel = loadConfig(dir);
+    assert(listLen(cfgAfterDel.accounts) == 2);
+    assert(listLen(cfgAfterDel.imChannels) == 1);
+
+    // 8. Deleting unknown account returns 404
+    let rDel404 = testDelete(cli, "/api/accounts/no-such-account");
+    assert(rDel404.status == 404);
+
+    // Let any spawned CLI probe fiber for temp isolated dir finish cleanly before removeDirAll
+    sleepMs(40);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testAccountsCrudTomlPersistenceAndRedaction")
+}
+
+
+def testUsageLedgerPricingAndAggregationApi(): Void = {
+    let dir = freshDir("usage_api");
+    let _ = ensureLayout(dir);
+
+    let _ = writeFileAtomic(
+        pathJoin(dir, "loom.toml"),
+        "provider = \"agy\"\nmodel = \"gemini-4-neon-high\"\n\n"
+            + "[[accounts]]\nid = \"acc_sub\"\nname = \"Agy Sub\"\nprovider = \"agy\"\nmachine = true\nbilled_per_use = false\n\n"
+            + "[[accounts]]\nid = \"acc_api\"\nname = \"OpenAI PayG\"\nprovider = \"codex\"\nmachine = true\nbilled_per_use = true\n\n"
+            + "[[usage_pricing]]\nmodel = \"custom-pro\"\ninput_per_1m = 4.0\ncached_per_1m = 0.4\noutput_per_1m = 20.0\n"
+    );
+    let cfg = loadConfig(dir);
+
+    let agyNorm = normalizeUsageTokensForProvider("agy", 1000000, 2000000, 100000, 50000);
+    assert(agyNorm.uncachedInput == 1000000 && agyNorm.cachedInput == 2000000 && agyNorm.totalTokens == 3150000);
+    let agyPrice = resolveModelPricing(cfg, "gemini-4-neon-high", "agy");
+    assert(agyPrice.status == PricingExact);
+    let (agyCost, agySaved) = computeTokenCostUsd(agyNorm, agyPrice);
+    assert(approxEq(agyCost, 3.00, 0.0001));
+    assert(approxEq(agySaved, 2.25, 0.0001));
+
+    let cxNorm = normalizeUsageTokensForProvider("codex", 1000000, 800000, 100000, 0);
+    assert(cxNorm.uncachedInput == 200000 && cxNorm.cachedInput == 800000 && cxNorm.totalTokens == 1100000);
+    let cxPrice = resolveModelPricing(cfg, "gpt-5.2", "codex");
+    assert(cxPrice.status == PricingExact);
+    let (cxCost, cxSaved) = computeTokenCostUsd(cxNorm, cxPrice);
+    assert(approxEq(cxCost, 1.89, 0.0001));
+    assert(approxEq(cxSaved, 1.26, 0.0001));
+
+    // Custom TOML [[usage_pricing]] override, mini/lite prefix ordering (#10), & unknown/mock status
+    let customPr = resolveModelPricing(cfg, "custom-pro-v2", "openai");
+    assert(customPr.status == PricingExact && approxEq(customPr.inputPer1M, 4.0, 0.0001));
+    let gptMiniPr = resolveModelPricing(cfg, "gpt-5.4-mini", "codex");
+    assert(approxEq(gptMiniPr.inputPer1M, 0.25, 0.0001));
+    let gptNanoPr = resolveModelPricing(cfg, "gpt-5.4-nano", "codex");
+    assert(approxEq(gptNanoPr.inputPer1M, 0.05, 0.0001));
+    let gptProPr = resolveModelPricing(cfg, "gpt-5.4-pro", "codex");
+    assert(approxEq(gptProPr.inputPer1M, 15.00, 0.0001));
+    let gem3LitePr = resolveModelPricing(cfg, "gemini-3-flash-lite", "agy");
+    assert(approxEq(gem3LitePr.inputPer1M, 0.10, 0.0001));
+    let estPr = resolveModelPricing(cfg, "", "claude");
+    assert(estPr.status == PricingEstimated && approxEq(estPr.inputPer1M, 3.0, 0.0001));
+    let unpPr = resolveModelPricing(cfg, "mock-loom-v1", "mock");
+    assert(unpPr.status == PricingUnpriced && approxEq(unpPr.inputPer1M, 0.0, 0.0001));
+    assert(pricingStatusToWire(PricingExact) == "exact");
+    assert(pricingStatusToWire(PricingEstimated) == "estimated");
+    assert(pricingStatusToWire(PricingUnpriced) == "unpriced");
+    assert(mergePricingStatus(PricingExact, PricingExact) == PricingExact);
+    assert(mergePricingStatus(PricingExact, PricingEstimated) == PricingEstimated);
+    assert(mergePricingStatus(PricingEstimated, PricingUnpriced) == PricingUnpriced);
+
+    // Claude stream-json result with cache_creation_input_tokens adds creation tokens into uncached inputTokens (#14)
+    let clJson = match jsonParse(
+        "{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"duration_ms\":100,\"num_turns\":1,\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":50,\"cache_read_input_tokens\":200,\"output_tokens\":30}}"
+    ) {
+        Ok(v) -> v,
+        Err(e) -> panic(e),
+    };
+    let (clEvs, _, _) = parseClaudeStreamLine(clJson);
+    assert(listAny(clEvs, (ev: PersistentEvent) -> match ev {
+        PEvUsage { modelCalls: _, inputTokens: inT, cachedTokens: caT, outputTokens: outT, thinkingTokens: _, durationMs: _, cumulative: _ } ->
+            inT == 150 && caT == 200 && outT == 30,
+        _ -> false,
+    }));
+
+    // 2. Historical pre-ledger compatibility + incremental ledger (zero double counting!)
+    let _ = upsertSpace(dir, SpaceConfig {
+        id: "research",
+        name: "Research",
+        workdir: "",
+        model: "",
+        thinkingLevel: "",
+        instructions: "",
+        createdAtMs: 1796500000000,
+    });
+    let day1Ms = 1796558400000;
+    let day2Ms = 1796644800000;
+    let day3Ms = 1796817600000;
+
+    let _ = addSessionUsage(dir, "router", 10, 500000, 1000000, 50000, 10000, 4000, "gemini-4-neon-high", day2Ms);
+    let _ = addSessionUsage(dir, "router_research", 1, 100000, 0, 10000, 0, 500, "gemini-4-hydrogen-high", day2Ms);
+
+    let tHist = newJobTask("t_hist", "Historical Claude task", "Analyze", CliWorker("claude"), dir, day1Ms);
+    let _ = saveTask(dir, TaskRecord {
+        id: tHist.id,
+        title: tHist.title,
+        content: tHist.content,
+        kind: tHist.kind,
+        status: TaskDone,
+        backend: CliWorker("claude"),
+        model: "claude-sonnet-4-6",
+        thinkingLevel: "",
+        workdir: dir,
+        spaceId: "research",
+        project: "",
+        tags: Nil,
+        cliSessionId: "",
+        accountId: "acc_sub",
+        worktree: tHist.worktree,
+        parentTaskId: "",
+        archived: false,
+        workspaceDir: "",
+        origin: tHist.origin,
+        waitUntilMs: 0,
+        waitSeconds: 0,
+        createdAtMs: day1Ms,
+        updatedAtMs: day1Ms,
+        lastResult: "done",
+    });
+    let _ = writeFileAtomic(
+        pathJoin(pathJoin(dir, "sessions"), "task_t_hist.usage.json"),
+        "{\"last_model\":\"claude-sonnet-4-6\",\"last_call_at_ms\":" + intToStr(day1Ms)
+            + ",\"model_calls\":3,\"input_tokens\":100000,\"cached_tokens\":200000,\"output_tokens\":20000,\"thinking_tokens\":0,\"duration_ms\":1200}"
+    );
+
+    let st = newWebState(dir, false);
+    let router = match buildWebRouter(st) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(router);
+
+    recordUsageWithHub(
+        cfg, st.hub, "router", "router", "router", "main",
+        "agy", "acc_sub", "Agy Sub", "gemini-4-neon-high",
+        2, 500000, 1000000, 50000, 25000, 2100, day3Ms
+    );
+    let tLive = newJobTask("codex-audit", "Codex audit", "Check", CliWorker("codex"), dir, day3Ms);
+    let _ = saveTask(dir, tLive);
+    recordUsageWithHub(
+        cfg, st.hub, "task_codex-audit", "task", "codex-audit", "main",
+        "codex", "acc_api", "OpenAI PayG", "gpt-5.2",
+        1, 1000000, 800000, 100000, 0, 1500, day3Ms
+    );
+
+    let resp7d = testGet(cli, "/api/usage?range=7d&now_ms=" + intToStr(day3Ms));
+    assert(resp7d.status == 200);
+    let ov7: UsageOverviewDto = match jsonParse(resp7d.bodyText) {
+        Ok(v) -> wireLenient(v),
+        Err(e) -> panic("bad usage JSON: " + e),
+    };
+    assert(ov7.range == "7d");
+    assert(ov7.summary.totalCalls == 17);
+    assert(ov7.summary.activeDays == 3);
+    assert(listLen(ov7.daily) == 7);
+    assert(ov7.summary.inputTokens == 1400000);
+    assert(ov7.summary.cachedTokens == 3000000);
+    assert(approxEq(ov7.summary.billedApiUsd, 1.89, 0.001));
+    assert(approxEq(ov7.summary.subscriptionIncludedUsd, 3.83, 0.001));
+    assert(approxEq(ov7.summary.totalCostUsd, 5.72, 0.001));
+    // B1: Historical router calls (`10` on day2Ms) MUST remain pinned to `d2Key` (10 + 1 = 11 calls),
+    // even after `recordUsageWithHub` records 2 new router calls on `day3Ms` (d3Key = 2 + 1 = 3 calls)!
+    let d1Key = epochMsToDayKey(day1Ms, ov7.tzOffsetMin);
+    let d2Key = epochMsToDayKey(day2Ms, ov7.tzOffsetMin);
+    let d3Key = epochMsToDayKey(day3Ms, ov7.tzOffsetMin);
+    assert(isUsageLedgerBackfilled(dir));
+    assert(fileExists(usageShardPath(dir, "2026-12")));
+    assert(listAny(ov7.daily, (p: UsageDailyPointDto) -> p.dayKey == d1Key && p.calls == 3));
+    assert(listAny(ov7.daily, (p: UsageDailyPointDto) -> p.dayKey == d2Key && p.calls == 11));
+    assert(listAny(ov7.daily, (p: UsageDailyPointDto) -> p.dayKey == d3Key && p.calls == 3));
+    assert(listLen(ov7.byModel) == 4);
+    assert(listLen(ov7.byAccount) == 2);
+    assert(listLen(ov7.byKind) == 2);
+
+    // B1 idempotency across days: querying on day4 (`day3Ms + 1d`) MUST NOT drift pre-ledger history to day4!
+    let day4Ms = day3Ms + 86400000;
+    let d4Key = epochMsToDayKey(day4Ms, ov7.tzOffsetMin);
+    let respDay4 = testGet(cli, "/api/usage?range=30d&now_ms=" + intToStr(day4Ms));
+    assert(respDay4.status == 200);
+    let ovDay4: UsageOverviewDto = match jsonParse(respDay4.bodyText) { Ok(v) -> wireLenient(v), Err(e) -> panic(e) };
+    assert(ovDay4.summary.totalCalls == 17);
+    assert(listAny(ovDay4.daily, (p: UsageDailyPointDto) -> p.dayKey == d2Key && p.calls == 11));
+    assert(listAny(ovDay4.daily, (p: UsageDailyPointDto) -> p.dayKey == d4Key && p.calls == 0));
+
+    // M4: An incoming entry with normalized `"default"` account for single-account `agy` merges with `acc_sub` (no duplicate `default` row)
+    recordUsageWithHub(
+        cfg, st.hub, "router", "router", "router", "main",
+        "agy", "default", "", "gemini-4-neon-high",
+        1, 10000, 0, 1000, 0, 200, day3Ms
+    );
+    let respM4 = testGet(cli, "/api/usage?range=30d&now_ms=" + intToStr(day3Ms));
+    assert(respM4.status == 200);
+    let ovM4: UsageOverviewDto = match jsonParse(respM4.bodyText) { Ok(v) -> wireLenient(v), Err(e) -> panic(e) };
+    assert(listLen(ovM4.byAccount) == 2);
+    assert(listLen(ovM4.availableFilters.accounts) == 2);
+
+    // M1 & M5: Legacy `usage_ledger.jsonl` merges with sharded files + entries re-bucket cleanly across timezones using `tsMs`
+    let dirTz = freshDir("usage_tz");
+    let _ = ensureLayout(dirTz);
+    let _ = writeFileAtomic(
+        pathJoin(dirTz, "loom.toml"),
+        "provider = \"agy\"\nmodel = \"gemini-4-neon-high\"\n"
+    );
+    let cfgTz = loadConfig(dirTz);
+    // 1796767200000 == 2026-12-08T22:00:00Z -> 2026-12-08 in UTC (tz=0) and 2026-12-09 in UTC+8 (tz=+480)
+    let crossTzMs = 1796767200000;
+    let _ = writeFileAtomic(
+        usageLedgerPath(dirTz),
+        jsonStringify(toVal(UsageLedgerEntry {
+            tsMs: crossTzMs,
+            dayKey: "2026-12-08",
+            sessionId: "router",
+            targetKind: "router",
+            targetId: "router",
+            spaceId: "main",
+            provider: "agy",
+            accountId: "acc1",
+            accountName: "Acc1",
+            model: "gemini-4-neon-high",
+            inputTokens: 1000,
+            cachedTokens: 0,
+            outputTokens: 200,
+            thinkingTokens: 0,
+            modelCalls: 1,
+            durationMs: 100,
+        })) + "\n"
+    );
+    let hubUtc = newRuntimeHubWithTz(atomicNew(0), 0);
+    let hubPlus8 = newRuntimeHubWithTz(atomicNew(0), 480);
+    let ovUtc = buildUsageOverview(cfgTz, hubUtc, "7d", "all", "all", "all", "all", crossTzMs);
+    let ovPlus8 = buildUsageOverview(cfgTz, hubPlus8, "7d", "all", "all", "all", "all", crossTzMs);
+    assert(listAny(ovUtc.daily, (p: UsageDailyPointDto) -> p.dayKey == "2026-12-08" && p.calls == 1));
+    assert(listAny(ovPlus8.daily, (p: UsageDailyPointDto) -> p.dayKey == "2026-12-09" && p.calls == 1));
+    let _ = removeDirAll(dirTz);
+
+    // 4. Filter by space=research, provider=codex, account=acc_api, model=claude-sonnet-4-6
+    let respSpace = testGet(cli, "/api/usage?range=30d&space=research&now_ms=" + intToStr(day3Ms));
+    assert(respSpace.status == 200);
+    let ovSpace: UsageOverviewDto = match jsonParse(respSpace.bodyText) { Ok(v) -> wireLenient(v), Err(e) -> panic(e) };
+    assert(ovSpace.summary.totalCalls == 4);
+    assert(listLen(ovSpace.daily) == 30);
+    assert(listLen(ovSpace.availableFilters.spaces) >= 2);
+    assert(listLen(ovSpace.availableFilters.models) == 4);
+
+    let respCodex = testGet(cli, "/api/usage?range=all&provider=codex&account=acc_api&now_ms=" + intToStr(day3Ms));
+    assert(respCodex.status == 200);
+    let ovCodex: UsageOverviewDto = match jsonParse(respCodex.bodyText) { Ok(v) -> wireLenient(v), Err(e) -> panic(e) };
+    assert(ovCodex.summary.totalCalls == 1 && ovCodex.summary.inputTokens == 200000 && ovCodex.summary.cachedTokens == 800000);
+
+    let respModel = testGet(cli, "/api/usage?range=30d&model=claude-sonnet-4-6&now_ms=" + intToStr(day3Ms));
+    assert(respModel.status == 200);
+    let ovModel: UsageOverviewDto = match jsonParse(respModel.bodyText) { Ok(v) -> wireLenient(v), Err(e) -> panic(e) };
+    assert(ovModel.summary.totalCalls == 3);
+
+    atomicStore(st.shutdownFlag, 1);
+    notifyVersionWaitersShutdown(st.hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testUsageLedgerPricingAndAggregationApi")
+}
+
+
+/// Regression tests for `agy acp` real model capture, `session/prompt` `result.usage` parsing
+/// (including inclusive `thoughtTokens` splitting, steered prompts, and context-only `usage_update`),
+/// pricing normalization, and one-time O(1)-cached targeted historical backfill & empty-model repair.
+def testAgyAcpModelUsageCaptureAndTargetedBackfill(): Void = {
+    let dir = freshDir("agy_usage_fix");
+    let _ = ensureLayout(dir);
+
+    // 1. Model extraction from `session/new` `models.currentModelId`, `configOptions`, and `session/update`
+    let openWithModels = match jsonParse(
+        "{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"gemini-4-neon-high\",\"availableModels\":[{\"modelId\":\"gemini-4-neon-high\"},{\"modelId\":\"gemini-4-hydrogen-high\"}]}}"
+    ) { Ok(v) -> v, Err(e) -> panic(e) };
+    let (hasM, availM, curM) = extractAvailableAcpModels(openWithModels);
+    assert(hasM && listLen(availM) == 2 && curM == "gemini-4-neon-high");
+
+    let openConfigOnly = match jsonParse(
+        "{\"sessionId\":\"s2\",\"models\":{\"availableModels\":[{\"modelId\":\"gemini-4-hydrogen-high\"}]},\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-hydrogen\"},{\"id\":\"thought_level\",\"currentValue\":\"high\"}]}"
+    ) { Ok(v) -> v, Err(e) -> panic(e) };
+    let (_, _, curFromCfg) = extractAvailableAcpModels(openConfigOnly);
+    assert(curFromCfg == "gemini-4-hydrogen-high");
+
+    let cfgUpd = match jsonParse(
+        "{\"sessionUpdate\":\"config_option_update\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-carbon\"},{\"id\":\"thought_level\",\"currentValue\":\"medium\"}]}"
+    ) { Ok(v) -> v, Err(e) -> panic(e) };
+    assert(listAny(parseAcpUpdateFrames(cfgUpd), (ev: PersistentEvent) -> match ev {
+        PEvModel(m) -> m == "gemini-4-carbon-medium",
+        _ -> false,
+    }));
+
+    // 2. Real `agy acp` frames: `usage_update` with only `used`/`size` emits no bogus usage,
+    //    while `session/prompt` `result.usage` splits inclusive `thoughtTokens` without double-counting!
+    let ctxOnlyUpd = match jsonParse("{\"sessionUpdate\":\"usage_update\",\"used\":124163,\"size\":1048576}") {
+        Ok(v) -> v,
+        Err(e) -> panic(e),
+    };
+    assert(listLen(parseAcpUpdateFrames(ctxOnlyUpd)) == 0);
+
+    let promptRes = match jsonParse(
+        "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":124163,\"outputTokens\":2267,\"cachedReadTokens\":232626,\"cachedWriteTokens\":0,\"thoughtTokens\":1137,\"totalTokens\":359056}}"
+    ) { Ok(v) -> v, Err(e) -> panic(e) };
+    let (_, pUsageOpt) = parseAcpPromptResultUsage(promptRes, 4, 3200);
+    match pUsageOpt {
+        Some(PEvUsage { modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs, cumulative }) -> {
+            assert(modelCalls == 4);
+            assert(inputTokens == 124163);
+            assert(cachedTokens == 232626);
+            // 2267 - 1137 == 1130 visible output + 1137 thinking == 2267 billed output (total 359056!)
+            assert(outputTokens == 1130 && thinkingTokens == 1137);
+            assert(durationMs == 3200 && !cumulative);
+            let norm = normalizeUsageTokensForProvider("agy", inputTokens, cachedTokens, outputTokens, thinkingTokens);
+            assert(norm.totalTokens == 359056)
+        },
+        _ -> panic("expected parsed agy acp prompt result usage"),
+    };
+
+    // Disjoint ACP usage (where totalTokens == input + cached + output + thought) stays untouched
+    let disjointRes = match jsonParse(
+        "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":1000,\"outputTokens\":200,\"cachedReadTokens\":500,\"cachedWriteTokens\":50,\"thoughtTokens\":80,\"totalTokens\":1830}}"
+    ) { Ok(v) -> v, Err(e) -> panic(e) };
+    let (_, dUsageOpt) = parseAcpPromptResultUsage(disjointRes, 1, 500);
+    match dUsageOpt {
+        Some(PEvUsage { modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs: _, cumulative: _ }) -> {
+            assert(modelCalls == 1 && inputTokens == 1050 && cachedTokens == 500 && outputTokens == 200 && thinkingTokens == 80)
+        },
+        _ -> panic("expected disjoint ACP usage"),
+    };
+
+    // 3. Normalization & pricing coverage for all `agy` model IDs
+    assert(normalizeUsageModelName("models/gemini-4-neon-high") == "gemini-4-neon-high");
+    assert(normalizeUsageModelName("publishers/google/models/gemini-4-hydrogen-tiered-high") == "gemini-4-hydrogen-tiered-high");
+    let cfgBase = defaultConfig(dir);
+    let prHyd = resolveModelPricing(cfgBase, "gemini-4-hydrogen-tiered-high", "agy");
+    assert(prHyd.status == PricingExact && approxEq(prHyd.inputPer1M, 2.00, 0.0001));
+    let prOrch = resolveModelPricing(cfgBase, "gemini-pro-orchestrator-neon", "agy");
+    assert(prOrch.status == PricingExact && approxEq(prOrch.inputPer1M, 1.25, 0.0001));
+    let prOpus55 = resolveModelPricing(cfgBase, "claude-opus-5-5-high", "agy");
+    assert(prOpus55.status == PricingExact && approxEq(prOpus55.inputPer1M, 4.00, 0.0001));
+    let prSonnet55 = resolveModelPricing(cfgBase, "claude-sonnet-5-5-medium", "agy");
+    assert(prSonnet55.status == PricingExact && approxEq(prSonnet55.inputPer1M, 2.00, 0.0001));
+    let prPlaceholder = resolveModelPricing(cfgBase, "MODEL_PLACEHOLDER_M532", "agy");
+    assert(prPlaceholder.status == PricingEstimated && approxEq(prPlaceholder.inputPer1M, 1.25, 0.0001));
+
+    // 4. End-to-end mock `agy acp` subprocess: handshake captures `currentModelId`, `usage_update` counts calls,
+    //    and `session/prompt` `result.usage` emits exact `PEvUsage` with zero transcript disk reads.
+    let mockPy = pathJoin(dir, "mock_agy_acp.py");
+    let pySrc = strJoin([
+        "import json, sys",
+        "for raw in sys.stdin:",
+        "    raw = raw.strip()",
+        "    if not raw: continue",
+        "    msg = json.loads(raw)",
+        "    m = msg.get('method', '')",
+        "    rid = msg.get('id')",
+        "    if m == 'initialize':",
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)",
+        "    elif m == 'session/new':",
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'acp-mock-1','models':{'currentModelId':'gemini-4-hydrogen-high','availableModels':[{'modelId':'gemini-4-hydrogen-high'},{'modelId':'gemini-4-neon-high'}]}}}), flush=True)",
+        "    elif m == 'session/prompt':",
+        "        for used in (12000, 18500, 24000):",
+        "            print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'acp-mock-1','update':{'sessionUpdate':'usage_update','used':used,'size':1048576}}}), flush=True)",
+        "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'acp-mock-1','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'All done'}}}}), flush=True)",
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn','usage':{'inputTokens':15000,'cachedReadTokens':45000,'cachedWriteTokens':0,'outputTokens':1200,'thoughtTokens':400,'totalTokens':61200}}}), flush=True)",
+    ], "\n") + "\n";
+    let _ = writeFileAtomic(mockPy, pySrc);
+    let hubMock = newStandaloneHub();
+    let mockSpec = PersistentOpenSpec {
+        sessionKey: "task:acp_e2e",
+        protocol: ProtoAgyAcp,
+        dataDir: dir,
+        workdir: dir,
+        account: AccountConfig {
+            id: "default",
+            name: "Agy",
+            enabled: true,
+            providerKind: ProviderAgyCli,
+            home: "",
+            machine: true,
+            billedPerUse: false,
+            fallback: false,
+            priority: 1,
+            maxConcurrentSessions: 0,
+            accountKey: "",
+            host: "",
+            port: 0,
+            useTls: false,
+            path: "",
+            apiKey: "",
+            model: "",
+            decideModel: "",
+            thinkingLevel: "",
+            models: Nil,
+            disabledModels: Nil,
+            env: Nil,
+        },
+        model: "",
+        thinkingLevel: "",
+        resumeSessionId: "",
+        isRouter: false,
+        systemPromptPath: "",
+        staticSystemPrompt: "",
+        promptVersion: "v1",
+        mcpServers: Nil,
+        extraEnv: Nil,
+        addDirs: Nil,
+        hasImages: false,
+        artifactsDir: "",
+        idleTtlMs: 60000,
+        stallTimeoutMs: 15000,
+    };
+    match acquireOrOpenPersistentSessionWithCmd(hubMock, mockSpec, Some(command("python3", [mockPy])), () -> false) {
+        POpenReady { handle, resumedOk: _, sessionId, reused: _ } -> {
+            assert(sessionId == "acp-mock-1");
+            assert(getPersistentCurrentModelId(handle) == "gemini-4-hydrogen-high");
+            let seenCalls = cell 0;
+            let seenIn = cell 0;
+            let seenCache = cell 0;
+            let seenOut = cell 0;
+            let seenThink = cell 0;
+            let turnRes = runTurnOnPersistentHandle(hubMock, handle, "hello", Nil, 15000, (ev: PersistentEvent) -> match ev {
+                PEvUsage { modelCalls, inputTokens, cachedTokens, outputTokens, thinkingTokens, durationMs: _, cumulative: _ } -> {
+                    seenCalls <- @seenCalls + modelCalls;
+                    seenIn <- @seenIn + inputTokens;
+                    seenCache <- @seenCache + cachedTokens;
+                    seenOut <- @seenOut + outputTokens;
+                    seenThink <- @seenThink + thinkingTokens
+                },
+                _ -> (),
+            });
+            match turnRes {
+                PTurnOk { sessionId: _, text, hadSideEffects: _, toolsLost: _, toolsLostDetail: _, unconsumedSteers: _, logFilePath: _ } ->
+                    assert(text == "All done"),
+                _ -> panic("expected mock agy acp turn to succeed"),
+            };
+            assert(@seenCalls == 3 && @seenIn == 15000 && @seenCache == 45000 && @seenOut == 800 && @seenThink == 400);
+            let _ = disposePersistentSession(hubMock, "task:acp_e2e");
+            ()
+        },
+        _ -> panic("expected mock agy acp handshake to succeed"),
+    };
+    shutdownHub(hubMock);
+
+    // 5. One-time targeted historical backfill (`usage_agy_backfill_v2.done`) & empty-model repair
+    //    with isolated multi-account `home`, zero double-counting, and O(1) marker short-circuit!
+    let dirBf = freshDir("agy_backfill_v2");
+    let _ = ensureLayout(dirBf);
+    let isoHome = pathJoin(dirBf, "iso_agy_home");
+    let isoGem = pathJoin(isoHome, ".gemini");
+    let _ = writeFileAtomic(
+        pathJoin(dirBf, "loom.toml"),
+        "provider = \"agy\"\nmodel = \"\"\n\n[[accounts]]\nid = \"agy_iso\"\nname = \"Agy Isolated\"\nprovider = \"agy\"\nmachine = false\nhome = \"" + isoHome + "\"\nbilled_per_use = false\n"
+    );
+    let cfgBf = loadConfig(dirBf);
+
+    let writeAgyTranscript = (cid: String, body: String) -> {
+        let logDir = pathJoin(pathJoin(pathJoin(pathJoin(isoGem, "antigravity-cli"), "brain"), cid), ".system_generated/logs");
+        let _ = mkdirAll(logDir);
+        let _ = writeFileAtomic(pathJoin(logDir, "transcript.jsonl"), body);
+        ()
+    };
+
+    // (a) Missing `agy acp` task across 2 models -> backfilled into separate model rows
+    let sidMissing = "11111111-1111-1111-1111-111111111111";
+    writeAgyTranscript(
+        sidMissing,
+        "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-08T10:00:00Z\",\"model\":\"gemini-4-hydrogen-high\",\"input_tokens\":100000,\"cache_read_tokens\":500000,\"output_tokens\":2000}\n"
+            + "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-08T10:05:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":50000,\"cache_read_tokens\":200000,\"output_tokens\":1000}\n"
+    );
+    let tMiss0 = newJobTask("t_miss", "Missing ACP task", "Do work", CliWorker("agy"), dirBf, 1796724000000);
+    let _ = saveTask(dirBf, TaskRecord {
+        ..tMiss0,
+        status: TaskDone,
+        cliSessionId: sidMissing,
+        accountId: "agy_iso",
+        updatedAtMs: 1796724300000,
+    });
+
+    // (b) Legacy v1 task with empty model -> repaired in-place WITHOUT duplicating tokens
+    let sidLegacy = "22222222-2222-2222-2222-222222222222";
+    writeAgyTranscript(
+        sidLegacy,
+        "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-07T02:00:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":999999,\"cache_read_tokens\":999999,\"output_tokens\":9999}\n"
+    );
+    let tLeg0 = newJobTask("t_legacy", "Legacy empty model task", "Old work", CliWorker("agy"), dirBf, 1796608800000);
+    let _ = saveTask(dirBf, TaskRecord {
+        ..tLeg0,
+        status: TaskDone,
+        cliSessionId: sidLegacy,
+        accountId: "agy_iso",
+        updatedAtMs: 1796609000000,
+    });
+    let _ = appendUsageLedgerEntry(dirBf, UsageLedgerEntry {
+        tsMs: 1796609000000,
+        dayKey: "2026-12-07",
+        sessionId: "task_t_legacy",
+        targetKind: "task",
+        targetId: "t_legacy",
+        spaceId: "main",
+        provider: "agy",
+        accountId: "agy_iso",
+        accountName: "Agy Isolated",
+        model: "",
+        inputTokens: 10000,
+        cachedTokens: 20000,
+        outputTokens: 500,
+        thinkingTokens: 0,
+        modelCalls: 5,
+        durationMs: 1000,
+    });
+
+    // (c) Router session with old empty-model ledger row + strictly newer ACP calls + an in-flight turn to exclude
+    let sidRouter = "33333333-3333-3333-3333-333333333333";
+    let oldRouterTs = 1796788791000; // 2026-12-09T03:59:51Z
+    let inFlightStartMs = 1796824800000; // 2026-12-09T14:00:00Z
+    writeAgyTranscript(
+        sidRouter,
+        "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-09T03:50:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":5000,\"cache_read_tokens\":10000,\"output_tokens\":200}\n"
+            + "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-09T12:30:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":30000,\"cache_read_tokens\":100000,\"output_tokens\":1500}\n"
+            + "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-09T14:01:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":77777,\"cache_read_tokens\":88888,\"output_tokens\":999}\n"
+    );
+    let _ = saveRouterCliSession(dirBf, "router", RouterCliSession {
+        cliSessionId: sidRouter,
+        provider: "agy",
+        accountId: "agy_iso",
+        generation: 1,
+        syncedSeq: 10,
+        promptVersion: "v1",
+        contextHash: "",
+    });
+    let _ = appendUsageLedgerEntry(dirBf, UsageLedgerEntry {
+        tsMs: oldRouterTs,
+        dayKey: "2026-12-09",
+        sessionId: "router",
+        targetKind: "router",
+        targetId: "router",
+        spaceId: "main",
+        provider: "agy",
+        accountId: "agy_iso",
+        accountName: "Agy Isolated",
+        model: "",
+        inputTokens: 40000,
+        cachedTokens: 80000,
+        outputTokens: 1000,
+        thinkingTokens: 0,
+        modelCalls: 10,
+        durationMs: 2000,
+    });
+    let _ = saveShimCtx(runnerCtxPath(dirBf, "router"), mapActiveTurn(
+        mkTestShimCtx("router", "router", "router", "", "main", "agy", "agy_acp", "live"),
+        (t: ActiveTurnCtx) -> ActiveTurnCtx { ..t, turnStartedAtMs: inFlightStartMs }
+    ));
+
+    // Mark v1 done so we specifically exercise v2 targeted backfill + repair
+    let _ = writeFileAtomic(pathJoin(dirBf, "usage_ledger.backfilled"), "1796820000000\n");
+
+    let hubBf = newRuntimeHubWithTz(atomicNew(0), 0);
+    let ov1 = buildUsageOverview(cfgBf, hubBf, "30d", "all", "all", "all", "all", 1796825000000);
+    assert(isAgyUsageBackfillV2Done(dirBf));
+
+    // Verify zero `agy (default)` empty-model rows remain!
+    assert(!listAny(ov1.byModel, (r: UsageModelRowDto) -> r.model == "agy (default)" || r.model == ""));
+    assert(listLen(ov1.byModel) == 2);
+    // Hydrogen: only t_miss step 1 (1 call, 100k in, 500k cached, 2k out)
+    assert(listAny(ov1.byModel, (r: UsageModelRowDto) ->
+        r.model == "gemini-4-hydrogen-high" && r.calls == 1 && r.inputTokens == 100000 && r.cachedTokens == 500000 && r.outputTokens == 2000
+    ));
+    // Neon: t_miss step 2 (1, 50k, 200k, 1k) + t_legacy repaired (5, 10k, 20k, 500) + router old repaired (10, 40k, 80k, 1k) + router newer step 2 (1, 30k, 100k, 1.5k)
+    //       (step 1 <= oldRouterTs excluded; step 3 >= inFlightStartMs excluded!)
+    assert(listAny(ov1.byModel, (r: UsageModelRowDto) ->
+        r.model == "gemini-4-neon-high" && r.calls == 17 && r.inputTokens == 130000 && r.cachedTokens == 400000 && r.outputTokens == 4000
+    ));
+
+    // O(1) marker short-circuit proof: mutating transcript after v2 marker MUST NOT change subsequent `/api/usage` results!
+    writeAgyTranscript(
+        sidMissing,
+        "{\"step_index\":99,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-09T14:00:00Z\",\"model\":\"gemini-4-carbon-high\",\"input_tokens\":555555,\"cache_read_tokens\":0,\"output_tokens\":5555}\n"
+    );
+    let ov2 = buildUsageOverview(cfgBf, hubBf, "30d", "all", "all", "all", "all", 1796825000000);
+    assert(listLen(ov2.byModel) == 2);
+    assert(ov2.summary.totalCalls == ov1.summary.totalCalls && ov2.summary.totalTokens == ov1.summary.totalTokens);
+
+    shutdownHub(hubBf);
+    let _ = removeDirAll(dirBf);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testAgyAcpModelUsageCaptureAndTargetedBackfill")
+}
+
+
+/// Regression tests for Phase 4B backend ADTs: `HandleLifecycle`, `SpaceRunState`,
+/// `decideFailoverAction`, `classifyRouterLiveTool`, `parseRouterTool`, and `parseWorkerMcpTool`.
+def testPhase4BBackendAdtsAndFailover(): Void = {
+    // 1. `HandleLifecycle` state machine invariants (impossible combinations rejected)
+    let lc0 = HandleIdle;
+    assert(!lifecycleIsBusy(lc0) && !lifecycleIsClosed(lc0) && !lifecycleIsSteerable(lc0));
+    let lc1 = lifecycleStartTurn(lc0);
+    assert(lc1 == HandleBusy { aborting: false, toolNudged: false });
+    assert(lifecycleIsBusy(lc1) && lifecycleIsSteerable(lc1) && !lifecycleIsClosed(lc1));
+
+    let (lcNudged, claimed1) = lifecycleTryMarkToolNudged(lc1);
+    assert(claimed1 && lcNudged == HandleBusy { aborting: false, toolNudged: true });
+    let (lcNudged2, claimed2) = lifecycleTryMarkToolNudged(lcNudged);
+    assert(!claimed2 && lcNudged2 == lcNudged);
+    let lcCleared = lifecycleClearToolNudged(lcNudged);
+    assert(lcCleared == lc1);
+
+    // Abort preserves aborted flag across subsequent close and blocks steering
+    let (lcAb, canSendAb) = lifecycleRequestAbort(lc1);
+    assert(canSendAb && lifecycleIsAborted(lcAb) && !lifecycleIsSteerable(lcAb));
+    let (lcClosedAb, wasClosed1, wasDet1) = lifecycleClose(lcAb, NoStall);
+    assert(!wasClosed1 && !wasDet1 && lifecycleIsClosed(lcClosedAb) && lifecycleIsAborted(lcClosedAb) && !lifecycleIsBusy(lcClosedAb));
+
+    // Stall reason is recorded on close and never overwritten by NoStall
+    let (lcStalled, wasClosedSt, _) = lifecycleClose(lc1, OpenToolStall);
+    assert(!wasClosedSt && lifecycleStallKind(lcStalled) == OpenToolStall && !lifecycleIsAborted(lcStalled));
+    let (lcStalled2, wasClosedSt2, _) = lifecycleClose(lcStalled, NoStall);
+    assert(wasClosedSt2 && lifecycleStallKind(lcStalled2) == OpenToolStall);
+
+    // Detached handle remains detached across close and startTurn
+    let lcDet = lifecycleDetach(lc1);
+    assert(lifecycleIsDetached(lcDet) && lifecycleIsClosed(lcDet) && !lifecycleIsBusy(lcDet));
+    let (lcDetAfterClose, wasClosedDet, wasDetAfterClose) = lifecycleClose(lcDet, IdleTurnStall);
+    assert(wasClosedDet && wasDetAfterClose && lcDetAfterClose == HandleDetached);
+    assert(lifecycleStartTurn(lcDet) == HandleDetached);
+    assert(lifecycleEndTurn(lc1) == HandleIdle);
+
+    // 2. `SpaceRunState` transitions
+    let idle0 = SpaceIdle { lastStatus: "", pendingShimHosted: false, aborted: false };
+    let idleShim = spaceRunStateSetShimHosted(idle0, true);
+    assert(!spaceRunStateIsRunning(idleShim) && !spaceRunStateShimHosted(idleShim));
+    let running0 = SpaceRunning {
+        phase: SpaceTurnPhase {
+            status: "Thinking…",
+            phaseKind: "thinking",
+            phaseSinceMs: 1000,
+            turnStartedAtMs: 1000,
+            lastActivityMs: 1000,
+            shimHosted: true,
+        },
+        aborted: false,
+    };
+    let runningDisp = spaceRunStateUpdateStatus(running0, "tool", "Running search…", 2000, false);
+    assert(spaceRunStateStatus(runningDisp) == "Running search…" && spaceRunStatePhaseKind(runningDisp) == "tool");
+    assert(spaceRunStatePhaseSinceMs(runningDisp) == 2000 && spaceRunStateLastActivityMs(runningDisp) == 1000);
+    let runningAct = spaceRunStateUpdateStatus(runningDisp, "writing", "Writing reply…", 3000, true);
+    assert(spaceRunStateLastActivityMs(runningAct) == 3000 && spaceRunStateTurnStartedAtMs(runningAct) == 1000);
+    let runningAb = spaceRunStateSetAborted(runningAct, true);
+    assert(spaceRunStateIsAborted(runningAb) && spaceRunStateIsRunning(runningAb));
+
+    // 3. `decideFailoverAction` policy matrix
+    assert(decideFailoverAction("HTTP 429 rate limit exceeded", true, true, true, false, "gpt-5.2") == FailoverRetryRateLimit);
+    assert(decideFailoverAction("401 unauthorized invalid api key", true, true, true, false, "gpt-5.2") == FailoverRetryAuth);
+    assert(decideFailoverAction("model not found: custom-x", true, true, true, false, "custom-x") == FailoverRetryModelOnNextAccount);
+    assert(decideFailoverAction("model not found: custom-x", false, true, true, false, "custom-x") == FailoverDowngradeModel);
+    assert(decideFailoverAction("model not found: custom-x", false, true, true, true, "custom-x") == FailoverStop);
+    assert(decideFailoverAction("model not found: mock-loom-v1", false, true, true, false, "mock-loom-v1") == FailoverStop);
+    assert(decideFailoverAction("model not found: custom-x", false, false, true, false, "custom-x") == FailoverStop);
+    assert(decideFailoverAction("model not found: custom-x", false, true, false, false, "custom-x") == FailoverStop);
+    assert(decideFailoverAction("syntax error in prompt", true, true, true, false, "gpt-5.2") == FailoverStop);
+
+    // 4. Closed tool classifiers & parsers
+    assert(classifyRouterLiveTool("read_file") == LiveToolRead);
+    assert(classifyRouterLiveTool("loom_search") == LiveToolSearch);
+    assert(classifyRouterLiveTool("task_create") == LiveToolTaskCreate);
+    assert(classifyRouterLiveTool("browser_navigate") == LiveToolBrowser);
+    assert(classifyRouterLiveTool("unknown_custom_xyz") == LiveToolOther);
+
+    assert(parseRouterTool("send_message") == Some(RToolSendMessage));
+    assert(parseRouterTool("task_send") == Some(RToolTaskSend));
+    assert(parseRouterTool("task_message") == Some(RToolTaskSend));
+    assert(parseRouterTool("task_reply") == Some(RToolTaskSend));
+    assert(parseRouterTool("search") == Some(RToolSearch));
+    assert(parseRouterTool("job_manage") == Some(RToolJobManage));
+    assert(parseRouterTool("nope") == None);
+
+    assert(parseWorkerMcpTool("loom_ask_human") == Some(WToolAskHuman));
+    assert(parseWorkerMcpTool("loom_wait") == Some(WToolWait));
+    assert(parseWorkerMcpTool("loom_job_list") == Some(WToolJobList));
+    assert(parseWorkerMcpTool("loom_task_create") == Some(WToolTaskCreate));
+    assert(parseWorkerMcpTool("loom_task_cancel") == Some(WToolTaskCancel));
+    assert(parseWorkerMcpTool("nope") == None);
+
+    printLn("PASS: testPhase4BBackendAdtsAndFailover")
+}
+
+
+def main(): Void = {
+    testCliProviderEnvelopesAndConfig();
+    testMultiAccountLoadBalanceAndUrgency();
+    testMultiAccountFailoverExecutionAndApi();
+    testModelAndThinkingLevelOverrides();
+    testAccountsCrudTomlPersistenceAndRedaction();
+    testUsageLedgerPricingAndAggregationApi();
+    testAgyAcpModelUsageCaptureAndTargetedBackfill();
+    testPhase4BBackendAdtsAndFailover();
+    printLn("ALL USAGE_ACCOUNTS_TEST PASSED")
+}

@@ -1,0 +1,1356 @@
+/// Session transcript, usage ledger, and memory persistence (`store.session`):
+/// - Append-only JSONL session transcripts, O(last-line) mmap tail scan, and incremental cursors
+/// - Monthly-sharded usage ledger and session metadata persistence
+/// - Versioned workspace/space `MEMORY.md` and read-only external reference memories
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
+use std.control.{contains, findMap, forEach}
+use std.list.{listAny, listAppend, listFilter, listFold, listLen, listMap, listRev}
+use std.map.{Map, mapGet}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strJoin, strSplitChar, strStartsWith, strTrim}
+use sys.fs.{fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, mmapByteAt, mmapLen, mmapSliceToString, readDir, readFile, withMmap, writeFileAtomic}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use codec.{LenientFromVal, ToVal, fromVal, toVal}
+use loom_wire.{DraftTargetRouter, DraftTargetTask, parseDraftTarget}
+use media.{artifactFullPath, artifactNameStr, mimeTypeFromName, parseArtifactName}
+use types.*
+use util.{listFilterMap, strCompare, toLowerAscii}
+use handover.{estimateLiveTokens, listAppendOne}
+use store.io.{ensureLayout, loadJsonValue, objGet, saveJsonPrettyFile, valBool, valField, valInt, valStr}
+
+// ---------------------------------------------------------------------------
+// Session append-only JSONL transcript persistence
+// ---------------------------------------------------------------------------
+
+def encodeAttachment(a: AttachmentRef): Value = toVal(AttachmentRef {
+    ..a,
+    displayName: if (a.displayName != "") a.displayName else a.name,
+})
+
+pub def decodeAttachments(v: Value): List AttachmentRef = match valField(v, "attachments") {
+    Some(VArr(items)) -> listFilterMap(items, (item: Value) -> {
+        let raw: AttachmentRef = fromVal(item);
+        if (raw.name != "") {
+            Some(AttachmentRef {
+                ..raw,
+                displayName: if (raw.displayName != "") raw.displayName else raw.name,
+                mimeType: if (raw.mimeType != "") raw.mimeType else "application/octet-stream",
+            })
+        } else {
+            None
+        }
+    }),
+    _ -> Nil,
+}
+
+def encodeEntry(e: TranscriptEntry): Value = {
+    let baseFields = [
+        ("seq", VInt(e.seq)),
+        ("ts_ms", VInt(e.tsMs)),
+        ("generation", VInt(e.generation)),
+        ("role", VStr(entryRoleLabel(e.role))),
+        ("content", VStr(e.content)),
+        ("tool_name", VStr(e.toolName)),
+        ("tool_call_id", VStr(e.toolCallId)),
+    ];
+    let optFields = listFilterMap([
+        match e.attachments {
+            Nil -> None,
+            Cons(_, _) -> Some(("attachments", VArr(listMap(e.attachments, encodeAttachment)))),
+        },
+        if (!e.ok) Some(("ok", VBool(false))) else None,
+        if (e.durationMs > 0) Some(("duration_ms", VInt(e.durationMs))) else None,
+    ], (x: Option (String, Value)) -> x);
+    VObj(listAppend(baseFields, optFields))
+}
+
+def decodeEntry(v: Value): Option TranscriptEntry = match v {
+    VObj(_) -> Some(TranscriptEntry {
+        seq: valInt(v, "seq", 0),
+        tsMs: valInt(v, "ts_ms", 0),
+        generation: valInt(v, "generation", 1),
+        role: parseEntryRole(valStr(v, "role", "system")),
+        content: valStr(v, "content", ""),
+        toolName: valStr(v, "tool_name", ""),
+        toolCallId: valStr(v, "tool_call_id", ""),
+        attachments: decodeAttachments(v),
+        ok: valBool(v, "ok", true),
+        durationMs: valInt(v, "duration_ms", 0),
+    }),
+    _ -> None,
+}
+
+pub def sessionFilePath(dataDir: String, sessionId: String): String =
+    pathJoin(pathJoin(dataDir, "sessions"), sessionId + ".jsonl")
+
+pub def sessionMetaPath(dataDir: String, sessionId: String): String =
+    pathJoin(pathJoin(dataDir, "sessions"), sessionId + ".meta.json")
+
+data SessionMetaDisk : LenientFromVal, ToVal {
+    lastModel: String,
+    lastPromptTokens: Int,
+    lastCallAtMs: Int,
+    modelCalls: Int,
+    inputTokens: Int,
+    cachedTokens: Int,
+    outputTokens: Int,
+    thinkingTokens: Int,
+    durationMs: Int,
+    contextWindow: Int,
+    cliSessionId: String,
+    cliProvider: String,
+    cliAccountId: String,
+    cliGeneration: Int,
+    cliSyncedSeq: Int,
+    cliPromptVersion: String,
+    cliContextHash: String,
+    routerHandledSeq: Int,
+}
+
+def loadSessionMetaDisk(dataDir: String, sessionId: String): SessionMetaDisk =
+    match loadJsonValue(sessionMetaPath(dataDir, sessionId)) {
+        Some(v) -> fromVal(v),
+        None -> fromVal(VObj([])),
+    }
+
+def saveSessionMetaDisk(dataDir: String, sessionId: String, m: SessionMetaDisk): Result Void String = {
+    let _ = ensureLayout(dataDir)?;
+    writeFileAtomic(sessionMetaPath(dataDir, sessionId), jsonStringify(toVal(m)) + "\n")
+}
+
+/// Read cumulative persisted execution usage counters for a session (returns zeroes if none yet).
+pub def loadSessionUsage(dataDir: String, sessionId: String): SessionUsage = {
+    let m = loadSessionMetaDisk(dataDir, sessionId);
+    SessionUsage {
+        modelCalls: m.modelCalls,
+        inputTokens: m.inputTokens,
+        cachedTokens: m.cachedTokens,
+        outputTokens: m.outputTokens,
+        thinkingTokens: m.thinkingTokens,
+        durationMs: m.durationMs,
+        lastModel: m.lastModel,
+        contextWindow: m.contextWindow,
+    }
+}
+
+/// Read persisted CLI session binding (`--resume` id + synced transcript seq) for a session.
+pub def loadRouterCliSession(dataDir: String, sessionId: String): RouterCliSession = {
+    let m = loadSessionMetaDisk(dataDir, sessionId);
+    RouterCliSession {
+        cliSessionId: m.cliSessionId,
+        provider: m.cliProvider,
+        accountId: m.cliAccountId,
+        generation: m.cliGeneration,
+        syncedSeq: m.cliSyncedSeq,
+        promptVersion: m.cliPromptVersion,
+        contextHash: m.cliContextHash,
+    }
+}
+
+/// Read persisted Router handled watermark (`router_handled_seq`) from `<sessionId>.meta.json`.
+pub def loadRouterHandledSeqForSession(dataDir: String, sessionId: String): Int =
+    loadSessionMetaDisk(dataDir, sessionId).routerHandledSeq
+
+def isRouterSessionId(sessionId: String): Bool =
+    sessionId == "router" || strStartsWith(sessionId, "router_")
+
+/// Monotonically advance a Router session's `router_handled_seq` watermark once a turn finishes cleanly.
+pub def saveRouterHandledSeqForSession(dataDir: String, sessionId: String, seq: Int): Result Void String = {
+    let m = loadSessionMetaDisk(dataDir, sessionId);
+    if (seq <= m.routerHandledSeq) {
+        Ok(())
+    } else {
+        saveSessionMetaDisk(dataDir, sessionId, SessionMetaDisk { ..m, routerHandledSeq: seq })
+    }
+}
+
+/// Persist Router's active CLI `--resume` session state while preserving usage and handover metadata.
+pub def saveRouterCliSession(dataDir: String, sessionId: String, cliSess: RouterCliSession): Result Void String = {
+    let m = loadSessionMetaDisk(dataDir, sessionId);
+    let handled = if (isRouterSessionId(sessionId)) m.routerHandledSeq else 0;
+    saveSessionMetaDisk(dataDir, sessionId, SessionMetaDisk {
+        ..m,
+        cliSessionId: cliSess.cliSessionId,
+        cliProvider: cliSess.provider,
+        cliAccountId: cliSess.accountId,
+        cliGeneration: cliSess.generation,
+        cliSyncedSeq: cliSess.syncedSeq,
+        cliPromptVersion: cliSess.promptVersion,
+        cliContextHash: cliSess.contextHash,
+        routerHandledSeq: handled,
+    })
+}
+
+/// Clear Router's persisted CLI `--resume` binding (e.g. after handover or session invalidation).
+pub def clearRouterCliSession(dataDir: String, sessionId: String): Result Void String =
+    saveRouterCliSession(dataDir, sessionId, emptyRouterCliSession())
+
+/// Accumulate usage counters into `<sessionId>.meta.json` while preserving handover & CLI session metadata.
+pub def addSessionUsageWithMeta(
+    dataDir: String,
+    sessionId: String,
+    deltaCalls: Int,
+    deltaInput: Int,
+    deltaCached: Int,
+    deltaOutput: Int,
+    deltaThinking: Int,
+    deltaDurationMs: Int,
+    model: String,
+    provider: String,
+    accountId: String,
+    nowMs: Int
+): Result Void String = {
+    let m = loadSessionMetaDisk(dataDir, sessionId);
+    let effModel = if (strTrim(model) != "") strTrim(model) else m.lastModel;
+    let effProv = if (strTrim(provider) != "") strTrim(provider) else m.cliProvider;
+    let effAcct = if (strTrim(accountId) != "") strTrim(accountId) else m.cliAccountId;
+    let handled = if (isRouterSessionId(sessionId)) m.routerHandledSeq else 0;
+    saveSessionMetaDisk(dataDir, sessionId, SessionMetaDisk {
+        ..m,
+        lastModel: effModel,
+        lastPromptTokens: if (deltaInput > 0) deltaInput else m.lastPromptTokens,
+        lastCallAtMs: if (nowMs > 0) nowMs else m.lastCallAtMs,
+        modelCalls: m.modelCalls + (if (deltaCalls > 0) deltaCalls else 0),
+        inputTokens: m.inputTokens + (if (deltaInput > 0) deltaInput else 0),
+        cachedTokens: m.cachedTokens + (if (deltaCached > 0) deltaCached else 0),
+        outputTokens: m.outputTokens + (if (deltaOutput > 0) deltaOutput else 0),
+        thinkingTokens: m.thinkingTokens + (if (deltaThinking > 0) deltaThinking else 0),
+        durationMs: m.durationMs + (if (deltaDurationMs > 0) deltaDurationMs else 0),
+        cliProvider: effProv,
+        cliAccountId: effAcct,
+        routerHandledSeq: handled,
+    })
+}
+
+/// Accumulate usage counters into `<sessionId>.meta.json` while preserving handover & CLI session metadata.
+pub def addSessionUsage(
+    dataDir: String,
+    sessionId: String,
+    deltaCalls: Int,
+    deltaInput: Int,
+    deltaCached: Int,
+    deltaOutput: Int,
+    deltaThinking: Int,
+    deltaDurationMs: Int,
+    model: String,
+    nowMs: Int
+): Result Void String =
+    addSessionUsageWithMeta(
+        dataDir,
+        sessionId,
+        deltaCalls,
+        deltaInput,
+        deltaCached,
+        deltaOutput,
+        deltaThinking,
+        deltaDurationMs,
+        model,
+        "",
+        "",
+        nowMs
+    )
+
+/// Snapshot of persisted session usage metadata for historical usage aggregation.
+pub data PersistedSessionUsageMeta : Eq {
+    sessionId: String,
+    lastModel: String,
+    lastCallAtMs: Int,
+    modelCalls: Int,
+    inputTokens: Int,
+    cachedTokens: Int,
+    outputTokens: Int,
+    thinkingTokens: Int,
+    durationMs: Int,
+    cliSessionId: String,
+    cliProvider: String,
+    cliAccountId: String,
+    fallbackMtimeMs: Int,
+}
+
+pub def usageLedgerPath(dataDir: String): String =
+    pathJoin(dataDir, "usage_ledger.jsonl")
+
+pub def usageLedgerDir(dataDir: String): String =
+    pathJoin(dataDir, "usage")
+
+pub def usageBackfillMarkerPath(dataDir: String): String =
+    pathJoin(dataDir, "usage_ledger.backfilled")
+
+pub def isUsageLedgerBackfilled(dataDir: String): Bool =
+    fileExists(usageBackfillMarkerPath(dataDir))
+
+pub def markUsageLedgerBackfilled(dataDir: String, nowMs: Int): Result Void String = {
+    let _ = ensureLayout(dataDir)?;
+    writeFileAtomic(usageBackfillMarkerPath(dataDir), intToStr(nowMs) + "\n")
+}
+
+pub def usageAgyBackfillV2MarkerPath(dataDir: String): String =
+    pathJoin(dataDir, "usage_agy_backfill_v2.done")
+
+pub def isAgyUsageBackfillV2Done(dataDir: String): Bool =
+    fileExists(usageAgyBackfillV2MarkerPath(dataDir))
+
+pub def markAgyUsageBackfillV2Done(dataDir: String, nowMs: Int): Result Void String = {
+    let _ = ensureLayout(dataDir)?;
+    writeFileAtomic(usageAgyBackfillV2MarkerPath(dataDir), intToStr(nowMs) + "\n")
+}
+
+def monthKeyFromDayKey(dayKey: String): String = {
+    let clean = strTrim(dayKey);
+    if (strLen(clean) >= 7 && strByteAt(clean, 4) == 45) {
+        let ym = strSlice(clean, 0, 7);
+        let c0 = strByteAt(ym, 0);
+        let c5 = strByteAt(ym, 5);
+        if (c0 >= 48 && c0 <= 57 && c5 >= 48 && c5 <= 57) ym else "unknown"
+    } else {
+        "unknown"
+    }
+}
+
+pub def usageShardPath(dataDir: String, monthKey: String): String =
+    pathJoin(usageLedgerDir(dataDir), monthKey + ".jsonl")
+
+/// Append one fine-grained incremental usage event to `<dataDir>/usage/<YYYY-MM>.jsonl`.
+/// Propagates any `readFile` error instead of overwriting an unreadable ledger with empty contents.
+/// Callers in multi-threaded runtime contexts should serialize via `withUsageLock(hub, ...)`.
+pub def appendUsageLedgerEntry(dataDir: String, entry: UsageLedgerEntry): Result Void String = {
+    let _ = ensureLayout(dataDir)?;
+    let mk = monthKeyFromDayKey(entry.dayKey);
+    let p = usageShardPath(dataDir, mk);
+    let existing = if (fileExists(p)) {
+        readFile(p)?
+    } else {
+        ""
+    };
+    let line = jsonStringify(toVal(entry)) + "\n";
+    let body = if (existing != "" && !strEndsWith(existing, "\n")) existing + "\n" + line else existing + line;
+    writeFileAtomic(p, body)
+}
+
+def parseUsageLedgerLinesRev(raw: String, acc0: List UsageLedgerEntry): List UsageLedgerEntry =
+    listFold(strSplitChar(raw, '\n'), acc0, (acc: List UsageLedgerEntry, rawLn: String) -> {
+        let ln = strTrim(rawLn);
+        if (ln != "" && strStartsWith(ln, "{")) {
+            match jsonParse(ln) {
+                Ok(v) -> Cons(fromVal(v), acc),
+                Err(_) -> acc,
+            }
+        } else {
+            acc
+        }
+    })
+
+/// Load fine-grained usage ledger entries from both legacy `<dataDir>/usage_ledger.jsonl`
+/// and monthly shards `<dataDir>/usage/*.jsonl` (ignoring malformed lines).
+pub def loadUsageLedgerEntries(dataDir: String): List UsageLedgerEntry =
+    loadUsageLedgerEntriesInMonthRange(dataDir, "", "")
+
+/// Load usage ledger entries restricting monthly shards `<dataDir>/usage/<YYYY-MM>.jsonl`
+/// to `[startMonthKey, endMonthKey]` when both bounds are non-empty (always includes legacy
+/// `usage_ledger.jsonl` and `unknown.jsonl` if present).
+pub def loadUsageLedgerEntriesInMonthRange(dataDir: String, startMonthKey: String, endMonthKey: String): List UsageLedgerEntry = {
+    let legacy = usageLedgerPath(dataDir);
+    let acc0 = if (fileExists(legacy)) {
+        match readFile(legacy) {
+            Ok(raw) -> parseUsageLedgerLinesRev(raw, Nil),
+            Err(_) -> Nil,
+        }
+    } else {
+        Nil
+    };
+    let hasBounds = startMonthKey != "" && endMonthKey != "";
+    let sDir = usageLedgerDir(dataDir);
+    let acc1 = if (isDir(sDir)) {
+        match readDir(sDir) {
+            Ok(names) -> listFold(names, acc0, (acc: List UsageLedgerEntry, nm: String) -> {
+                if (strEndsWith(nm, ".jsonl")) {
+                    let base = strSlice(nm, 0, strLen(nm) - 6);
+                    let inWindow = !hasBounds || base == "unknown"
+                        || (strCompare(base, startMonthKey) >= 0 && strCompare(base, endMonthKey) <= 0);
+                    if (inWindow) {
+                        match readFile(pathJoin(sDir, nm)) {
+                            Ok(raw) -> parseUsageLedgerLinesRev(raw, acc),
+                            Err(_) -> acc,
+                        }
+                    } else {
+                        acc
+                    }
+                } else {
+                    acc
+                }
+            }),
+            Err(_) -> acc0,
+        }
+    } else {
+        acc0
+    };
+    listRev(acc1)
+}
+
+/// Repair missing (`""`) `model` fields on existing `agy` usage ledger entries in-place
+/// across legacy `usage_ledger.jsonl` and monthly shards `usage/*.jsonl` without altering token counts.
+/// Only rewrites files where at least one entry actually changed. Returns count of repaired entries.
+pub def repairUsageLedgerEmptyModels(dataDir: String, modelBySession: Map String String): Result Int String = {
+    let repairedTotal = cell 0;
+    let repairOneFile = (filePath: String) -> {
+        if (!fileExists(filePath)) {
+            Ok(())
+        } else {
+            let raw = readFile(filePath)?;
+            let lines = strSplitChar(raw, '\n');
+            let outBuf = bytesNew();
+            let changed = cell false;
+            forEach(lines, (rawLn: String) -> {
+                let ln = strTrim(rawLn);
+                if (ln != "") {
+                    let outLine = if (strStartsWith(ln, "{")) {
+                        match jsonParse(ln) {
+                            Ok(v) -> {
+                                let e: UsageLedgerEntry = fromVal(v);
+                                if (toLowerAscii(strTrim(e.provider)) == "agy" && strTrim(e.model) == "") {
+                                    match mapGet(modelBySession, e.sessionId) {
+                                        Some(m) if (strTrim(m) != "") -> {
+                                            changed <- true;
+                                            repairedTotal <- @repairedTotal + 1;
+                                            jsonStringify(toVal(UsageLedgerEntry { ..e, model: strTrim(m) }))
+                                        },
+                                        _ -> ln,
+                                    }
+                                } else {
+                                    ln
+                                }
+                            },
+                            Err(_) -> ln,
+                        }
+                    } else {
+                        ln
+                    };
+                    let _ = bytesPushStr(outBuf, outLine);
+                    let _ = bytesPushStr(outBuf, "\n");
+                    ()
+                }
+            });
+            if (@changed) {
+                writeFileAtomic(filePath, bytesToString(outBuf))
+            } else {
+                Ok(())
+            }
+        }
+    };
+    let _ = repairOneFile(usageLedgerPath(dataDir))?;
+    let sDir = usageLedgerDir(dataDir);
+    if (isDir(sDir)) {
+        match readDir(sDir) {
+            Ok(names) -> {
+                let errCell: Cell (Option String) = cell None;
+                forEach(names, (nm: String) -> {
+                    if (match @errCell { None -> true, Some(_) -> false } && strEndsWith(nm, ".jsonl")) {
+                        match repairOneFile(pathJoin(sDir, nm)) {
+                            Ok(()) -> (),
+                            Err(e) -> errCell <- Some(e),
+                        }
+                    }
+                });
+                match @errCell {
+                    Some(e) -> Err(e),
+                    None -> Ok(@repairedTotal),
+                }
+            },
+            Err(e) -> Err(e),
+        }
+    } else {
+        Ok(@repairedTotal)
+    }
+}
+
+/// Fill `lastModel` in `<sessionId>.meta.json` if it is currently empty while preserving all other fields.
+pub def repairSessionMetaModelIfEmpty(dataDir: String, sessionId: String, model: String): Result Void String = {
+    let cleanMdl = strTrim(model);
+    if (cleanMdl == "" || !fileExists(sessionMetaPath(dataDir, sessionId))) {
+        Ok(())
+    } else {
+        let m = loadSessionMetaDisk(dataDir, sessionId);
+        if (strTrim(m.lastModel) != "") {
+            Ok(())
+        } else {
+            saveSessionMetaDisk(dataDir, sessionId, SessionMetaDisk { ..m, lastModel: cleanMdl })
+        }
+    }
+}
+
+def toPersistedSessionUsageMeta(sid: String, m: SessionMetaDisk, mt: Int): PersistedSessionUsageMeta =
+    PersistedSessionUsageMeta {
+        sessionId: sid,
+        lastModel: m.lastModel,
+        lastCallAtMs: m.lastCallAtMs,
+        modelCalls: m.modelCalls,
+        inputTokens: m.inputTokens,
+        cachedTokens: m.cachedTokens,
+        outputTokens: m.outputTokens,
+        thinkingTokens: m.thinkingTokens,
+        durationMs: m.durationMs,
+        cliSessionId: m.cliSessionId,
+        cliProvider: m.cliProvider,
+        cliAccountId: m.cliAccountId,
+        fallbackMtimeMs: mt,
+    }
+
+/// List all persisted Router session metadata files (`router.meta.json` and `router_*.meta.json`),
+/// including those with `cliSessionId` set even if their cumulative usage counters are still zero.
+pub def listAllRouterSessionMetas(dataDir: String): List PersistedSessionUsageMeta = {
+    let sDir = pathJoin(dataDir, "sessions");
+    if (!isDir(sDir)) {
+        Nil
+    } else match readDir(sDir) {
+        Err(_) -> Nil,
+        Ok(names) -> listFilterMap(names, (nm: String) -> {
+            if (strEndsWith(nm, ".meta.json")) {
+                let sid = strSlice(nm, 0, strLen(nm) - 10);
+                if (isRouterSessionId(sid)) {
+                    let m = loadSessionMetaDisk(dataDir, sid);
+                    if (sessionHasAnyUsageCounters(m) || strTrim(m.cliSessionId) != "") {
+                        let mt = match fileMtimeMs(sessionMetaPath(dataDir, sid)) { Ok(t) -> t, Err(_) -> 0 };
+                        Some(toPersistedSessionUsageMeta(sid, m, mt))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }),
+    }
+}
+
+def sessionHasAnyUsageCounters(m: SessionMetaDisk): Bool =
+    m.modelCalls > 0 || m.inputTokens > 0 || m.cachedTokens > 0 || m.outputTokens > 0 || m.thinkingTokens > 0
+
+/// Scan `<dataDir>/sessions/` for `*.meta.json` and legacy `*.usage.json` files containing usage counters.
+pub def listPersistedSessionUsageMetas(dataDir: String): List PersistedSessionUsageMeta = {
+    let sDir = pathJoin(dataDir, "sessions");
+    if (!isDir(sDir)) {
+        Nil
+    } else match readDir(sDir) {
+        Err(_) -> Nil,
+        Ok(names) -> {
+            let sids = listRev(listFold(names, Nil, (acc: List String, nm: String) -> {
+                let sidOpt = if (strEndsWith(nm, ".meta.json")) {
+                    Some(strSlice(nm, 0, strLen(nm) - 10))
+                } else if (strEndsWith(nm, ".usage.json")) {
+                    Some(strSlice(nm, 0, strLen(nm) - 11))
+                } else {
+                    None
+                };
+                match sidOpt {
+                    Some(sid) if (sid != "" && !contains(acc, sid)) -> Cons(sid, acc),
+                    _ -> acc,
+                }
+            }));
+            listFilterMap(sids, (sid: String) -> {
+                let metaP = sessionMetaPath(dataDir, sid);
+                let usageP = pathJoin(sDir, sid + ".usage.json");
+                let mMeta = loadSessionMetaDisk(dataDir, sid);
+                let mEff = if (sessionHasAnyUsageCounters(mMeta)) {
+                    mMeta
+                } else {
+                    match loadJsonValue(usageP) {
+                        Some(uv) -> fromVal(uv),
+                        None -> mMeta,
+                    }
+                };
+                if (sessionHasAnyUsageCounters(mEff)) {
+                    let mtMeta = if (fileExists(metaP)) match fileMtimeMs(metaP) { Ok(t) -> t, Err(_) -> 0 } else 0;
+                    let mtUsage = if (fileExists(usageP)) match fileMtimeMs(usageP) { Ok(t) -> t, Err(_) -> 0 } else 0;
+                    let mtJsonl = match fileMtimeMs(pathJoin(sDir, sid + ".jsonl")) { Ok(t) -> t, Err(_) -> 0 };
+                    let mt = if (mtMeta > 0) mtMeta else if (mtUsage > 0) mtUsage else mtJsonl;
+                    Some(toPersistedSessionUsageMeta(sid, mEff, mt))
+                } else {
+                    None
+                }
+            })
+        },
+    }
+}
+
+/// Persist lightweight session runtime metadata (`lastModel`, `lastPromptTokens`, `lastCallAtMs`)
+/// while preserving cumulative usage counters and CLI session metadata.
+pub def saveSessionMeta(
+    dataDir: String,
+    sessionId: String,
+    lastModel: String,
+    lastPromptTokens: Int,
+    lastCallAtMs: Int
+): Result Void String = {
+    let m = loadSessionMetaDisk(dataDir, sessionId);
+    let handled = if (isRouterSessionId(sessionId)) m.routerHandledSeq else 0;
+    saveSessionMetaDisk(dataDir, sessionId, SessionMetaDisk {
+        ..m,
+        lastModel: lastModel,
+        lastPromptTokens: lastPromptTokens,
+        lastCallAtMs: lastCallAtMs,
+        routerHandledSeq: handled,
+    })
+}
+
+def loadSessionMeta(dataDir: String, sessionId: String): (String, Int, Int) = {
+    let m = loadSessionMetaDisk(dataDir, sessionId);
+    (m.lastModel, m.lastPromptTokens, m.lastCallAtMs)
+}
+
+def emptySession(sessionId: String): SessionState = SessionState {
+    sessionId: sessionId,
+    generation: 1,
+    compactedThrough: 0,
+    lastCallAtMs: 0,
+    lastModel: "",
+    lastPromptTokens: 0,
+    estPromptTokens: 0,
+    entries: Nil,
+    lastHandover: None,
+}
+
+def parseSessionEntryTsAndSeq(rawLine: String): Option (Int, Int) = {
+    let trimmed = strTrim(rawLine);
+    if (trimmed == "") {
+        None
+    } else match jsonParse(trimmed) {
+        Ok(v) -> match v {
+            VObj(_) -> Some((valInt(v, "ts_ms", 0), valInt(v, "seq", 0))),
+            _ -> None,
+        },
+        Err(_) -> None,
+    }
+}
+
+/// Read only the `(tsMs, seq)` of the last valid entry in a session's `.jsonl` file in O(last line)
+/// via zero-copy `withMmap` backward scan (falling back to `readFile` if `withMmap` fails).
+pub def loadSessionLastTsAndSeq(dataDir: String, sessionId: String): (Int, Int) = {
+    let p = sessionFilePath(dataDir, sessionId);
+    if (!fileExists(p)) {
+        (0, 0)
+    } else match fileSize(p) {
+        Some(sz) if (sz > 0) -> match withMmap(p, (mm) -> {
+            let endPos = cell mmapLen(mm);
+            let found: Cell (Option (Int, Int)) = cell None;
+            while (@endPos > 0 && match @found { Some(_) -> false, None -> true }) {
+                while (@endPos > 0 && {
+                    let b = mmapByteAt(mm, @endPos - 1);
+                    b == 10 || b == 13 || b == 32 || b == 9
+                }) {
+                    endPos <- @endPos - 1
+                };
+                if (@endPos > 0) {
+                    let lineEnd = @endPos;
+                    let startPos = cell (lineEnd - 1);
+                    while (@startPos > 0 && mmapByteAt(mm, @startPos - 1) != 10) {
+                        startPos <- @startPos - 1
+                    };
+                    let lineStart = @startPos;
+                    let line = mmapSliceToString(mm, lineStart, lineEnd - lineStart);
+                    match parseSessionEntryTsAndSeq(line) {
+                        Some(pair) -> found <- Some(pair),
+                        None -> endPos <- lineStart,
+                    }
+                }
+            };
+            match @found {
+                Some(pair) -> pair,
+                None -> (0, 0),
+            }
+        }) {
+            Ok(pair) -> pair,
+            Err(_) -> match readFile(p) {
+                Err(_) -> (0, 0),
+                Ok(raw) -> {
+                    let lastPair = cell (0, 0);
+                    for line in strSplitChar(raw, '\n') {
+                        match parseSessionEntryTsAndSeq(line) {
+                            Some(pair) -> lastPair <- pair,
+                            None -> (),
+                        }
+                    };
+                    @lastPair
+                },
+            },
+        },
+        _ -> (0, 0),
+    }
+}
+
+/// Load a Session from its append-only JSONL file (creates empty generation 1 if absent).
+pub def loadSession(dataDir: String, sessionId: String): SessionState = {
+    let p = sessionFilePath(dataDir, sessionId);
+    if (!fileExists(p)) {
+        emptySession(sessionId)
+    } else {
+        match readFile(p) {
+            Err(_) -> emptySession(sessionId),
+            Ok(raw) -> {
+                let (entriesRev, gen, compacted, lastTs) = listFold(
+                    strSplitChar(raw, '\n'),
+                    (Nil, 1, 0, 0),
+                    (acc: (List TranscriptEntry, Int, Int, Int), line: String) -> {
+                        let (eRev, g, comp, lt) = acc;
+                        let trimmed = strTrim(line);
+                        if (trimmed == "") {
+                            acc
+                        } else match jsonParse(trimmed) {
+                            Ok(v) -> match decodeEntry(v) {
+                                Some(e) -> {
+                                    let ng = if (e.generation > g) e.generation else g;
+                                    let nc = if (e.role == RoleHandover) {
+                                        match parseInt(e.toolCallId) {
+                                            Ok(b) if (b > comp) -> b,
+                                            _ -> comp,
+                                        }
+                                    } else {
+                                        comp
+                                    };
+                                    let nlt = if (e.role == RoleAssistant && e.tsMs > lt) e.tsMs else lt;
+                                    (Cons(e, eRev), ng, nc, nlt)
+                                },
+                                None -> acc,
+                            },
+                            Err(_) -> acc,
+                        }
+                    }
+                );
+                let entries = listRev(entriesRev);
+                let (metaModel, metaTokens, metaCallAt) = loadSessionMeta(dataDir, sessionId);
+                let effLastTs = if (metaCallAt > lastTs) metaCallAt else lastTs;
+                SessionState {
+                    sessionId: sessionId,
+                    generation: gen,
+                    compactedThrough: compacted,
+                    lastCallAtMs: effLastTs,
+                    lastModel: metaModel,
+                    lastPromptTokens: metaTokens,
+                    estPromptTokens: estimateLiveTokens(entries, compacted),
+                    entries: entries,
+                    lastHandover: None,
+                }
+            },
+        }
+    }
+}
+
+/// Append a single entry to the session's JSONL file and return the updated SessionState.
+pub def appendSessionEntry(dataDir: String, session: SessionState, entry: TranscriptEntry): Result SessionState String = {
+    let _ = ensureLayout(dataDir)?;
+    let p = sessionFilePath(dataDir, session.sessionId);
+    let existing = if (fileExists(p)) {
+        match readFile(p) {
+            Ok(s) -> s,
+            Err(_) -> "",
+        }
+    } else {
+        ""
+    };
+    let line = jsonStringify(encodeEntry(entry)) + "\n";
+    let _ = writeFileAtomic(p, existing + line)?;
+    let nextEntries = listAppendOne(session.entries, entry);
+    let nextLastCall = if (entry.role == RoleAssistant) entry.tsMs else session.lastCallAtMs;
+    Ok(SessionState {
+        ..session,
+        lastCallAtMs: nextLastCall,
+        estPromptTokens: estimateLiveTokens(nextEntries, session.compactedThrough),
+        entries: nextEntries,
+    })
+}
+
+/// In-memory `(lastSeq, generation, lastFileSize)` cursor eliminating O(N²) full `.jsonl`
+/// re-parsing during streaming CLI turns while automatically resyncing if an external writer
+/// appends to the session file under the session lock.
+pub data SessionAppendCursor {
+    lastSeq: Cell Int,
+    generation: Cell Int,
+    lastFileSize: Cell Int,
+    resyncCount: Cell Int,
+}
+
+pub def newSessionAppendCursor(): SessionAppendCursor = SessionAppendCursor {
+    lastSeq: cell 0,
+    generation: cell 1,
+    lastFileSize: cell (-1),
+    resyncCount: cell 0,
+}
+
+def scanSessionSeqAndGen(raw: String): (Int, Int) = {
+    let maxSeq = cell 0;
+    let maxGen = cell 1;
+    forEach(strSplitChar(raw, '\n'), (line: String) -> {
+        let trimmed = strTrim(line);
+        if (trimmed != "") {
+            match jsonParse(trimmed) {
+                Ok(v) -> {
+                    let sq = valInt(v, "seq", 0);
+                    let gn = valInt(v, "generation", 1);
+                    if (sq > @maxSeq) { maxSeq <- sq };
+                    if (gn > @maxGen) { maxGen <- gn }
+                },
+                Err(_) -> (),
+            }
+        }
+    });
+    (@maxSeq, @maxGen)
+}
+
+/// Append a single `TranscriptEntry` using an in-memory `SessionAppendCursor` (call under
+/// `withTaskSessionLock` / `withSpaceSessionLock`). Skips full `.jsonl` JSON parsing whenever
+/// the file size matches `cursor.lastFileSize`, resyncing transparently if modified externally.
+pub def appendSessionEntryWithCursor(
+    dataDir: String,
+    sessionId: String,
+    cursor: SessionAppendCursor,
+    makeEntry: (Int, Int) -> TranscriptEntry
+): Result TranscriptEntry String = {
+    let _ = ensureLayout(dataDir)?;
+    let p = sessionFilePath(dataDir, sessionId);
+    let diskSize = match fileSize(p) {
+        Some(sz) -> sz,
+        None -> 0,
+    };
+    let existing = if (fileExists(p)) {
+        match readFile(p) {
+            Ok(s) -> s,
+            Err(_) -> "",
+        }
+    } else {
+        ""
+    };
+    if (@(cursor.lastFileSize) != diskSize) {
+        let (maxSeq, maxGen) = scanSessionSeqAndGen(existing);
+        cursor.lastSeq <- maxSeq;
+        cursor.generation <- maxGen;
+        cursor.resyncCount <- @(cursor.resyncCount) + 1
+    };
+    let nextSq = @(cursor.lastSeq) + 1;
+    let gen = @(cursor.generation);
+    let entry = makeEntry(nextSq, gen);
+    let line = jsonStringify(encodeEntry(entry)) + "\n";
+    let _ = writeFileAtomic(p, existing + line)?;
+    cursor.lastSeq <- nextSq;
+    cursor.lastFileSize <- strLen(existing) + strLen(line);
+    Ok(entry)
+}
+
+
+// ---------------------------------------------------------------------------
+// Versioned Workspace Memory (`WORKSPACE_MEMORY.md` & `spaces/<id>/MEMORY.md`)
+// ---------------------------------------------------------------------------
+
+def memoryPath(dataDir: String): String = pathJoin(dataDir, "WORKSPACE_MEMORY.md")
+
+pub def spaceMemoryPath(dataDir: String, spaceId: String): String =
+    pathJoin(pathJoin(pathJoin(dataDir, "spaces"), normalizeSpaceId(spaceId)), "MEMORY.md")
+
+def loadMemoryFromPath(p: String): WorkspaceMemory = {
+    if (!fileExists(p)) {
+        WorkspaceMemory { version: 0, updatedAtMs: 0, content: "" }
+    } else {
+        match readFile(p) {
+            Err(_) -> WorkspaceMemory { version: 0, updatedAtMs: 0, content: "" },
+            Ok(raw) -> {
+                let lines = strSplitChar(raw, '\n');
+                let ver = cell 1;
+                let ts = cell 0;
+                let body = bytesNew();
+                let first = cell true;
+                forEach(lines, (line: String) -> {
+                    if (@first && strStartsWith(line, "<!-- loom-memory:")) {
+                        forEach(strSplitChar(line, ':'), (part: String) -> {
+                            if (strStartsWith(part, "v=")) {
+                                match parseInt(strSlice(part, 2, strLen(part))) {
+                                    Ok(v) -> ver <- v,
+                                    Err(_) -> (),
+                                }
+                            } else if (strStartsWith(part, "ts=")) {
+                                let restStr = strSlice(part, 3, strLen(part));
+                                let numPart = match strSplitChar(restStr, ' ') {
+                                    Cons(h, _) -> h,
+                                    Nil -> restStr,
+                                };
+                                match parseInt(numPart) {
+                                    Ok(t) -> ts <- t,
+                                    Err(_) -> (),
+                                }
+                            }
+                        });
+                        first <- false
+                    } else {
+                        first <- false;
+                        let _ = bytesPushStr(body, line);
+                        let _ = bytesPushStr(body, "\n");
+                        ()
+                    }
+                });
+                WorkspaceMemory {
+                    version: @ver,
+                    updatedAtMs: @ts,
+                    content: strTrim(bytesToString(body)),
+                }
+            },
+        }
+    }
+}
+
+pub def loadMemory(dataDir: String): WorkspaceMemory = loadMemoryFromPath(memoryPath(dataDir))
+
+pub def loadSpaceMemory(dataDir: String, spaceId: String): WorkspaceMemory =
+    loadMemoryFromPath(spaceMemoryPath(dataDir, spaceId))
+
+pub def saveMemory(dataDir: String, prevVersion: Int, content: String, nowMs: Int): Result WorkspaceMemory String = {
+    let _ = ensureLayout(dataDir)?;
+    let nextVer = prevVersion + 1;
+    let header = "<!-- loom-memory:v=" + intToStr(nextVer) + ":ts=" + intToStr(nowMs) + " -->\n";
+    let _ = writeFileAtomic(memoryPath(dataDir), header + content + "\n")?;
+    Ok(WorkspaceMemory {
+        version: nextVer,
+        updatedAtMs: nowMs,
+        content: content,
+    })
+}
+
+pub def saveSpaceMemory(
+    dataDir: String,
+    spaceId: String,
+    prevVersion: Int,
+    content: String,
+    nowMs: Int
+): Result WorkspaceMemory String = {
+    let _ = ensureLayout(dataDir)?;
+    let sid = normalizeSpaceId(spaceId);
+    let spDir = pathJoin(pathJoin(dataDir, "spaces"), sid);
+    let _ = mkdirAll(spDir)?;
+    let nextVer = prevVersion + 1;
+    let header = "<!-- loom-memory:v=" + intToStr(nextVer) + ":ts=" + intToStr(nowMs) + " -->\n";
+    let _ = writeFileAtomic(pathJoin(spDir, "MEMORY.md"), header + content + "\n")?;
+    Ok(WorkspaceMemory {
+        version: nextVer,
+        updatedAtMs: nowMs,
+        content: content,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Read-only External Reference Memories (`[[external_memories]]`)
+// ---------------------------------------------------------------------------
+
+def matchesExcludeSubstr(text: String, excludes: List String): Bool = match excludes {
+    Nil -> false,
+    Cons(_, _) -> {
+        let lowText = toLowerAscii(text);
+        listAny(excludes, (pat: String) -> {
+            let p = strTrim(pat);
+            p != "" && strContains(lowText, toLowerAscii(p))
+        })
+    },
+}
+
+def collapseWhitespaceLine(s: String): String = {
+    let trimmed = strTrim(s);
+    let n = strLen(trimmed);
+    let b = bytesNew();
+    let i = cell 0;
+    let prevSpace = cell false;
+    while (@i < n) {
+        let ch = strByteAt(trimmed, @i);
+        if (ch == 10 || ch == 13 || ch == 9) {
+            if (!@prevSpace) {
+                let _ = bytesPushStr(b, " ");
+                prevSpace <- true
+            }
+        } else {
+            let _ = bytesPushStr(b, strSlice(trimmed, @i, @i + 1));
+            prevSpace <- (ch == 32)
+        };
+        i <- @i + 1
+    };
+    strTrim(bytesToString(b))
+}
+
+/// Split Hermes memory files on UTF-8 `§` (0xC2 0xA7) entry delimiters into bullet points.
+def normalizeHermesMemoryText(raw: String, excludes: List String): String = {
+    let n = strLen(raw);
+    let out = bytesNew();
+    let segStart = cell 0;
+    let i = cell 0;
+    let count = cell 0;
+    while (@i <= n) {
+        let isSep = @i + 1 < n && strByteAt(raw, @i) == 194 && strByteAt(raw, @i + 1) == 167;
+        let isEnd = @i == n;
+        if (isSep || isEnd) {
+            let entry = collapseWhitespaceLine(strSlice(raw, @segStart, @i));
+            if (entry != "" && !matchesExcludeSubstr(entry, excludes)) {
+                if (@count > 0) {
+                    let _ = bytesPushStr(out, "\n");
+                    ()
+                };
+                let _ = bytesPushStr(out, "- ");
+                let _ = bytesPushStr(out, entry);
+                count <- @count + 1
+            };
+            if (isSep) {
+                i <- @i + 2;
+                segStart <- @i
+            } else {
+                i <- @i + 1
+            }
+        } else {
+            i <- @i + 1
+        }
+    };
+    strTrim(bytesToString(out))
+}
+
+def normalizeMarkdownMemoryText(raw: String, excludes: List String): String = {
+    let lines = strSplitChar(raw, '\n');
+    let out = bytesNew();
+    let first = cell true;
+    forEach(lines, (line: String) -> {
+        if (@first && strStartsWith(line, "<!-- loom-memory:")) {
+            first <- false
+        } else {
+            first <- false;
+            if (!matchesExcludeSubstr(line, excludes)) {
+                let _ = bytesPushStr(out, line);
+                let _ = bytesPushStr(out, "\n");
+                ()
+            }
+        }
+    });
+    strTrim(bytesToString(out))
+}
+
+def truncateUtf8Bytes(s: String, maxBytes: Int): (String, Bool) = {
+    let n = strLen(s);
+    if (maxBytes <= 0 || n <= maxBytes) {
+        (s, false)
+    } else {
+        let endIdx = cell maxBytes;
+        while (@endIdx > 0 && strByteAt(s, @endIdx) >= 128 && strByteAt(s, @endIdx) < 192) {
+            endIdx <- @endIdx - 1
+        };
+        (strTrim(strSlice(s, 0, @endIdx)), true)
+    }
+}
+
+/// Hot-load read-only external memory files configured via `[[external_memories]]`.
+/// Missing or unreadable files are skipped silently so cross-machine configs stay portable.
+pub def loadExternalMemories(sources: List ExternalMemorySource): List ExternalMemoryEntry =
+    listFilterMap(sources, (src: ExternalMemorySource) ->
+        if (fileExists(src.path)) {
+            match readFile(src.path) {
+                Ok(raw) -> {
+                    let normalized = if (src.format == "hermes") {
+                        normalizeHermesMemoryText(raw, src.excludeContains)
+                    } else {
+                        normalizeMarkdownMemoryText(raw, src.excludeContains)
+                    };
+                    if (normalized != "") {
+                        let (clipped, wasTruncated) = truncateUtf8Bytes(normalized, src.maxBytes);
+                        let finalText = if (wasTruncated) clipped + "\n...(truncated)" else clipped;
+                        Some(ExternalMemoryEntry {
+                            name: src.name,
+                            path: src.path,
+                            content: finalText,
+                            truncated: wasTruncated,
+                        })
+                    } else {
+                        None
+                    }
+                },
+                Err(_) -> None,
+            }
+        } else {
+            None
+        }
+    )
+
+/// Format mounted read-only external memories for Router and Worker prompt injection.
+pub def formatExternalMemoriesSection(entries: List ExternalMemoryEntry): String = match entries {
+    Nil -> "",
+    Cons(_, _) -> {
+        let b = bytesNew();
+        let _ = bytesPushStr(b, "## External Reference Memories (read-only — never edit these files; write Loom updates to Loom's own Memory instead)\n");
+        forEach(entries, (e: ExternalMemoryEntry) -> {
+            let _ = bytesPushStr(b, "### ");
+            let _ = bytesPushStr(b, e.name);
+            let _ = bytesPushStr(b, " (`");
+            let _ = bytesPushStr(b, e.path);
+            let _ = bytesPushStr(b, "`, read-only)\n");
+            let _ = bytesPushStr(b, e.content);
+            let _ = bytesPushStr(b, "\n\n");
+            ()
+        });
+        strTrim(bytesToString(b))
+    },
+}
+
+
+// ---------------------------------------------------------------------------
+// Persisted Composer Drafts (`drafts.json`)
+// ---------------------------------------------------------------------------
+
+def draftsFilePath(dataDir: String): String = pathJoin(dataDir, "drafts.json")
+
+/// Validated canonical composer draft key (`"router:<spaceId>"` or `"task:<taskId>"`, path-safe).
+pub opaque data DraftTargetKey(String): Eq
+
+/// Extract the validated canonical string from a `DraftTargetKey`.
+pub def draftTargetKeyStr(key: DraftTargetKey): String = match key {
+    DraftTargetKey(s) -> s,
+}
+
+/// Validate and canonicalize a raw draft `target_key` into an invariant-enforced `DraftTargetKey`.
+pub def parseDraftTargetKey(raw: String): Result DraftTargetKey String = match parseDraftTarget(raw) {
+    Ok(DraftTargetRouter(sp)) -> Ok(DraftTargetKey(routerDraftKey(sp))),
+    Ok(DraftTargetTask(tid)) -> Ok(DraftTargetKey(taskDraftKey(tid))),
+    Err(e) -> Err(e),
+}
+
+/// Validate and canonicalize a draft `target_key` (`"router:<spaceId>"` or `"task:<taskId>"`).
+pub def normalizeDraftTargetKey(raw: String): Result String String =
+    match parseDraftTargetKey(raw) {
+        Ok(k) -> Ok(draftTargetKeyStr(k)),
+        Err(e) -> Err(e),
+    }
+
+/// Filter attachment refs against `<dataDir>/artifacts/`, dropping any invalid or deleted files
+/// so restored drafts never render broken image/file chips.
+pub def filterValidDraftAttachments(dataDir: String, atts: List AttachmentRef): List AttachmentRef =
+    listFilterMap(atts, (a: AttachmentRef) ->
+        match parseArtifactName(a.name) {
+            Ok(safeName) -> {
+                let fullPath = artifactFullPath(dataDir, safeName);
+                if (fileExists(fullPath)) {
+                    let stored = artifactNameStr(safeName);
+                    let disp = if (strTrim(a.displayName) != "") strTrim(a.displayName) else stored;
+                    let mm = if (strTrim(a.mimeType) != "") strTrim(a.mimeType) else mimeTypeFromName(disp);
+                    let sz = match fileSize(fullPath) {
+                        Some(n) -> n,
+                        None -> a.sizeBytes,
+                    };
+                    Some(AttachmentRef {
+                        name: stored,
+                        displayName: disp,
+                        mimeType: mm,
+                        sizeBytes: sz,
+                    })
+                } else {
+                    None
+                }
+            },
+            Err(_) -> None,
+        }
+    )
+
+data DraftDiskEntry : LenientFromVal, ToVal {
+    text: String,
+    attachments: List AttachmentRef,
+    quoteAuthor: String,
+    quoteText: String,
+    updatedAtMs: Int,
+}
+
+def encodeComposerDraftValue(d: ComposerDraft): Value = toVal(DraftDiskEntry {
+    text: d.text,
+    attachments: listMap(d.attachments, (a: AttachmentRef) -> AttachmentRef {
+        ..a,
+        displayName: if (a.displayName != "") a.displayName else a.name,
+    }),
+    quoteAuthor: d.quoteAuthor,
+    quoteText: d.quoteText,
+    updatedAtMs: d.updatedAtMs,
+})
+
+def decodeComposerDraftEntry(dataDir: String, rawKey: String, v: Value): Option ComposerDraft =
+    match normalizeDraftTargetKey(rawKey) {
+        Err(_) -> None,
+        Ok(key) -> match v {
+            VObj(_) -> {
+                let raw: DraftDiskEntry = fromVal(v);
+                let validAtts = filterValidDraftAttachments(dataDir, decodeAttachments(v));
+                let qAuthor = if (strLen(strTrim(raw.quoteText)) > 0) {
+                    let qa = strTrim(raw.quoteAuthor);
+                    if (qa != "") qa else "Loom"
+                } else {
+                    ""
+                };
+                let draft = ComposerDraft {
+                    targetKey: key,
+                    text: raw.text,
+                    attachments: validAtts,
+                    updatedAtMs: raw.updatedAtMs,
+                    quoteText: raw.quoteText,
+                    quoteAuthor: qAuthor,
+                };
+                if (isComposerDraftEmpty(draft)) None else Some(draft)
+            },
+            _ -> None,
+        },
+    }
+
+/// Load all valid non-empty persisted composer drafts from `<dataDir>/drafts.json`,
+/// filtering out any missing/deleted artifact references.
+pub def loadDrafts(dataDir: String): List ComposerDraft =
+    match loadJsonValue(draftsFilePath(dataDir)) {
+        Some(VObj(entries)) -> listFilterMap(entries, (pair: (String, Value)) -> match pair {
+            (k, v) -> decodeComposerDraftEntry(dataDir, k, v),
+        }),
+        _ -> Nil,
+    }
+
+/// Atomically persist the full non-empty composer drafts map to `<dataDir>/drafts.json`.
+pub def saveDrafts(dataDir: String, drafts: List ComposerDraft): Result Void String = {
+    let nonEmpty = listFilter(drafts, (d: ComposerDraft) -> !isComposerDraftEmpty(d));
+    let fields = listMap(nonEmpty, (d: ComposerDraft) -> (d.targetKey, encodeComposerDraftValue(d)));
+    saveJsonPrettyFile(dataDir, draftsFilePath(dataDir), VObj(fields))
+}
+
+/// Upsert or prune a single target's composer draft in `<dataDir>/drafts.json`.
+/// When text, valid attachments, and quote are all empty, the entry is automatically removed.
+pub def upsertDraft(
+    dataDir: String,
+    rawTargetKey: String,
+    text: String,
+    attachments: List AttachmentRef,
+    quoteAuthor: String,
+    quoteText: String,
+    nowMs: Int
+): Result (Option ComposerDraft) String = {
+    let key = normalizeDraftTargetKey(rawTargetKey)?;
+    let validAtts = filterValidDraftAttachments(dataDir, attachments);
+    let qText = if (strLen(strTrim(quoteText)) > 0) quoteText else "";
+    let qAuthor = if (qText != "") {
+        let qa = strTrim(quoteAuthor);
+        if (qa != "") qa else "Loom"
+    } else {
+        ""
+    };
+    let candidate = ComposerDraft {
+        targetKey: key,
+        text: text,
+        attachments: validAtts,
+        quoteAuthor: qAuthor,
+        quoteText: qText,
+        updatedAtMs: nowMs,
+    };
+    let existing = loadDrafts(dataDir);
+    let kept = listFilter(existing, (d: ComposerDraft) -> d.targetKey != key);
+    if (isComposerDraftEmpty(candidate)) {
+        if (listLen(kept) != listLen(existing) || fileExists(draftsFilePath(dataDir))) {
+            let _ = saveDrafts(dataDir, kept)?;
+            ()
+        };
+        Ok(None)
+    } else {
+        let next = listAppend(kept, [candidate]);
+        let _ = saveDrafts(dataDir, next)?;
+        Ok(Some(candidate))
+    }
+}
+
+/// Delete a single target's persisted composer draft if present. Returns `true` if an entry was removed.
+pub def deleteDraft(dataDir: String, rawTargetKey: String): Result Bool String = {
+    let key = normalizeDraftTargetKey(rawTargetKey)?;
+    if (!fileExists(draftsFilePath(dataDir))) {
+        Ok(false)
+    } else {
+        let existing = loadDrafts(dataDir);
+        let kept = listFilter(existing, (d: ComposerDraft) -> d.targetKey != key);
+        if (listLen(kept) == listLen(existing)) {
+            Ok(false)
+        } else {
+            let _ = saveDrafts(dataDir, kept)?;
+            Ok(true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Message Idempotency Store (`<dataDir>/idempotency.json`, FIFO <= 500)
+// ---------------------------------------------------------------------------
+
+pub data IdempotencyRecord : Eq {
+    key: String,
+    tsMs: Int,
+    reply: String,
+}
+
+pub def maxIdempotencyEntries(): Int = 500
+
+pub def idempotencyFilePath(dataDir: String): String =
+    pathJoin(dataDir, "idempotency.json")
+
+def decodeIdempotencyRecord(v: Value): Option IdempotencyRecord = {
+    let k = strTrim(valStr(v, "key", ""));
+    if (k == "") {
+        None
+    } else {
+        Some(IdempotencyRecord {
+            key: k,
+            tsMs: valInt(v, "tsMs", 0),
+            reply: valStr(v, "reply", ""),
+        })
+    }
+}
+
+def encodeIdempotencyRecord(r: IdempotencyRecord): Value = VObj([
+    ("key", VStr(r.key)),
+    ("tsMs", VInt(r.tsMs)),
+    ("reply", VStr(r.reply)),
+])
+
+pub def loadIdempotencyRecords(dataDir: String): List IdempotencyRecord =
+    match loadJsonValue(idempotencyFilePath(dataDir)) {
+        Some(VObj(fs)) -> match objGet(fs, "entries") {
+            Some(VArr(items)) -> listFilterMap(items, decodeIdempotencyRecord),
+            _ -> Nil,
+        },
+        Some(VArr(items)) -> listFilterMap(items, decodeIdempotencyRecord),
+        _ -> Nil,
+    }
+
+pub def lookupIdempotencyRecord(dataDir: String, key: String): Option IdempotencyRecord = {
+    let clean = strTrim(key);
+    if (clean == "") None
+    else findMap(loadIdempotencyRecords(dataDir), (r: IdempotencyRecord) -> if (r.key == clean) Some(r) else None)
+}
+
+def dropFirstN(xs: List a, n: Int): List a = {
+    let cur = cell xs;
+    let rem = cell n;
+    while (@rem > 0 && match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Cons(_, tail) -> {
+                cur <- tail;
+                rem <- @rem - 1
+            },
+            Nil -> (),
+        }
+    };
+    @cur
+}
+
+pub def recordIdempotencyRecord(dataDir: String, key: String, reply: String, tsMs: Int): Result Void String = {
+    let clean = strTrim(key);
+    if (clean == "") {
+        Ok(())
+    } else {
+        let _ = ensureLayout(dataDir)?;
+        let existing = loadIdempotencyRecords(dataDir);
+        let deduped = listFilter(existing, (r: IdempotencyRecord) -> r.key != clean);
+        let appended = listAppend(deduped, [IdempotencyRecord { key: clean, tsMs: tsMs, reply: reply }]);
+        let total = listLen(appended);
+        let cap = maxIdempotencyEntries();
+        let trimmed = if (total > cap) dropFirstN(appended, total - cap) else appended;
+        let doc = VObj([("entries", VArr(listMap(trimmed, encodeIdempotencyRecord)))]);
+        writeFileAtomic(idempotencyFilePath(dataDir), jsonStringify(doc) + "\n")
+    }
+}
+

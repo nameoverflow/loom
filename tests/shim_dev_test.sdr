@@ -1,0 +1,1769 @@
+/// Loom-shim zero-downtime reattach, offset continuity, and Dev Supervisor lifecycle tests.
+
+use std.codec.{VBool, VInt, VObj, VStr}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanRecv, mvarNew, mvarPut, mvarTake, spawn}
+use std.control.{forEach}
+use std.list.{listAny, listLen, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strJoin, strStartsWith, strTrim}
+use sys.fs.{fileExists, mkdirAll, readFile, removeDirAll, removeFile, writeFileAtomic}
+use sys.proc.{childPid, command, run, spawn as procSpawn}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{stringify as jsonStringify}
+use types.*
+use store.{appendSessionEntry, appendSessionEntryWithCursor, ensureLayout, loadConfig, loadRouterCliSession, loadRouterHandledSeqForSession, loadSession, loadTask, newSessionAppendCursor, saveTask}
+use runtime.{ProtoClaudeStream, ProtoCodexAppServer, WakeNotice, claimSpaceRouterActor, clearTaskPendingInputs, clearTaskWorkerLive, consumeSpaceRouterWakePending, detachHubOnDrain, disposePersistentSession, drainWakeNoticesForSpace, endPendingEventDispatch, enqueueOrClaimTaskActorWithSeq, enqueueWakeNotice, finishOrContinueSpaceRouterActor, finishWakeRunnerForSpace, getPersistentActiveTurnId, getPersistentRemoteSessionId, getPersistentSession, hasLiveTaskWorker, hubAccountPool, hubDevBusySnapshot, isAnyRouterRunning, liveTaskWorkerCount, markHubEventConsumerActive, markSpaceRouterShimHosted, markSpaceRouterWakePending, markTaskShimHosted, markTaskWorkerLive, newStandaloneHub, putPersistentSession, beginHandoverBusy, endHandoverBusy, markPersistentOffsetPersisted, releaseTaskActorAndClearLive, setSpaceRouterRunning, setTaskProgress, shutdownHub, updatePersistentShimCtx}
+use persistent_cli.{PEvToolCall, PTurnDetached, PTurnOk, PersistentEvent, reattachPersistentHandleFromShim, runTurnOnPersistentHandleWithAttach}
+use dev_supervisor.{BusyState, WatchDeferGit, WatchIdle, WatchStartBuild, buildDevReloadDecision, clearDevReloadStatus, consumeForceReload, evaluateDevWatchTick, initialDevWatchState, isGitMergeOrRebaseInProgress, isUiBuildFresh, onDevBuildFailed, onDevBuildSucceeded, readDevReloadStatus, requestForceReload, scanBackendSources, scanBackendSourcesWithOptions, shouldDeferReloadForBusy, writeDevReloadStatus}
+use shim.{ActiveTurnCtx, ShimCtx, ShimEvExit, ShimEvReplayDone, ShimEvStarted, ShimEvStdout, ShimEventRing, ShimProtoCustom, ShimProtoPersistent, ShimRouter, ShimServerOpts, ShimSteerEntry, ShimWorker, cleanupStaleRunners, currentPid, emptyActiveTurn, encodeShimCtx, isOsPidAlive, isShimInTurn, listRunnerIds, loadShimCtx, loadShimMeta, newShimEventRing, newUnixLineReader, parseShimCtx, parseShimEventLine, parseShimKind, parseShimProtocol, runnerCtxPath, runnerLogPath, runnerMetaPath, runnerSockPath, runShimServer, saveShimCtx, shimAckDone, shimAttachStream, shimCancel, shimRingPush, shimRingSnapshotAsc, shimStatus, shimWriteStdin, unixClose, unixReadLine, unixReadNextLine, unixShutdown}
+use accounts.{acquireAccount, releaseAccount, reserveRestoredAccountLoad}
+use cli_worker.{finishPersistentShimAfterSave, reattachCliRouterTurn, reattachCliWorkerTurn}
+use daemon.{spawnAsyncWorkerWithSeq}
+use loom_wire.{DevReloadStatus}
+use web_sdr.test.{testClient, testGet, testPostJson}
+use webui.{buildWebRouter, newWebState, reattachShimRunnersOnStartup}
+use test_support.{freshDir, setRouterRunning, waitCond, spawnShimServerBg, mkTestShimCtx}
+
+def testDevSupervisorStatusBusyDrainAndScan(): Void = {
+    let dir = freshDir("dev_supervisor");
+    let _ = ensureLayout(dir);
+
+    // 1. Source scanner tracks src/*.sdr + sidra.toml and ignores ui_assets.sdr & hidden/temp files
+    let repoDir = pathJoin(dir, "repo");
+    let _ = mkdirAll(pathJoin(repoDir, "src"));
+    let _ = writeFileAtomic(pathJoin(repoDir, "sidra.toml"), "name = \"demo\"\n");
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/main.sdr"), "def main(): Void = ()\n");
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/ui_assets.sdr"), "pub def x(): String = \"a\"\n");
+    let fp1 = scanBackendSources(repoDir);
+    assert(strContains(fp1, "src/main.sdr:"));
+    assert(strContains(fp1, "sidra.toml:"));
+    assert(!strContains(fp1, "ui_assets.sdr"));
+
+    // Updating ui_assets.sdr must NOT change backend fingerprint
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/ui_assets.sdr"), "pub def x(): String = \"updated-longer\"\n");
+    let fp2 = scanBackendSources(repoDir);
+    assert(fp1 == fp2);
+
+    // Updating src/main.sdr MUST change backend fingerprint
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/main.sdr"), "def main(): Void = printLn(\"v2\")\n");
+    let fp3 = scanBackendSources(repoDir);
+    assert(fp3 != fp1);
+
+    // 1b. Error-mode scanner (`includeUiAssets = true`) tracks ui_assets.sdr changes
+    let fpErr1 = scanBackendSourcesWithOptions(repoDir, true);
+    assert(strContains(fpErr1, "src/ui_assets.sdr:"));
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/ui_assets.sdr"), "pub def x(): String = \"fixed-ui-assets-content\"\n");
+    let fpErr2 = scanBackendSourcesWithOptions(repoDir, true);
+    assert(fpErr2 != fpErr1);
+    assert(scanBackendSourcesWithOptions(repoDir, false) == fp3);
+
+    // 1c. Git rebase/merge detection (normal .git directory + git worktree `.git` file)
+    assert(!isGitMergeOrRebaseInProgress(repoDir));
+    let dotGit = pathJoin(repoDir, ".git");
+    let _ = mkdirAll(dotGit);
+    assert(!isGitMergeOrRebaseInProgress(repoDir));
+    let rebaseMergeDir = pathJoin(dotGit, "rebase-merge");
+    let _ = mkdirAll(rebaseMergeDir);
+    assert(isGitMergeOrRebaseInProgress(repoDir));
+    let _ = removeDirAll(rebaseMergeDir);
+    assert(!isGitMergeOrRebaseInProgress(repoDir));
+
+    let rebaseApplyDir = pathJoin(dotGit, "rebase-apply");
+    let _ = mkdirAll(rebaseApplyDir);
+    assert(isGitMergeOrRebaseInProgress(repoDir));
+    let _ = removeDirAll(rebaseApplyDir);
+    assert(!isGitMergeOrRebaseInProgress(repoDir));
+
+    let mergeHead = pathJoin(dotGit, "MERGE_HEAD");
+    let _ = writeFileAtomic(mergeHead, "0123456789abcdef\n");
+    assert(isGitMergeOrRebaseInProgress(repoDir));
+    let _ = removeFile(mergeHead);
+    assert(!isGitMergeOrRebaseInProgress(repoDir));
+
+    // Worktree `.git` pointer file
+    let wtDir = pathJoin(dir, "wt_repo");
+    let wtGitDir = pathJoin(dir, "real_git_wt");
+    let _ = mkdirAll(wtDir);
+    let _ = mkdirAll(wtGitDir);
+    let _ = writeFileAtomic(pathJoin(wtDir, ".git"), "gitdir: " + wtGitDir + "\n");
+    assert(!isGitMergeOrRebaseInProgress(wtDir));
+    let _ = mkdirAll(pathJoin(wtGitDir, "rebase-merge"));
+    assert(isGitMergeOrRebaseInProgress(wtDir));
+    let _ = removeDirAll(pathJoin(wtGitDir, "rebase-merge"));
+    assert(!isGitMergeOrRebaseInProgress(wtDir));
+
+    // 1d. Watch state machine: defer during git rebase, auto-rescan on finish,
+    //     watch ui_assets.sdr while in error state (including mid-build fix), ignore again once ready
+    let w0 = initialDevWatchState(repoDir);
+    let _ = mkdirAll(rebaseMergeDir);
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/main.sdr"), "def main(): Void = printLn(\"mid-rebase\")\n");
+    let (w1, a1) = evaluateDevWatchTick(repoDir, w0, 1000, 450);
+    assert(a1 == WatchDeferGit && w1.wasGitBusy && w1.needsBuild);
+    // Even well past debounce window, staging build remains deferred while rebase is active
+    let (w2, a2) = evaluateDevWatchTick(repoDir, w1, 5000, 450);
+    assert(a2 == WatchDeferGit && w2.wasGitBusy && w2.needsBuild);
+    // Once rebase finishes, watcher auto-rescans and starts build after debounce
+    let _ = removeDirAll(rebaseMergeDir);
+    let (w3, a3) = evaluateDevWatchTick(repoDir, w2, 5500, 450);
+    assert(a3 == WatchIdle && !w3.wasGitBusy && w3.needsBuild);
+    let (w4, a4) = evaluateDevWatchTick(repoDir, w3, 6000, 450);
+    let (preNoUi1, preWithUi1) = match a4 {
+        WatchStartBuild { preBuildFpNoUi, preBuildFpWithUi } -> (preBuildFpNoUi, preBuildFpWithUi),
+        _ -> panic("expected WatchStartBuild after git rebase completed"),
+    };
+    assert(strContains(preWithUi1, "src/ui_assets.sdr:"));
+    assert(!strContains(preNoUi1, "src/ui_assets.sdr:"));
+
+    // Simulate staging build failure (e.g. broken ui_assets.sdr conflict markers):
+    // without further changes it must NOT spin-loop.
+    let wFail = onDevBuildFailed(w4, preWithUi1);
+    assert(wFail.lastBuildFailed);
+    let (wFailIdle, aFailIdle) = evaluateDevWatchTick(repoDir, wFail, 7000, 450);
+    assert(aFailIdle == WatchIdle && !wFailIdle.needsBuild);
+
+    // Now fix ONLY `src/ui_assets.sdr` -> error-state watcher detects it and triggers rebuild!
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/ui_assets.sdr"), "pub def x(): String = \"clean-rebuilt-ui-assets-v2\"\n");
+    let (wFix1, aFix1) = evaluateDevWatchTick(repoDir, wFailIdle, 7500, 450);
+    assert(aFix1 == WatchIdle && wFix1.needsBuild);
+    let (wFix2, aFix2) = evaluateDevWatchTick(repoDir, wFix1, 8000, 450);
+    let (preNoUi2, preWithUi2) = match aFix2 {
+        WatchStartBuild { preBuildFpNoUi, preBuildFpWithUi } -> (preBuildFpNoUi, preBuildFpWithUi),
+        _ -> panic("expected WatchStartBuild after fixing ui_assets.sdr in error state"),
+    };
+
+    // Mid-build fix race: if ui_assets.sdr is fixed AFTER preWithUi2 snapshot while build fails,
+    // the very next tick detects the change immediately.
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/ui_assets.sdr"), "pub def x(): String = \"clean-rebuilt-ui-assets-v3-mid-build\"\n");
+    let wMidFail = onDevBuildFailed(wFix2, preWithUi2);
+    let (wMid1, aMid1) = evaluateDevWatchTick(repoDir, wMidFail, 8500, 450);
+    assert(aMid1 == WatchIdle && wMid1.needsBuild);
+    let (wMid2, aMid2) = evaluateDevWatchTick(repoDir, wMid1, 9000, 450);
+    let preNoUi3 = match aMid2 {
+        WatchStartBuild { preBuildFpNoUi, preBuildFpWithUi: _ } -> preBuildFpNoUi,
+        _ -> panic("expected WatchStartBuild after mid-build ui_assets.sdr fix"),
+    };
+
+    // Once staging build succeeds, return to normal ready state where pure ui_assets.sdr edits are ignored.
+    let wReady = onDevBuildSucceeded(wMid2, preNoUi3);
+    assert(!wReady.lastBuildFailed);
+    let _ = writeFileAtomic(pathJoin(repoDir, "src/ui_assets.sdr"), "pub def x(): String = \"ready-state-pure-ui-embed-ignored\"\n");
+    let (wReady2, aReady2) = evaluateDevWatchTick(repoDir, wReady, 10000, 450);
+    assert(aReady2 == WatchIdle && !wReady2.needsBuild);
+
+    // 2. UI build freshness check detects fresh vs stale WasmGC outputs
+    let uiDir = pathJoin(repoDir, "ui");
+    let _ = mkdirAll(pathJoin(uiDir, "src"));
+    let _ = mkdirAll(pathJoin(uiDir, "web"));
+    let _ = mkdirAll(pathJoin(uiDir, "build/web"));
+    let _ = writeFileAtomic(pathJoin(uiDir, "sidra.toml"), "name = \"ui\"\n");
+    let _ = writeFileAtomic(pathJoin(uiDir, "src/main.sdr"), "def main(): Void = ()\n");
+    let _ = writeFileAtomic(pathJoin(uiDir, "web/index.html"), "<html></html>\n");
+    assert(!isUiBuildFresh(uiDir));
+    sleepMs(20);
+    let _ = writeFileAtomic(pathJoin(uiDir, "build/web/loom_ui.wasm"), "wasm");
+    let _ = writeFileAtomic(pathJoin(uiDir, "build/web/loom_ui.mjs"), "js");
+    let _ = writeFileAtomic(pathJoin(uiDir, "build/web/index.html"), "<html></html>");
+    let _ = writeFileAtomic(pathJoin(uiDir, "build/web/host.js"), "host");
+    assert(isUiBuildFresh(uiDir));
+
+    // 3. DevReloadStatus persistence + force-reload signal
+    writeDevReloadStatus(dir, DevReloadStatus {
+        active: true,
+        phase: "pending_reload",
+        message: "waiting for 1 task",
+        buildMs: 2400,
+        generation: 2,
+        pendingWorkers: 1,
+        updatedAtMs: 12345,
+    });
+    match readDevReloadStatus(dir) {
+        Some(s) -> {
+            assert(s.active);
+            assert(s.phase == "pending_reload");
+            assert(s.buildMs == 2400);
+            assert(s.generation == 2);
+            assert(s.pendingWorkers == 1)
+        },
+        None -> panic("expected DevReloadStatus to persist"),
+    };
+    assert(!consumeForceReload(dir));
+    assert(match requestForceReload(dir) { Ok(_) -> true, Err(_) -> false });
+    assert(consumeForceReload(dir));
+    assert(!consumeForceReload(dir));
+
+    // 4. WebUI /api/dev/* endpoints: busy state, state snapshot embedding, supervisor token auth, force reload, drain
+    let st = newWebState(dir, false);
+    let r = match buildWebRouter(st) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let cli = testClient(r);
+
+    // Idle initially
+    let b0 = testGet(cli, "/api/dev/busy");
+    assert(b0.status == 200);
+    assert(strContains(b0.bodyText, "\"busy\":false"));
+
+    // Busy when a live worker or Router is active
+    markTaskWorkerLive(st.hub, "t_self");
+    assert(liveTaskWorkerCount(st.hub) == 1);
+    let b1 = testGet(cli, "/api/dev/busy");
+    assert(b1.status == 200);
+    assert(strContains(b1.bodyText, "\"busy\":true"));
+    assert(strContains(b1.bodyText, "\"live_workers\":1"));
+    clearTaskWorkerLive(st.hub, "t_self");
+    setRouterRunning(st.hub, true, "thinking");
+    let b2 = testGet(cli, "/api/dev/busy");
+    assert(strContains(b2.bodyText, "\"router_running\":true"));
+    setRouterRunning(st.hub, false, "");
+
+    // /api/state embeds devReload status
+    let stResp = testGet(cli, "/api/state");
+    assert(stResp.status == 200);
+    assert(strContains(stResp.bodyText, "\"pending_reload\""));
+
+    // /api/dev/reload creates force-reload marker
+    let relResp = testPostJson(cli, "/api/dev/reload", "{}");
+    assert(relResp.status == 200);
+    assert(consumeForceReload(dir));
+
+    // /api/dev/drain returns 200 and signals drainCh cleanly
+    let drResp = testPostJson(cli, "/api/dev/drain", "{}");
+    assert(drResp.status == 200);
+    match chanRecv(st.drainCh) {
+        Some(_) -> (),
+        None -> panic("expected drain signal on st.drainCh"),
+    };
+
+    clearDevReloadStatus(dir);
+    assert(match readDevReloadStatus(dir) { None -> true, Some(_) -> false });
+    let _ = removeDirAll(dir);
+    printLn("PASS: testDevSupervisorStatusBusyDrainAndScan")
+}
+
+
+/// Test 1: Running zero-interruption shim re-attach: child PID stays unchanged, zero output dropped or
+/// duplicated across disconnect gap, strict monotonic offset continuity, and full live stream to exit.
+def testShimZeroDowntimeReattachAndOffsetContinuity(): Void = {
+    let dir = freshDir("shim_reattach");
+    let _ = ensureLayout(dir);
+    let sockP = runnerSockPath(dir, "r_stream");
+    let logP = runnerLogPath(dir, "r_stream");
+    let metaP = runnerMetaPath(dir, "r_stream");
+    let pidFile = pathJoin(dir, "child.pid");
+    let gapDoneFile = pathJoin(dir, "gap.done");
+    let gateFile = pathJoin(dir, "release.gate");
+    let pyPath = pathJoin(dir, "stream_worker.py");
+
+    let pySrc = strJoin([
+        "import os, sys, time",
+        "with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))",
+        "for i in (1, 2, 3):",
+        "    print(f'OUT_{i}', flush=True)",
+        "time.sleep(0.18)",
+        "for i in (4, 5):",
+        "    print(f'OUT_{i}', flush=True)",
+        "with open(sys.argv[2], 'w') as f: f.write('ok')",
+        "deadline = time.time() + 5.0",
+        "while time.time() < deadline and not os.path.exists(sys.argv[3]):",
+        "    time.sleep(0.02)",
+        "print('OUT_6', flush=True)",
+    ], "\n");
+    let _ = writeFileAtomic(pyPath, pySrc + "\n");
+
+    let srvDone = spawnShimServerBg(ShimServerOpts {
+        id: "r_stream",
+        sockPath: sockP,
+        logPath: logP,
+        metaPath: metaP,
+        cwd: dir,
+        orphanTtlMs: 60000,
+        program: "python3",
+        args: ["-u", pyPath, pidFile, gapDoneFile, gateFile],
+    });
+
+    // Control plane #1 attaches from offset 0, consumes OUT_1..OUT_3, records savedOffset, then disconnects cleanly.
+    let s1 = match shimAttachStream(sockP, 0) {
+        Ok(s) -> s,
+        Err(e) -> panic("attach #1 failed: " + e),
+    };
+    let rem1 = cell "";
+    let childPid1 = cell 0;
+    let savedOffset = cell 0;
+    let firstLinesRev: Cell (List String) = cell Nil;
+    let stop1 = cell false;
+    while (!@stop1) {
+        match unixReadLine(s1, rem1) {
+            Ok(Some(rawLn)) -> match parseShimEventLine(rawLn) {
+                Some(ShimEvStarted { offset: _, tsMs: _, pid, shimPid: _ }) -> childPid1 <- pid,
+                Some(ShimEvStdout { offset, tsMs: _, line }) -> {
+                    firstLinesRev <- Cons(line, @firstLinesRev);
+                    savedOffset <- offset;
+                    if (line == "OUT_3") {
+                        stop1 <- true
+                    }
+                },
+                _ -> (),
+            },
+            _ -> stop1 <- true,
+        }
+    };
+    unixShutdown(s1);
+    unixClose(s1);
+    assert(@childPid1 > 0 && @savedOffset > 0);
+    assert(listLen(@firstLinesRev) == 3);
+
+    // During disconnect gap: child writes OUT_4 and OUT_5 while staying alive with the same PID.
+    assert(waitCond(4000, () -> fileExists(gapDoneFile)));
+    assert(isOsPidAlive(@childPid1));
+    let stGap = match shimStatus(sockP) {
+        Ok(st) -> st,
+        Err(e) -> panic("shimStatus during gap failed: " + e),
+    };
+    assert(stGap.alive && stGap.childPid == @childPid1 && stGap.latestOffset > @savedOffset);
+
+    // Control plane #2 re-attaches from `savedOffset`: must receive OUT_4, OUT_5 via replay and OUT_6 live!
+    let s2 = match shimAttachStream(sockP, @savedOffset) {
+        Ok(s) -> s,
+        Err(e) -> panic("attach #2 failed: " + e),
+    };
+    let rem2 = cell "";
+    let expectedOff = cell (@savedOffset + 1);
+    let reattachLinesRev: Cell (List String) = cell Nil;
+    let sawReplayDone = cell false;
+    let sawExit0 = cell false;
+    let gateReleased = cell false;
+    let stop2 = cell false;
+    while (!@stop2) {
+        match unixReadLine(s2, rem2) {
+            Ok(Some(rawLn)) -> match parseShimEventLine(rawLn) {
+                Some(ShimEvStdout { offset, tsMs: _, line }) -> {
+                    assert(offset == @expectedOff);
+                    expectedOff <- @expectedOff + 1;
+                    reattachLinesRev <- Cons(line, @reattachLinesRev)
+                },
+                Some(ShimEvReplayDone { latestOffset, alive, exitCode: _, signal: _ }) -> {
+                    assert(alive && latestOffset >= @savedOffset + 2);
+                    sawReplayDone <- true;
+                    if (!@gateReleased) {
+                        gateReleased <- true;
+                        let _ = writeFileAtomic(gateFile, "go\n");
+                        ()
+                    }
+                },
+                Some(ShimEvExit { offset, tsMs: _, exitCode, signal }) -> {
+                    assert(offset == @expectedOff && exitCode == 0 && signal == 0);
+                    sawExit0 <- true;
+                    stop2 <- true
+                },
+                _ -> (),
+            },
+            _ -> stop2 <- true,
+        }
+    };
+    unixShutdown(s2);
+    unixClose(s2);
+    assert(@sawReplayDone && @sawExit0);
+    let _ = shimAckDone(sockP, true);
+    assert(strJoin(listRev(@reattachLinesRev), ",") == "OUT_4,OUT_5,OUT_6");
+    assert(waitCond(3000, () -> atomicLoad(srvDone) == 1));
+    let _ = removeDirAll(dir);
+    printLn("PASS: testShimZeroDowntimeReattachAndOffsetContinuity")
+}
+
+
+/// Test 2: After reconnect, `write_stdin` delivers live steer input to the surviving child and
+/// `cancel` terminates the entire child process group including background grandchildren.
+def testShimReattachSteerAndProcessGroupCancel(): Void = {
+    let dir = freshDir("shim_steer_cancel");
+    let _ = ensureLayout(dir);
+
+    // Part A: post-reattach live write_stdin steer
+    let sockA = runnerSockPath(dir, "r_steer");
+    let logA = runnerLogPath(dir, "r_steer");
+    let metaA = runnerMetaPath(dir, "r_steer");
+    let echoPy = pathJoin(dir, "echo_stdin.py");
+    let _ = writeFileAtomic(echoPy, strJoin([
+        "import sys",
+        "print('READY', flush=True)",
+        "for raw in sys.stdin:",
+        "    s = raw.strip()",
+        "    if s == 'QUIT':",
+        "        print('BYE', flush=True)",
+        "        break",
+        "    print('GOT:' + s, flush=True)",
+    ], "\n") + "\n");
+    let doneA = spawnShimServerBg(ShimServerOpts {
+        id: "r_steer",
+        sockPath: sockA,
+        logPath: logA,
+        metaPath: metaA,
+        cwd: dir,
+        orphanTtlMs: 60000,
+        program: "python3",
+        args: ["-u", echoPy],
+    });
+    let sa1 = match shimAttachStream(sockA, 0) { Ok(s) -> s, Err(e) -> panic("steer attach 1: " + e) };
+    let remA1 = cell "";
+    let readyOff = cell 0;
+    while (@readyOff == 0) {
+        match unixReadLine(sa1, remA1) {
+            Ok(Some(rawLn)) -> match parseShimEventLine(rawLn) {
+                Some(ShimEvStdout { offset, tsMs: _, line }) if (line == "READY") -> readyOff <- offset,
+                _ -> (),
+            },
+            _ -> panic("unexpected EOF waiting READY"),
+        }
+    };
+    unixShutdown(sa1);
+    unixClose(sa1);
+
+    let sa2 = match shimAttachStream(sockA, @readyOff) { Ok(s) -> s, Err(e) -> panic("steer attach 2: " + e) };
+    assert(match shimWriteStdin(sockA, "STEER_AFTER_RELOAD\n") { Ok(()) -> true, Err(e) -> panic("write_stdin failed: " + e) });
+    let remA2 = cell "";
+    let gotSteer = cell false;
+    while (!@gotSteer) {
+        match unixReadLine(sa2, remA2) {
+            Ok(Some(rawLn)) -> match parseShimEventLine(rawLn) {
+                Some(ShimEvStdout { offset: _, tsMs: _, line }) if (line == "GOT:STEER_AFTER_RELOAD") -> gotSteer <- true,
+                _ -> (),
+            },
+            _ -> panic("unexpected EOF waiting GOT:STEER_AFTER_RELOAD"),
+        }
+    };
+    assert(match shimWriteStdin(sockA, "QUIT\n") { Ok(()) -> true, Err(_) -> false });
+    unixShutdown(sa2);
+    unixClose(sa2);
+    assert(waitCond(3000, () -> match shimStatus(sockA) { Ok(st) -> !st.alive, Err(_) -> true }));
+    let _ = shimAckDone(sockA, true);
+    assert(waitCond(3000, () -> atomicLoad(doneA) == 1));
+
+    // Part B: post-reattach process-group cancel kills both direct child and background grandchild
+    let sockB = runnerSockPath(dir, "r_cancel");
+    let logB = runnerLogPath(dir, "r_cancel");
+    let metaB = runnerMetaPath(dir, "r_cancel");
+    let gcPidPath = pathJoin(dir, "gc.pid");
+    let doneB = spawnShimServerBg(ShimServerOpts {
+        id: "r_cancel",
+        sockPath: sockB,
+        logPath: logB,
+        metaPath: metaB,
+        cwd: dir,
+        orphanTtlMs: 60000,
+        program: "/bin/sh",
+        args: ["-c", "sleep 30 & echo $! > " + gcPidPath + "; wait"],
+    });
+    let sb1 = match shimAttachStream(sockB, 0) { Ok(s) -> s, Err(e) -> panic("cancel attach 1: " + e) };
+    let remB1 = cell "";
+    let parentPid = cell 0;
+    while (@parentPid == 0) {
+        match unixReadLine(sb1, remB1) {
+            Ok(Some(rawLn)) -> match parseShimEventLine(rawLn) {
+                Some(ShimEvStarted { offset: _, tsMs: _, pid, shimPid: _ }) -> parentPid <- pid,
+                _ -> (),
+            },
+            _ -> panic("unexpected EOF waiting Started"),
+        }
+    };
+    unixShutdown(sb1);
+    unixClose(sb1);
+    assert(waitCond(3000, () -> fileExists(gcPidPath)));
+    let gcPid = match readFile(gcPidPath) {
+        Ok(raw) -> match parseInt(strTrim(raw)) { Ok(n) -> n, Err(_) -> 0 },
+        Err(_) -> 0,
+    };
+    assert(gcPid > 0 && isOsPidAlive(@parentPid) && isOsPidAlive(gcPid));
+
+    // Cancel after reconnecting from second socket
+    let sb2 = match shimAttachStream(sockB, 0) { Ok(s) -> s, Err(e) -> panic("cancel attach 2: " + e) };
+    assert(match shimCancel(sockB, true) { Ok(()) -> true, Err(e) -> panic("shimCancel failed: " + e) });
+    unixShutdown(sb2);
+    unixClose(sb2);
+    assert(waitCond(4000, () -> atomicLoad(doneB) == 1));
+    assert(waitCond(2000, () -> !isOsPidAlive(@parentPid) && !isOsPidAlive(gcPid)));
+    let _ = removeDirAll(dir);
+    printLn("PASS: testShimReattachSteerAndProcessGroupCancel")
+}
+
+
+/// Test 3: Worker finishing during the restart gap replays tail + finalizes task + wakes Router cleanly;
+/// active Router turn detaches cleanly via `PTurnDetached` on drain and completes after re-attach on a new hub.
+def testShimCompletionDuringRestartGapRecoveryAndRouterReattach(): Void = {
+    let dir = freshDir("shim_gap_router");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+
+    // Part A: Worker finishes while Loom control plane is offline, then new server starts and harvests it!
+    let t0 = newJobTask("t1", "Gap Completion", "run gap work", CliWorker("claude"), "", nowMs());
+    let _ = saveTask(dir, t0);
+    let sessInit = loadSession(dir, "task_t1");
+    let _ = appendSessionEntry(dir, sessInit, plainEntry(1, nowMs(), 0, RoleUser, "run gap work", "", ""));
+
+    let gapPy = pathJoin(dir, "claude_gap.py");
+    let _ = writeFileAtomic(gapPy, strJoin([
+        "import json",
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'cl-gap-1'}), flush=True)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'tu_1','name':'Read','input':{'file_path':'a.txt'}}]}}), flush=True)",
+        "print(json.dumps({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'tu_1','content':'ok'}]}}), flush=True)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'GAP_COMPLETED_OK'}]}}), flush=True)",
+        "print(json.dumps({'type':'result','subtype':'success','session_id':'cl-gap-1','result':'GAP_COMPLETED_OK'}), flush=True)",
+    ], "\n") + "\n");
+
+    let rGap = "task_t1_gap";
+    let gapSock = runnerSockPath(dir, rGap);
+    let _ = saveShimCtx(runnerCtxPath(dir, rGap), mkTestShimCtx(
+        rGap, "task:t1", "worker", "t1", "main", "claude", "claude_stream", "{\"type\":\"user\"}"
+    ));
+    let gapSrvDone = spawnShimServerBg(ShimServerOpts {
+        id: rGap,
+        sockPath: gapSock,
+        logPath: runnerLogPath(dir, rGap),
+        metaPath: runnerMetaPath(dir, rGap),
+        cwd: dir,
+        orphanTtlMs: 60000,
+        program: "python3",
+        args: ["-u", gapPy],
+    });
+    // Wait until the shim child finishes while control plane is disconnected (`alive == false`, waiting for `ack_done`).
+    assert(waitCond(4000, () -> match shimStatus(gapSock) {
+        Ok(st) -> !st.alive && st.exitCode == 0 && st.latestOffset >= 6,
+        Err(_) -> false,
+    }));
+    assert(fileExists(runnerMetaPath(dir, rGap)));
+
+    let st2 = newWebState(dir, true);
+    let nAttached = reattachShimRunnersOnStartup(cfg, st2);
+    assert(nAttached == 1);
+    let wakeMsg = match chanRecv(st2.eventCh) {
+        Some(line) -> line,
+        None -> panic("expected task completion wake line on eventCh"),
+    };
+    assert(strContains(wakeMsg, "Task t1 -> done: GAP_COMPLETED_OK"));
+    let doneT = match loadTask(dir, "t1") { Ok(t) -> t, Err(e) -> panic("loadTask t1 failed: " + e) };
+    assert(doneT.status == TaskDone && doneT.lastResult == "GAP_COMPLETED_OK" && doneT.cliSessionId == "cl-gap-1");
+    let finalSess = loadSession(dir, "task_t1");
+    assert(listAny(finalSess.entries, (e: TranscriptEntry) -> e.role == RoleToolCall && e.toolName == "Read"));
+    assert(listAny(finalSess.entries, (e: TranscriptEntry) -> e.role == RoleAssistant && e.content == "GAP_COMPLETED_OK"));
+    assert(waitCond(3000, () -> atomicLoad(gapSrvDone) == 1 && listLen(listRunnerIds(dir)) == 0));
+    shutdownHub(st2.hub);
+
+    // Part B: Live Router turn detaches (`PTurnDetached`) mid-turn via `detachHubOnDrain` without killing child,
+    // persists `savedOffset`, and a fresh `hub2` re-attaches via `reattachCliRouterTurn` with zero duplicate entries.
+    let dirR = freshDir("shim_router_reattach");
+    let _ = ensureLayout(dirR);
+    let cfgR = loadConfig(dirR);
+    let rSess0 = loadSession(dirR, "router");
+    let _ = appendSessionEntry(dirR, rSess0, plainEntry(1, nowMs(), 0, RoleUser, "check space", "", ""));
+
+    let rGate = pathJoin(dirR, "router.gate");
+    let routerPy = pathJoin(dirR, "claude_router.py");
+    let _ = writeFileAtomic(routerPy, strJoin([
+        "import json, os, sys, time",
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'cl-router-1'}), flush=True)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'rc_1','name':'mcp__loom__send_message','input':{'text':'hello user'}}]}}), flush=True)",
+        "deadline = time.time() + 5.0",
+        "while time.time() < deadline and not os.path.exists(sys.argv[1]):",
+        "    time.sleep(0.02)",
+        "print(json.dumps({'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'rc_1','content':'sent'}]}}), flush=True)",
+        "print(json.dumps({'type':'result','subtype':'success','session_id':'cl-router-1','result':'ROUTER_REATTACH_OK'}), flush=True)",
+    ], "\n") + "\n");
+
+    let rId = "router_main_live";
+    let rSock = runnerSockPath(dirR, rId);
+    let rLog = runnerLogPath(dirR, rId);
+    let rMeta = runnerMetaPath(dirR, rId);
+    let rCtxP = runnerCtxPath(dirR, rId);
+    let initRCtx = mkTestShimCtx(
+        rId, "router", "router", "", "main", "claude", "claude_stream", "{\"type\":\"user\"}"
+    );
+    let _ = saveShimCtx(rCtxP, initRCtx);
+    let rSrvDone = spawnShimServerBg(ShimServerOpts {
+        id: rId,
+        sockPath: rSock,
+        logPath: rLog,
+        metaPath: rMeta,
+        cwd: dirR,
+        orphanTtlMs: 60000,
+        program: "python3",
+        args: ["-u", routerPy, rGate],
+    });
+
+    assert(waitCond(3000, () -> match shimStatus(rSock) {
+        Ok(st) -> st.alive && st.latestOffset >= 3,
+        Err(_) -> false,
+    }));
+    let meta1 = match loadShimMeta(rMeta) { Some(m) -> m, None -> panic("missing router meta1") };
+    assert(meta1.childPid > 0 && isOsPidAlive(meta1.childPid));
+
+    let hub1 = newStandaloneHub();
+    let h1 = match reattachPersistentHandleFromShim(dirR, meta1, initRCtx, 0) {
+        Ok(h) -> h,
+        Err(e) -> panic("router reattach h1 failed: " + e),
+    };
+    putPersistentSession(hub1, "router", h1);
+    let turnRes1Box: MVar (Option String) = mvarNew(None);
+    let t1Done = atomicNew(0);
+    let _ = spawn(() -> {
+        let cursor1 = newSessionAppendCursor();
+        let onEv1 = (ev: PersistentEvent) -> match ev {
+            PEvToolCall { callId, toolName, inputJson } -> {
+                let _ = appendSessionEntryWithCursor(dirR, "router", cursor1, (sq, gn) -> plainEntry(
+                    sq, nowMs(), gn, RoleToolCall, inputJson, "send_message", callId
+                ));
+                ()
+            },
+            _ -> (),
+        };
+        let tr = runTurnOnPersistentHandleWithAttach(
+            hub1, h1, "", Nil, 15000, true, 0, "", "", "", (_, _, _) -> (), onEv1
+        );
+        let _ = mvarTake(turnRes1Box);
+        mvarPut(turnRes1Box, Some(match tr { PTurnDetached -> "detached", _ -> "other" }));
+        atomicStore(t1Done, 1)
+    });
+    assert(waitCond(3000, () -> {
+        let s = loadSession(dirR, "router");
+        listAny(s.entries, (e: TranscriptEntry) -> e.role == RoleToolCall && e.toolCallId == "rc_1")
+    }));
+    detachHubOnDrain(hub1);
+    assert(waitCond(3000, () -> atomicLoad(t1Done) == 1));
+    assert(match mvarTake(turnRes1Box) { Some("detached") -> true, _ -> false });
+    assert(isOsPidAlive(meta1.childPid));
+
+    // Fresh hub2 re-attaches while releasing the router mock gate and finishes turn cleanly.
+    let hub2 = newStandaloneHub();
+    let meta2 = match loadShimMeta(rMeta) { Some(m) -> m, None -> panic("missing router meta2") };
+    let ctx2 = match loadShimCtx(rCtxP) { Some(c) -> c, None -> panic("missing router ctx2") };
+    let _ = spawn(() -> {
+        sleepMs(100);
+        let _ = writeFileAtomic(rGate, "go\n");
+        ()
+    });
+    match reattachCliRouterTurn(cfgR, hub2, meta2, ctx2) {
+        Ok(txt) -> assert(txt == "ROUTER_REATTACH_OK"),
+        Err(e) -> panic("reattachCliRouterTurn failed: " + e),
+    };
+    assert(loadRouterCliSession(dirR, "router").cliSessionId == "cl-router-1");
+    assert(loadRouterHandledSeqForSession(dirR, "router") >= 1);
+    let rFinalSess = loadSession(dirR, "router");
+    let rc1Count = cell 0;
+    forEach(rFinalSess.entries, (e: TranscriptEntry) -> {
+        if (e.role == RoleToolCall && e.toolCallId == "rc_1") {
+            rc1Count <- @rc1Count + 1
+        }
+    });
+    assert(@rc1Count == 1);
+    let _ = disposePersistentSession(hub2, "router");
+    let _ = shimAckDone(rSock, true);
+    assert(waitCond(3000, () -> atomicLoad(rSrvDone) == 1));
+    shutdownHub(hub2);
+    shutdownHub(hub1);
+    let _ = removeDirAll(dir);
+    let _ = removeDirAll(dirR);
+    printLn("PASS: testShimCompletionDuringRestartGapRecoveryAndRouterReattach")
+}
+
+
+/// Test 4: `dev_supervisor` swaps without stalling when only shim-hosted agents are running,
+/// stale socket / dead-PID / expired runner files are reaped cleanly, and workerToken persists.
+def testDevSupervisorZeroDowntimePolicyAndStaleRunnerCleanup(): Void = {
+    let dir = freshDir("dev_shim_policy");
+    let _ = ensureLayout(dir);
+
+    // 1. `workerToken` persists across WebState restarts for surviving `loom worker-mcp` children
+    let st1 = newWebState(dir, false);
+    let st2 = newWebState(dir, false);
+    assert(st1.workerToken != "" && st1.workerToken == st2.workerToken);
+
+    // 2. `/api/dev/busy` & `dev_supervisor` zero-downtime policy
+    let r = match buildWebRouter(st2) { Ok(rt) -> rt, Err(e) -> panic("router err: " + e) };
+    let cli = testClient(r);
+    markTaskWorkerLive(st2.hub, "t_shim");
+    markTaskShimHosted(st2.hub, "t_shim", true);
+    setTaskProgress(st2.hub, "t_shim", "Thinking…");
+    let bShim = testGet(cli, "/api/dev/busy");
+    assert(bShim.status == 200);
+    assert(strContains(bShim.bodyText, "\"busy\":false"));
+    assert(strContains(bShim.bodyText, "\"shim_active\":1"));
+    assert(strContains(bShim.bodyText, "\"live_workers\":1"));
+
+    markSpaceRouterShimHosted(st2.hub, "main", true);
+    setRouterRunning(st2.hub, true, "Tool…");
+    let bShimBoth = testGet(cli, "/api/dev/busy");
+    assert(strContains(bShimBoth.bodyText, "\"busy\":false"));
+    assert(strContains(bShimBoth.bodyText, "\"shim_active\":2"));
+
+    markTaskWorkerLive(st2.hub, "t_direct");
+    let bDirect = testGet(cli, "/api/dev/busy");
+    assert(strContains(bDirect.bodyText, "\"busy\":true"));
+
+    let shimOnlyBusy = BusyState { routerRunning: false, liveWorkers: 1, shimActive: 1, nonShimBusy: 0, busy: false };
+    assert(!shouldDeferReloadForBusy(shimOnlyBusy, false));
+    let (s0, m0, c0) = buildDevReloadDecision(shimOnlyBusy, false, 420);
+    assert(s0 == "reloading" && strContains(m0, "Zero-downtime") && c0 == 1);
+
+    let nonShimBusy = BusyState { routerRunning: false, liveWorkers: 2, shimActive: 1, nonShimBusy: 1, busy: true };
+    assert(shouldDeferReloadForBusy(nonShimBusy, false));
+    assert(!shouldDeferReloadForBusy(nonShimBusy, true));
+    let (s1, _, c1) = buildDevReloadDecision(nonShimBusy, false, 420);
+    assert(s1 == "pending_reload" && c1 == 1);
+
+    // 3. Stale runner cleanup: dead alive-claimed runner & old exited runner deleted; fresh exited runner kept!
+    let _ = mkdirAll(pathJoin(dir, "runners"));
+    let deadId = "dead_999";
+    let _ = writeFileAtomic(runnerSockPath(dir, deadId), "stale-sock");
+    let _ = writeFileAtomic(runnerLogPath(dir, deadId), "{}\n");
+    let _ = writeFileAtomic(runnerMetaPath(dir, deadId), jsonStringify(VObj([
+        ("id", VStr(deadId)),
+        ("shim_pid", VInt(999998)),
+        ("child_pid", VInt(999999)),
+        ("alive", VBool(true)),
+        ("exit_code", VInt(0)),
+        ("signal", VInt(0)),
+        ("latest_offset", VInt(1)),
+        ("started_at_ms", VInt(1000)),
+        ("ended_at_ms", VInt(0)),
+        ("last_activity_ms", VInt(1000)),
+        ("sock_path", VStr(runnerSockPath(dir, deadId))),
+        ("log_path", VStr(runnerLogPath(dir, deadId))),
+    ])));
+
+    let oldExitedId = "old_exited";
+    let _ = saveShimCtx(runnerCtxPath(dir, oldExitedId), mkTestShimCtx(
+        oldExitedId, "task:old", "worker", "old", "main", "claude", "claude_stream", "old"
+    ));
+    let _ = writeFileAtomic(runnerMetaPath(dir, oldExitedId), jsonStringify(VObj([
+        ("id", VStr(oldExitedId)),
+        ("shim_pid", VInt(currentPid())),
+        ("child_pid", VInt(0)),
+        ("alive", VBool(false)),
+        ("exit_code", VInt(0)),
+        ("signal", VInt(0)),
+        ("latest_offset", VInt(5)),
+        ("started_at_ms", VInt(1000)),
+        ("ended_at_ms", VInt(nowMs() - 400000)),
+        ("last_activity_ms", VInt(1000)),
+        ("sock_path", VStr(runnerSockPath(dir, oldExitedId))),
+        ("log_path", VStr(runnerLogPath(dir, oldExitedId))),
+    ])));
+
+    let freshExitedId = "fresh_exited";
+    let _ = saveShimCtx(runnerCtxPath(dir, freshExitedId), mkTestShimCtx(
+        freshExitedId, "task:fresh", "worker", "fresh", "main", "claude", "claude_stream", "fresh"
+    ));
+    let _ = writeFileAtomic(runnerMetaPath(dir, freshExitedId), jsonStringify(VObj([
+        ("id", VStr(freshExitedId)),
+        ("shim_pid", VInt(999996)),
+        ("child_pid", VInt(0)),
+        ("alive", VBool(false)),
+        ("exit_code", VInt(0)),
+        ("signal", VInt(0)),
+        ("latest_offset", VInt(5)),
+        ("started_at_ms", VInt(nowMs() - 2000)),
+        ("ended_at_ms", VInt(nowMs() - 500)),
+        ("last_activity_ms", VInt(nowMs() - 500)),
+        ("sock_path", VStr(runnerSockPath(dir, freshExitedId))),
+        ("log_path", VStr(runnerLogPath(dir, freshExitedId))),
+    ])));
+
+    let cleaned = cleanupStaleRunners(dir);
+    assert(cleaned == 2);
+    assert(!fileExists(runnerSockPath(dir, deadId)));
+    assert(!fileExists(runnerMetaPath(dir, deadId)));
+    assert(!fileExists(runnerMetaPath(dir, oldExitedId)));
+    assert(fileExists(runnerMetaPath(dir, freshExitedId)));
+
+    shutdownHub(st2.hub);
+    shutdownHub(st1.hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testDevSupervisorZeroDowntimePolicyAndStaleRunnerCleanup")
+}
+
+
+/// Regression B1 + B2:
+/// - `onBeforeSendPrompt` keeps Codex `remoteSessionId` intact and records ACP `initOwnerId`/`activeTurnId`;
+/// - `reattachCliWorkerTurn` attaches at `turnStartOffset` and silently replays through `savedOffset`,
+///   rebuilding `accText` & `openToolCalls` with zero duplicate session transcript entries.
+def testShimB1B2CodexRemoteIdAcpInitOwnerAndSilentReplay(): Void = {
+    let dir = freshDir("shim_b1_b2");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+
+    // 1) Codex threadId preservation + silent replay reconstructing accText & openToolCalls across detach
+    let tCodex = newJobTask("t_cx", "Codex Reattach", "run codex", CliWorker("codex"), "", nowMs());
+    let _ = saveTask(dir, tCodex);
+    let sess0 = loadSession(dir, "task_t_cx");
+    let _ = appendSessionEntry(dir, sess0, plainEntry(1, nowMs(), 0, RoleUser, "run codex", "", ""));
+
+    let gateCx = pathJoin(dir, "cx.gate");
+    let cxPy = pathJoin(dir, "codex_shim_turn.py");
+    let _ = writeFileAtomic(cxPy, strJoin([
+        "import json, os, sys, time",
+        "req = json.loads(sys.stdin.readline())",
+        "rid = req.get('id')",
+        "print(json.dumps({'id': rid, 'result': {'turn': {'id': 'cx_t_1'}}}), flush=True)",
+        "print(json.dumps({'method': 'turn/started', 'params': {'turn': {'id': 'cx_t_1'}}}), flush=True)",
+        "print(json.dumps({'method': 'item/agentMessage/delta', 'params': {'delta': 'PART_A_'}}), flush=True)",
+        "print(json.dumps({'method': 'item/started', 'params': {'item': {'type': 'commandExecution', 'id': 'cx_call_1', 'command': 'ls'}}}), flush=True)",
+        "deadline = time.time() + 6.0",
+        "while time.time() < deadline and not os.path.exists(sys.argv[1]):",
+        "    time.sleep(0.02)",
+        "print(json.dumps({'method': 'item/completed', 'params': {'item': {'type': 'commandExecution', 'id': 'cx_call_1', 'status': 'completed', 'aggregatedOutput': 'ok', 'durationMs': 12}}}), flush=True)",
+        "print(json.dumps({'method': 'item/agentMessage/delta', 'params': {'delta': 'PART_B'}}), flush=True)",
+        "print(json.dumps({'method': 'turn/completed', 'params': {'turn': {'id': 'cx_t_1', 'status': 'completed'}}}), flush=True)",
+    ], "\n") + "\n");
+
+    let rCx = "codex_b1_b2";
+    let sockCx = runnerSockPath(dir, rCx);
+    let logCx = runnerLogPath(dir, rCx);
+    let metaCx = runnerMetaPath(dir, rCx);
+    let ctxPathCx = runnerCtxPath(dir, rCx);
+    let initCtxCx = mkTestShimCtx(
+        rCx, "task:t_cx", "worker", "t_cx", "main", "codex", "codex_app", "prompt"
+    );
+    let ctxWithTid = ShimCtx { ..initCtxCx, remoteSessionId: "cx-thread-999", savedOffset: 0, activeTurn: None };
+    let _ = saveShimCtx(ctxPathCx, ctxWithTid);
+    let srvCxDone = spawnShimServerBg(ShimServerOpts {
+        id: rCx,
+        sockPath: sockCx,
+        logPath: logCx,
+        metaPath: metaCx,
+        cwd: dir,
+        orphanTtlMs: 60000,
+        program: "python3",
+        args: ["-u", cxPy, gateCx],
+    });
+    assert(waitCond(3000, () -> match shimStatus(sockCx) { Ok(s) -> s.alive && s.latestOffset >= 1, Err(_) -> false }));
+    let metaCx1 = match loadShimMeta(metaCx) { Some(m) -> m, None -> panic("missing codex meta1") };
+
+    let hub1 = newStandaloneHub();
+    let h1 = match reattachPersistentHandleFromShim(dir, metaCx1, ctxWithTid, 0) {
+        Ok(h) -> h,
+        Err(e) -> panic("reattach cx1 failed: " + e),
+    };
+    putPersistentSession(hub1, "task:t_cx", h1);
+    let detached1 = atomicNew(0);
+    let sawToolCall = atomicNew(0);
+    let _ = spawn(() -> {
+        let onBefore = (turnStartOff: Int, initOwnId: String, stReqId: String) ->
+            updatePersistentShimCtx(h1, (c: ShimCtx) -> ShimCtx {
+                ..c,
+                remoteSessionId: getPersistentRemoteSessionId(h1),
+                savedOffset: turnStartOff,
+                activeTurn: Some(ActiveTurnCtx {
+                    ..emptyActiveTurn(),
+                    activeTurnId: if (initOwnId != "") initOwnId else getPersistentActiveTurnId(h1),
+                    initOwnerId: initOwnId,
+                    startReqId: stReqId,
+                    turnStartOffset: turnStartOff,
+                }),
+            });
+        let cursor = newSessionAppendCursor();
+        let onEv1 = (ev: PersistentEvent) -> match ev {
+            PEvToolCall { callId, toolName, inputJson } -> {
+                let _ = appendSessionEntryWithCursor(dir, "task_t_cx", cursor, (sq, gn) -> plainEntry(
+                    sq, nowMs(), gn, RoleToolCall, inputJson, toolName, callId
+                ));
+                markPersistentOffsetPersisted(h1, atomicLoad(h1.lastConsumedOffset));
+                atomicStore(sawToolCall, 1)
+            },
+            _ -> (),
+        };
+        let res = runTurnOnPersistentHandleWithAttach(
+            hub1, h1, "go", Nil, 15000, false, 0, "", "", "", onBefore, onEv1
+        );
+        match res {
+            PTurnDetached -> atomicStore(detached1, 1),
+            _ -> (),
+        }
+    });
+    assert(waitCond(4000, () -> atomicLoad(sawToolCall) == 1));
+    let ctxMid = match loadShimCtx(ctxPathCx) { Some(c) -> c, None -> panic("missing ctxMid") };
+    // B1 verify: Codex remoteSessionId is STILL "cx-thread-999" and startReqId was recorded separately!
+    assert(ctxMid.remoteSessionId == "cx-thread-999");
+    let ctxMidTurn = match ctxMid.activeTurn { Some(t) -> t, None -> panic("missing ctxMid activeTurn") };
+    assert(ctxMidTurn.startReqId != "" && ctxMid.savedOffset > ctxMidTurn.turnStartOffset);
+    detachHubOnDrain(hub1);
+    assert(waitCond(3000, () -> atomicLoad(detached1) == 1));
+
+    // Re-attach from hub2 and release gate: B2 verify PART_A_ + PART_B concatenated and tool_call not duplicated!
+    let hub2 = newStandaloneHub();
+    let metaCx2 = match loadShimMeta(metaCx) { Some(m) -> m, None -> panic("missing codex meta2") };
+    let ctxCx2 = match loadShimCtx(ctxPathCx) { Some(c) -> c, None -> panic("missing ctxCx2") };
+    let _ = spawn(() -> {
+        sleepMs(100);
+        let _ = writeFileAtomic(gateCx, "go\n");
+        ()
+    });
+    let finTask = match reattachCliWorkerTurn(cfg, hub2, metaCx2, ctxCx2) {
+        Ok(t) -> t,
+        Err(e) -> panic("reattachCliWorkerTurn B2 failed: " + e),
+    };
+    assert(finTask.status == TaskDone && finTask.lastResult == "PART_A_PART_B");
+    let cxSessFinal = loadSession(dir, "task_t_cx");
+    let callCount = cell 0;
+    forEach(cxSessFinal.entries, (e: TranscriptEntry) -> {
+        if (e.role == RoleToolCall && e.toolCallId == "cx_call_1") { callCount <- @callCount + 1 }
+    });
+    assert(@callCount == 1);
+    assert(listAny(cxSessFinal.entries, (e: TranscriptEntry) -> e.role == RoleToolResult && e.toolCallId == "cx_call_1"));
+    let _ = disposePersistentSession(hub2, "task:t_cx");
+    let _ = shimAckDone(sockCx, true);
+    assert(waitCond(3000, () -> atomicLoad(srvCxDone) == 1));
+    shutdownHub(hub2);
+    shutdownHub(hub1);
+
+    // 2) ACP initOwnerId capture in onBeforeSendPrompt + preservation on reattach
+    let gateAcp = pathJoin(dir, "acp.gate");
+    let acpPy = pathJoin(dir, "acp_init_owner.py");
+    let _ = writeFileAtomic(acpPy, strJoin([
+        "import json, os, sys, time",
+        "req = json.loads(sys.stdin.readline())",
+        "rid = req.get('id')",
+        "print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'ACP_'}}}}), flush=True)",
+        "deadline = time.time() + 6.0",
+        "while time.time() < deadline and not os.path.exists(sys.argv[1]):",
+        "    time.sleep(0.02)",
+        "print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'OK'}}}}), flush=True)",
+        "print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)",
+    ], "\n") + "\n");
+    let rAcp = "acp_b1";
+    let sockAcp = runnerSockPath(dir, rAcp);
+    let logAcp = runnerLogPath(dir, rAcp);
+    let metaAcp = runnerMetaPath(dir, rAcp);
+    let ctxPathAcp = runnerCtxPath(dir, rAcp);
+    let initCtxAcp = mkTestShimCtx(
+        rAcp, "task:t_acp", "worker", "t_acp", "main", "agy", "agy_acp", "prompt"
+    );
+    let ctxAcpStart = ShimCtx { ..initCtxAcp, remoteSessionId: "acp-sess-99", savedOffset: 0, activeTurn: None };
+    let _ = saveShimCtx(ctxPathAcp, ctxAcpStart);
+    let srvAcpDone = spawnShimServerBg(ShimServerOpts {
+        id: rAcp,
+        sockPath: sockAcp,
+        logPath: logAcp,
+        metaPath: metaAcp,
+        cwd: dir,
+        orphanTtlMs: 60000,
+        program: "python3",
+        args: ["-u", acpPy, gateAcp],
+    });
+    assert(waitCond(3000, () -> match shimStatus(sockAcp) { Ok(s) -> s.alive && s.latestOffset >= 1, Err(_) -> false }));
+    let metaAcp1 = match loadShimMeta(metaAcp) { Some(m) -> m, None -> panic("missing acp meta1") };
+    let hubA1 = newStandaloneHub();
+    let ha1 = match reattachPersistentHandleFromShim(dir, metaAcp1, ctxAcpStart, 0) {
+        Ok(h) -> h,
+        Err(e) -> panic("reattach acp1: " + e),
+    };
+    putPersistentSession(hubA1, "task:t_acp", ha1);
+    let detachedA1 = atomicNew(0);
+    let _ = spawn(() -> {
+        let onBeforeAcp = (turnStartOff: Int, initOwnId: String, stReqId: String) ->
+            updatePersistentShimCtx(ha1, (c: ShimCtx) -> ShimCtx {
+                ..c,
+                remoteSessionId: getPersistentRemoteSessionId(ha1),
+                savedOffset: turnStartOff,
+                activeTurn: Some(ActiveTurnCtx {
+                    ..emptyActiveTurn(),
+                    activeTurnId: if (initOwnId != "") initOwnId else getPersistentActiveTurnId(ha1),
+                    initOwnerId: initOwnId,
+                    startReqId: stReqId,
+                    turnStartOffset: turnStartOff,
+                    promptText: "hello acp",
+                }),
+            });
+        let res = runTurnOnPersistentHandleWithAttach(
+            hubA1, ha1, "hello acp", Nil, 15000, false, 0, "", "", "", onBeforeAcp, (_) -> ()
+        );
+        match res {
+            PTurnDetached -> atomicStore(detachedA1, 1),
+            _ -> (),
+        }
+    });
+    assert(waitCond(4000, () -> match shimStatus(sockAcp) { Ok(s) -> s.latestOffset >= 2, Err(_) -> false }));
+    let ctxAcpMid = match loadShimCtx(ctxPathAcp) { Some(c) -> c, None -> panic("missing ctxAcpMid") };
+    let ctxAcpTurn = match ctxAcpMid.activeTurn { Some(t) -> t, None -> panic("missing ctxAcpMid activeTurn") };
+    assert(ctxAcpMid.remoteSessionId == "acp-sess-99");
+    assert(strStartsWith(ctxAcpTurn.initOwnerId, "prompt:") && ctxAcpTurn.activeTurnId == ctxAcpTurn.initOwnerId);
+    detachHubOnDrain(hubA1);
+    assert(waitCond(3000, () -> atomicLoad(detachedA1) == 1));
+
+    let hubA2 = newStandaloneHub();
+    let ha2 = match reattachPersistentHandleFromShim(dir, metaAcp1, ctxAcpMid, ctxAcpTurn.turnStartOffset) {
+        Ok(h) -> h,
+        Err(e) -> panic("reattach acp2: " + e),
+    };
+    let _ = spawn(() -> {
+        sleepMs(80);
+        let _ = writeFileAtomic(gateAcp, "go\n");
+        ()
+    });
+    match runTurnOnPersistentHandleWithAttach(
+        hubA2, ha2, ctxAcpTurn.promptText, Nil, 15000, true, ctxAcpMid.savedOffset, ctxAcpTurn.initOwnerId, ctxAcpTurn.activeTurnId, ctxAcpTurn.startReqId, (_, _, _) -> (), (_) -> ()
+    ) {
+        PTurnOk { sessionId, text, hadSideEffects: _, toolsLost: _, toolsLostDetail: _, unconsumedSteers: _, logFilePath: _ } ->
+            assert(sessionId == "acp-sess-99" && text == "ACP_OK"),
+        _ -> panic("expected ACP reattached turn to complete with ACP_OK"),
+    };
+    let _ = shimCancel(sockAcp, true);
+    assert(waitCond(3000, () -> atomicLoad(srvAcpDone) == 1));
+    shutdownHub(hubA2);
+    shutdownHub(hubA1);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testShimB1B2CodexRemoteIdAcpInitOwnerAndSilentReplay")
+}
+
+
+/// Regression B3: Two consecutive hot-reloads during a single turn drop ZERO events and persist exact `curOffset`.
+def testShimB3DoubleReloadOffsetPrecisionNoDrop(): Void = {
+    let dir = freshDir("shim_b3_double");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+    let t3 = newJobTask("t3", "Double Reload", "work", CliWorker("claude"), "", nowMs());
+    let _ = saveTask(dir, t3);
+    let _ = appendSessionEntry(dir, loadSession(dir, "task_t3"), plainEntry(1, nowMs(), 0, RoleUser, "work", "", ""));
+
+    let g1 = pathJoin(dir, "g1.gate");
+    let g2 = pathJoin(dir, "g2.gate");
+    let py = pathJoin(dir, "double_reload.py");
+    let _ = writeFileAtomic(py, strJoin([
+        "import json, os, sys, time",
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'cl-b3'}), flush=True)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'t_a','name':'Read','input':{'p':'1'}}]}}), flush=True)",
+        "deadline = time.time() + 6.0",
+        "while time.time() < deadline and not os.path.exists(sys.argv[1]): time.sleep(0.02)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'t_b','name':'Read','input':{'p':'2'}}]}}), flush=True)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'t_c','name':'Read','input':{'p':'3'}}]}}), flush=True)",
+        "while time.time() < deadline and not os.path.exists(sys.argv[2]): time.sleep(0.02)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'t_d','name':'Read','input':{'p':'4'}}]}}), flush=True)",
+        "print(json.dumps({'type':'result','subtype':'success','session_id':'cl-b3','result':'DOUBLE_RELOAD_OK'}), flush=True)",
+    ], "\n") + "\n");
+
+    let rId = "worker_b3";
+    let sockP = runnerSockPath(dir, rId);
+    let logP = runnerLogPath(dir, rId);
+    let metaP = runnerMetaPath(dir, rId);
+    let ctxP = runnerCtxPath(dir, rId);
+    let initCtx = mkTestShimCtx(rId, "task:t3", "worker", "t3", "main", "claude", "claude_stream", "work");
+    let _ = saveShimCtx(ctxP, initCtx);
+    let srvDone = spawnShimServerBg(ShimServerOpts {
+        id: rId, sockPath: sockP, logPath: logP, metaPath: metaP, cwd: dir, orphanTtlMs: 60000,
+        program: "python3", args: ["-u", py, g1, g2],
+    });
+    assert(waitCond(3000, () -> match shimStatus(sockP) { Ok(s) -> s.alive && s.latestOffset >= 3, Err(_) -> false }));
+    let meta1 = match loadShimMeta(metaP) { Some(m) -> m, None -> panic("missing b3 meta1") };
+
+    // Hub 1: attaches, consumes t_a, then detaches on drain
+    let hub1 = newStandaloneHub();
+    let d1 = atomicNew(0);
+    let _ = spawn(() -> {
+        let _ = reattachCliWorkerTurn(cfg, hub1, meta1, initCtx);
+        atomicStore(d1, 1)
+    });
+    assert(waitCond(4000, () -> listAny(loadSession(dir, "task_t3").entries, (e: TranscriptEntry) -> e.toolCallId == "t_a")));
+    detachHubOnDrain(hub1);
+    assert(waitCond(3000, () -> atomicLoad(d1) == 1));
+    shutdownHub(hub1);
+
+    // Release g1 -> t_b + t_c emitted, hub 2 consumes them, then second reload drain!
+    let _ = writeFileAtomic(g1, "1\n");
+    let hub2 = newStandaloneHub();
+    let meta2 = match loadShimMeta(metaP) { Some(m) -> m, None -> panic("missing b3 meta2") };
+    let ctx2 = match loadShimCtx(ctxP) { Some(c) -> c, None -> panic("missing b3 ctx2") };
+    let d2 = atomicNew(0);
+    let _ = spawn(() -> {
+        let _ = reattachCliWorkerTurn(cfg, hub2, meta2, ctx2);
+        atomicStore(d2, 1)
+    });
+    assert(waitCond(4000, () -> listAny(loadSession(dir, "task_t3").entries, (e: TranscriptEntry) -> e.toolCallId == "t_c")));
+    detachHubOnDrain(hub2);
+    assert(waitCond(3000, () -> atomicLoad(d2) == 1));
+    shutdownHub(hub2);
+
+    // Hub 3: re-attaches after second reload, releases g2 -> t_d + DOUBLE_RELOAD_OK
+    let hub3 = newStandaloneHub();
+    let meta3 = match loadShimMeta(metaP) { Some(m) -> m, None -> panic("missing b3 meta3") };
+    let ctx3 = match loadShimCtx(ctxP) { Some(c) -> c, None -> panic("missing b3 ctx3") };
+    let _ = spawn(() -> { sleepMs(80); let _ = writeFileAtomic(g2, "2\n"); () });
+    let fin3 = match reattachCliWorkerTurn(cfg, hub3, meta3, ctx3) {
+        Ok(t) -> t,
+        Err(e) -> panic("reattach hub3 failed: " + e),
+    };
+    assert(fin3.status == TaskDone && fin3.lastResult == "DOUBLE_RELOAD_OK");
+    let finalEntries = loadSession(dir, "task_t3").entries;
+    forEach(["t_a", "t_b", "t_c", "t_d"], (wantId: String) -> {
+        let cnt = cell 0;
+        forEach(finalEntries, (e: TranscriptEntry) -> if (e.role == RoleToolCall && e.toolCallId == wantId) { cnt <- @cnt + 1 });
+        assert(@cnt == 1)
+    });
+    let _ = disposePersistentSession(hub3, "task:t3");
+    let _ = shimAckDone(sockP, true);
+    assert(waitCond(3000, () -> atomicLoad(srvDone) == 1));
+    shutdownHub(hub3);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testShimB3DoubleReloadOffsetPrecisionNoDrop")
+}
+
+
+/// Regression B7: Overlong dataDir (>120 bytes) + 40-char semantic runnerId falls back cleanly
+/// to a short <=100B `/tmp/loom-r-.../r_<16hex>.sock` path and cleans up on ack_done.
+def testShimB7LongDataDirAndSemanticIdSocketFallback(): Void = {
+    let base = freshDir("shim_b7_long_prefix_0123456789abcdefghijklmnopqrstuvwxyz_0123456789abcdefghijklmnopqrstuvwxyz_0123456789");
+    let longDataDir = pathJoin(base, "nested/very_long_workspace_data_directory_exceeding_sun_path_limit");
+    let _ = ensureLayout(longDataDir);
+    let longId = "worker_semantic_task_identifier_with_40plus_chars_99999";
+    let sockP = runnerSockPath(longDataDir, longId);
+    assert(strLen(sockP) <= 100);
+    assert(strStartsWith(sockP, "/tmp/loom-r-"));
+    let logP = runnerLogPath(longDataDir, longId);
+    let metaP = runnerMetaPath(longDataDir, longId);
+    let srvDone = spawnShimServerBg(ShimServerOpts {
+        id: longId, sockPath: sockP, logPath: logP, metaPath: metaP, cwd: longDataDir, orphanTtlMs: 60000,
+        program: "/bin/echo", args: ["B7_LONG_PATH_OK"],
+    });
+    assert(waitCond(3000, () -> match shimStatus(sockP) { Ok(s) -> !s.alive && s.exitCode == 0, Err(_) -> false }));
+    let _ = shimAckDone(sockP, true);
+    assert(waitCond(3000, () -> atomicLoad(srvDone) == 1));
+    assert(!fileExists(sockP));
+    let _ = removeDirAll(base);
+    printLn("PASS: testShimB7LongDataDirAndSemanticIdSocketFallback")
+}
+
+
+/// Regression B8 + M1:
+/// - `ack_done(force: true)` cancels an alive child + grandchildren cleanly (zero orphans, single waiter);
+/// - >550 lines + single >300 KB JSON line stream through `pipeReadBytes` + `Bytes` line scanner + unlocked
+///   disk seek replay + O(N) `UnixLineReader` cleanly with zero truncation or timeout.
+def testShimB8AckDoneForceKillsAndM1HugeLineStreaming(): Void = {
+    let dir = freshDir("shim_b8_m1");
+    let _ = ensureLayout(dir);
+
+    // Part B8: ack_done(force: true) on alive process tree terminates both parent & grandchild
+    let sockB8 = runnerSockPath(dir, "b8_force");
+    let logB8 = runnerLogPath(dir, "b8_force");
+    let metaB8 = runnerMetaPath(dir, "b8_force");
+    let gcPath = pathJoin(dir, "gc_b8.pid");
+    let doneB8 = spawnShimServerBg(ShimServerOpts {
+        id: "b8_force", sockPath: sockB8, logPath: logB8, metaPath: metaB8, cwd: dir, orphanTtlMs: 60000,
+        program: "/bin/sh", args: ["-c", "sleep 30 & echo $! > " + gcPath + "; wait"],
+    });
+    assert(waitCond(3000, () -> fileExists(gcPath)));
+    let stB8 = match shimStatus(sockB8) { Ok(s) -> s, Err(e) -> panic("b8 status failed: " + e) };
+    let gcPid = match readFile(gcPath) { Ok(s) -> match parseInt(strTrim(s)) { Ok(n) -> n, Err(_) -> 0 }, Err(_) -> 0 };
+    assert(stB8.alive && stB8.childPid > 0 && gcPid > 0 && isOsPidAlive(stB8.childPid) && isOsPidAlive(gcPid));
+    assert(match shimAckDone(sockB8, true) { Ok(()) -> true, Err(e) -> panic("ack_done force failed: " + e) });
+    assert(waitCond(4000, () -> atomicLoad(doneB8) == 1));
+    assert(waitCond(2000, () -> !isOsPidAlive(stB8.childPid) && !isOsPidAlive(gcPid)));
+
+    // Part M1: 600 lines spilling past 512-entry ring + 300KB single JSON line
+    let sockM1 = runnerSockPath(dir, "m1_huge");
+    let logM1 = runnerLogPath(dir, "m1_huge");
+    let metaM1 = runnerMetaPath(dir, "m1_huge");
+    let hugeDone = pathJoin(dir, "huge.done");
+    let hugePy = pathJoin(dir, "huge_lines.py");
+    let _ = writeFileAtomic(hugePy, strJoin([
+        "import json, sys, time",
+        "for i in range(1, 21):",
+        "    print(f'H_{i}', flush=True)",
+        "time.sleep(0.18)",
+        "for i in range(21, 601):",
+        "    print(f'H_{i}', flush=True)",
+        "print(json.dumps({'big': 'X' * 300000}), flush=True)",
+        "with open(sys.argv[1], 'w') as f: f.write('ok')",
+    ], "\n") + "\n");
+    let doneM1 = spawnShimServerBg(ShimServerOpts {
+        id: "m1_huge", sockPath: sockM1, logPath: logM1, metaPath: metaM1, cwd: dir, orphanTtlMs: 60000,
+        program: "python3", args: ["-u", hugePy, hugeDone],
+    });
+    let s1 = match shimAttachStream(sockM1, 0) { Ok(s) -> s, Err(e) -> panic("m1 attach1: " + e) };
+    let lr1 = newUnixLineReader(s1);
+    let off10 = cell 0;
+    while (@off10 == 0) {
+        match unixReadNextLine(lr1) {
+            Ok(Some(raw)) -> match parseShimEventLine(raw) {
+                Some(ShimEvStdout { offset, tsMs: _, line }) if (line == "H_10") -> off10 <- offset,
+                _ -> (),
+            },
+            _ -> panic("m1 attach1 unexpected EOF"),
+        }
+    };
+    unixShutdown(s1);
+    unixClose(s1);
+    assert(waitCond(6000, () -> fileExists(hugeDone)));
+    assert(waitCond(4000, () -> match shimStatus(sockM1) { Ok(s) -> !s.alive && s.latestOffset >= 602, Err(_) -> false }));
+
+    let s2 = match shimAttachStream(sockM1, @off10) { Ok(s) -> s, Err(e) -> panic("m1 attach2: " + e) };
+    let lr2 = newUnixLineReader(s2);
+    let countReplayed = cell 0;
+    let maxLineLen = cell 0;
+    let sawExit = cell false;
+    while (!@sawExit) {
+        match unixReadNextLine(lr2) {
+            Ok(Some(raw)) -> match parseShimEventLine(raw) {
+                Some(ShimEvStdout { offset: _, tsMs: _, line }) -> {
+                    countReplayed <- @countReplayed + 1;
+                    if (strLen(line) > @maxLineLen) { maxLineLen <- strLen(line) }
+                },
+                Some(ShimEvExit { offset: _, tsMs: _, exitCode, signal: _ }) -> {
+                    assert(exitCode == 0);
+                    sawExit <- true
+                },
+                _ -> (),
+            },
+            _ -> sawExit <- true,
+        }
+    };
+    unixShutdown(s2);
+    unixClose(s2);
+    assert(@sawExit && @countReplayed == 591 && @maxLineLen >= 300000);
+    let _ = shimAckDone(sockM1, true);
+    assert(waitCond(3000, () -> atomicLoad(doneM1) == 1));
+    let _ = removeDirAll(dir);
+    printLn("PASS: testShimB8AckDoneForceKillsAndM1HugeLineStreaming")
+}
+
+
+/// Regression M3 + M4 + M7 + Minor 17:
+/// - `reserveRestoredAccountLoad` restores pool concurrency slot cleanly;
+/// - `setSpaceRouterRunning(..., false, "")` resets `sp.shimHosted = false`;
+/// - `beginHandoverBusy`/`endHandoverBusy` increments `non_shim_busy` in `/api/dev/busy`;
+/// - `worker_token` uses 256-bit random hex entropy (`len >= 68`).
+def testShimAccountPoolHandoverBusyRouterResetAndTokenEntropy(): Void = {
+    let dir = freshDir("shim_m3_m4_m7");
+    let _ = ensureLayout(dir);
+    let st = newWebState(dir, false);
+    assert(strStartsWith(st.workerToken, "lwk_") && strLen(st.workerToken) >= 68);
+
+    // M4: Router idle reset clears `shimHosted`
+    markSpaceRouterShimHosted(st.hub, "main", true);
+    setSpaceRouterRunning(st.hub, "main", true, "Running…");
+    let r = match buildWebRouter(st) { Ok(rt) -> rt, Err(e) -> panic("router err: " + e) };
+    let cli = testClient(r);
+    let b1 = testGet(cli, "/api/dev/busy");
+    assert(strContains(b1.bodyText, "\"shim_active\":1") && strContains(b1.bodyText, "\"busy\":false"));
+    setSpaceRouterRunning(st.hub, "main", false, "");
+    let b2 = testGet(cli, "/api/dev/busy");
+    assert(strContains(b2.bodyText, "\"shim_active\":0") && strContains(b2.bodyText, "\"non_shim_busy\":0"));
+
+    // Minor 17: Handover marks hub busy until complete
+    beginHandoverBusy(st.hub);
+    let bh = testGet(cli, "/api/dev/busy");
+    assert(strContains(bh.bodyText, "\"busy\":true") && strContains(bh.bodyText, "\"non_shim_busy\":1"));
+    endHandoverBusy(st.hub);
+    let bhDone = testGet(cli, "/api/dev/busy");
+    assert(strContains(bhDone.bodyText, "\"busy\":false") && strContains(bhDone.bodyText, "\"non_shim_busy\":0"));
+
+    // M3: reserveRestoredAccountLoad occupies weighted capacity slot until releaseAccount
+    let baseCfg = loadConfig(dir);
+    let acc1 = AccountConfig {
+        id: "a1", name: "Acc 1", enabled: true, providerKind: ProviderClaudeCli, home: pathJoin(dir, "h1"),
+        machine: false, billedPerUse: false, fallback: false, priority: 1, maxConcurrentSessions: 1,
+        accountKey: "", host: "", port: 0, useTls: false, path: "", apiKey: "", model: "",
+        decideModel: "", thinkingLevel: "", models: Nil, disabledModels: Nil, env: Nil,
+    };
+    let acc2 = AccountConfig {
+        id: "a2", name: "Acc 2", enabled: true, providerKind: ProviderClaudeCli, home: pathJoin(dir, "h2"),
+        machine: false, billedPerUse: false, fallback: false, priority: 1, maxConcurrentSessions: 1,
+        accountKey: "", host: "", port: 0, useTls: false, path: "", apiKey: "", model: "",
+        decideModel: "", thinkingLevel: "", models: Nil, disabledModels: Nil, env: Nil,
+    };
+    let cfgAcc = LoomConfig {
+        ..baseCfg,
+        accounts: [acc1, acc2],
+    };
+    let pool = hubAccountPool(st.hub);
+    reserveRestoredAccountLoad(pool, "a1", "task_t_m3");
+    match acquireAccount(pool, cfgAcc, "task_t_other", "", ProviderClaudeCli, "", false, Nil, nowMs()) {
+        Some(lease) -> {
+            assert(lease.account.id == "a2");
+            releaseAccount(pool, "a2")
+        },
+        None -> panic("expected acquireAccount to route around reserved full a1 to a2"),
+    };
+    releaseAccount(pool, "a1");
+    shutdownHub(st.hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testShimAccountPoolHandoverBusyRouterResetAndTokenEntropy")
+}
+
+
+/// Regression Round-2 Blocker 1:
+/// - In Turn 2 before any new Turn 2 events arrive, `runTurnOnPersistentHandleWithAttach` + `detachPersistentHandle`
+///   must advance `h.savedOffset` monotonically to at least `turnStartOffset` and NEVER roll `ctx.savedOffset` back
+///   into Turn 1;
+/// - Re-attaching with `turnStartOffset > 0` must start at `turnStartOffset` (even if a stale ctx had `savedOffset < turnStartOffset`)
+///   so Turn 1's old `result` is NEVER replayed, completing Turn 2 cleanly.
+def testShimBlocker1Turn2DrainBeforeEventsNoRollbackAndNoTurn1Replay(): Void = {
+    let dir = freshDir("shim_r2_b1");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+    let t = newJobTask("t_b1_t2", "Turn2 Drain", "turn2", CliWorker("claude"), "", nowMs());
+    let _ = saveTask(dir, t);
+    let _ = appendSessionEntry(dir, loadSession(dir, "task_t_b1_t2"), plainEntry(1, nowMs(), 0, RoleUser, "turn1", "", ""));
+
+    let g2 = pathJoin(dir, "t2.gate");
+    let py = pathJoin(dir, "two_turns.py");
+    let _ = writeFileAtomic(py, strJoin([
+        "import json, os, sys, time",
+        "req1 = json.loads(sys.stdin.readline())",
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'cl-t2-1'}), flush=True)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','id':'t1_tool','name':'Read','input':{'p':'a'}}]}}), flush=True)",
+        "print(json.dumps({'type':'result','subtype':'success','session_id':'cl-t2-1','result':'TURN1_OLD'}), flush=True)",
+        "req2 = json.loads(sys.stdin.readline())",
+        "deadline = time.time() + 6.0",
+        "while time.time() < deadline and not os.path.exists(sys.argv[1]):",
+        "    time.sleep(0.02)",
+        "print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'TURN2_NEW'}]}}), flush=True)",
+        "print(json.dumps({'type':'result','subtype':'success','session_id':'cl-t2-1','result':'TURN2_NEW'}), flush=True)",
+    ], "\n") + "\n");
+
+    let rId = "worker_r2_b1";
+    let sockP = runnerSockPath(dir, rId);
+    let logP = runnerLogPath(dir, rId);
+    let metaP = runnerMetaPath(dir, rId);
+    let ctxP = runnerCtxPath(dir, rId);
+    let initCtx = mkTestShimCtx(rId, "task:t_b1_t2", "worker", "t_b1_t2", "main", "claude", "claude_stream", "turn1");
+    let _ = saveShimCtx(ctxP, initCtx);
+    let srvDone = spawnShimServerBg(ShimServerOpts {
+        id: rId, sockPath: sockP, logPath: logP, metaPath: metaP, cwd: dir, orphanTtlMs: 60000,
+        program: "python3", args: ["-u", py, g2],
+    });
+    assert(waitCond(3000, () -> match shimStatus(sockP) { Ok(s) -> s.alive && s.latestOffset >= 1, Err(_) -> false }));
+    let meta1 = match loadShimMeta(metaP) { Some(m) -> m, None -> panic("missing r2_b1 meta1") };
+
+    let hub1 = newStandaloneHub();
+    let h1 = match reattachPersistentHandleFromShim(dir, meta1, initCtx, 0) {
+        Ok(h) -> h,
+        Err(e) -> panic("reattach r2_b1 h1 failed: " + e),
+    };
+    putPersistentSession(hub1, "task:t_b1_t2", h1);
+
+    // Run Turn 1: persists tool_use (savedOffset stops BEFORE `result` line), finishes with TURN1_OLD.
+    let cursor1 = newSessionAppendCursor();
+    let onEv1 = (ev: PersistentEvent) -> match ev {
+        PEvToolCall { callId, toolName, inputJson } -> {
+            let _ = appendSessionEntryWithCursor(dir, "task_t_b1_t2", cursor1, (sq, gn) -> plainEntry(
+                sq, nowMs(), gn, RoleToolCall, inputJson, toolName, callId
+            ));
+            markPersistentOffsetPersisted(h1, atomicLoad(h1.lastConsumedOffset))
+        },
+        _ -> (),
+    };
+    let onBefore1 = (tOff: Int, initId: String, reqId: String) -> updatePersistentShimCtx(h1, (c: ShimCtx) -> ShimCtx {
+        ..c,
+        savedOffset: tOff,
+        activeTurn: Some(ActiveTurnCtx {
+            ..emptyActiveTurn(),
+            initOwnerId: initId,
+            startReqId: reqId,
+            turnStartOffset: tOff,
+        }),
+    });
+    match runTurnOnPersistentHandleWithAttach(hub1, h1, "prompt1", Nil, 15000, false, 0, "", "", "", onBefore1, onEv1) {
+        PTurnOk { sessionId: _, text, hadSideEffects: _, toolsLost: _, toolsLostDetail: _, unconsumedSteers: _, logFilePath: _ } ->
+            assert(text == "TURN1_OLD"),
+        _ -> panic("expected Turn 1 TURN1_OLD"),
+    };
+    let afterT1Offset = atomicLoad(h1.latestOffset);
+    assert(afterT1Offset >= 4);
+
+    // Start Turn 2 while Turn 2 output is still gated (0 Turn 2 events emitted), then immediately drain!
+    let t2Detached = atomicNew(0);
+    let t2SpawnedPrompt = atomicNew(0);
+    let _ = spawn(() -> {
+        let onBefore2 = (tOff: Int, initId: String, reqId: String) -> {
+            updatePersistentShimCtx(h1, (c: ShimCtx) -> ShimCtx {
+                ..c,
+                savedOffset: tOff,
+                activeTurn: Some(ActiveTurnCtx {
+                    ..emptyActiveTurn(),
+                    initOwnerId: initId,
+                    startReqId: reqId,
+                    turnStartOffset: tOff,
+                    promptText: "prompt2",
+                }),
+            });
+            atomicStore(t2SpawnedPrompt, 1)
+        };
+        let r2 = runTurnOnPersistentHandleWithAttach(hub1, h1, "prompt2", Nil, 15000, false, 0, "", "", "", onBefore2, (_) -> ());
+        match r2 { PTurnDetached -> atomicStore(t2Detached, 1), _ -> () }
+    });
+    assert(waitCond(3000, () -> atomicLoad(t2SpawnedPrompt) == 1));
+    sleepMs(40);
+    detachHubOnDrain(hub1);
+    assert(waitCond(3000, () -> atomicLoad(t2Detached) == 1));
+    shutdownHub(hub1);
+
+    // Assert detach did NOT roll ctx.savedOffset back below ctx.turnStartOffset!
+    let ctxAfterDrain = match loadShimCtx(ctxP) { Some(c) -> c, None -> panic("missing ctx after drain") };
+    let drainTurn = match ctxAfterDrain.activeTurn { Some(t) -> t, None -> panic("missing activeTurn after drain") };
+    assert(drainTurn.turnStartOffset >= afterT1Offset);
+    assert(ctxAfterDrain.savedOffset >= drainTurn.turnStartOffset);
+    assert(isShimInTurn(ctxAfterDrain));
+
+    // Also prove belt-and-suspenders: even if ctx.savedOffset were corrupted below turnStartOffset,
+    // reattachCliWorkerTurn starts at ctx.turnStartOffset and never replays Turn 1's `TURN1_OLD` result.
+    let staleOffsetCtx = ShimCtx { ..ctxAfterDrain, savedOffset: 0 };
+    let hub2 = newStandaloneHub();
+    let meta2 = match loadShimMeta(metaP) { Some(m) -> m, None -> panic("missing r2_b1 meta2") };
+    let _ = spawn(() -> { sleepMs(100); let _ = writeFileAtomic(g2, "go\n"); () });
+    let fin2 = match reattachCliWorkerTurn(cfg, hub2, meta2, staleOffsetCtx) {
+        Ok(tk) -> tk,
+        Err(e) -> panic("reattach turn2 failed: " + e),
+    };
+    assert(fin2.status == TaskDone && fin2.lastResult == "TURN2_NEW");
+
+    let _ = disposePersistentSession(hub2, "task:t_b1_t2");
+    let _ = shimAckDone(sockP, true);
+    assert(waitCond(3000, () -> atomicLoad(srvDone) == 1));
+    shutdownHub(hub2);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testShimBlocker1Turn2DrainBeforeEventsNoRollbackAndNoTurn1Replay")
+}
+
+
+/// Regression Round-2 Blocker 2 + Minor:
+/// - `finishPersistentShimAfterSave` clears `inTurn=false` on idle keep-alive (`forceDispose=false`)
+///   and disposes/acks/removes runner files completely on error/abort (`forceDispose=true`);
+/// - `runShimServer` fails cleanly before listening on `.sock` when `procSpawn` fails.
+def testShimBlocker2RouterErrorAndWorkerCancelExhaustCleanly(): Void = {
+    let dir = freshDir("shim_r2_b2");
+    let _ = ensureLayout(dir);
+    let cfg = loadConfig(dir);
+
+    // 1) Minor: procSpawn failure before unixListen must return Err without exposing sock or keeping log
+    let badSock = runnerSockPath(dir, "bad_spawn");
+    let badLog = runnerLogPath(dir, "bad_spawn");
+    let badMeta = runnerMetaPath(dir, "bad_spawn");
+    match runShimServer(ShimServerOpts {
+        id: "bad_spawn", sockPath: badSock, logPath: badLog, metaPath: badMeta, cwd: dir, orphanTtlMs: 5000,
+        program: "/nonexistent_shim_binary_for_test_99999", args: Nil,
+    }) {
+        Ok(()) -> panic("expected Err when procSpawn fails"),
+        Err(_) -> (),
+    };
+    assert(!fileExists(badSock));
+    assert(!fileExists(badLog));
+    assert(!fileExists(badMeta));
+
+    // 2) `finishPersistentShimAfterSave(..., false)` clears `inTurn=false` while keeping live handle,
+    //    then `finishPersistentShimAfterSave(..., true)` (Router error / Worker cancelled/exhausted)
+    //    disposes handle, kills shim child, acks shim exit, and deletes all runner files.
+    let py = pathJoin(dir, "hold_idle.py");
+    let _ = writeFileAtomic(py, "import sys, time\nprint('{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-b2\"}', flush=True)\ntime.sleep(30)\n");
+    let rId = "router_r2_b2";
+    let sockP = runnerSockPath(dir, rId);
+    let logP = runnerLogPath(dir, rId);
+    let metaP = runnerMetaPath(dir, rId);
+    let ctxP = runnerCtxPath(dir, rId);
+    let initCtx = mkTestShimCtx(rId, "router_sp2", "router", "", "sp2", "claude", "claude_stream", "{}");
+    let _ = saveShimCtx(ctxP, initCtx);
+    let srvDone = spawnShimServerBg(ShimServerOpts {
+        id: rId, sockPath: sockP, logPath: logP, metaPath: metaP, cwd: dir, orphanTtlMs: 60000,
+        program: "python3", args: ["-u", py],
+    });
+    assert(waitCond(3000, () -> match shimStatus(sockP) { Ok(s) -> s.alive, Err(_) -> false }));
+    let meta = match loadShimMeta(metaP) { Some(m) -> m, None -> panic("missing r2_b2 meta") };
+    assert(meta.childPid > 0 && isOsPidAlive(meta.childPid));
+
+    let hub = newStandaloneHub();
+    let h = match reattachPersistentHandleFromShim(dir, meta, initCtx, 0) {
+        Ok(hh) -> hh,
+        Err(e) -> panic("reattach r2_b2 failed: " + e),
+    };
+    putPersistentSession(hub, "router_sp2", h);
+
+    // Idle path preserves handle and flips ctx.inTurn -> false
+    finishPersistentShimAfterSave(cfg, hub, "router_sp2", false);
+    assert(match getPersistentSession(hub, "router_sp2") { Some(_) -> true, None -> false });
+    assert(match loadShimCtx(ctxP) { Some(c) -> !isShimInTurn(c), None -> false });
+    assert(isOsPidAlive(meta.childPid));
+
+    // Error / abort / cancelled path (`forceDispose = true`) removes session, kills process, cleans files
+    finishPersistentShimAfterSave(cfg, hub, "router_sp2", true);
+    assert(match getPersistentSession(hub, "router_sp2") { None -> true, Some(_) -> false });
+    assert(waitCond(3000, () -> atomicLoad(srvDone) == 1));
+    assert(waitCond(3000, () -> !isOsPidAlive(meta.childPid)));
+    assert(!fileExists(sockP) && !fileExists(metaP) && !fileExists(ctxP) && !fileExists(logP));
+
+    shutdownHub(hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testShimBlocker2RouterErrorAndWorkerCancelExhaustCleanly")
+}
+
+
+/// Regression test for `loom dev` reload wake-drop race:
+/// 1. `enqueueWakeNotice` / `wakeQueue` / `wakeRunnerActive` / `wakePending` keep `hubDevBusySnapshot`
+///    and `/api/dev/busy` reporting `nonShimBusy == true` until drained AND finished;
+/// 2. Shim-hosted Router (`actorActive && running && shimHosted`) and shim-hosted Worker
+///    (`actorActive && liveWorker && shimHosted` with empty `pendingInputs`) still allow zero-downtime swap;
+/// 3. `TaskDone` -> `emitAsyncTaskCompletion` (`sendHubEvent`) -> `popNextTaskInputOrReleaseAndClearLive`
+///    -> `enqueueWakeNotice` -> `endPendingEventDispatch` never drops to `nonShimBusy == false` in between.
+def testDevBusyWakeQueueAndTaskDoneHandoffNoIdleGap(): Void = {
+    let dir = freshDir("dev_busy_wake_handoff");
+    let _ = ensureLayout(dir);
+    let st = newWebState(dir, true);
+    let r = match buildWebRouter(st) { Ok(rt) -> rt, Err(e) -> panic("router err: " + e) };
+    let cli = testClient(r);
+
+    // 1. Idle baseline
+    let (rr0, w0, sa0, ns0, busy0) = hubDevBusySnapshot(st.hub);
+    assert(!rr0 && w0 == 0 && sa0 == 0 && ns0 == 0 && !busy0);
+    assert(!isAnyRouterRunning(st.hub));
+    let resp0 = testGet(cli, "/api/dev/busy");
+    assert(resp0.status == 200 && strContains(resp0.bodyText, "\"busy\":false"));
+
+    // 2. Enqueued wake notice -> nonShimBusy == true during coalescing window AND after drain while runner active
+    assert(enqueueWakeNotice(st.hub, WakeNotice {
+        spaceId: "main",
+        notice: "[Background Event] [bg] Task t_wake -> done: ok",
+        originChannel: "",
+        originPlatform: "",
+        originChatId: "",
+        originThreadId: "",
+        originReplyTo: "",
+    }));
+    let (_, _, _, nsQ, busyQ) = hubDevBusySnapshot(st.hub);
+    assert(busyQ && nsQ >= 1);
+    assert(isAnyRouterRunning(st.hub));
+    let respQ = testGet(cli, "/api/dev/busy");
+    assert(respQ.status == 200 && strContains(respQ.bodyText, "\"busy\":true"));
+
+    // Drain wake queue (simulates window writing `router.jsonl` before Router shim starts):
+    // `wakeQueue` is now Nil, but `wakeRunnerActive` is STILL true -> must remain nonShimBusy == true!
+    let drained = drainWakeNoticesForSpace(st.hub, "main");
+    assert(listLen(drained) == 1);
+    let (_, _, _, nsRun, busyRun) = hubDevBusySnapshot(st.hub);
+    assert(busyRun && nsRun >= 1);
+    assert(isAnyRouterRunning(st.hub));
+    let respRun = testGet(cli, "/api/dev/busy");
+    assert(respRun.status == 200 && strContains(respRun.bodyText, "\"busy\":true"));
+
+    // Finish wake runner cleanly -> back to idle
+    assert(!finishWakeRunnerForSpace(st.hub, "main"));
+    let (_, _, _, nsAfter, busyAfter) = hubDevBusySnapshot(st.hub);
+    assert(!busyAfter && nsAfter == 0);
+    assert(!isAnyRouterRunning(st.hub));
+
+    // 3. `wakePending` + `actorActive` + shim-hosted Router zero-downtime compatibility
+    assert(claimSpaceRouterActor(st.hub, "main", "Thinking…"));
+    let (rrClaim, _, saClaim, nsClaim, busyClaim) = hubDevBusySnapshot(st.hub);
+    assert(rrClaim && saClaim == 0 && nsClaim >= 1 && busyClaim);
+
+    // Once shim attaches, active Router actor is shim-hosted -> zero-downtime swap allowed
+    markSpaceRouterShimHosted(st.hub, "main", true);
+    let (rrShim, _, saShim, nsShim, busyShim) = hubDevBusySnapshot(st.hub);
+    assert(rrShim && saShim == 1 && nsShim == 0 && !busyShim);
+
+    // If a coalesced wake is pending on that Space, reload MUST defer until consumed
+    markSpaceRouterWakePending(st.hub, "main");
+    let (_, _, saWp, nsWp, busyWp) = hubDevBusySnapshot(st.hub);
+    assert(saWp == 1 && nsWp >= 1 && busyWp);
+    assert(consumeSpaceRouterWakePending(st.hub, "main"));
+    let (_, _, saWpClr, nsWpClr, busyWpClr) = hubDevBusySnapshot(st.hub);
+    assert(saWpClr == 1 && nsWpClr == 0 && !busyWpClr);
+    assert(!finishOrContinueSpaceRouterActor(st.hub, "main"));
+    let (_, _, _, nsRIdle, busyRIdle) = hubDevBusySnapshot(st.hub);
+    assert(!busyRIdle && nsRIdle == 0);
+
+    // 4. Shim-hosted Task actor with empty vs non-empty `pendingInputs`
+    assert(enqueueOrClaimTaskActorWithSeq(st.hub, "t_shim_act", "turn1", 1000, 0));
+    let (_, _, _, nsPreLive, busyPreLive) = hubDevBusySnapshot(st.hub);
+    assert(busyPreLive && nsPreLive >= 1);
+    markTaskWorkerLive(st.hub, "t_shim_act");
+    markTaskShimHosted(st.hub, "t_shim_act", true);
+    let (_, wSh, saSh, nsSh, busySh) = hubDevBusySnapshot(st.hub);
+    assert(wSh == 1 && saSh == 1 && nsSh == 0 && !busySh);
+    assert(!enqueueOrClaimTaskActorWithSeq(st.hub, "t_shim_act", "turn2", 1100, 0));
+    let (_, _, _, nsPendIn, busyPendIn) = hubDevBusySnapshot(st.hub);
+    assert(busyPendIn && nsPendIn >= 1);
+    clearTaskPendingInputs(st.hub, "t_shim_act");
+    releaseTaskActorAndClearLive(st.hub, "t_shim_act");
+    let (_, wClr, _, nsClr, busyClr) = hubDevBusySnapshot(st.hub);
+    assert(wClr == 0 && nsClr == 0 && !busyClr);
+
+    // 5. End-to-end `TaskDone` -> `sendHubEvent` -> `clearTaskWorkerLive` -> `enqueueWakeNotice` -> `endPendingEventDispatch`:
+    //    verify zero-idle-gap across the entire handoff under continuous concurrent polling!
+    markHubEventConsumerActive(st.hub);
+    let tGap = newJobTask(
+        "t_wake_gap",
+        "Wake handoff gap test",
+        "finish quickly",
+        CliWorker("sleep 0.05; printf 'wake-handoff-ok'"),
+        dir,
+        2000
+    );
+    let _ = saveTask(dir, tGap);
+    assert(spawnAsyncWorkerWithSeq(dir, st.hub, "t_wake_gap", "finish quickly", 2000, 0, st.eventCh));
+
+    let stopPoll = atomicNew(0);
+    let sawIdleGap = atomicNew(0);
+    let pollSamples = atomicNew(0);
+    let pollDone = atomicNew(0);
+    let hubRef = st.hub;
+    let _ = spawn(() -> {
+        while (atomicLoad(stopPoll) == 0) {
+            let (_, _, _, _, isBusyNow) = hubDevBusySnapshot(hubRef);
+            let _ = atomicAdd(pollSamples, 1);
+            if (!isBusyNow) {
+                atomicStore(sawIdleGap, 1)
+            };
+            sleepMs(1)
+        };
+        atomicStore(pollDone, 1)
+    });
+
+    let bgLine = match chanRecv(st.eventCh) {
+        Some(line) -> line,
+        None -> panic("expected [bg] completion event for t_wake_gap"),
+    };
+    assert(strContains(bgLine, "[bg] Task t_wake_gap -> done: wake-handoff-ok"));
+    assert(waitCond(3000, () -> !hasLiveTaskWorker(st.hub, "t_wake_gap")));
+    match loadTask(dir, "t_wake_gap") {
+        Ok(doneT) -> assert(doneT.status == TaskDone),
+        Err(e) -> panic("loadTask t_wake_gap failed: " + e),
+    };
+
+    // Even after `clearTaskWorkerLive` completed and BEFORE `enqueueWakeNotice`, `nonShimBusy` MUST remain true!
+    let (_, wDone, _, nsPendingEv, busyPendingEv) = hubDevBusySnapshot(st.hub);
+    assert(wDone == 0 && nsPendingEv >= 1 && busyPendingEv);
+
+    // Event consumer hands off to `enqueueWakeNotice` before releasing pending event slot
+    assert(enqueueWakeNotice(st.hub, WakeNotice {
+        spaceId: "main",
+        notice: "[Background Event] " + bgLine,
+        originChannel: "",
+        originPlatform: "",
+        originChatId: "",
+        originThreadId: "",
+        originReplyTo: "",
+    }));
+    endPendingEventDispatch(st.hub);
+
+    atomicStore(stopPoll, 1);
+    assert(waitCond(2000, () -> atomicLoad(pollDone) == 1));
+    assert(atomicLoad(pollSamples) > 0);
+    assert(atomicLoad(sawIdleGap) == 0);
+
+    // Still busy while wake runner is active, then cleanly idle once drained & finished
+    let (_, _, _, nsWakeHeld, busyWakeHeld) = hubDevBusySnapshot(st.hub);
+    assert(busyWakeHeld && nsWakeHeld >= 1);
+    assert(listLen(drainWakeNoticesForSpace(st.hub, "main")) == 1);
+    let (_, _, _, nsWakeDrain, busyWakeDrain) = hubDevBusySnapshot(st.hub);
+    assert(busyWakeDrain && nsWakeDrain >= 1);
+    assert(!finishWakeRunnerForSpace(st.hub, "main"));
+    let (_, _, _, nsFinal, busyFinal) = hubDevBusySnapshot(st.hub);
+    assert(!busyFinal && nsFinal == 0);
+
+    shutdownHub(st.hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testDevBusyWakeQueueAndTaskDoneHandoffNoIdleGap")
+}
+
+
+/// Verify O(1) fixed-capacity `ShimEventRing` (<512, =512, >512 wrap-around) and
+/// `ShimCtx` / `ActiveTurnCtx` Generic codec round-trip + legacy flat `.ctx.json` compatibility.
+def testShimEventRingWrapAndLegacyShimCtxCompat(): Void = {
+    // 1. Ring buffer: empty, <512, ==512, >512 wrap-around
+    let ring = newShimEventRing(512);
+    assert(listLen(shimRingSnapshotAsc(ring)) == 0);
+
+    let i = cell 1;
+    while (@i <= 10) {
+        shimRingPush(ring, (@i, @i * 10, "line-" + intToStr(@i)));
+        i <- @i + 1
+    };
+    let snap10 = shimRingSnapshotAsc(ring);
+    assert(listLen(snap10) == 10);
+    assert(match snap10 { Cons((1, 10, "line-1"), _) -> true, _ -> false });
+    assert(match listRev(snap10) { Cons((10, 100, "line-10"), _) -> true, _ -> false });
+
+    while (@i <= 512) {
+        shimRingPush(ring, (@i, @i * 10, "line-" + intToStr(@i)));
+        i <- @i + 1
+    };
+    let snap512 = shimRingSnapshotAsc(ring);
+    assert(listLen(snap512) == 512);
+    assert(match snap512 { Cons((1, 10, "line-1"), _) -> true, _ -> false });
+    assert(match listRev(snap512) { Cons((512, 5120, "line-512"), _) -> true, _ -> false });
+
+    while (@i <= 700) {
+        shimRingPush(ring, (@i, @i * 10, "line-" + intToStr(@i)));
+        i <- @i + 1
+    };
+    let snapWrap = shimRingSnapshotAsc(ring);
+    assert(listLen(snapWrap) == 512);
+    assert(match snapWrap { Cons((189, 1890, "line-189"), _) -> true, _ -> false });
+    assert(match listRev(snapWrap) { Cons((700, 7000, "line-700"), _) -> true, _ -> false });
+    let expected = cell 189;
+    for item in snapWrap {
+        let (off, _, ln) = item;
+        assert(off == @expected && ln == "line-" + intToStr(@expected));
+        expected <- @expected + 1
+    };
+    assert(@expected == 701);
+
+    // 2. Round-trip new derived `ShimCtx` with `ActiveTurnCtx` and closed ADTs
+    let orig = ShimCtx {
+        ..mkTestShimCtx("r-rt", "router_dev", "router", "", "dev", "codex", "codex_app", "check"),
+        activeTurn: Some(ActiveTurnCtx {
+            ..emptyActiveTurn(),
+            activeTurnId: "turn-9",
+            initOwnerId: "init-1",
+            startReqId: "req-7",
+            turnStartOffset: 33,
+            turnStartedAtMs: 123456789,
+            promptText: "hello",
+            pendingSteers: [ShimSteerEntry { reqId: "st-1", text: "nudge", entrySeq: 4 }],
+        }),
+    };
+    let rt = match parseShimCtx(encodeShimCtx(orig)) {
+        Some(c) -> c,
+        None -> panic("ShimCtx round-trip failed"),
+    };
+    assert(rt.kind == ShimRouter && rt.protocol == ShimProtoPersistent(ProtoCodexAppServer));
+    assert(rt == orig);
+
+    // 3. Backward-compatible decoding of legacy flat `.ctx.json` (with `in_turn: true` & omitted defaults)
+    let legacyJson = "{\"id\":\"r-old\",\"session_key\":\"task:t9\",\"kind\":\"worker\",\"task_id\":\"t9\",\"space_id\":\"main\",\"protocol\":\"claude_stream\",\"in_turn\":true,\"active_turn_id\":\"t-legacy\",\"turn_start_offset\":42,\"turn_started_at_ms\":555000,\"prompt_text\":\"legacy prompt\",\"pending_steers\":[{\"req_id\":\"r1\",\"text\":\"steer\",\"entry_seq\":9}]}";
+    let leg = match parseShimCtx(legacyJson) {
+        Some(c) -> c,
+        None -> panic("legacy flat ShimCtx parse failed"),
+    };
+    assert(leg.kind == ShimWorker && leg.protocol == ShimProtoPersistent(ProtoClaudeStream));
+    assert(leg.nextReqId == 1 && leg.generation == 1 && leg.allowLocalImageRead && leg.idleTtlMs == 300000 && leg.stallTimeoutMs == 600000);
+    match leg.activeTurn {
+        Some(t) -> {
+            assert(t.activeTurnId == "t-legacy" && t.turnStartOffset == 42 && t.turnStartedAtMs == 555000);
+            assert(t.promptText == "legacy prompt" && listLen(t.pendingSteers) == 1)
+        },
+        None -> panic("expected legacy in_turn=true to hydrate ActiveTurnCtx"),
+    };
+
+    // Legacy `in_turn: false` must produce `activeTurn == None` even if stale flat fields were present
+    let legacyIdleJson = "{\"id\":\"r-idle\",\"kind\":\"custom\",\"protocol\":\"custom\",\"in_turn\":false,\"active_turn_id\":\"stale\"}";
+    let legIdle = match parseShimCtx(legacyIdleJson) {
+        Some(c) -> c,
+        None -> panic("legacy idle ShimCtx parse failed"),
+    };
+    assert(legIdle.protocol == ShimProtoCustom && !isShimInTurn(legIdle));
+    printLn("PASS: testShimEventRingWrapAndLegacyShimCtxCompat")
+}
+
+
+def main(): Void = {
+    testDevSupervisorStatusBusyDrainAndScan();
+    testShimZeroDowntimeReattachAndOffsetContinuity();
+    testShimReattachSteerAndProcessGroupCancel();
+    testShimCompletionDuringRestartGapRecoveryAndRouterReattach();
+    testDevSupervisorZeroDowntimePolicyAndStaleRunnerCleanup();
+    testShimB1B2CodexRemoteIdAcpInitOwnerAndSilentReplay();
+    testShimB3DoubleReloadOffsetPrecisionNoDrop();
+    testShimB7LongDataDirAndSemanticIdSocketFallback();
+    testShimB8AckDoneForceKillsAndM1HugeLineStreaming();
+    testShimAccountPoolHandoverBusyRouterResetAndTokenEntropy();
+    testShimBlocker1Turn2DrainBeforeEventsNoRollbackAndNoTurn1Replay();
+    testShimBlocker2RouterErrorAndWorkerCancelExhaustCleanly();
+    testDevBusyWakeQueueAndTaskDoneHandoffNoIdleGap();
+    testShimEventRingWrapAndLegacyShimCtxCompat();
+    printLn("ALL SHIM_DEV_TEST PASSED")
+}

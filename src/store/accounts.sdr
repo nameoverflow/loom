@@ -1,0 +1,992 @@
+/// Account CRUD persistence in `loom.toml` (`store.accounts`):
+/// - Strict provider/base-url parsing, API key redaction, and account ID sanitization
+/// - Comment- and formatting-preserving `[[accounts]]` upsert & delete
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{VArr}
+use std.control.{contains, findMap, forEach}
+use std.list.{listAny, listAppend, listFold, listLen, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strSplitChar, strStartsWith, strTrim}
+use sys.fs.{fileExists, mkdirAll, readFile, writeFileAtomic}
+use toml_sdr.{parse as tomlParse}
+use types.*
+use util.{toLowerAscii}
+use store.io.{ensureLayout, valField, valStr}
+use store.config.{
+    escapeTomlStr, formatTomlPair, isTomlTableHeaderLine, joinLinesLf,
+    loadConfig, resolveConfigPath, stripTomlInlineCommentHeader, tomlKeyOfLine
+}
+
+// ---------------------------------------------------------------------------
+// Account CRUD persistence in `loom.toml` (comment & field preserving)
+// ---------------------------------------------------------------------------
+
+/// Strict provider parser for account CRUD API (rejects unknown provider names).
+pub def parseAccountProviderStrict(raw: String): Result ProviderKind String = {
+    let s = toLowerAscii(strTrim(raw));
+    if (s == "agy" || s == "antigravity") Ok(ProviderAgyCli)
+    else if (s == "claude") Ok(ProviderClaudeCli)
+    else if (s == "codex") Ok(ProviderCodexCli)
+    else if (s == "openai") Ok(ProviderOpenAI)
+    else if (s == "anthropic") Ok(ProviderAnthropic)
+    else if (s == "mock") Ok(ProviderMock)
+    else Err("unsupported account provider: " + raw)
+}
+
+/// Mask an API key for safe display (`sk-...a1b2`). Never returns plaintext.
+pub def redactApiKeyPreview(rawKey: String): String = {
+    let k = strTrim(rawKey);
+    let n = strLen(k);
+    if (n == 0) {
+        ""
+    } else if (n <= 8) {
+        "****"
+    } else {
+        let tail = strSlice(k, n - 4, n);
+        if (strStartsWith(k, "sk-ant-") && n > 12) "sk-ant-..." + tail
+        else if (strStartsWith(k, "sk-proj-") && n > 13) "sk-proj-..." + tail
+        else if (strStartsWith(k, "sk-") && n > 8) "sk-..." + tail
+        else strSlice(k, 0, 3) + "..." + tail
+    }
+}
+
+/// Sanitize an account ID into lowercase `[a-z0-9_-]` slug.
+pub def sanitizeAccountId(raw: String): String = {
+    let s = toLowerAscii(strTrim(raw));
+    let n = strLen(s);
+    let b = bytesNew();
+    let lastDash = cell true;
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i);
+        let isAlphaNum = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57);
+        let isSep = ch == 45 || ch == 95 || ch == 32 || ch == 46 || ch == 47;
+        if (isAlphaNum) {
+            let _ = bytesPushStr(b, strSlice(s, @i, @i + 1));
+            lastDash <- false
+        } else if (isSep && !@lastDash) {
+            let sep = if (ch == 95) "_" else "-";
+            let _ = bytesPushStr(b, sep);
+            lastDash <- true
+        };
+        i <- @i + 1
+    };
+    let out = bytesToString(b);
+    let outLen = strLen(out);
+    if (outLen > 0 && (strByteAt(out, outLen - 1) == 45 || strByteAt(out, outLen - 1) == 95)) {
+        strSlice(out, 0, outLen - 1)
+    } else {
+        out
+    }
+}
+
+def defaultApiHostFor(pKind: ProviderKind): String = match pKind {
+    ProviderAnthropic -> "api.anthropic.com",
+    _ -> "api.openai.com",
+}
+
+def defaultApiPathFor(pKind: ProviderKind): String = match pKind {
+    ProviderAnthropic -> "/v1/messages",
+    _ -> "/v1/chat/completions",
+}
+
+def normalizeApiEndpointPath(rawPath: String, pKind: ProviderKind): String = {
+    let p = strTrim(rawPath);
+    let suffix = match pKind {
+        ProviderAnthropic -> "/messages",
+        _ -> "/chat/completions",
+    };
+    if (p == "" || p == "/") {
+        defaultApiPathFor(pKind)
+    } else if (p == "/v1" || p == "/v1/") {
+        "/v1" + suffix
+    } else if (strEndsWith(p, "/v1")) {
+        p + suffix
+    } else if (strEndsWith(p, "/v1/")) {
+        strSlice(p, 0, strLen(p) - 1) + suffix
+    } else if (strStartsWith(p, "/")) {
+        p
+    } else {
+        "/" + p
+    }
+}
+
+/// Parse an HTTP/HTTPS `baseUrl` (e.g. `https://api.openai.com/v1/chat/completions`,
+/// `https://api.anthropic.com`, `http://127.0.0.1:8080/v1`) into `(host, port, useTls, path)`.
+pub def parseAccountBaseUrl(rawUrl: String, pKind: ProviderKind): Result (String, Int, Bool, String) String = {
+    let u0 = strTrim(rawUrl);
+    if (u0 == "") {
+        Err("baseUrl cannot be empty")
+    } else if (strContains(u0, " ") || strContains(u0, "\n") || strContains(u0, "\r") || strContains(u0, "\t")) {
+        Err("baseUrl must not contain whitespace")
+    } else {
+        let (useTls, defPort, rest) = if (strStartsWith(u0, "https://")) {
+            (true, 443, strSlice(u0, 8, strLen(u0)))
+        } else if (strStartsWith(u0, "http://")) {
+            (false, 80, strSlice(u0, 7, strLen(u0)))
+        } else if (strContains(u0, "://")) {
+            (false, -1, "")
+        } else {
+            let isLocal = strStartsWith(u0, "localhost") || strStartsWith(u0, "127.0.0.1");
+            if (isLocal) (false, 80, u0) else (true, 443, u0)
+        };
+        if (defPort < 0) {
+            Err("baseUrl scheme must be http:// or https://")
+        } else {
+            let rLen = strLen(rest);
+            let slashIdx = cell rLen;
+            let i = cell 0;
+            while (@i < rLen && @slashIdx == rLen) {
+                let ch = strByteAt(rest, @i);
+                if (ch == 47 || ch == 63) {
+                    slashIdx <- @i
+                };
+                i <- @i + 1
+            };
+            let authority = strSlice(rest, 0, @slashIdx);
+            let rawPath = if (@slashIdx < rLen) strSlice(rest, @slashIdx, rLen) else "";
+            if (authority == "") {
+                Err("baseUrl is missing host")
+            } else {
+                // Split host and optional :port (supporting IPv6 `[::1]:8080`)
+                let authRes: Result (String, Int) String = if (strStartsWith(authority, "[")) {
+                    let closeIdx = cell (-1);
+                    let j = cell 1;
+                    while (@j < strLen(authority) && @closeIdx < 0) {
+                        if (strByteAt(authority, @j) == 93) { closeIdx <- @j };
+                        j <- @j + 1
+                    };
+                    if (@closeIdx < 0) {
+                        Err("invalid IPv6 host in baseUrl")
+                    } else {
+                        let hostPart = strSlice(authority, 0, @closeIdx + 1);
+                        let after = strSlice(authority, @closeIdx + 1, strLen(authority));
+                        if (after == "") {
+                            Ok((hostPart, defPort))
+                        } else if (strStartsWith(after, ":")) {
+                            match parseInt(strSlice(after, 1, strLen(after))) {
+                                Ok(p) if (p > 0 && p <= 65535) -> Ok((hostPart, p)),
+                                _ -> Err("invalid port in baseUrl"),
+                            }
+                        } else {
+                            Err("invalid authority in baseUrl")
+                        }
+                    }
+                } else {
+                    match strSplitChar(authority, ':') {
+                        Cons(h, Nil) -> Ok((h, defPort)),
+                        Cons(h, Cons(pStr, Nil)) -> match parseInt(pStr) {
+                            Ok(p) if (p > 0 && p <= 65535) -> Ok((h, p)),
+                            _ -> Err("invalid port in baseUrl: " + pStr),
+                        },
+                        _ -> Err("invalid host:port in baseUrl"),
+                    }
+                };
+                match authRes {
+                    Err(e) -> Err(e),
+                    Ok((host, port)) -> {
+                        let hClean = strTrim(host);
+                        if (hClean == "") {
+                            Err("baseUrl is missing host")
+                        } else {
+                            let path = normalizeApiEndpointPath(rawPath, pKind);
+                            Ok((hClean, port, useTls, path))
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Optional fields for creating or updating an account entry in `loom.toml`.
+pub data AccountUpsertPatch {
+    id: Option String,
+    name: Option String,
+    provider: Option String,
+    enabled: Option Bool,
+    home: Option String,
+    machine: Option Bool,
+    billedPerUse: Option Bool,
+    fallback: Option Bool,
+    priority: Option Int,
+    maxConcurrentSessions: Option Int,
+    model: Option String,
+    decideModel: Option String,
+    thinkingLevel: Option String,
+    baseUrl: Option String,
+    host: Option String,
+    port: Option Int,
+    useTls: Option Bool,
+    path: Option String,
+    apiKey: Option String,
+}
+
+def isAccountArrayHeader(line: String, tableName: String): Bool =
+    stripTomlInlineCommentHeader(line) == "[[" + tableName + "]]"
+
+def isAccountSubtableHeader(line: String, tableName: String): Bool = {
+    let h = stripTomlInlineCommentHeader(line);
+    strStartsWith(h, "[" + tableName + ".") && strEndsWith(h, "]") && !strStartsWith(h, "[[")
+}
+
+def accountBlockEffectiveId(tableName: String, headerLine: String, bodyLines: List String, blockIdx: Int): String = {
+    let blockText = headerLine + "\n" + joinLinesLf(bodyLines);
+    match tomlParse(blockText) {
+        Ok(v) -> match valField(v, tableName) {
+            Some(VArr(Cons(item, _))) -> {
+                let rawId = strTrim(valStr(item, "id", ""));
+                let rawName = strTrim(valStr(item, "name", ""));
+                if (rawId != "") rawId
+                else if (rawName != "") rawName
+                else "acc_" + intToStr(blockIdx)
+            },
+            _ -> "acc_" + intToStr(blockIdx),
+        },
+        Err(_) -> "acc_" + intToStr(blockIdx),
+    }
+}
+
+def tomlAccountKeyAliases(key: String): List String =
+    if (key == "provider") ["provider", "runtime"]
+    else if (key == "max_concurrent_sessions") ["max_concurrent_sessions", "max_sessions"]
+    else if (key == "thinking_level") ["thinking_level", "reasoning_effort"]
+    else [key]
+
+def lookupAccountPatchOp(ops: List (String, Option String), lineKey: String): Option (String, Option String) =
+    findMap(ops, (op: (String, Option String)) -> match op {
+        (k, valOpt) -> if (contains(tomlAccountKeyAliases(k), lineKey)) Some((k, valOpt)) else None,
+    })
+
+def patchAccountBlockBody(tableName: String, bodyLines: List String, ops: List (String, Option String)): List String = {
+    // Split body into top-level lines (before any `[accounts.*]` subtable) and subtable tail (untouched).
+    let topLines = cell Nil;
+    let subLines = cell Nil;
+    let inSub = cell false;
+    forEach(bodyLines, (l: String) -> {
+        if (!@inSub && isAccountSubtableHeader(l, tableName)) {
+            inSub <- true
+        };
+        if (@inSub) {
+            subLines <- Cons(l, @subLines)
+        } else {
+            topLines <- Cons(l, @topLines)
+        }
+    });
+
+    let outRev = cell Nil;
+    let handled = cell Nil;
+    forEach(listRev(@topLines), (l: String) -> {
+        let k = tomlKeyOfLine(l);
+        if (k == "") {
+            outRev <- Cons(l, @outRev)
+        } else {
+            match lookupAccountPatchOp(ops, k) {
+                None -> outRev <- Cons(l, @outRev),
+                Some((canonKey, valOpt)) -> {
+                    if (!contains(@handled, canonKey)) {
+                        handled <- Cons(canonKey, @handled);
+                        match valOpt {
+                            Some(rawVal) -> outRev <- Cons(formatTomlPair(canonKey, rawVal), @outRev),
+                            None -> (),
+                        }
+                    }
+                },
+            }
+        }
+    });
+
+    // Collect newly added keys (those not already present in top-level lines).
+    let extraRev = cell Nil;
+    forEach(ops, (op: (String, Option String)) -> match op {
+        (canonKey, Some(rawVal)) if (!contains(@handled, canonKey)) -> {
+            extraRev <- Cons(formatTomlPair(canonKey, rawVal), @extraRev)
+        },
+        _ -> (),
+    });
+
+    // Insert new keys right before trailing blank lines of the top-level portion.
+    let trailingBlanks = cell Nil;
+    let revRest = cell @outRev;
+    let bdone = cell false;
+    while (!@bdone) {
+        match @revRest {
+            Cons(l, rest) if (strTrim(l) == "") -> {
+                trailingBlanks <- Cons(l, @trailingBlanks);
+                revRest <- rest
+            },
+            _ -> bdone <- true,
+        }
+    };
+    let withExtras = listFold(listRev(@extraRev), @revRest, (acc: List String, nl: String) -> Cons(nl, acc));
+    let topFinalRev = listFold(@trailingBlanks, withExtras, (acc: List String, bl: String) -> Cons(bl, acc));
+    let topFinal = listRev(topFinalRev);
+    let subFinal = listRev(@subLines);
+    listAppend(topFinal, subFinal)
+}
+
+def renderNewAccountBlock(tableName: String, acc: AccountConfig): List String = {
+    let lines = cell Nil;
+    let push = (s: String) -> { lines <- Cons(s, @lines) };
+    push("[[" + tableName + "]]");
+    push(formatTomlPair("id", "\"" + escapeTomlStr(acc.id) + "\""));
+    push(formatTomlPair("name", "\"" + escapeTomlStr(acc.name) + "\""));
+    push(formatTomlPair("provider", "\"" + escapeTomlStr(providerKindLabel(acc.providerKind)) + "\""));
+    if (!acc.enabled) {
+        push(formatTomlPair("enabled", "false"))
+    };
+    let isCli = match acc.providerKind {
+        ProviderAgyCli -> true,
+        ProviderClaudeCli -> true,
+        ProviderCodexCli -> true,
+        _ -> false,
+    };
+    if (isCli) {
+        if (acc.machine) {
+            push(formatTomlPair("machine", "true"))
+        } else {
+            push(formatTomlPair("machine", "false"));
+            if (strTrim(acc.home) != "") {
+                push(formatTomlPair("home", "\"" + escapeTomlStr(acc.home) + "\""))
+            }
+        }
+    } else {
+        let isApi = match acc.providerKind {
+            ProviderOpenAI -> true,
+            ProviderAnthropic -> true,
+            _ -> false,
+        };
+        if (isApi) {
+            if (strTrim(acc.host) != "") {
+                push(formatTomlPair("host", "\"" + escapeTomlStr(acc.host) + "\""))
+            };
+            if (acc.port > 0) {
+                push(formatTomlPair("port", intToStr(acc.port)))
+            };
+            push(formatTomlPair("use_tls", if (acc.useTls) "true" else "false"));
+            if (strTrim(acc.path) != "") {
+                push(formatTomlPair("path", "\"" + escapeTomlStr(acc.path) + "\""))
+            };
+            if (strTrim(acc.apiKey) != "") {
+                push(formatTomlPair("api_key", "\"" + escapeTomlStr(acc.apiKey) + "\""))
+            }
+        }
+    };
+    if (strTrim(acc.model) != "") {
+        push(formatTomlPair("model", "\"" + escapeTomlStr(acc.model) + "\""))
+    };
+    if (strTrim(acc.decideModel) != "") {
+        push(formatTomlPair("decide_model", "\"" + escapeTomlStr(acc.decideModel) + "\""))
+    };
+    if (strTrim(acc.thinkingLevel) != "") {
+        push(formatTomlPair("thinking_level", "\"" + escapeTomlStr(acc.thinkingLevel) + "\""))
+    };
+    if (acc.priority != 1000000) {
+        push(formatTomlPair("priority", intToStr(acc.priority)))
+    };
+    if (acc.maxConcurrentSessions > 0) {
+        push(formatTomlPair("max_concurrent_sessions", intToStr(acc.maxConcurrentSessions)))
+    };
+    if (acc.fallback) {
+        push(formatTomlPair("fallback", "true"))
+    };
+    if (acc.billedPerUse != defaultBilledPerUse(acc.providerKind)) {
+        push(formatTomlPair("billed_per_use", if (acc.billedPerUse) "true" else "false"))
+    };
+    listRev(@lines)
+}
+
+def pickUniqueAccountId(existing: List AccountConfig, baseSlug: String): String = {
+    let taken = (cand: String) -> listAny(existing, (a: AccountConfig) -> a.id == cand);
+    if (!taken(baseSlug)) {
+        baseSlug
+    } else {
+        let n = cell 2;
+        let res = cell "";
+        while (@res == "") {
+            let cand = baseSlug + "-" + intToStr(@n);
+            if (!taken(cand)) {
+                res <- cand
+            } else {
+                n <- @n + 1
+            }
+        };
+        @res
+    }
+}
+
+def detectAccountsTableName(lines: List String): String = {
+    let hasAccounts = listAny(lines, (l: String) -> isAccountArrayHeader(l, "accounts"));
+    if (hasAccounts) "accounts"
+    else if (listAny(lines, (l: String) -> isAccountArrayHeader(l, "profiles"))) "profiles"
+    else "accounts"
+}
+
+def isCliAccountProvider(pKind: ProviderKind): Bool = match pKind {
+    ProviderAgyCli -> true,
+    ProviderClaudeCli -> true,
+    ProviderCodexCli -> true,
+    _ -> false,
+}
+
+def isApiAccountProvider(pKind: ProviderKind): Bool = match pKind {
+    ProviderOpenAI -> true,
+    ProviderAnthropic -> true,
+    _ -> false,
+}
+
+/// Create (`targetId == None`) or update (`targetId == Some(id)`) an account entry in `<dataDir>/loom.toml`
+/// while preserving all comments, unrelated sections, and unexposed advanced fields (`models`, `disabled_models`,
+/// `env`, `account_key`). Never overwrites an existing `api_key` when `patch.apiKey` is omitted or blank.
+pub def upsertAccountInConfig(
+    dataDir: String,
+    targetId: Option String,
+    patch: AccountUpsertPatch
+): Result (LoomConfig, AccountConfig) String = {
+    let _ = ensureLayout(dataDir)?;
+    let cfg = loadConfig(dataDir);
+    let cfgPath = pathJoin(dataDir, "loom.toml");
+    let existingRaw = if (fileExists(cfgPath)) readFile(cfgPath)? else "";
+    let lines = if (existingRaw == "") Nil else strSplitChar(existingRaw, '\n');
+    let tableName = detectAccountsTableName(lines);
+
+    match targetId {
+        None -> {
+            // Create new account
+            let pKindRes: Result ProviderKind String = match patch.provider {
+                Some(s) if (strTrim(s) != "") -> parseAccountProviderStrict(strTrim(s)),
+                _ -> Err("provider is required"),
+            };
+            let pKind = pKindRes?;
+            let rawName = match patch.name {
+                Some(s) -> strTrim(s),
+                None -> "",
+            };
+            let reqIdRaw = match patch.id {
+                Some(s) -> strTrim(s),
+                None -> "",
+            };
+            let name = if (rawName != "") rawName else reqIdRaw;
+            if (name == "") {
+                Err("account name is required")
+            } else {
+                let idRes: Result String String = if (reqIdRaw != "") {
+                    let cleanId = sanitizeAccountId(reqIdRaw);
+                    if (cleanId == "") {
+                        Err("invalid account id")
+                    } else if (listAny(cfg.accounts, (a: AccountConfig) -> a.id == cleanId)) {
+                        Err("account already exists: " + cleanId)
+                    } else {
+                        Ok(cleanId)
+                    }
+                } else {
+                    let slug = sanitizeAccountId(name);
+                    let baseSlug = if (slug != "") slug else providerKindLabel(pKind);
+                    Ok(pickUniqueAccountId(cfg.accounts, baseSlug))
+                };
+                let aid = idRes?;
+
+                let isCli = isCliAccountProvider(pKind);
+                let isApi = isApiAccountProvider(pKind);
+                let isMachine = if (isCli) {
+                    match patch.machine {
+                        Some(b) -> b,
+                        None -> match patch.home {
+                            Some(h) if (strTrim(h) != "") -> false,
+                            _ -> true,
+                        },
+                    }
+                } else {
+                    false
+                };
+                let rawHome = match patch.home {
+                    Some(h) -> strTrim(h),
+                    None -> "",
+                };
+                let effHome = if (isCli && !isMachine) {
+                    let h = if (rawHome != "") rawHome else pathJoin(pathJoin(dataDir, "homes"), aid);
+                    let resolved = resolveConfigPath(dataDir, h);
+                    let _ = mkdirAll(resolved)?;
+                    h
+                } else {
+                    ""
+                };
+
+                let endpointRes: Result (String, Int, Bool, String) String = if (isApi) {
+                    match patch.baseUrl {
+                        Some(u) if (strTrim(u) != "") -> parseAccountBaseUrl(u, pKind),
+                        _ -> {
+                            let h = match patch.host {
+                                Some(s) if (strTrim(s) != "") -> strTrim(s),
+                                _ -> defaultApiHostFor(pKind),
+                            };
+                            let tls = match patch.useTls {
+                                Some(b) -> b,
+                                None -> true,
+                            };
+                            let pRes: Result Int String = match patch.port {
+                                Some(n) if (n > 0 && n <= 65535) -> Ok(n),
+                                Some(_) -> Err("invalid port"),
+                                None -> Ok(if (tls) 443 else 80),
+                            };
+                            let p = pRes?;
+                            let pth = match patch.path {
+                                Some(s) if (strTrim(s) != "") -> normalizeApiEndpointPath(s, pKind),
+                                _ -> defaultApiPathFor(pKind),
+                            };
+                            Ok((h, p, tls, pth))
+                        },
+                    }
+                } else {
+                    Ok(("", 0, true, ""))
+                };
+                let (host, port, useTls, path) = endpointRes?;
+
+                let enabled = match patch.enabled { Some(b) -> b, None -> true };
+                let billedPerUse = match patch.billedPerUse {
+                    Some(b) -> b,
+                    None -> defaultBilledPerUse(pKind),
+                };
+                let fallback = match patch.fallback { Some(b) -> b, None -> false };
+                let prio = match patch.priority {
+                    Some(n) if (n >= 0) -> n,
+                    _ -> 1000000,
+                };
+                let cap = match patch.maxConcurrentSessions {
+                    Some(n) if (n > 0) -> n,
+                    _ -> 0,
+                };
+                let model = match patch.model { Some(s) -> strTrim(s), None -> "" };
+                let decideModel = match patch.decideModel { Some(s) -> strTrim(s), None -> "" };
+                let thinking = match patch.thinkingLevel { Some(s) -> normalizeThinkingLevel(s), None -> "" };
+                let apiKey = match patch.apiKey { Some(s) -> strTrim(s), None -> "" };
+
+                let newAcc = AccountConfig {
+                    id: aid,
+                    name: name,
+                    enabled: enabled,
+                    providerKind: pKind,
+                    home: effHome,
+                    machine: isMachine,
+                    billedPerUse: billedPerUse,
+                    fallback: fallback,
+                    priority: prio,
+                    maxConcurrentSessions: cap,
+                    accountKey: "",
+                    host: host,
+                    port: port,
+                    useTls: useTls,
+                    path: path,
+                    apiKey: apiKey,
+                    model: model,
+                    decideModel: decideModel,
+                    thinkingLevel: thinking,
+                    models: Nil,
+                    disabledModels: Nil,
+                    env: Nil,
+                };
+
+                let blockStr = joinLinesLf(renderNewAccountBlock(tableName, newAcc));
+                let baseTrimmed = strTrim(existingRaw);
+                let rendered = if (baseTrimmed == "") {
+                    blockStr + "\n"
+                } else {
+                    baseTrimmed + "\n\n" + blockStr + "\n"
+                };
+                let _ = tomlParse(rendered)?;
+                let _ = writeFileAtomic(cfgPath, rendered)?;
+                let nextCfg = loadConfig(dataDir);
+                let loadedAcc = match findMap(nextCfg.accounts, (a: AccountConfig) -> if (a.id == aid) Some(a) else None) {
+                    Some(a) -> a,
+                    None -> newAcc,
+                };
+                Ok((nextCfg, loadedAcc))
+            }
+        },
+        Some(editIdRaw) -> {
+            let editId = strTrim(editIdRaw);
+            if (editId == "") {
+                Err("account id is required")
+            } else {
+                let existingOpt = findMap(cfg.accounts, (a: AccountConfig) -> if (a.id == editId) Some(a) else None);
+                match existingOpt {
+                    None -> {
+                        // Allow materializing the synthesized "default" account if loom.toml has no [[accounts]] yet.
+                        if (editId == "default" && listLen(cfg.accounts) == 0) {
+                            let synth = AccountConfig {
+                                id: "default",
+                                name: providerKindLabel(cfg.providerKind),
+                                enabled: true,
+                                providerKind: cfg.providerKind,
+                                home: "",
+                                machine: isCliAccountProvider(cfg.providerKind),
+                                billedPerUse: defaultBilledPerUse(cfg.providerKind),
+                                fallback: false,
+                                priority: 1000000,
+                                maxConcurrentSessions: 0,
+                                accountKey: "",
+                                host: cfg.host,
+                                port: cfg.port,
+                                useTls: cfg.useTls,
+                                path: cfg.path,
+                                apiKey: cfg.apiKey,
+                                model: cfg.model,
+                                decideModel: cfg.decideModel,
+                                thinkingLevel: cfg.thinkingLevel,
+                                models: Nil,
+                                disabledModels: Nil,
+                                env: Nil,
+                            };
+                            let nextPKind = match patch.provider {
+                                Some(s) if (strTrim(s) != "") -> parseAccountProviderStrict(s)?,
+                                _ -> synth.providerKind,
+                            };
+                            let isCli = isCliAccountProvider(nextPKind);
+                            let isApi = isApiAccountProvider(nextPKind);
+                            let nextMachine = if (isCli) {
+                                match patch.machine { Some(b) -> b, None -> synth.machine }
+                            } else false;
+                            let nextHome = if (isCli && !nextMachine) {
+                                let rawH = match patch.home { Some(h) -> strTrim(h), None -> synth.home };
+                                let h = if (rawH != "") rawH else pathJoin(pathJoin(dataDir, "homes"), "default");
+                                let _ = mkdirAll(resolveConfigPath(dataDir, h))?;
+                                h
+                            } else "";
+                            let (hHost, hPort, hTls, hPath) = if (isApi) {
+                                match patch.baseUrl {
+                                    Some(u) if (strTrim(u) != "") -> parseAccountBaseUrl(u, nextPKind)?,
+                                    _ -> (
+                                        match patch.host { Some(s) if (strTrim(s) != "") -> strTrim(s), _ -> synth.host },
+                                        match patch.port { Some(n) if (n > 0 && n <= 65535) -> n, _ -> synth.port },
+                                        match patch.useTls { Some(b) -> b, None -> synth.useTls },
+                                        match patch.path { Some(s) if (strTrim(s) != "") -> normalizeApiEndpointPath(s, nextPKind), _ -> synth.path },
+                                    ),
+                                }
+                            } else ("", 0, true, "");
+                            let nextKey = match patch.apiKey {
+                                Some(k) if (strTrim(k) != "") -> strTrim(k),
+                                _ -> synth.apiKey,
+                            };
+                            let matAcc = AccountConfig {
+                                id: "default",
+                                name: match patch.name { Some(s) if (strTrim(s) != "") -> strTrim(s), _ -> synth.name },
+                                enabled: match patch.enabled { Some(b) -> b, None -> synth.enabled },
+                                providerKind: nextPKind,
+                                home: nextHome,
+                                machine: nextMachine,
+                                billedPerUse: match patch.billedPerUse { Some(b) -> b, None -> synth.billedPerUse },
+                                fallback: match patch.fallback { Some(b) -> b, None -> synth.fallback },
+                                priority: match patch.priority { Some(n) if (n >= 0) -> n, _ -> synth.priority },
+                                maxConcurrentSessions: match patch.maxConcurrentSessions { Some(n) if (n >= 0) -> n, _ -> synth.maxConcurrentSessions },
+                                accountKey: "",
+                                host: hHost,
+                                port: hPort,
+                                useTls: hTls,
+                                path: hPath,
+                                apiKey: nextKey,
+                                model: match patch.model { Some(s) -> strTrim(s), None -> synth.model },
+                                decideModel: match patch.decideModel { Some(s) -> strTrim(s), None -> synth.decideModel },
+                                thinkingLevel: match patch.thinkingLevel { Some(s) -> normalizeThinkingLevel(s), None -> synth.thinkingLevel },
+                                models: Nil,
+                                disabledModels: Nil,
+                                env: Nil,
+                            };
+                            let blockStr = joinLinesLf(renderNewAccountBlock(tableName, matAcc));
+                            let baseTrimmed = strTrim(existingRaw);
+                            let rendered = if (baseTrimmed == "") blockStr + "\n" else baseTrimmed + "\n\n" + blockStr + "\n";
+                            let _ = tomlParse(rendered)?;
+                            let _ = writeFileAtomic(cfgPath, rendered)?;
+                            let nextCfg = loadConfig(dataDir);
+                            let loadedAcc = match findMap(nextCfg.accounts, (a: AccountConfig) -> if (a.id == "default") Some(a) else None) {
+                                Some(a) -> a,
+                                None -> matAcc,
+                            };
+                            Ok((nextCfg, loadedAcc))
+                        } else {
+                            Err("account not found: " + editId)
+                        }
+                    },
+                    Some(prev) -> {
+                        let nextPKind = match patch.provider {
+                            Some(s) if (strTrim(s) != "") -> parseAccountProviderStrict(s)?,
+                            _ -> prev.providerKind,
+                        };
+                        let ops = cell Nil;
+                        let pushOp = (k: String, v: Option String) -> { ops <- Cons((k, v), @ops) };
+                        let _ = match patch.name {
+                            Some(s) -> {
+                                let nm = strTrim(s);
+                                if (nm == "") {
+                                    Err("account name cannot be empty")
+                                } else {
+                                    pushOp("name", Some("\"" + escapeTomlStr(nm) + "\""));
+                                    Ok(())
+                                }
+                            },
+                            None -> Ok(()),
+                        }?;
+                        match patch.provider {
+                            Some(s) if (strTrim(s) != "") ->
+                                pushOp("provider", Some("\"" + escapeTomlStr(providerKindLabel(nextPKind)) + "\"")),
+                            _ -> (),
+                        };
+                        match patch.enabled {
+                            Some(b) -> pushOp("enabled", Some(if (b) "true" else "false")),
+                            None -> (),
+                        };
+                        match patch.billedPerUse {
+                            Some(b) -> pushOp("billed_per_use", Some(if (b) "true" else "false")),
+                            None -> (),
+                        };
+                        match patch.fallback {
+                            Some(b) -> pushOp("fallback", Some(if (b) "true" else "false")),
+                            None -> (),
+                        };
+                        let _ = match patch.priority {
+                            Some(n) if (n >= 0) -> { pushOp("priority", Some(intToStr(n))); Ok(()) },
+                            Some(_) -> Err("priority must be >= 0"),
+                            None -> Ok(()),
+                        }?;
+                        let _ = match patch.maxConcurrentSessions {
+                            Some(n) if (n >= 0) -> { pushOp("max_concurrent_sessions", Some(intToStr(n))); Ok(()) },
+                            Some(_) -> Err("maxConcurrentSessions must be >= 0"),
+                            None -> Ok(()),
+                        }?;
+                        match patch.model {
+                            Some(s) -> {
+                                let m = strTrim(s);
+                                if (m == "") pushOp("model", None)
+                                else pushOp("model", Some("\"" + escapeTomlStr(m) + "\""))
+                            },
+                            None -> (),
+                        };
+                        match patch.decideModel {
+                            Some(s) -> {
+                                let m = strTrim(s);
+                                if (m == "") pushOp("decide_model", None)
+                                else pushOp("decide_model", Some("\"" + escapeTomlStr(m) + "\""))
+                            },
+                            None -> (),
+                        };
+                        match patch.thinkingLevel {
+                            Some(s) -> {
+                                let t = normalizeThinkingLevel(s);
+                                if (t == "") pushOp("thinking_level", None)
+                                else pushOp("thinking_level", Some("\"" + escapeTomlStr(t) + "\""))
+                            },
+                            None -> (),
+                        };
+
+                        if (isCliAccountProvider(nextPKind)) {
+                            let nextMachine = match patch.machine {
+                                Some(b) -> b,
+                                None -> prev.machine,
+                            };
+                            match patch.machine {
+                                Some(b) -> pushOp("machine", Some(if (b) "true" else "false")),
+                                None -> (),
+                            };
+                            if (nextMachine) {
+                                if (match patch.machine { Some(true) -> true, _ -> false }) {
+                                    pushOp("home", None)
+                                }
+                            } else {
+                                let wantsHomeUpdate = (match patch.home { Some(_) -> true, None -> false })
+                                    || (match patch.machine { Some(false) -> true, _ -> false });
+                                if (wantsHomeUpdate) {
+                                    let rawH = match patch.home {
+                                        Some(h) -> strTrim(h),
+                                        None -> prev.home,
+                                    };
+                                    let effH = if (rawH != "") rawH else pathJoin(pathJoin(dataDir, "homes"), editId);
+                                    let _ = mkdirAll(resolveConfigPath(dataDir, effH))?;
+                                    pushOp("home", Some("\"" + escapeTomlStr(effH) + "\""))
+                                }
+                            }
+                        } else if (isApiAccountProvider(nextPKind)) {
+                            match patch.baseUrl {
+                                Some(u) if (strTrim(u) != "") -> {
+                                    let (h, p, tls, pth) = parseAccountBaseUrl(u, nextPKind)?;
+                                    pushOp("host", Some("\"" + escapeTomlStr(h) + "\""));
+                                    pushOp("port", Some(intToStr(p)));
+                                    pushOp("use_tls", Some(if (tls) "true" else "false"));
+                                    pushOp("path", Some("\"" + escapeTomlStr(pth) + "\""))
+                                },
+                                _ -> {
+                                    match patch.host {
+                                        Some(s) if (strTrim(s) != "") -> pushOp("host", Some("\"" + escapeTomlStr(strTrim(s)) + "\"")),
+                                        _ -> (),
+                                    };
+                                    let _ = match patch.port {
+                                        Some(n) if (n > 0 && n <= 65535) -> { pushOp("port", Some(intToStr(n))); Ok(()) },
+                                        Some(_) -> Err("invalid port"),
+                                        None -> Ok(()),
+                                    }?;
+                                    match patch.useTls {
+                                        Some(b) -> pushOp("use_tls", Some(if (b) "true" else "false")),
+                                        None -> (),
+                                    };
+                                    match patch.path {
+                                        Some(s) if (strTrim(s) != "") ->
+                                            pushOp("path", Some("\"" + escapeTomlStr(normalizeApiEndpointPath(s, nextPKind)) + "\"")),
+                                        _ -> (),
+                                    }
+                                },
+                            };
+                            // Preserve existing api_key when patch.apiKey is omitted or blank!
+                            match patch.apiKey {
+                                Some(k) if (strTrim(k) != "") ->
+                                    pushOp("api_key", Some("\"" + escapeTomlStr(strTrim(k)) + "\"")),
+                                _ -> (),
+                            }
+                        };
+
+                        let finalOps = listRev(@ops);
+                        let outLines = cell Nil;
+                        let found = cell false;
+                        let inBlock = cell false;
+                        let blockIdx = cell 0;
+                        let curHeader = cell "";
+                        let curBody = cell Nil;
+
+                        let flushBlock = () -> {
+                            if (@inBlock) {
+                                let body = listRev(@curBody);
+                                let idx = @blockIdx;
+                                let effId = accountBlockEffectiveId(tableName, @curHeader, body, idx);
+                                outLines <- Cons(@curHeader, @outLines);
+                                let finalBody = if (effId == editId && !@found) {
+                                    found <- true;
+                                    patchAccountBlockBody(tableName, body, finalOps)
+                                } else {
+                                    body
+                                };
+                                forEach(finalBody, (bl: String) -> {
+                                    outLines <- Cons(bl, @outLines)
+                                });
+                                inBlock <- false;
+                                curHeader <- "";
+                                curBody <- Nil
+                            }
+                        };
+
+                        forEach(lines, (line: String) -> {
+                            if (isTomlTableHeaderLine(line)) {
+                                if (@inBlock && isAccountSubtableHeader(line, tableName)) {
+                                    curBody <- Cons(line, @curBody)
+                                } else {
+                                    flushBlock();
+                                    if (isAccountArrayHeader(line, tableName)) {
+                                        inBlock <- true;
+                                        blockIdx <- @blockIdx + 1;
+                                        curHeader <- line;
+                                        curBody <- Nil
+                                    } else {
+                                        outLines <- Cons(line, @outLines)
+                                    }
+                                }
+                            } else if (@inBlock) {
+                                curBody <- Cons(line, @curBody)
+                            } else {
+                                outLines <- Cons(line, @outLines)
+                            }
+                        });
+                        flushBlock();
+
+                        if (!@found) {
+                            Err("account not found in loom.toml: " + editId)
+                        } else {
+                            let rendered = strTrim(joinLinesLf(listRev(@outLines))) + "\n";
+                            let _ = tomlParse(rendered)?;
+                            let _ = writeFileAtomic(cfgPath, rendered)?;
+                            let nextCfg = loadConfig(dataDir);
+                            let loadedAcc = match findMap(nextCfg.accounts, (a: AccountConfig) -> if (a.id == editId) Some(a) else None) {
+                                Some(a) -> a,
+                                None -> prev,
+                            };
+                            Ok((nextCfg, loadedAcc))
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Remove an account block by `accountId` from `<dataDir>/loom.toml` while preserving all comments
+/// and unrelated sections verbatim.
+pub def deleteAccountFromConfig(dataDir: String, accountId: String): Result LoomConfig String = {
+    let targetId = strTrim(accountId);
+    let cfgPath = pathJoin(dataDir, "loom.toml");
+    if (targetId == "" || !fileExists(cfgPath)) {
+        Err("account not found: " + targetId)
+    } else {
+        let existingRaw = readFile(cfgPath)?;
+        let lines = if (existingRaw == "") Nil else strSplitChar(existingRaw, '\n');
+        let tableName = detectAccountsTableName(lines);
+
+        let outLines = cell Nil;
+        let found = cell false;
+        let inBlock = cell false;
+        let blockIdx = cell 0;
+        let curHeader = cell "";
+        let curBody = cell Nil;
+
+        let flushBlock = () -> {
+            if (@inBlock) {
+                let body = listRev(@curBody);
+                let idx = @blockIdx;
+                let effId = accountBlockEffectiveId(tableName, @curHeader, body, idx);
+                if (effId == targetId && !@found) {
+                    found <- true
+                } else {
+                    outLines <- Cons(@curHeader, @outLines);
+                    forEach(body, (bl: String) -> {
+                        outLines <- Cons(bl, @outLines)
+                    })
+                };
+                inBlock <- false;
+                curHeader <- "";
+                curBody <- Nil
+            }
+        };
+
+        forEach(lines, (line: String) -> {
+            if (isTomlTableHeaderLine(line)) {
+                if (@inBlock && isAccountSubtableHeader(line, tableName)) {
+                    curBody <- Cons(line, @curBody)
+                } else {
+                    flushBlock();
+                    if (isAccountArrayHeader(line, tableName)) {
+                        inBlock <- true;
+                        blockIdx <- @blockIdx + 1;
+                        curHeader <- line;
+                        curBody <- Nil
+                    } else {
+                        outLines <- Cons(line, @outLines)
+                    }
+                }
+            } else if (@inBlock) {
+                curBody <- Cons(line, @curBody)
+            } else {
+                outLines <- Cons(line, @outLines)
+            }
+        });
+        flushBlock();
+
+        if (!@found) {
+            Err("account not found: " + targetId)
+        } else {
+            let trimmed = strTrim(joinLinesLf(listRev(@outLines)));
+            let rendered = if (trimmed == "") "" else trimmed + "\n";
+            if (rendered != "") {
+                let _ = tomlParse(rendered)?;
+                ()
+            };
+            let _ = writeFileAtomic(cfgPath, rendered)?;
+            Ok(loadConfig(dataDir))
+        }
+    }
+}
+
