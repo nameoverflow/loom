@@ -125,7 +125,7 @@ model = ""                        # optional model override; empty uses CLI defa
 search_cli = "auto"               # "auto" | "agy" | "codex" | "claude" (used by `web_search` tool)
 default_worker_backend = "cli:agy" # "cli:agy" | "cli:claude" | "cli:codex"
 cli_worker_timeout_ms = 1800000   # 30 min sliding inactivity timeout without output (0 = disabled)
-notify_macos = true
+notify_macos = false              # optional osascript fallback for headless CLI use (WebUI uses native browser notifications)
 notify_webhook = ""               # optional Feishu bot or generic JSON webhook URL
 auth_token = ""                   # optional WebUI/API bearer/cookie token (or set LOOM_AUTH_TOKEN)
 context_soft_cap = 120000
