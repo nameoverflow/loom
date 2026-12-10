@@ -1,0 +1,1084 @@
+// Loom WebUI Draft Persistence & Chunked Resumable Upload Engine (`state_upload`).
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.control.{forEach, findMap}
+use std.list.{listAppend, listLen, listRev, listFilter, listMap, listFold, listAny}
+use std.map.{Map, mapNew, mapContains, mapGet, mapInsert, mapRemove}
+use std.str.{intToStr, strTrim, strStartsWith}
+use carafe.signal.{Signal, get, peek, effect, (:=)}
+use carafe.view.{focusInputEnd}
+use carafe.{PickedFile, PickedFileHandle, pickFiles, closeFileHandle}
+use carafe.async.{
+    httpRequest, httpRequestBytes, httpRequestFileSlice, httpAbort,
+    httpGet, httpPostJson, setTimeout, clearTimer
+}
+use i18n.{i18nPeek, fmt1, fmt2}
+use model.{
+    AttachmentDto, ComposerDraftDto, UploadSessionDto, asciiLower,
+    parseUploadedAttachment, parseUploadSessionDto, parseUploadChunkAckDto,
+    parseVersionField, parseErrorMsg, encodeUpsertDraftBody,
+    encodeUploadFileBody, encodeCreateUploadSessionBody, urlEncode
+}
+use state_types.{
+    AppStore, ComposerBucket, FailedUploadItem, QuoteDraft,
+    ReplyTargetTask, ReplyTargetRouterCard,
+    UploadRouter, UploadTarget, UploadTask,
+    UploadInFlightKey, UploadSessionReq, UploadChunkReq, UploadCompleteReq,
+    UploadStatus, UploadRunning, UploadPausedFailed,
+    UploadTaskItem, UploadTaskSource, activeChannelTargetId, adjustTargetUploadCount, apiUrl,
+    appendFileList, channelDraftKey, channelFor, channelReplyMeta, currentUploadTarget,
+    emitWebBridgeUrl, emptyComposerBucket, getCountFromMap, httpDelete, isComposerEmpty,
+    mapGetBool, notifyA11yChanged, parseChannelDraftKey, showToast, uploadTargetKey,
+    webBridgeEnabled
+}
+
+def draftSaveDebounceMs(): Int = 400
+
+pub def withDraftSuppress(st: AppStore, f: () -> Void): Void = {
+    st.drafts.suppressDepth <- @st.drafts.suppressDepth + 1;
+    f();
+    let next = @st.drafts.suppressDepth - 1;
+    st.drafts.suppressDepth <- if (next < 0) 0 else next
+}
+
+def getDraftRev(st: AppStore, key: String): Int = match mapGet(st.drafts.localRev, key) {
+    Some(n) -> n,
+    None -> 0,
+}
+
+def getDraftMinServerVer(st: AppStore, key: String): Int = match mapGet(st.drafts.minServerVer, key) {
+    Some(n) -> n,
+    None -> 0,
+}
+
+pub def setDraftImeComposing(st: AppStore, active: Bool): Void = {
+    st.drafts.imeComposing <- active
+}
+
+def isDraftEditProtected(st: AppStore, key: String, isActive: Bool, snapVersion: Int): Bool =
+    isDraftDirty(st, key)
+        || hasPendingDraftTimer(st, key)
+        || (isActive && @st.drafts.imeComposing)
+        || (snapVersion > 0 && snapVersion < getDraftMinServerVer(st, key))
+
+def isDraftDirty(st: AppStore, key: String): Bool = mapGetBool(st.drafts.dirtyTargets, key)
+
+def isDraftPersisted(st: AppStore, key: String): Bool = mapGetBool(st.drafts.persistedTargets, key)
+
+def isDraftHydrated(st: AppStore, key: String): Bool = mapGetBool(st.drafts.hydratedTargets, key)
+
+def hasPendingDraftTimer(st: AppStore, key: String): Bool = match mapGet(st.drafts.saveTimers, key) {
+    Some(tid) if (tid >= 0) -> true,
+    _ -> false,
+}
+
+def cancelDraftTimer(st: AppStore, key: String): Void = match mapGet(st.drafts.saveTimers, key) {
+    Some(tid) if (tid >= 0) -> {
+        clearTimer(tid);
+        mapInsert(st.drafts.saveTimers, key, -1)
+    },
+    _ -> (),
+}
+
+def draftPayloadForTarget(st: AppStore, key: String): (String, List AttachmentDto, Option QuoteDraft) =
+    match parseChannelDraftKey(key) {
+        Some((forTask, targetId)) -> {
+            let ch = channelFor(st, forTask);
+            if (activeChannelTargetId(st, forTask) == targetId) {
+                let d = peek(ch.draft);
+                let q = peek(ch.quote);
+                let fs = peek(ch.pendingFiles);
+                let (rTid, rTitle) = channelReplyMeta(st, forTask, targetId, true);
+                mapInsert(ch.draftBuckets, targetId, ComposerBucket {
+                    draft: d,
+                    quote: q,
+                    files: fs,
+                    replyTaskId: rTid,
+                    replyTaskTitle: rTitle,
+                });
+                (d, fs, q)
+            } else {
+                match mapGet(ch.draftBuckets, targetId) {
+                    Some(b) -> (b.draft, b.files, b.quote),
+                    None -> ("", Nil, None),
+                }
+            }
+        },
+        None -> ("", Nil, None),
+    }
+
+def sendDraftPut(
+    st: AppStore,
+    key: String,
+    text: String,
+    files: List AttachmentDto,
+    quoteOpt: Option QuoteDraft,
+    rev: Int
+): Void = {
+    let (qa, qt) = match quoteOpt {
+        Some(q) -> (q.quoteAuthor, q.quoteText),
+        None -> ("", ""),
+    };
+    let empty = strLen(strTrim(text)) == 0 && listLen(files) == 0 && strLen(strTrim(qt)) == 0;
+    if (empty && !isDraftPersisted(st, key)) {
+        if (getDraftRev(st, key) == rev) {
+            mapInsert(st.drafts.dirtyTargets, key, false)
+        }
+    } else {
+        mapInsert(st.drafts.persistedTargets, key, !empty);
+        let payload = encodeUpsertDraftBody(key, text, files, qa, qt);
+        let _ = httpRequest("PUT", apiUrl(st, "/api/drafts"), "{\"Content-Type\":\"application/json\"}", payload, (status, body) -> {
+            if (status >= 200 && status < 300) {
+                match parseVersionField(body) {
+                    Some(v) -> {
+                        if (v > getDraftMinServerVer(st, key)) {
+                            mapInsert(st.drafts.minServerVer, key, v)
+                        };
+                        if (@webBridgeEnabled && v > 0) {
+                            emitWebBridgeUrl("loom://sse-pulse?v=" + intToStr(v))
+                        }
+                    },
+                    None -> (),
+                };
+                if (getDraftRev(st, key) == rev) {
+                    mapInsert(st.drafts.dirtyTargets, key, false);
+                    mapInsert(st.drafts.persistedTargets, key, !empty)
+                }
+            }
+        });
+        ()
+    }
+}
+
+pub def saveDraftNow(st: AppStore, key: String): Void = {
+    if (strLen(key) > 0) {
+        cancelDraftTimer(st, key);
+        let nextRev = getDraftRev(st, key) + 1;
+        mapInsert(st.drafts.localRev, key, nextRev);
+        mapInsert(st.drafts.dirtyTargets, key, true);
+        mapInsert(st.drafts.hydratedTargets, key, true);
+        let (txt, files, qOpt) = draftPayloadForTarget(st, key);
+        sendDraftPut(st, key, txt, files, qOpt, nextRev)
+    }
+}
+
+def scheduleDebouncedDraftSave(st: AppStore, key: String): Void = {
+    if (strLen(key) > 0) {
+        cancelDraftTimer(st, key);
+        let nextRev = getDraftRev(st, key) + 1;
+        mapInsert(st.drafts.localRev, key, nextRev);
+        mapInsert(st.drafts.dirtyTargets, key, true);
+        mapInsert(st.drafts.hydratedTargets, key, true);
+        let tid = setTimeout(draftSaveDebounceMs(), () -> {
+            mapInsert(st.drafts.saveTimers, key, -1);
+            if (getDraftRev(st, key) == nextRev) {
+                let (txt, files, qOpt) = draftPayloadForTarget(st, key);
+                sendDraftPut(st, key, txt, files, qOpt, nextRev)
+            }
+        });
+        mapInsert(st.drafts.saveTimers, key, tid)
+    }
+}
+
+def flushDraftIfPending(st: AppStore, key: String): Void = {
+    if (strLen(key) > 0 && hasPendingDraftTimer(st, key)) {
+        cancelDraftTimer(st, key);
+        let rev = getDraftRev(st, key);
+        let (txt, files, qOpt) = draftPayloadForTarget(st, key);
+        sendDraftPut(st, key, txt, files, qOpt, rev)
+    }
+}
+
+pub def clearDraftOnSubmit(st: AppStore, key: String): Void = {
+    if (strLen(key) > 0) {
+        cancelDraftTimer(st, key);
+        let nextRev = getDraftRev(st, key) + 1;
+        mapInsert(st.drafts.localRev, key, nextRev);
+        mapInsert(st.drafts.hydratedTargets, key, true);
+        if (isDraftPersisted(st, key)) {
+            mapInsert(st.drafts.dirtyTargets, key, true);
+            sendDraftPut(st, key, "", Nil, None, nextRev)
+        } else {
+            mapInsert(st.drafts.dirtyTargets, key, false)
+        }
+    }
+}
+
+pub def forgetDeletedTargetDraft(st: AppStore, key: String): Void = {
+    if (strLen(key) > 0) {
+        cancelDraftTimer(st, key);
+        mapInsert(st.drafts.localRev, key, getDraftRev(st, key) + 1);
+        mapInsert(st.drafts.dirtyTargets, key, false);
+        mapInsert(st.drafts.persistedTargets, key, false);
+        mapInsert(st.drafts.hydratedTargets, key, false)
+    }
+}
+
+def quoteFromDraftDto(d: ComposerDraftDto): Option QuoteDraft =
+    if (strLen(strTrim(d.quoteText)) > 0) {
+        let qa = strTrim(d.quoteAuthor);
+        Some(QuoteDraft {
+            quoteAuthor: if (strLen(qa) > 0) qa else "Loom",
+            quoteText: d.quoteText,
+        })
+    } else {
+        None
+    }
+
+def applyRemoteChannelDraft(
+    st: AppStore,
+    key: String,
+    forTask: Bool,
+    targetId: String,
+    text: String,
+    qOpt: Option QuoteDraft,
+    files: List AttachmentDto,
+    isClear: Bool
+): Void = {
+    let ch = channelFor(st, forTask);
+    let isActive = activeChannelTargetId(st, forTask) == targetId;
+    let localPreExisting = !isClear && isActive
+        && !isDraftHydrated(st, key)
+        && !isComposerEmpty(peek(ch.draft), peek(ch.quote), peek(ch.pendingFiles), "");
+    if (localPreExisting) {
+        mapInsert(st.drafts.dirtyTargets, key, true)
+    } else {
+        let (rTid, rTitle) = channelReplyMeta(st, forTask, targetId, isActive);
+        mapInsert(ch.draftBuckets, targetId, ComposerBucket {
+            draft: text,
+            quote: qOpt,
+            files: files,
+            replyTaskId: rTid,
+            replyTaskTitle: rTitle,
+        });
+        if (isActive) {
+            let textDiff = peek(ch.draft) != text;
+            let quoteDiff = peek(ch.quote) != qOpt;
+            let filesDiff = peek(ch.pendingFiles) != files;
+            if (textDiff || quoteDiff || filesDiff) {
+                withDraftSuppress(st, () -> {
+                    if (textDiff) { ch.draft := text };
+                    if (quoteDiff) { ch.quote := qOpt };
+                    if (filesDiff) { ch.pendingFiles := files }
+                })
+            }
+        };
+        if (!isClear) {
+            mapInsert(st.drafts.hydratedTargets, key, true)
+        }
+    }
+}
+
+pub def hydrateDraftsFromSnapshot(st: AppStore, drafts: List ComposerDraftDto, snapVersion: Int): Void = {
+    let nextKeysMap: Map String Bool = mapNew();
+    let validDrafts = listFilter(drafts, (d: ComposerDraftDto) -> strLen(d.targetKey) > 0);
+    let nextKeys = listMap(validDrafts, (d: ComposerDraftDto) -> d.targetKey);
+    forEach(validDrafts, (d: ComposerDraftDto) -> {
+        let key = d.targetKey;
+        mapInsert(nextKeysMap, key, true);
+        mapInsert(st.drafts.persistedTargets, key, true);
+        match parseChannelDraftKey(key) {
+            Some((forTask, targetId)) -> {
+                let isActive = activeChannelTargetId(st, forTask) == targetId;
+                if (!isDraftEditProtected(st, key, isActive, snapVersion)) {
+                    applyRemoteChannelDraft(st, key, forTask, targetId, d.text, quoteFromDraftDto(d), d.attachments, false)
+                }
+            },
+            None -> (),
+        }
+    });
+    // Clear targets that previously existed on server and were cleared remotely (e.g. sent from another device),
+    // strictly guarded by `!isDraftEditProtected` so local edits and active IME compositions are never clobbered.
+    forEach(@st.drafts.serverKeys, (prevKey: String) -> {
+        let stillOnServer = mapGetBool(nextKeysMap, prevKey);
+        if (!stillOnServer) {
+            match parseChannelDraftKey(prevKey) {
+                Some((forTask, targetId)) -> {
+                    let isActive = activeChannelTargetId(st, forTask) == targetId;
+                    if (!isDraftEditProtected(st, prevKey, isActive, snapVersion)) {
+                        mapInsert(st.drafts.persistedTargets, prevKey, false);
+                        applyRemoteChannelDraft(st, prevKey, forTask, targetId, "", None, Nil, true)
+                    }
+                },
+                None -> (),
+            }
+        }
+    });
+    st.drafts.serverKeys <- nextKeys
+}
+
+def wireChannelDraftWatcher(st: AppStore, forTask: Bool): Void = {
+    let ch = channelFor(st, forTask);
+    let initFlag = cell true;
+    let lastText = cell (peek(ch.draft));
+    effect(() -> {
+        let txt = get(ch.draft);
+        if (@initFlag) {
+            initFlag <- false;
+            lastText <- txt
+        } else if (@st.drafts.suppressDepth > 0) {
+            lastText <- txt
+        } else if (txt != @lastText) {
+            lastText <- txt;
+            let tid = activeChannelTargetId(st, forTask);
+            if (strLen(tid) > 0) {
+                scheduleDebouncedDraftSave(st, channelDraftKey(forTask, tid))
+            }
+        }
+    })
+}
+
+pub def wireDraftPersistence(st: AppStore): Void = {
+    if (!@st.drafts.watchersWired) {
+        st.drafts.watchersWired <- true;
+        wireChannelDraftWatcher(st, false);
+        wireChannelDraftWatcher(st, true)
+    }
+}
+
+def saveChannelComposer(st: AppStore, forTask: Bool, targetId: String): Void = {
+    if (strLen(targetId) > 0) {
+        let ch = channelFor(st, forTask);
+        let (rTid, rTitle) = channelReplyMeta(st, forTask, targetId, true);
+        mapInsert(ch.draftBuckets, targetId, ComposerBucket {
+            draft: peek(ch.draft),
+            quote: peek(ch.quote),
+            files: peek(ch.pendingFiles),
+            replyTaskId: rTid,
+            replyTaskTitle: rTitle,
+        });
+        flushDraftIfPending(st, channelDraftKey(forTask, targetId))
+    }
+}
+
+def restoreChannelComposer(st: AppStore, forTask: Bool, targetId: String): Void = {
+    let ch = channelFor(st, forTask);
+    let b = match mapGet(ch.draftBuckets, targetId) {
+        Some(x) -> x,
+        None -> emptyComposerBucket(),
+    };
+    withDraftSuppress(st, () -> {
+        ch.draft := b.draft;
+        ch.quote := b.quote;
+        ch.pendingFiles := b.files;
+        if (!forTask) {
+            if (strLen(b.replyTaskId) > 0) {
+                st.replyTarget := Some(ReplyTargetTask { taskId: b.replyTaskId, title: b.replyTaskTitle })
+            } else {
+                match peek(st.replyTarget) {
+                    Some(ReplyTargetTask { taskId: _, title: _ }) -> st.replyTarget := None,
+                    Some(ReplyTargetRouterCard { cardId: _, prompt: _, placeholder: _ }) -> st.replyTarget := None,
+                    _ -> (),
+                }
+            }
+        }
+    });
+    ch.uploadingFiles := getCountFromMap(ch.uploadingMap, targetId)
+}
+
+pub def saveTaskComposer(st: AppStore, tid: String): Void = saveChannelComposer(st, true, tid)
+
+pub def restoreTaskComposer(st: AppStore, tid: String): Void = restoreChannelComposer(st, true, tid)
+
+pub def saveRouterComposer(st: AppStore, spId: String): Void = saveChannelComposer(st, false, spId)
+
+pub def restoreRouterComposer(st: AppStore, spId: String): Void = restoreChannelComposer(st, false, spId)
+
+pub def appendPendingFile(sig: Signal (List AttachmentDto), att: AttachmentDto): Void = {
+    sig := listAppend(peek(sig), [att])
+}
+
+pub def removePendingFile(sig: Signal (List AttachmentDto), storedName: String): Void = {
+    sig := listFilter(peek(sig), (a: AttachmentDto) -> a.name != storedName)
+}
+
+pub def removePendingComposerFile(st: AppStore, forTask: Bool, storedName: String): Void = {
+    let ch = channelFor(st, forTask);
+    removePendingFile(ch.pendingFiles, storedName);
+    let tid = activeChannelTargetId(st, forTask);
+    if (strLen(tid) > 0) {
+        saveDraftNow(st, channelDraftKey(forTask, tid))
+    }
+}
+
+pub def onFileUploadedForTarget(st: AppStore, target: UploadTarget, rawJson: String): Void = {
+    match parseUploadedAttachment(rawJson) {
+        Err(e) -> showToast(st, fmt1(i18nPeek().toast.uploadFailed, e), true),
+        Ok(att) -> {
+            let disp = if (strLen(att.displayName) > 0) att.displayName else att.name;
+            let (forTask, targetId) = match target {
+                UploadTask(tid) -> (true, tid),
+                UploadRouter(spId) -> (false, spId),
+            };
+            let ch = channelFor(st, forTask);
+            if (activeChannelTargetId(st, forTask) == targetId) {
+                appendPendingFile(ch.pendingFiles, att)
+            } else {
+                let cur = match mapGet(ch.draftBuckets, targetId) {
+                    Some(b) -> b,
+                    None -> emptyComposerBucket(),
+                };
+                mapInsert(ch.draftBuckets, targetId, ComposerBucket {
+                    ..cur,
+                    files: appendFileList(cur.files, att),
+                    replyTaskId: if (forTask) "" else cur.replyTaskId,
+                    replyTaskTitle: if (forTask) "" else cur.replyTaskTitle,
+                })
+            };
+            saveDraftNow(st, uploadTargetKey(target));
+            // Successful upload of one file MUST NOT wipe unrelated failed upload errors
+            showToast(st, fmt1(i18nPeek().toast.attachedFile, disp), false)
+        },
+    }
+}
+
+pub def onFileUploadedJson(st: AppStore, rawJson: String): Void =
+    onFileUploadedForTarget(st, currentUploadTarget(st), rawJson)
+
+/// Maximum single attachment upload size (72 MiB).
+pub def maxUploadBytes(): Int = 75497472
+
+def recordUploadError(st: AppStore, target: UploadTarget, fOpt: Option PickedFile, fileName: String, msg: String): Void = {
+    let nextSeq = @st.uploads.failedUploadSeq + 1;
+    st.uploads.failedUploadSeq <- nextSeq;
+    let uid = "upfail-" + intToStr(nextSeq);
+    let tKey = uploadTargetKey(target);
+    let retryable = match fOpt {
+        Some(f) -> {
+            mapInsert(st.uploads.failedUploadPayloads, uid, Some((target, f)));
+            true
+        },
+        None -> false,
+    };
+    let item = FailedUploadItem {
+        id: uid,
+        targetKey: tKey,
+        fileName: fileName,
+        error: msg,
+        canRetry: retryable,
+    };
+    st.uploads.failedUploads := listAppend(peek(st.uploads.failedUploads), [item]);
+    notifyA11yChanged(st);
+    showToast(st, msg, true)
+}
+
+pub def dismissFailedUpload(st: AppStore, uid: String): Void = {
+    let filtered = listFilter(peek(st.uploads.failedUploads), (it: FailedUploadItem) -> it.id != uid);
+    st.uploads.failedUploads := filtered;
+    mapInsert(st.uploads.failedUploadPayloads, uid, None);
+    notifyA11yChanged(st)
+}
+
+pub def retryFailedUpload(st: AppStore, uid: String): Void = {
+    let payloadOpt = match mapGet(st.uploads.failedUploadPayloads, uid) {
+        Some(Some(pair)) -> Some(pair),
+        _ -> None,
+    };
+    dismissFailedUpload(st, uid);
+    match payloadOpt {
+        Some((target, f)) -> uploadPickedFileBound(st, target, false, f),
+        None -> (),
+    }
+}
+
+pub def rechooseFailedUpload(st: AppStore, uid: String): Void = {
+    dismissFailedUpload(st, uid);
+    pickAttachments(st)
+}
+
+def fallbackPickedFileName(rawName: String, rawMime: String): String = {
+    let trimmed = strTrim(rawName);
+    if (strLen(trimmed) > 0) trimmed
+    else match asciiLower(strTrim(rawMime)) {
+        "image/png" -> "pasted-image.png",
+        "image/jpeg" -> "pasted-image.jpg",
+        "image/jpg" -> "pasted-image.jpg",
+        "image/webp" -> "pasted-image.webp",
+        "image/gif" -> "pasted-image.gif",
+        "image/svg+xml" -> "pasted-image.svg",
+        "image/heic" -> "pasted-image.heic",
+        "application/pdf" -> "pasted-file.pdf",
+        "text/plain" -> "pasted-file.txt",
+        "text/markdown" -> "pasted-file.md",
+        "application/json" -> "pasted-file.json",
+        m -> if (strStartsWith(m, "image/")) "pasted-image.png" else "pasted-file.bin",
+    }
+}
+
+def uploadPickedFileBound(st: AppStore, target: UploadTarget, alreadyReserved: Bool, f: PickedFile): Void = {
+    let effName = fallbackPickedFileName(f.name, f.mimeType);
+    let effFile = PickedFile { ..f, name: effName };
+    if (strLen(f.error) > 0) {
+        if (alreadyReserved) { adjustTargetUploadCount(st, target, -1) };
+        recordUploadError(st, target, None, effName, fmt2(i18nPeek().toast.uploadFailedFile, effName, f.error))
+    } else if (strLen(f.contentBase64) == 0) {
+        if (alreadyReserved) { adjustTargetUploadCount(st, target, -1) };
+        recordUploadError(st, target, None, effName, i18nPeek().toast.uploadEmptyPayload)
+    } else {
+        if (!alreadyReserved) { adjustTargetUploadCount(st, target, 1) };
+        let payload = encodeUploadFileBody(effName, f.mimeType, f.contentBase64);
+        let _ = httpPostJson(apiUrl(st, "/api/uploads"), payload, (status, body) -> {
+            adjustTargetUploadCount(st, target, -1);
+            if (status >= 200 && status < 300) {
+                onFileUploadedForTarget(st, target, body)
+            } else {
+                recordUploadError(st, target, Some(effFile), effName, fmt2(i18nPeek().toast.uploadFailedFile, effName, parseErrorMsg(status, body)))
+            }
+        });
+        ()
+    }
+}
+
+/// Synchronously reserve upload slots & bind the originating conversation on drop/change
+/// BEFORE browser `FileReader` finishes reading bytes (blocks premature send & cross-chat leaks).
+pub def onFileBatchStart(st: AppStore, batchId: Int, count: Int): Void = {
+    if (count > 0) {
+        let key = intToStr(batchId);
+        let target = currentUploadTarget(st);
+        mapInsert(st.uploads.fileBatchTargets, key, target);
+        mapInsert(st.uploads.fileBatchRemaining, key, count);
+        adjustTargetUploadCount(st, target, count)
+    }
+}
+
+/// Deliver one completed or failed file read from a synchronously-reserved browser batch.
+pub def onFileBatchItem(st: AppStore, batchId: Int, f: PickedFile): Void = {
+    let key = intToStr(batchId);
+    let rem = getCountFromMap(st.uploads.fileBatchRemaining, key);
+    match mapGet(st.uploads.fileBatchTargets, key) {
+        Some(target) if (rem > 0) -> {
+            mapInsert(st.uploads.fileBatchRemaining, key, rem - 1);
+            uploadPickedFileBound(st, target, true, f)
+        },
+        _ -> uploadPickedFileBound(st, currentUploadTarget(st), false, f),
+    }
+}
+
+/// Upload a picked or dropped file directly via `/api/uploads` in pure Sidra,
+/// bound strictly to the composer target that initiated the upload.
+pub def uploadPickedFile(st: AppStore, f: PickedFile): Void =
+    uploadPickedFileBound(st, currentUploadTarget(st), false, f)
+
+/// Trigger Carafe's native multi-file picker and upload each chosen file.
+pub def pickAttachments(st: AppStore): Void = {
+    let _ = pickFiles("", true, maxUploadBytes(), f -> uploadPickedFile(st, f));
+    ()
+}
+
+def defaultChunkUploadSize(): Int = 524288
+
+def chunkUploadConcurrency(): Int = 2
+
+def sliceImmChars(src: ImmArray Char, offset: Int, count: Int): ImmArray Char = {
+    let mutArr = arrayNew(count, intToChar(0));
+    let i = cell 0;
+    while (@i < count) {
+        arraySet(mutArr, @i, immArrayGet(src, offset + @i));
+        i <- @i + 1
+    };
+    arrayFreeze(mutArr)
+}
+
+def chunkByteLen(chunkIdx: Int, chunkSize: Int, totalChunks: Int, totalBytes: Int): Int =
+    if (chunkIdx < 0 || chunkSize <= 0 || chunkIdx >= totalChunks) 0
+    else if (chunkIdx + 1 < totalChunks) chunkSize
+    else {
+        let rem = totalBytes - chunkIdx * chunkSize;
+        if (rem > 0) rem else 0
+    }
+
+def sumUploadedBytes(received: List Int, chunkSize: Int, totalChunks: Int, totalBytes: Int): Int =
+    listFold(received, 0, (acc: Int, idx: Int) -> acc + chunkByteLen(idx, chunkSize, totalChunks, totalBytes))
+
+def calcProgressPct(uploadedBytes: Int, totalBytes: Int): Int =
+    if (totalBytes <= 0) 0
+    else if (uploadedBytes >= totalBytes) 100
+    else {
+        let pct = (uploadedBytes * 100) / totalBytes;
+        if (pct < 0) 0 else if (pct > 100) 100 else pct
+    }
+
+/// Merge two chunk-index lists in O(N) preserving first-seen order without duplicates.
+pub def mergeUniqueInts(a: List Int, b: List Int): List Int = {
+    let seen: Map Int Bool = mapNew();
+    let rev: Cell (List Int) = cell Nil;
+    for x in a {
+        if (!mapContains(seen, x)) {
+            mapInsert(seen, x, true);
+            rev <- Cons(x, @rev)
+        }
+    };
+    for x in b {
+        if (!mapContains(seen, x)) {
+            mapInsert(seen, x, true);
+            rev <- Cons(x, @rev)
+        }
+    };
+    listRev(@rev)
+}
+
+def addUniqueInt(xs: List Int, v: Int): List Int =
+    mergeUniqueInts(xs, [v])
+
+def nextActiveUploadSeq(st: AppStore): Int = {
+    let next = @st.uploads.activeUploadSeq + 1;
+    st.uploads.activeUploadSeq <- next;
+    next
+}
+
+def findUploadItem(st: AppStore, uid: String): Option UploadTaskItem =
+    findMap(peek(st.uploads.activeUploads), (it: UploadTaskItem) -> if (it.id == uid) Some(it) else None)
+
+def updateUploadItem(st: AppStore, uid: String, fn: UploadTaskItem -> UploadTaskItem): Void = {
+    let cur = peek(st.uploads.activeUploads);
+    st.uploads.activeUploads := listMap(cur, (it: UploadTaskItem) -> if (it.id == uid) fn(it) else it)
+}
+
+def removeActiveUploadFromSignal(st: AppStore, uid: String): Void = {
+    st.uploads.activeUploads := listFilter(peek(st.uploads.activeUploads), (it: UploadTaskItem) -> it.id != uid)
+}
+
+def setUploadSlotActive(st: AppStore, uid: String, active: Bool): Void = {
+    match mapGet(st.uploads.uploadSources, uid) {
+        Some(src) -> if (src.slotActive != active) {
+            mapInsert(st.uploads.uploadSources, uid, UploadTaskSource { ..src, slotActive: active });
+            adjustTargetUploadCount(st, src.target, if (active) 1 else -1)
+        },
+        None -> (),
+    }
+}
+
+def abortInFlightUploadReqs(st: AppStore, uid: String): Void = {
+    match mapGet(st.uploads.uploadSources, uid) {
+        Some(src) -> {
+            forEach(src.inFlightReqs, (pair: (UploadInFlightKey, Int)) -> {
+                let (_, rid) = pair;
+                if (rid > 0) { httpAbort(rid) }
+            });
+            mapInsert(st.uploads.uploadSources, uid, UploadTaskSource {
+                ..src,
+                gen: src.gen + 1,
+                inFlightReqs: Nil,
+            })
+        },
+        None -> (),
+    }
+}
+
+def recordInFlightUploadReq(st: AppStore, uid: String, expectedGen: Int, reqKey: UploadInFlightKey, reqId: Int): Void = {
+    match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+        (Some(item), Some(src)) if (src.gen == expectedGen && item.status == UploadRunning) ->
+            mapInsert(st.uploads.uploadSources, uid, UploadTaskSource {
+                ..src,
+                inFlightReqs: Cons((reqKey, reqId), src.inFlightReqs),
+            }),
+        _ -> (),
+    }
+}
+
+def removeInFlightUploadReq(st: AppStore, uid: String, reqKey: UploadInFlightKey): Void = {
+    match mapGet(st.uploads.uploadSources, uid) {
+        Some(src) -> {
+            let nextReqs = listFilter(src.inFlightReqs, (pair: (UploadInFlightKey, Int)) -> {
+                let (k, _) = pair;
+                k != reqKey
+            });
+            mapInsert(st.uploads.uploadSources, uid, UploadTaskSource { ..src, inFlightReqs: nextReqs })
+        },
+        None -> (),
+    }
+}
+
+def hasInFlightUploadReq(inFlight: List (UploadInFlightKey, Int), reqKey: UploadInFlightKey): Bool =
+    listAny(inFlight, (pair: (UploadInFlightKey, Int)) -> {
+        let (k, _) = pair;
+        k == reqKey
+    })
+
+/// Find the lowest chunk index in `0..totalChunks` that is neither received nor in-flight (O(N)).
+pub def findNextMissingChunk(totalChunks: Int, received: List Int, inFlight: List (UploadInFlightKey, Int)): Option Int = {
+    let busy: Map Int Bool = mapNew();
+    for idx in received { mapInsert(busy, idx, true) };
+    for (reqKey, _) in inFlight {
+        match reqKey {
+            UploadChunkReq(idx) -> mapInsert(busy, idx, true),
+            _ -> (),
+        }
+    };
+    let i = cell 0;
+    let found: Cell (Option Int) = cell None;
+    while (@i < totalChunks && match @found { Some(_) -> false, None -> true }) {
+        let idx = @i;
+        if (!mapContains(busy, idx)) {
+            found <- Some(idx)
+        };
+        i <- idx + 1
+    };
+    @found
+}
+
+def pauseActiveUpload(st: AppStore, uid: String, errMsg: String): Void = {
+    let fName = match findUploadItem(st, uid) { Some(it) -> it.fileName, None -> "" };
+    abortInFlightUploadReqs(st, uid);
+    setUploadSlotActive(st, uid, false);
+    updateUploadItem(st, uid, (it: UploadTaskItem) -> UploadTaskItem {
+        ..it,
+        status: UploadPausedFailed,
+        error: errMsg,
+    });
+    notifyA11yChanged(st);
+    showToast(st, if (strLen(fName) > 0) fmt2(i18nPeek().toast.uploadFailedFile, fName, errMsg) else errMsg, true)
+}
+
+def completeChunkedUpload(st: AppStore, uid: String): Void = {
+    match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+        (Some(item), Some(src)) if (item.status == UploadRunning && strLen(item.uploadId) > 0 && !hasInFlightUploadReq(src.inFlightReqs, UploadCompleteReq)) -> {
+            let expectedGen = src.gen;
+            let uploadId = item.uploadId;
+            let url = apiUrl(st, "/api/uploads/sessions/" + urlEncode(uploadId) + "/complete");
+            let reqId = httpPostJson(url, "{}", (status, body) -> {
+                match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+                    (Some(curItem), Some(curSrc)) if (curSrc.gen == expectedGen && curItem.status == UploadRunning) -> {
+                        removeInFlightUploadReq(st, uid, UploadCompleteReq);
+                        if (status >= 200 && status < 300) {
+                            if (curSrc.handleId > 0) { closeFileHandle(curSrc.handleId) };
+                            setUploadSlotActive(st, uid, false);
+                            removeActiveUploadFromSignal(st, uid);
+                            let _ = mapRemove(st.uploads.uploadSources, uid);
+                            notifyA11yChanged(st);
+                            onFileUploadedForTarget(st, curSrc.target, body)
+                        } else {
+                            pauseActiveUpload(st, uid, parseErrorMsg(status, body))
+                        }
+                    },
+                    _ -> (),
+                }
+            });
+            recordInFlightUploadReq(st, uid, expectedGen, UploadCompleteReq, reqId)
+        },
+        _ -> (),
+    }
+}
+
+def pumpChunkedUpload(st: AppStore, uid: String): Void = {
+    let keepLoop = cell true;
+    while (@keepLoop) {
+        keepLoop <- false;
+        match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+            (Some(item), Some(src)) if (item.status == UploadRunning && strLen(item.uploadId) > 0 && item.totalChunks > 0) -> {
+                let inFlightCount = listLen(src.inFlightReqs);
+                match findNextMissingChunk(item.totalChunks, item.receivedChunks, src.inFlightReqs) {
+                    Some(cidx) if (inFlightCount < chunkUploadConcurrency()) -> {
+                        let expectedGen = src.gen;
+                        let offset = cidx * item.chunkSize;
+                        let cLen = chunkByteLen(cidx, item.chunkSize, item.totalChunks, item.totalBytes);
+                        let chunkUrl = apiUrl(st, "/api/uploads/sessions/" + urlEncode(item.uploadId) + "/chunks/" + intToStr(cidx));
+                        let hdrs = "{\"Content-Type\":\"application/octet-stream\"}";
+                        let reqId = if (src.handleId > 0) {
+                            httpRequestFileSlice("PUT", chunkUrl, hdrs, src.handleId, offset, cLen, (status, body) -> {
+                                onChunkPutDone(st, uid, expectedGen, cidx, status, body)
+                            })
+                        } else match src.rawBytes {
+                            Some(rb) -> {
+                                let sliceArr = sliceImmChars(rb, offset, cLen);
+                                httpRequestBytes("PUT", chunkUrl, hdrs, sliceArr, cLen, (status, body) -> {
+                                    onChunkPutDone(st, uid, expectedGen, cidx, status, body)
+                                })
+                            },
+                            None -> -1,
+                        };
+                        if (reqId < 0) {
+                            pauseActiveUpload(st, uid, "missing file payload")
+                        } else {
+                            recordInFlightUploadReq(st, uid, expectedGen, UploadChunkReq(cidx), reqId);
+                            keepLoop <- true
+                        }
+                    },
+                    None if (inFlightCount == 0) -> completeChunkedUpload(st, uid),
+                    _ -> (),
+                }
+            },
+            _ -> (),
+        }
+    }
+}
+
+def onChunkPutDone(st: AppStore, uid: String, expectedGen: Int, cidx: Int, status: Int, body: String): Void = {
+    match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+        (Some(curItem), Some(curSrc)) if (curSrc.gen == expectedGen && curItem.status == UploadRunning) -> {
+            removeInFlightUploadReq(st, uid, UploadChunkReq(cidx));
+            if (status >= 200 && status < 300) {
+                let mergedChunks = match parseUploadChunkAckDto(body) {
+                    Ok(ack) -> mergeUniqueInts(curItem.receivedChunks, Cons(cidx, ack.receivedChunks)),
+                    Err(_) -> addUniqueInt(curItem.receivedChunks, cidx),
+                };
+                let upBytes = sumUploadedBytes(mergedChunks, curItem.chunkSize, curItem.totalChunks, curItem.totalBytes);
+                let effBytes = if (upBytes > curItem.totalBytes) curItem.totalBytes else upBytes;
+                let pct = calcProgressPct(effBytes, curItem.totalBytes);
+                updateUploadItem(st, uid, (it: UploadTaskItem) -> UploadTaskItem {
+                    ..it,
+                    receivedChunks: mergedChunks,
+                    uploadedBytes: effBytes,
+                    progressPct: pct,
+                    error: "",
+                });
+                pumpChunkedUpload(st, uid)
+            } else {
+                pauseActiveUpload(st, uid, parseErrorMsg(status, body))
+            }
+        },
+        _ -> (),
+    }
+}
+
+def applySessionMetaToUpload(st: AppStore, uid: String, expectedGen: Int, sess: UploadSessionDto): Void = {
+    match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+        (Some(curItem), Some(curSrc)) if (curSrc.gen == expectedGen && curItem.status == UploadRunning) -> {
+            let merged = mergeUniqueInts(Nil, sess.receivedChunks);
+            let upBytes = sumUploadedBytes(merged, sess.chunkSize, sess.totalChunks, sess.totalBytes);
+            let effBytes = if (upBytes > curItem.totalBytes) curItem.totalBytes else upBytes;
+            let pct = calcProgressPct(effBytes, curItem.totalBytes);
+            updateUploadItem(st, uid, (it: UploadTaskItem) -> UploadTaskItem {
+                ..it,
+                totalBytes: if (sess.totalBytes > 0) sess.totalBytes else it.totalBytes,
+                chunkSize: sess.chunkSize,
+                totalChunks: sess.totalChunks,
+                receivedChunks: merged,
+                uploadId: sess.uploadId,
+                uploadedBytes: effBytes,
+                progressPct: pct,
+                error: "",
+            });
+            if (sess.completed) {
+                completeChunkedUpload(st, uid)
+            } else {
+                pumpChunkedUpload(st, uid)
+            }
+        },
+        _ -> (),
+    }
+}
+
+def startOrResumeUploadSession(st: AppStore, uid: String): Void = {
+    match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+        (Some(item), Some(src)) if (item.status == UploadRunning) -> {
+            let expectedGen = src.gen;
+            if (strLen(item.uploadId) == 0) {
+                let payload = encodeCreateUploadSessionBody(
+                    item.fileName, item.mimeType, item.totalBytes, defaultChunkUploadSize(), src.clientUploadId
+                );
+                let reqId = httpPostJson(apiUrl(st, "/api/uploads/sessions"), payload, (status, body) -> {
+                    match mapGet(st.uploads.uploadSources, uid) {
+                        Some(curSrc) if (curSrc.gen == expectedGen) -> {
+                            removeInFlightUploadReq(st, uid, UploadSessionReq);
+                            if (status >= 200 && status < 300) {
+                                match parseUploadSessionDto(body) {
+                                    Ok(sess) -> applySessionMetaToUpload(st, uid, expectedGen, sess),
+                                    Err(err) -> pauseActiveUpload(st, uid, err),
+                                }
+                            } else {
+                                pauseActiveUpload(st, uid, parseErrorMsg(status, body))
+                            }
+                        },
+                        _ -> (),
+                    }
+                });
+                recordInFlightUploadReq(st, uid, expectedGen, UploadSessionReq, reqId)
+            } else {
+                let getUrl = apiUrl(st, "/api/uploads/sessions/" + urlEncode(item.uploadId));
+                let reqId = httpGet(getUrl, (status, body) -> {
+                    match mapGet(st.uploads.uploadSources, uid) {
+                        Some(curSrc) if (curSrc.gen == expectedGen) -> {
+                            removeInFlightUploadReq(st, uid, UploadSessionReq);
+                            if (status >= 200 && status < 300) {
+                                match parseUploadSessionDto(body) {
+                                    Ok(sess) -> applySessionMetaToUpload(st, uid, expectedGen, sess),
+                                    Err(err) -> pauseActiveUpload(st, uid, err),
+                                }
+                            } else if (status == 404) {
+                                // Session vanished on server; clear uploadId so next call recreates fresh session
+                                updateUploadItem(st, uid, (it: UploadTaskItem) -> UploadTaskItem {
+                                    ..it,
+                                    chunkSize: 0,
+                                    totalChunks: 0,
+                                    receivedChunks: Nil,
+                                    uploadId: "",
+                                    uploadedBytes: 0,
+                                    progressPct: 0,
+                                    status: UploadRunning,
+                                    error: "",
+                                });
+                                startOrResumeUploadSession(st, uid)
+                            } else {
+                                pauseActiveUpload(st, uid, parseErrorMsg(status, body))
+                            }
+                        },
+                        _ -> (),
+                    }
+                });
+                recordInFlightUploadReq(st, uid, expectedGen, UploadSessionReq, reqId)
+            }
+        },
+        _ -> (),
+    }
+}
+
+def beginChunkedUpload(
+    st: AppStore,
+    target: UploadTarget,
+    alreadyReserved: Bool,
+    handleId: Int,
+    rawBytesOpt: Option (ImmArray Char),
+    fileName: String,
+    mimeType: String,
+    totalBytes: Int
+): String = {
+    let seq = nextActiveUploadSeq(st);
+    let uid = "upchunk-" + intToStr(seq);
+    let clientUploadId = "cup-" + st.sessionNonce + "-" + intToStr(seq);
+    let item = UploadTaskItem {
+        id: uid,
+        targetKey: uploadTargetKey(target),
+        fileName: fileName,
+        mimeType: mimeType,
+        totalBytes: totalBytes,
+        chunkSize: 0,
+        totalChunks: 0,
+        receivedChunks: Nil,
+        uploadId: "",
+        uploadedBytes: 0,
+        progressPct: 0,
+        status: UploadRunning,
+        error: "",
+    };
+    mapInsert(st.uploads.uploadSources, uid, UploadTaskSource {
+        target: target,
+        handleId: handleId,
+        rawBytes: rawBytesOpt,
+        clientUploadId: clientUploadId,
+        slotActive: true,
+        gen: 1,
+        inFlightReqs: Nil,
+    });
+    if (!alreadyReserved) {
+        adjustTargetUploadCount(st, target, 1)
+    };
+    st.uploads.activeUploads := listAppend(peek(st.uploads.activeUploads), [item]);
+    notifyA11yChanged(st);
+    startOrResumeUploadSession(st, uid);
+    uid
+}
+
+pub def onFileHandleEvent(st: AppStore, kind: String, targetId: Int, fh: PickedFileHandle): Void = {
+    let effName = fallbackPickedFileName(fh.handleName, fh.handleMime);
+    let (target, reserved) = if (kind == "batch") {
+        let key = intToStr(targetId);
+        let rem = getCountFromMap(st.uploads.fileBatchRemaining, key);
+        match mapGet(st.uploads.fileBatchTargets, key) {
+            Some(t) if (rem > 0) -> {
+                mapInsert(st.uploads.fileBatchRemaining, key, rem - 1);
+                (t, true)
+            },
+            _ -> (currentUploadTarget(st), false),
+        }
+    } else {
+        (currentUploadTarget(st), false)
+    };
+    if (strLen(fh.handleError) > 0) {
+        if (reserved) { adjustTargetUploadCount(st, target, -1) };
+        if (fh.handleId > 0) { closeFileHandle(fh.handleId) };
+        recordUploadError(st, target, None, effName, fmt2(i18nPeek().toast.uploadFailedFile, effName, fh.handleError))
+    } else if (fh.handleSize <= 0 || fh.handleId <= 0) {
+        if (reserved) { adjustTargetUploadCount(st, target, -1) };
+        if (fh.handleId > 0) { closeFileHandle(fh.handleId) };
+        recordUploadError(st, target, None, effName, i18nPeek().toast.uploadEmptyPayload)
+    } else if (fh.handleSize > maxUploadBytes()) {
+        if (reserved) { adjustTargetUploadCount(st, target, -1) };
+        closeFileHandle(fh.handleId);
+        recordUploadError(st, target, None, effName, fmt2(i18nPeek().toast.uploadFailedFile, effName, "file too large (max 72 MiB)"))
+    } else {
+        let _ = beginChunkedUpload(st, target, reserved, fh.handleId, None, effName, fh.handleMime, fh.handleSize);
+        ()
+    }
+}
+
+pub def uploadBytesChunked(
+    st: AppStore,
+    target: UploadTarget,
+    fileName: String,
+    mimeType: String,
+    rawBytes: ImmArray Char
+): String = {
+    let effName = fallbackPickedFileName(fileName, mimeType);
+    let totalBytes = immArrayLen(rawBytes);
+    if (totalBytes <= 0) {
+        recordUploadError(st, target, None, effName, i18nPeek().toast.uploadEmptyPayload);
+        ""
+    } else if (totalBytes > maxUploadBytes()) {
+        recordUploadError(st, target, None, effName, fmt2(i18nPeek().toast.uploadFailedFile, effName, "file too large (max 72 MiB)"));
+        ""
+    } else {
+        beginChunkedUpload(st, target, false, 0, Some(rawBytes), effName, mimeType, totalBytes)
+    }
+}
+
+pub def retryActiveUpload(st: AppStore, uid: String): Void = {
+    match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+        (Some(item), Some(src)) if (item.status == UploadPausedFailed) -> {
+            mapInsert(st.uploads.uploadSources, uid, UploadTaskSource {
+                ..src,
+                gen: src.gen + 1,
+                inFlightReqs: Nil,
+            });
+            setUploadSlotActive(st, uid, true);
+            updateUploadItem(st, uid, (it: UploadTaskItem) -> UploadTaskItem {
+                ..it,
+                status: UploadRunning,
+                error: "",
+            });
+            notifyA11yChanged(st);
+            startOrResumeUploadSession(st, uid)
+        },
+        _ -> (),
+    }
+}
+
+pub def cancelActiveUpload(st: AppStore, uid: String): Void = {
+    match (findUploadItem(st, uid), mapGet(st.uploads.uploadSources, uid)) {
+        (Some(item), Some(src)) -> {
+            abortInFlightUploadReqs(st, uid);
+            setUploadSlotActive(st, uid, false);
+            if (src.handleId > 0) { closeFileHandle(src.handleId) };
+            removeActiveUploadFromSignal(st, uid);
+            let _ = mapRemove(st.uploads.uploadSources, uid);
+            notifyA11yChanged(st);
+            if (strLen(item.uploadId) > 0) {
+                httpDelete(st, "/api/uploads/sessions/" + urlEncode(item.uploadId), (_, _) -> ())
+            }
+        },
+        _ -> (),
+    }
+}
+
+/// Set the composer's reply-quote preview bar to `rawSelected` and focus the input at the end.
+pub def replySelectionToComposer(st: AppStore, forTask: Bool, author: String, rawSelected: String): Void = {
+    let cleaned = strTrim(rawSelected);
+    if (strLen(cleaned) > 0) {
+        let label = if (strLen(strTrim(author)) > 0) strTrim(author) else "Loom";
+        let ch = channelFor(st, forTask);
+        ch.quote := Some(QuoteDraft { quoteAuthor: label, quoteText: cleaned });
+        let tid = activeChannelTargetId(st, forTask);
+        if (strLen(tid) > 0) { saveDraftNow(st, channelDraftKey(forTask, tid)) };
+        focusInputEnd(ch.inputFocus)
+    }
+}
+
+/// Clear the active composer quote preview bar.
+pub def clearComposerQuote(st: AppStore, forTask: Bool): Void = {
+    let ch = channelFor(st, forTask);
+    ch.quote := None;
+    let tid = activeChannelTargetId(st, forTask);
+    if (strLen(tid) > 0) { saveDraftNow(st, channelDraftKey(forTask, tid)) }
+}
+
