@@ -1,6 +1,6 @@
 /* ==========================================================================
-   Loom Homepage — Concept A Interactive Runtime
-   Zero dependencies, deterministic SVG & DOM rendering, zero gradients/shadows
+   Loom Homepage — Kinetic Living Loom Canvas + Minimal Runtime
+   Strictly flat: ZERO gradients, ZERO shadows, ZERO blur/glow
    ========================================================================== */
 (function () {
   'use strict';
@@ -9,25 +9,39 @@
     window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   /* ------------------------------------------------------------------------
-     1. Theme Toggle (Dark-First, Persisted, Syncs Product Screenshots)
+     1. Theme Toggle (Dark-First, Persisted, Syncs Screenshots + Canvas)
      ------------------------------------------------------------------------ */
   var rootEl = document.documentElement;
   var themeToggleBtn = document.getElementById('theme-toggle');
   var themeLabel = document.getElementById('theme-label');
   var themeMetaTag = document.querySelector('meta[name="theme-color"]');
   var shotThemeManual = false;
+  var palette = {};
+
+  function readPalette() {
+    var cs = getComputedStyle(rootEl);
+    palette = {
+      bg: cs.getPropertyValue('--bg').trim() || '#090A0C',
+      line: cs.getPropertyValue('--line').trim() || '#1C2029',
+      lineStrong: cs.getPropertyValue('--line-strong').trim() || '#2B313F',
+      spine: cs.getPropertyValue('--spine').trim() || '#32394A',
+      ink: cs.getPropertyValue('--ink').trim() || '#F2F4F7',
+      ink2: cs.getPropertyValue('--ink-2').trim() || '#9AA2B1',
+      ink3: cs.getPropertyValue('--ink-3').trim() || '#636B7B',
+      run: cs.getPropertyValue('--sig-run').trim() || '#38BDF8',
+      done: cs.getPropertyValue('--sig-done').trim() || '#22C55E',
+      warn: cs.getPropertyValue('--sig-warn').trim() || '#F59E0B',
+      idle: cs.getPropertyValue('--sig-idle').trim() || '#64748B'
+    };
+  }
 
   function applyShotTheme(theme) {
-    var imgs = document.querySelectorAll('#surface-frame img[data-dark][data-light]');
-    imgs.forEach(function (img) {
+    document.querySelectorAll('#surface-frame img[data-dark][data-light]').forEach(function (img) {
       var target = theme === 'light' ? img.getAttribute('data-light') : img.getAttribute('data-dark');
-      if (target && img.getAttribute('src') !== target) {
-        img.setAttribute('src', target);
-      }
+      if (target && img.getAttribute('src') !== target) img.setAttribute('src', target);
     });
-    document.querySelectorAll('.st-btn').forEach(function (btn) {
-      var active = btn.getAttribute('data-shot-theme') === theme;
-      btn.classList.toggle('is-active', active);
+    document.querySelectorAll('[data-shot-theme]').forEach(function (btn) {
+      btn.classList.toggle('is-active', btn.getAttribute('data-shot-theme') === theme);
     });
   }
 
@@ -38,6 +52,7 @@
     if (themeToggleBtn) themeToggleBtn.setAttribute('aria-pressed', resolved === 'light' ? 'true' : 'false');
     if (themeMetaTag) themeMetaTag.setAttribute('content', resolved === 'light' ? '#F7F8FA' : '#090A0C');
     if (!shotThemeManual) applyShotTheme(resolved);
+    readPalette();
     if (persist) {
       try { localStorage.setItem('loom-theme', resolved); } catch (e) {}
     }
@@ -54,434 +69,640 @@
   }
 
   /* ------------------------------------------------------------------------
-     2. Interactive "Living Loom" Dispatch Stage (4 Synchronized Scenarios)
+     2. HERO KINETIC "LIVING LOOM" CANVAS (60fps, Zero Gradients / Shadows)
      ------------------------------------------------------------------------ */
-  var svgHost = document.getElementById('living-svg-host');
-  var streamHost = document.getElementById('living-stream-host');
-  var consoleSeqEl = document.getElementById('console-seq');
-  var graphCaptionEl = document.getElementById('graph-caption');
-  var streamCaptionEl = document.getElementById('stream-caption');
-  var autoBtn = document.getElementById('console-auto');
-  var autoDot = document.getElementById('auto-dot');
-  var autoLabel = document.getElementById('auto-label');
+  var stageEl = document.getElementById('loom-stage');
+  var canvas = document.getElementById('loom-canvas');
+  var hintEl = document.getElementById('loom-hint');
 
-  var SCENARIO_ORDER = ['parallel', 'decision', 'guard', 'surface'];
-  var state = {
-    scenario: 'parallel',
-    decisionChoice: null, // null | 'default' | 'flag'
-    autoCycle: !prefersReducedMotion,
-    timerId: null
+  var LANES = [
+    { frac: 0.16, name: 'claude' },
+    { frac: 0.32, name: 'codex' },
+    { frac: 0.68, name: 'worktree' },
+    { frac: 0.81, name: 'agy' }
+  ];
+  var MAIN_FRAC = 0.50;
+  var GUARD_FRAC = 0.93;
+
+  var sim = {
+    w: 1176,
+    h: 480,
+    dpr: 1,
+    t: 0,
+    scrollOffset: 0,
+    seqBase: 40,
+    forks: [],
+    mainPulses: [],
+    rings: [],
+    guardTicks: [],
+    guardWake: null,
+    nextSpawnAt: 0.9,
+    nextGuardWakeAt: 1.5,
+    userForkCount: 0,
+    gatesReleased: 0,
+    laneCursor: 0
   };
 
-  function esc(str) {
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+  function px(v) {
+    return Math.round(v) + 0.5;
   }
 
-  function svgBaseHeader() {
-    return (
-      '<svg viewBox="0 0 640 342" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Loom warp and weft execution graph">' +
-      /* Subtle vertical architectural reference grid (1px solid, zero gradient) */
-      '<line x1="72" y1="18" x2="72" y2="328" stroke="var(--spine)" stroke-width="1.5"/>' +
-      '<text x="72" y="11" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="9.5" letter-spacing="0.06em">MAIN SPINE</text>'
-    );
+  function resizeCanvas() {
+    if (!stageEl || !canvas) return;
+    var rect = stageEl.getBoundingClientRect();
+    sim.w = Math.max(300, Math.round(rect.width));
+    sim.h = Math.max(280, Math.round(rect.height));
+    sim.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(sim.w * sim.dpr);
+    canvas.height = Math.round(sim.h * sim.dpr);
   }
 
-  function svgSpineTick(y, seq, colorVar) {
-    var col = colorVar || 'var(--ink)';
-    return (
-      '<text x="58" y="' + (y + 3.5) + '" text-anchor="end" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10.5">' + esc(seq) + '</text>' +
-      '<rect x="68.5" y="' + (y - 3.5) + '" width="7" height="7" fill="' + col + '"/>'
-    );
+  function createFork(opts) {
+    var laneIdx = typeof opts.lane === 'number' ? opts.lane : (sim.laneCursor++ % LANES.length);
+    var span = opts.span || (190 + (laneIdx % 2) * 55 + Math.random() * 85);
+    var startX = typeof opts.startX === 'number' ? opts.startX : Math.max(96, sim.w * 0.14 + Math.random() * (sim.w * 0.44));
+    var hasDecision = Boolean(opts.hasDecision);
+    return {
+      lane: laneIdx,
+      label: LANES[laneIdx].name,
+      startX: startX,
+      span: span,
+      progress: typeof opts.progress === 'number' ? opts.progress : 0, // 0..1 along lane
+      speed: opts.speed || (0.20 + Math.random() * 0.08),
+      hasDecision: hasDecision,
+      decisionAt: opts.decisionAt || 0.54,
+      decisionPaused: Boolean(opts.decisionPaused),
+      decisionTimer: opts.decisionTimer || 0,
+      decisionDuration: 5.5,
+      decisionResolved: Boolean(opts.decisionResolved),
+      mergeProgress: typeof opts.mergeProgress === 'number' ? opts.mergeProgress : 0, // 0..1 return to main
+      state: opts.state || 'running', // 'running' | 'decision' | 'merging' | 'merged'
+      ageAfterMerge: opts.ageAfterMerge || 0,
+      driftSpeed: 28
+    };
   }
 
-  function svgNodeBox(x, y, w, h, title, sub, statusColor, statusLabel, fillVar) {
-    var bg = fillVar || 'var(--bg)';
-    return (
-      '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" fill="' + bg + '" stroke="' + statusColor + '" stroke-width="1"/>' +
-      '<rect x="' + (x + 10) + '" y="' + (y + 12) + '" width="6" height="6" fill="' + statusColor + '"/>' +
-      '<text x="' + (x + 23) + '" y="' + (y + 18.5) + '" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="500">' + esc(title) + '</text>' +
-      '<text x="' + (x + w - 10) + '" y="' + (y + 18.5) + '" text-anchor="end" fill="' + statusColor + '" font-family="JetBrains Mono, monospace" font-size="10">' + esc(statusLabel) + '</text>' +
-      '<text x="' + (x + 10) + '" y="' + (y + 38) + '" fill="var(--ink-2)" font-family="Inter, sans-serif" font-size="11.5">' + esc(sub) + '</text>'
-    );
-  }
+  function seedSimulation() {
+    sim.forks = [];
+    sim.mainPulses = [];
+    sim.rings = [];
+    sim.guardTicks = [];
+    sim.guardWake = null;
 
-  function renderParallelSvg() {
-    var out = svgBaseHeader();
-    /* Main Spine ticks */
-    out += svgSpineTick(44, '#041', 'var(--ink)');
-    out += svgSpineTick(196, '#042', 'var(--sig-run)');
-    out += svgSpineTick(264, '#044', 'var(--sig-done)');
-    out += svgSpineTick(312, '#045', 'var(--sig-done)');
+    var w = sim.w;
+    /* Seed rich, balanced initial weave so hero is instantly compelling */
+    sim.forks.push(createFork({
+      lane: 0,
+      startX: w * 0.10,
+      span: Math.min(260, w * 0.24),
+      progress: 1,
+      mergeProgress: 1,
+      state: 'merged',
+      ageAfterMerge: 0.4
+    }));
 
-    /* Fork #041 -> Worker 1 (cli:claude) */
-    out += '<polyline points="76,44 150,44 150,58 178,58" fill="none" stroke="var(--sig-run)" stroke-width="1"/>';
-    out += svgNodeBox(178, 32, 322, 52, 'cli:claude · fix-quic-retry', 'worktree: loom/fix-quic-retry · 14/14 tests', 'var(--sig-done)', 'DONE', 'var(--bg-elev)');
-    /* Merge Worker 1 -> #044 */
-    out += '<polyline points="500,58 548,58 548,264 76,264" fill="none" stroke="var(--sig-done)" stroke-width="1"/>';
-    out += '<polygon points="78,264 85,260 85,268" fill="var(--sig-done)"/>';
+    sim.forks.push(createFork({
+      lane: 2,
+      startX: w * 0.20,
+      span: Math.min(290, w * 0.26),
+      progress: 0.62,
+      state: 'running'
+    }));
 
-    /* Fork #041 -> Worker 2 (cli:codex) */
-    out += '<polyline points="150,44 150,126 178,126" fill="none" stroke="var(--sig-run)" stroke-width="1"/>';
-    out += svgNodeBox(178, 100, 322, 52, 'cli:codex · bench-wal-append', 'worktree: loom/bench-wal-append · NVMe sweep', 'var(--sig-run)', 'RUNNING', 'var(--bg-elev)');
-    /* Merge Worker 2 -> #045 */
-    out += '<polyline points="500,126 582,126 582,312 76,312" fill="none" stroke="var(--sig-done)" stroke-width="1"/>';
-    out += '<polygon points="78,312 85,308 85,316" fill="var(--sig-done)"/>';
+    sim.forks.push(createFork({
+      lane: 1,
+      startX: w * 0.36,
+      span: Math.min(310, w * 0.26),
+      progress: 0.54,
+      hasDecision: true,
+      decisionAt: 0.54,
+      decisionPaused: true,
+      decisionTimer: 0,
+      state: 'decision'
+    }));
 
-    /* Main Spine stays immediately responsive at #042 (cleanly below Worker 2) */
-    out += '<line x1="76" y1="196" x2="112" y2="196" stroke="var(--sig-run)" stroke-width="1"/>';
-    out += '<rect x="112" y="180" width="318" height="32" fill="var(--sig-run-tint)" stroke="var(--sig-run)" stroke-width="1"/>';
-    out += '<text x="124" y="200" fill="var(--ink)" font-family="Inter, sans-serif" font-size="11.5">Main stays responsive — quick Q&amp;A answered in 1.1s</text>';
+    sim.forks.push(createFork({
+      lane: 3,
+      startX: w * 0.54,
+      span: Math.min(240, w * 0.22),
+      progress: 0.42,
+      state: 'running'
+    }));
 
-    /* Merge labels */
-    out += '<text x="542" y="256" text-anchor="end" fill="var(--sig-done)" font-family="JetBrains Mono, monospace" font-size="9.5">wake · diff ready</text>';
-    out += '<text x="576" y="304" text-anchor="end" fill="var(--sig-done)" font-family="JetBrains Mono, monospace" font-size="9.5">wake · p99 -41%</text>';
-    out += '</svg>';
-    return out;
-  }
-
-  function renderDecisionSvg(choice) {
-    var resolved = choice !== null;
-    var out = svgBaseHeader();
-    out += svgSpineTick(46, '#052', 'var(--ink)');
-    out += svgSpineTick(160, '#054', resolved ? 'var(--sig-done)' : 'var(--sig-warn)');
-    if (resolved) {
-      out += svgSpineTick(228, '#055', 'var(--sig-run)');
-      out += svgSpineTick(306, '#056', 'var(--sig-done)');
+    if (w >= 640) {
+      sim.forks.push(createFork({
+        lane: 0,
+        startX: w * 0.69,
+        span: Math.min(230, w * 0.20),
+        progress: 0.26,
+        state: 'running'
+      }));
     }
 
-    /* Fork #052 -> Worker */
-    out += '<polyline points="76,46 150,46 150,66 178,66" fill="none" stroke="var(--sig-run)" stroke-width="1"/>';
-    out += svgNodeBox(
-      178, 40, 364, 52,
-      'cli:codex · bench-wal-append',
-      '24 recovery tests passed · architectural fork detected',
-      resolved ? 'var(--sig-done)' : 'var(--sig-warn)',
-      resolved ? 'RESUMED' : 'NEEDS_INPUT',
-      'var(--bg-elev)'
-    );
-
-    /* Decision push onto Main Spine #054 */
-    out += '<polyline points="360,92 360,160 76,160" fill="none" stroke="' + (resolved ? 'var(--sig-done)' : 'var(--sig-warn)') + '" stroke-width="1" stroke-dasharray="4 3"/>';
-    out += '<polygon points="78,160 85,156 85,164" fill="' + (resolved ? 'var(--sig-done)' : 'var(--sig-warn)') + '"/>';
-    out += '<rect x="122" y="142" width="224" height="34" fill="' + (resolved ? 'var(--sig-done-tint)' : 'var(--sig-warn-tint)') + '" stroke="' + (resolved ? 'var(--sig-done)' : 'var(--sig-warn)') + '" stroke-width="1"/>';
-    out += '<text x="134" y="163" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11">' + (resolved ? 'DECISION COMMITTED' : 'DECISION CARD · CLICK RIGHT →') + '</text>';
-
-    if (resolved) {
-      var choiceSummary = choice === 'default'
-        ? 'Applied adaptive default + rollback flag'
-        : 'Kept behind --wal-sync=adaptive flag';
-      /* Resume arrow #055 -> Worker resumed */
-      out += '<polyline points="76,228 178,228" fill="none" stroke="var(--sig-run)" stroke-width="1"/>';
-      out += '<polygon points="178,228 171,224 171,232" fill="var(--sig-run)"/>';
-      out += svgNodeBox(178, 202, 364, 52, 'worker --resume · thread_09f4', choiceSummary, 'var(--sig-done)', 'DONE', 'var(--bg-elev)');
-      /* Final merge -> #056 */
-      out += '<polyline points="542,228 584,228 584,306 76,306" fill="none" stroke="var(--sig-done)" stroke-width="1"/>';
-      out += '<polygon points="78,306 85,302 85,310" fill="var(--sig-done)"/>';
-      out += '<text x="578" y="298" text-anchor="end" fill="var(--sig-done)" font-family="JetBrains Mono, monospace" font-size="10">merged onto main · #056</text>';
-    } else {
-      /* Waiting dashed lane */
-      out += '<rect x="178" y="216" width="364" height="44" fill="var(--bg)" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="4 3"/>';
-      out += '<text x="360" y="242" text-anchor="middle" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10.5">waiting for decision · 0 tokens burned while paused</text>';
+    /* Continuous Main Warp pulses */
+    for (var i = 0; i < 5; i++) {
+      sim.mainPulses.push({
+        x: (w / 5) * i + 40,
+        speed: 96 + (i % 2) * 18
+      });
     }
 
-    out += '</svg>';
-    return out;
-  }
-
-  function renderGuardSvg() {
-    var out = svgBaseHeader();
-    out += svgSpineTick(54, '#087', 'var(--ink)');
-    out += svgSpineTick(258, '#088', 'var(--sig-run)');
-    out += svgSpineTick(300, '#089', 'var(--sig-done)');
-
-    /* Armed trigger fork */
-    out += '<polyline points="76,54 166,54 166,74 196,74" fill="none" stroke="var(--sig-idle)" stroke-width="1"/>';
-    out += svgNodeBox(196, 48, 392, 52, 'trigger · watch-release-ci (every 5m)', 'guard_cmd: gh run list --branch main -L 1 --json conclusion', 'var(--sig-idle)', '0 TOKENS', 'var(--bg-elev)');
-
-    /* Quiet local check ruler */
-    out += '<line x1="196" y1="158" x2="588" y2="158" stroke="var(--line-strong)" stroke-width="1"/>';
-    out += '<text x="196" y="128" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="10">LOCAL SHELL GUARD · 288 SILENT CHECKS (exit 0 · sha256 match)</text>';
-    for (var i = 0; i < 34; i++) {
-      var tx = 200 + i * 11;
-      var isDelta = i === 33;
-      var barH = isDelta ? 26 : 9;
-      var barY = 158 - barH;
-      var col = isDelta ? 'var(--sig-warn)' : 'var(--sig-idle)';
-      out += '<rect x="' + tx + '" y="' + barY + '" width="4" height="' + barH + '" fill="' + col + '"/>';
+    /* Calm 0-token guard ticks */
+    var spacing = w < 520 ? 22 : 28;
+    for (var gx = 72; gx < w + spacing; gx += spacing) {
+      sim.guardTicks.push({ x: gx, delta: false });
     }
-    out += '<text x="556" y="176" text-anchor="end" fill="var(--sig-warn)" font-family="JetBrains Mono, monospace" font-size="10">#289 · sha256 Δ detected</text>';
-
-    /* Single wake arrow back to Main Spine #088 */
-    out += '<polyline points="565,158 565,258 76,258" fill="none" stroke="var(--sig-run)" stroke-width="1.25"/>';
-    out += '<polygon points="78,258 85,254 85,262" fill="var(--sig-run)"/>';
-    out += '<rect x="130" y="241" width="276" height="32" fill="var(--sig-run-tint)" stroke="var(--sig-run)" stroke-width="1"/>';
-    out += '<text x="142" y="261" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11">1 ROUTER WAKE · 0 WASTED TOKENS</text>';
-
-    /* Quiet annotation on Main Spine */
-    out += '<text x="84" y="152" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="9.5">main quiet</text>';
-    out += '<text x="84" y="166" fill="var(--ink-3)" font-family="JetBrains Mono, monospace" font-size="9.5">23h 55m</text>';
-    out += '</svg>';
-    return out;
   }
 
-  function renderSurfaceSvg() {
-    var out = svgBaseHeader();
-    out += svgSpineTick(54, '#102', 'var(--ink)');
-    out += svgSpineTick(138, '#104', 'var(--sig-warn)');
-    out += svgSpineTick(218, '#105', 'var(--sig-run)');
-    out += svgSpineTick(292, '#106', 'var(--sig-done)');
-
-    /* Surface 1: Desktop WebUI -> #102 */
-    out += '<line x1="218" y1="54" x2="76" y2="54" stroke="var(--ink-2)" stroke-width="1"/>';
-    out += '<polygon points="78,54 85,50 85,58" fill="var(--ink-2)"/>';
-    out += svgNodeBox(218, 28, 368, 52, 'Desktop WebUI · 127.0.0.1:7420', 'Dispatches task onto Main Spine (#102)', 'var(--ink-2)', 'INPUT', 'var(--bg-elev)');
-
-    /* Surface 2: #104 -> WeChat Personal / iOS */
-    out += '<line x1="76" y1="138" x2="218" y2="138" stroke="var(--sig-warn)" stroke-width="1"/>';
-    out += '<polygon points="218,138 211,134 211,142" fill="var(--sig-warn)"/>';
-    out += svgNodeBox(218, 112, 368, 52, 'WeChat Personal (iLink) · iOS', 'Proactive wake delivered while away from desk', 'var(--sig-warn)', 'EGRESS', 'var(--bg-elev)');
-
-    /* Surface 3: Mobile Reply -> #105 */
-    out += '<line x1="218" y1="218" x2="76" y2="218" stroke="var(--sig-run)" stroke-width="1"/>';
-    out += '<polygon points="78,218 85,214 85,222" fill="var(--sig-run)"/>';
-    out += svgNodeBox(218, 192, 368, 52, 'Mobile Reply · Same Thread', '"Ship option 1 and tag v0.4.2" lands on #105', 'var(--sig-run)', 'REPLY', 'var(--bg-elev)');
-
-    /* Completion on Main Spine #106 */
-    out += '<line x1="76" y1="292" x2="218" y2="292" stroke="var(--sig-done)" stroke-width="1"/>';
-    out += '<rect x="218" y="275" width="368" height="32" fill="var(--sig-done-tint)" stroke="var(--sig-done)" stroke-width="1"/>';
-    out += '<text x="230" y="295" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11">ALL SURFACES SYNCED · 1 MONOTONIC LOG</text>';
-
-    out += '</svg>';
-    return out;
+  function spawnRing(x, y, color) {
+    sim.rings.push({ x: x, y: y, r: 4, maxR: 22, color: color, alpha: 1 });
   }
 
-  function renderEventRow(seq, actor, sqClass, tagText, tagClass, bodyHtml) {
-    return (
-      '<div class="ev-row">' +
-        '<div class="ev-seq">' + esc(seq) + '</div>' +
-        '<div class="ev-content">' +
-          '<div class="ev-head">' +
-            '<span class="ev-actor"><i class="status-sq ' + sqClass + '"></i>' + esc(actor) + '</span>' +
-            '<span class="ev-tag ' + (tagClass || '') + '">' + esc(tagText) + '</span>' +
-          '</div>' +
-          '<div class="ev-text">' + bodyHtml + '</div>' +
-        '</div>' +
-      '</div>'
-    );
-  }
+  function stepSim(dt) {
+    var w = sim.w;
+    var mainY = sim.h * MAIN_FRAC;
+    var guardY = sim.h * GUARD_FRAC;
 
-  function renderScenarioStream(sc) {
-    if (sc === 'parallel') {
-      return (
-        renderEventRow('#041', 'You', 'sq-run', 'WEBUI', '', 'Fix the QUIC retry storm and benchmark adaptive WAL <code>fdatasync</code> batching in parallel worktrees.') +
-        renderEventRow('#042', 'Router', 'sq-run', '2 FORKS', 'ev-tag-run', 'Spawned <strong>fix-quic-retry</strong> (<code>cli:claude</code>) and <strong>bench-wal-append</strong> (<code>cli:codex</code>) in isolated git worktrees. Main thread remains unblocked.') +
-        renderEventRow('#043', 'You → Router', 'sq-idle', 'INLINE · 1.1s', '', 'Quick check: what is the current <code>context_soft_cap</code>? — <strong>120,000 tokens</strong> in <code>loom.toml</code>.') +
-        renderEventRow('#044', 'fix-quic-retry', 'sq-done', 'MERGED', 'ev-tag-done', 'Added capped jittered backoff on <code>loom/fix-quic-retry</code>. All 14 transport tests pass; diff ready.') +
-        renderEventRow('#045', 'bench-wal-append', 'sq-done', 'MERGED', 'ev-tag-done', 'Adaptive 1.5ms batching cuts NVMe p99 from <strong>6.82ms → 4.01ms</strong> (+42% throughput).')
-      );
+    sim.t += dt;
+    sim.scrollOffset += 34 * dt;
+
+    /* Main thread pulses glide continuously */
+    for (var i = 0; i < sim.mainPulses.length; i++) {
+      var p = sim.mainPulses[i];
+      p.x += p.speed * dt;
+      if (p.x > w + 32) p.x = -24;
     }
 
-    if (sc === 'decision') {
-      var c = state.decisionChoice;
-      var cardHtml =
-        '<div class="decision-box' + (c ? ' is-resolved' : '') + '">' +
-          '<p class="decision-q">Ship adaptive WAL batching (1.5ms cap) as default in velox-kv?</p>' +
-          '<div class="decision-options">' +
-            '<button type="button" class="decision-btn is-primary' + (c === 'default' ? ' is-chosen' : '') + '" data-decision="default">' +
-              '<span class="decision-btn-top"><span>Enable adaptive batching by default</span><span class="decision-rec">' + (c === 'default' ? 'Selected' : 'Recommended') + '</span></span>' +
-              '<span class="decision-sub">Keep --wal-sync=fixed-2ms rollback flag and update recovery tests.</span>' +
-            '</button>' +
-            '<button type="button" class="decision-btn' + (c === 'flag' ? ' is-chosen' : '') + '" data-decision="flag">' +
-              '<span class="decision-btn-top"><span>Keep behind --wal-sync=adaptive flag</span><span class="decision-rec">' + (c === 'flag' ? 'Selected' : 'Conservative') + '</span></span>' +
-              '<span class="decision-sub">Preserve 2ms fixed window for now; gate rollout on canary nodes.</span>' +
-            '</button>' +
-          '</div>' +
-          '<div class="decision-footer">' +
-            '<span>' + (c ? 'Worker resumed via native --resume' : 'Click either option to resume the paused worker') + '</span>' +
-            (c ? '<button type="button" class="btn-link-reset" data-decision-reset="true">Replay decision</button>' : '') +
-          '</div>' +
-        '</div>';
+    /* Update forks */
+    for (var j = sim.forks.length - 1; j >= 0; j--) {
+      var f = sim.forks[j];
+      f.startX -= f.driftSpeed * dt;
 
-      var html =
-        renderEventRow('#052', 'You', 'sq-run', 'DISPATCH', '', 'Benchmark adaptive WAL batching against 2ms fixed group-commit on NVMe.') +
-        renderEventRow('#054', 'bench-wal-append', c ? 'sq-done' : 'sq-warn', c ? 'RESOLVED' : 'NEEDS_INPUT', c ? 'ev-tag-done' : 'ev-tag-warn', '24 recovery tests green. Paused for your architectural call:' + cardHtml);
-
-      if (c) {
-        var msg = c === 'default'
-          ? 'Chose <strong>Enable adaptive batching by default</strong>. Dispatched to worker via <code>--resume</code>.'
-          : 'Chose <strong>Keep behind --wal-sync=adaptive flag</strong>. Dispatched to worker via <code>--resume</code>.';
-        var res = c === 'default'
-          ? 'Updated default sync policy + rollback flag on <code>loom/bench-wal-append</code>. 24/24 tests green.'
-          : 'Gated adaptive policy behind <code>--wal-sync=adaptive</code> for canary rollout. 24/24 tests green.';
-        html += renderEventRow('#055', 'You', 'sq-run', 'DECISION', 'ev-tag-run', msg);
-        html += renderEventRow('#056', 'bench-wal-append', 'sq-done', 'DONE · MERGED', 'ev-tag-done', res);
+      if (f.state === 'running') {
+        f.progress += f.speed * dt;
+        if (f.hasDecision && !f.decisionResolved && f.progress >= f.decisionAt) {
+          f.progress = f.decisionAt;
+          f.state = 'decision';
+          f.decisionPaused = true;
+          f.decisionTimer = 0;
+        } else if (f.progress >= 1) {
+          f.progress = 1;
+          f.state = 'merging';
+        }
+      } else if (f.state === 'decision') {
+        f.decisionTimer += dt;
+        if (f.decisionTimer >= f.decisionDuration) {
+          f.decisionResolved = true;
+          f.decisionPaused = false;
+          f.state = 'running';
+          f.speed = 0.42;
+        }
+      } else if (f.state === 'merging') {
+        f.mergeProgress += 2.6 * dt;
+        if (f.mergeProgress >= 1) {
+          f.mergeProgress = 1;
+          f.state = 'merged';
+          spawnRing(f.startX + f.span, mainY, palette.done);
+        }
+      } else if (f.state === 'merged') {
+        f.ageAfterMerge += dt;
       }
-      return html;
+
+      if (f.startX + f.span < -40 || f.ageAfterMerge > 7.5) {
+        sim.forks.splice(j, 1);
+      }
     }
 
-    if (sc === 'guard') {
-      return (
-        renderEventRow('#087', 'Trigger Armed', 'sq-idle', 'EVERY 5M', 'ev-tag-idle', 'Registered <strong>watch-release-ci</strong> with deterministic shell <code>guard_cmd</code>.') +
-        renderEventRow('—', 'Local Guard', 'sq-idle', '288 CHECKS · 0 TOKENS', 'ev-tag-idle', 'Ran <code>gh run list --branch main</code> 288 times locally over 23h 55m. Identical stdout hash — zero LLM calls.') +
-        renderEventRow('#088', 'Trigger Wake', 'sq-warn', 'SHA256 Δ', 'ev-tag-warn', 'Run #1482 flipped from <code>success</code> to <code>failure</code> on <code>velox-transport</code>. Waking Router once.') +
-        renderEventRow('#089', 'Router', 'sq-done', '1 WAKE · FORKED', 'ev-tag-done', 'Opened isolated worker <strong>fix-ci-rustls</strong> and posted concise alert to Main Spine &amp; WeChat.')
-      );
+    /* Keep loom continuously weaving organically */
+    sim.nextSpawnAt -= dt;
+    if (sim.nextSpawnAt <= 0 && sim.forks.length < 7) {
+      var hasActiveDecision = sim.forks.some(function (fk) {
+        return fk.state === 'decision' || (fk.hasDecision && !fk.decisionResolved);
+      });
+      var spawnLane = sim.laneCursor++ % LANES.length;
+      var sx = w * (0.48 + Math.random() * 0.25);
+      var sp = Math.min(w * 0.26, 175 + Math.random() * 110);
+      sim.forks.push(createFork({
+        lane: spawnLane,
+        startX: sx,
+        span: sp,
+        hasDecision: !hasActiveDecision && Math.random() < 0.65
+      }));
+      sim.nextSpawnAt = 1.65 + Math.random() * 0.9;
     }
 
-    return (
-      renderEventRow('#102', 'You · WebUI', 'sq-run', 'DESKTOP', '', 'Kick off release audit for <code>velox-kv</code> v0.4.2 and notify me if anything blocks.') +
-      renderEventRow('#104', 'Loom → WeChat', 'sq-warn', 'PROACTIVE WAKE', 'ev-tag-warn', 'iLink personal WeChat pinged on your phone: changelog ready, 1 benchmark decision pending.') +
-      renderEventRow('#105', 'You · Phone', 'sq-run', 'MOBILE REPLY', 'ev-tag-run', 'Replied from WeChat: "Ship option 1 and tag v0.4.2." Landed directly on Main Spine <code>#105</code>.') +
-      renderEventRow('#106', 'Router', 'sq-done', 'SYNCED', 'ev-tag-done', 'Worker resumed, tagged <code>v0.4.2</code>, and synced back to Desktop WebUI, CLI, and WeChat without duplicate sessions.')
-    );
+    /* Quiet 0-token guard ticks */
+    var spacing = w < 520 ? 22 : 28;
+    for (var g = 0; g < sim.guardTicks.length; g++) {
+      sim.guardTicks[g].x -= 30 * dt;
+    }
+    if (sim.guardTicks.length && sim.guardTicks[0].x < 56) {
+      sim.guardTicks.shift();
+    }
+    var lastTick = sim.guardTicks[sim.guardTicks.length - 1];
+    if (!lastTick || lastTick.x < w - spacing) {
+      sim.guardTicks.push({ x: (lastTick ? lastTick.x : w) + spacing, delta: false });
+    }
+
+    /* Periodic single wake pulse from 0-token guard */
+    sim.nextGuardWakeAt -= dt;
+    if (sim.nextGuardWakeAt <= 0 && !sim.guardWake) {
+      var targetX = w * 0.72;
+      var best = null;
+      var bestDist = 9999;
+      for (var k = 0; k < sim.guardTicks.length; k++) {
+        var d = Math.abs(sim.guardTicks[k].x - targetX);
+        if (d < bestDist) {
+          bestDist = d;
+          best = sim.guardTicks[k];
+        }
+      }
+      if (best) {
+        best.delta = true;
+        sim.guardWake = {
+          x: best.x,
+          progress: 0,
+          hold: 0,
+          arrived: false
+        };
+      }
+      sim.nextGuardWakeAt = 5.2;
+    }
+
+    if (sim.guardWake) {
+      sim.guardWake.x -= 30 * dt;
+      if (sim.guardWake.progress < 1) {
+        sim.guardWake.progress += 2.2 * dt;
+        if (sim.guardWake.progress >= 1) {
+          sim.guardWake.progress = 1;
+          if (!sim.guardWake.arrived) {
+            sim.guardWake.arrived = true;
+            spawnRing(sim.guardWake.x, mainY, palette.run);
+          }
+        }
+      } else {
+        sim.guardWake.hold += dt;
+        if (sim.guardWake.hold > 1.35) {
+          sim.guardWake = null;
+        }
+      }
+    }
+
+    /* Expanding crisp 1px arrival rings (zero blur) */
+    for (var r = sim.rings.length - 1; r >= 0; r--) {
+      var rg = sim.rings[r];
+      rg.r += 34 * dt;
+      rg.alpha = Math.max(0, 1 - (rg.r - 4) / (rg.maxR - 4));
+      if (rg.alpha <= 0.02) sim.rings.splice(r, 1);
+    }
+
+    void guardY;
   }
 
-  var SCENARIO_META = {
-    parallel: {
-      seq: 'MAIN · #041–#045',
-      graphCap: '2 isolated worktrees · main thread unblocked',
-      streamCap: 'sessions/router.jsonl'
-    },
-    decision: {
-      seq: 'MAIN · #052–#056',
-      graphCap: 'Interactive Decision Card · click an option →',
-      streamCap: 'needs_input → --resume'
-    },
-    guard: {
-      seq: 'MAIN · #087–#089',
-      graphCap: '288 local checks · 0 idle tokens · 1 wake',
-      streamCap: 'guard_cmd · sha256 diff'
-    },
-    surface: {
-      seq: 'MAIN · #102–#106',
-      graphCap: 'Desktop WebUI · WeChat · Mobile -> 1 spine',
-      streamCap: 'explicit egress · same #seq'
+  function drawSim() {
+    if (!canvas) return;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    var w = sim.w;
+    var h = sim.h;
+    var mainY = Math.round(h * MAIN_FRAC);
+    var guardY = Math.round(h * GUARD_FRAC);
+    var compact = w < 520;
+    var leftMargin = compact ? 64 : 74;
+    var labelPad = compact ? 9 : 12;
+
+    ctx.save();
+    ctx.scale(sim.dpr, sim.dpr);
+
+    /* Solid flat obsidian/light background (ZERO gradient) */
+    ctx.fillStyle = palette.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    /* 1. Whisper-subtle scrolling #seq coordinate ruler along top */
+    var tickStep = compact ? 84 : 124;
+    var offset = sim.scrollOffset % tickStep;
+    var firstSeq = sim.seqBase + Math.floor(sim.scrollOffset / tickStep);
+    ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    for (var tx = leftMargin - offset, idx = 0; tx < w - 12; tx += tickStep, idx++) {
+      if (tx < leftMargin - 4) continue;
+      var rx = px(tx);
+      ctx.strokeStyle = palette.line;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rx, 0);
+      ctx.lineTo(rx, 9);
+      ctx.stroke();
+
+      /* Ultra-subtle vertical guide */
+      ctx.globalAlpha = 0.35;
+      ctx.beginPath();
+      ctx.moveTo(rx, 24);
+      ctx.lineTo(rx, guardY - 14);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      var seqNum = firstSeq + idx;
+      ctx.fillStyle = palette.ink3;
+      ctx.fillText('#' + String(seqNum).padStart(3, '0'), Math.round(tx) + 5, 6);
     }
+
+    /* 2. Quiet parallel worker rails + single-word left rail labels */
+    ctx.font = (compact ? '9.5px' : '10px') + ' "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (var l = 0; l < LANES.length; l++) {
+      var ly = Math.round(h * LANES[l].frac);
+      ctx.strokeStyle = palette.line;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(leftMargin, px(ly));
+      ctx.lineTo(w, px(ly));
+      ctx.stroke();
+
+      ctx.fillStyle = palette.ink3;
+      ctx.fillText(LANES[l].name, leftMargin - labelPad, ly);
+    }
+
+    /* 3. Quiet bottom 0-token Guard rail */
+    ctx.strokeStyle = palette.line;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(leftMargin, px(guardY));
+    ctx.lineTo(w, px(guardY));
+    ctx.stroke();
+
+    ctx.fillStyle = palette.ink3;
+    ctx.textAlign = 'right';
+    ctx.fillText('0-token', leftMargin - labelPad, guardY);
+
+    for (var gt = 0; gt < sim.guardTicks.length; gt++) {
+      var tk = sim.guardTicks[gt];
+      if (tk.x < leftMargin + 2 || tk.x > w - 4) continue;
+      ctx.fillStyle = tk.delta ? palette.warn : palette.idle;
+      var th = tk.delta ? 11 : 5;
+      ctx.fillRect(Math.round(tk.x) - 1, guardY - th, 3, th);
+    }
+
+    /* Guard single wake line up to Main Thread */
+    if (sim.guardWake) {
+      var gw = sim.guardWake;
+      if (gw.x >= leftMargin) {
+        var curY = guardY - (guardY - mainY) * gw.progress;
+        var fadeAlpha = gw.hold > 0.7 ? Math.max(0, 1 - (gw.hold - 0.7) / 0.65) : 1;
+        ctx.save();
+        ctx.globalAlpha = fadeAlpha;
+        ctx.strokeStyle = palette.run;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(px(gw.x), guardY);
+        ctx.lineTo(px(gw.x), curY);
+        ctx.stroke();
+
+        ctx.fillStyle = palette.warn;
+        ctx.fillRect(Math.round(gw.x) - 3, guardY - 12, 6, 12);
+
+        if (!gw.arrived) {
+          ctx.fillStyle = palette.run;
+          ctx.fillRect(Math.round(gw.x) - 3, Math.round(curY) - 3, 6, 6);
+        } else {
+          ctx.fillStyle = palette.run;
+          ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText('wake', Math.round(gw.x) + 8, Math.round((guardY + mainY) * 0.52));
+        }
+        ctx.restore();
+      }
+    }
+
+    /* 4. Orthogonal Parallel Weft Forks */
+    for (var fi = 0; fi < sim.forks.length; fi++) {
+      var fk = sim.forks[fi];
+      var laneY = Math.round(h * LANES[fk.lane].frac);
+      var isAbove = laneY < mainY;
+      var x0 = fk.startX;
+      var xEnd = x0 + fk.span;
+      var xHead = x0 + fk.span * fk.progress;
+
+      if (xEnd < leftMargin - 10) continue;
+
+      var alpha = fk.state === 'merged' ? Math.max(0.18, 1 - fk.ageAfterMerge / 7.2) : 1;
+      var col =
+        fk.state === 'merged' || fk.state === 'merging' || fk.decisionResolved
+          ? palette.done
+          : fk.state === 'decision'
+            ? palette.warn
+            : palette.run;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.5;
+
+      /* Fork elbow + horizontal worker lane */
+      ctx.beginPath();
+      ctx.moveTo(px(Math.max(leftMargin, x0)), mainY);
+      if (x0 >= leftMargin) {
+        ctx.lineTo(px(x0), px(laneY));
+      } else {
+        ctx.moveTo(leftMargin, px(laneY));
+      }
+      ctx.lineTo(Math.max(leftMargin, xHead), px(laneY));
+
+      /* Return merge vertical leg */
+      if (fk.state === 'merging' || fk.state === 'merged') {
+        var retY = laneY + (mainY - laneY) * fk.mergeProgress;
+        ctx.lineTo(px(xEnd), retY);
+      }
+      ctx.stroke();
+
+      /* Fork origin square on Main Thread */
+      if (x0 >= leftMargin && x0 <= w) {
+        ctx.fillStyle = col;
+        ctx.fillRect(Math.round(x0) - 2.5, mainY - 2.5, 5, 5);
+      }
+
+      /* Active shuttle head or Decision Gate */
+      if (fk.state === 'running' && xHead >= leftMargin) {
+        ctx.fillStyle = col;
+        ctx.fillRect(Math.round(xHead) - 4, laneY - 4, 8, 8);
+      } else if (fk.state === 'decision' && xHead >= leftMargin) {
+        /* Vertical dashed amber line back to Main Thread */
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = palette.warn;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(px(xHead), laneY + (isAbove ? 7 : -7));
+        ctx.lineTo(px(xHead), mainY);
+        ctx.stroke();
+        ctx.restore();
+
+        /* Crisp hollow amber square gate + solid core */
+        ctx.fillStyle = palette.bg;
+        ctx.fillRect(Math.round(xHead) - 7, laneY - 7, 14, 14);
+        ctx.strokeStyle = palette.warn;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(px(xHead - 7), px(laneY - 7), 14, 14);
+        ctx.fillStyle = palette.warn;
+        ctx.fillRect(Math.round(xHead) - 2.5, laneY - 2.5, 5, 5);
+
+        /* Micro 1-word label */
+        ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = palette.warn;
+        ctx.fillText('decision', Math.round(xHead), laneY + (isAbove ? -16 : 16));
+
+        /* Amber anchor square on Main Thread */
+        ctx.fillRect(Math.round(xHead) - 3, mainY - 3, 6, 6);
+      } else if (fk.state === 'merging' && xEnd >= leftMargin) {
+        var my = laneY + (mainY - laneY) * fk.mergeProgress;
+        ctx.fillStyle = palette.done;
+        ctx.fillRect(Math.round(xEnd) - 3.5, Math.round(my) - 3.5, 7, 7);
+      } else if (fk.state === 'merged' && xEnd >= leftMargin) {
+        ctx.fillStyle = palette.done;
+        ctx.fillRect(Math.round(xEnd) - 3, mainY - 3, 6, 6);
+      }
+
+      ctx.restore();
+    }
+
+    /* 5. Continuous Bold Main Warp Thread (drawn crisp on top) */
+    ctx.fillStyle = palette.ink;
+    ctx.fillRect(leftMargin, mainY - 1, w - leftMargin, 2);
+
+    ctx.font = '600 10.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = palette.ink;
+    ctx.fillText('main', leftMargin - labelPad, mainY);
+
+    /* Gliding flat signal pulses along Main Warp */
+    for (var pi = 0; pi < sim.mainPulses.length; pi++) {
+      var mp = sim.mainPulses[pi];
+      if (mp.x < leftMargin || mp.x > w) continue;
+      ctx.fillStyle = palette.ink;
+      ctx.fillRect(Math.round(mp.x) - 3, mainY - 3, 6, 6);
+    }
+
+    /* 6. Expanding 1px crisp arrival square rings (zero blur) */
+    for (var ri = 0; ri < sim.rings.length; ri++) {
+      var rg = sim.rings[ri];
+      ctx.save();
+      ctx.globalAlpha = rg.alpha;
+      ctx.strokeStyle = rg.color;
+      ctx.lineWidth = 1;
+      var s = Math.round(rg.r * 2);
+      ctx.strokeRect(px(rg.x - rg.r), px(rg.y - rg.r), s, s);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  /* Click Canvas: Release amber Decision Gate OR spawn fresh parallel fork */
+  if (canvas) {
+    canvas.addEventListener('click', function (ev) {
+      var rect = canvas.getBoundingClientRect();
+      var cx = ev.clientX - rect.left;
+      var cy = ev.clientY - rect.top;
+
+      /* First check if user clicked near an active amber Decision Gate */
+      for (var i = 0; i < sim.forks.length; i++) {
+        var f = sim.forks[i];
+        if (f.state === 'decision') {
+          var gx = f.startX + f.span * f.progress;
+          var gy = sim.h * LANES[f.lane].frac;
+          if (Math.hypot(cx - gx, cy - gy) <= 44) {
+            f.decisionResolved = true;
+            f.decisionPaused = false;
+            f.state = 'running';
+            f.speed = 0.55;
+            sim.gatesReleased++;
+            spawnRing(gx, gy, palette.done);
+            if (hintEl) hintEl.textContent = 'Decision released · resuming worker on ' + f.label;
+            return;
+          }
+        }
+      }
+
+      /* Otherwise spawn a new orthogonal fork at clicked X on nearest worker lane */
+      var bestLane = 0;
+      var bestDist = 9999;
+      for (var l = 0; l < LANES.length; l++) {
+        var d = Math.abs(cy - sim.h * LANES[l].frac);
+        if (d < bestDist) {
+          bestDist = d;
+          bestLane = l;
+        }
+      }
+      var leftBound = sim.w < 520 ? 64 : 88;
+      var clampedX = Math.max(leftBound, Math.min(sim.w - 150, cx));
+      var newFork = createFork({
+        lane: bestLane,
+        startX: clampedX,
+        span: Math.min(250, Math.max(130, sim.w - clampedX - 36)),
+        speed: 0.30,
+        hasDecision: false
+      });
+      sim.forks.push(newFork);
+      sim.userForkCount++;
+      spawnRing(clampedX, sim.h * MAIN_FRAC, palette.run);
+      if (hintEl) hintEl.textContent = 'Forked on ' + newFork.label + ' · click anywhere to fork more';
+    });
+  }
+
+  /* Expose lightweight read-only state hook for automated verification */
+  window.__loomCanvasState = function () {
+    return {
+      activeForks: sim.forks.length,
+      userForkCount: sim.userForkCount,
+      gatesReleased: sim.gatesReleased,
+      hasDecisionGate: sim.forks.some(function (f) { return f.state === 'decision'; })
+    };
   };
 
-  function renderLivingConsole() {
-    var sc = state.scenario;
-    var meta = SCENARIO_META[sc];
-    if (consoleSeqEl) consoleSeqEl.textContent = meta.seq;
-    if (graphCaptionEl) {
-      graphCaptionEl.textContent =
-        sc === 'decision' && state.decisionChoice
-          ? 'Decision committed · worker resumed & merged'
-          : meta.graphCap;
-    }
-    if (streamCaptionEl) streamCaptionEl.textContent = meta.streamCap;
+  resizeCanvas();
+  seedSimulation();
+  drawSim();
 
-    if (svgHost) {
-      if (sc === 'parallel') svgHost.innerHTML = renderParallelSvg();
-      else if (sc === 'decision') svgHost.innerHTML = renderDecisionSvg(state.decisionChoice);
-      else if (sc === 'guard') svgHost.innerHTML = renderGuardSvg();
-      else svgHost.innerHTML = renderSurfaceSvg();
-    }
-
-    if (streamHost) {
-      streamHost.innerHTML = renderScenarioStream(sc);
-    }
-
-    document.querySelectorAll('.sc-tab').forEach(function (tab) {
-      var active = tab.getAttribute('data-scenario') === sc;
-      tab.classList.toggle('is-active', active);
-      tab.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-
-    if (autoBtn && autoLabel && autoDot) {
-      autoBtn.setAttribute('aria-pressed', state.autoCycle ? 'true' : 'false');
-      autoLabel.textContent = state.autoCycle ? 'Auto' : 'Paused';
-      autoDot.className = 'status-sq ' + (state.autoCycle ? 'sq-run' : 'sq-idle');
-    }
-  }
-
-  function stopAutoCycle() {
-    state.autoCycle = false;
-    if (state.timerId) {
-      clearInterval(state.timerId);
-      state.timerId = null;
-    }
-  }
-
-  function startAutoCycle() {
-    if (state.timerId) clearInterval(state.timerId);
-    state.autoCycle = true;
-    state.timerId = setInterval(function () {
-      var idx = SCENARIO_ORDER.indexOf(state.scenario);
-      state.scenario = SCENARIO_ORDER[(idx + 1) % SCENARIO_ORDER.length];
-      renderLivingConsole();
-    }, 6500);
-  }
-
-  document.querySelectorAll('.sc-tab').forEach(function (tab) {
-    tab.addEventListener('click', function () {
-      stopAutoCycle();
-      state.scenario = tab.getAttribute('data-scenario');
-      renderLivingConsole();
-    });
+  window.addEventListener('resize', function () {
+    resizeCanvas();
+    if (prefersReducedMotion) drawSim();
   });
 
-  if (streamHost) {
-    streamHost.addEventListener('click', function (ev) {
-      var decBtn = ev.target.closest('[data-decision]');
-      if (decBtn) {
-        stopAutoCycle();
-        state.decisionChoice = decBtn.getAttribute('data-decision');
-        renderLivingConsole();
-        return;
-      }
-      var resetBtn = ev.target.closest('[data-decision-reset]');
-      if (resetBtn) {
-        stopAutoCycle();
-        state.decisionChoice = null;
-        renderLivingConsole();
-      }
-    });
+  if (!prefersReducedMotion) {
+    var lastTs = performance.now();
+    function frame(ts) {
+      var dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+      lastTs = ts;
+      stepSim(dt);
+      drawSim();
+      window.requestAnimationFrame(frame);
+    }
+    window.requestAnimationFrame(frame);
   }
-
-  if (autoBtn) {
-    autoBtn.addEventListener('click', function () {
-      if (state.autoCycle) stopAutoCycle();
-      else startAutoCycle();
-      renderLivingConsole();
-    });
-  }
-
-  renderLivingConsole();
-  if (state.autoCycle) startAutoCycle();
 
   /* ------------------------------------------------------------------------
-     3. Real Product Surface Switcher (Desktop / Worker / Mobile + Theme)
+     3. Real Product Surface Switcher (Desktop / Mobile + Dark / Light)
      ------------------------------------------------------------------------ */
-  var SURFACE_CAPTIONS = {
-    desktop: 'Embedded Carafe WasmGC WebUI · Spaces, Topics & inline Decision Card',
-    task: 'Isolated CLI Worker view · git worktree branch, code summary & follow-up composer',
-    mobile: 'Responsive 390px Mobile WebUI · same thread, same Decision Cards on the go'
-  };
-  var surfaceCaptionEl = document.getElementById('surface-caption');
-
-  document.querySelectorAll('.sf-tab').forEach(function (tab) {
-    tab.addEventListener('click', function () {
-      var target = tab.getAttribute('data-surface');
-      document.querySelectorAll('.sf-tab').forEach(function (t) {
-        var active = t === tab;
-        t.classList.toggle('is-active', active);
-        t.setAttribute('aria-selected', active ? 'true' : 'false');
+  document.querySelectorAll('[data-surface]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = btn.getAttribute('data-surface');
+      document.querySelectorAll('[data-surface]').forEach(function (b) {
+        var active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
       });
-      document.querySelectorAll('[data-view-panel]').forEach(function (panel) {
-        panel.classList.toggle('is-active', panel.getAttribute('data-view-panel') === target);
+      document.querySelectorAll('[data-view-panel]').forEach(function (p) {
+        p.classList.toggle('is-active', p.getAttribute('data-view-panel') === target);
       });
-      if (surfaceCaptionEl && SURFACE_CAPTIONS[target]) {
-        surfaceCaptionEl.textContent = SURFACE_CAPTIONS[target];
-      }
     });
   });
 
-  document.querySelectorAll('.st-btn').forEach(function (btn) {
+  document.querySelectorAll('[data-shot-theme]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       shotThemeManual = true;
       applyShotTheme(btn.getAttribute('data-shot-theme'));
@@ -489,152 +710,95 @@
   });
 
   /* ------------------------------------------------------------------------
-     4. Flat Discrete Pulse Ruler (Zero CSS Gradients)
+     4. Flat Discrete Pulse Rulers (Zero CSS Gradients)
      ------------------------------------------------------------------------ */
-  function buildPulseRulers() {
+  function buildRulers() {
     var noisy = document.querySelector('.pulse-noisy');
     var quiet = document.querySelector('.pulse-quiet');
+    var count = window.innerWidth <= 640 ? 32 : 64;
     if (noisy) {
-      var nHtml = '';
-      for (var i = 0; i < 48; i++) {
-        var h = 9 + ((i * 7) % 6);
-        nHtml += '<span class="pulse-bar" style="height:' + h + 'px;background-color:var(--sig-warn);"></span>';
+      var n = '';
+      for (var i = 0; i < count; i++) {
+        var h = 11 + ((i * 5) % 8);
+        n += '<span class="pulse-bar" style="height:' + h + 'px;background-color:var(--sig-warn);"></span>';
       }
-      noisy.innerHTML = nHtml;
+      noisy.innerHTML = n;
     }
     if (quiet) {
-      var qHtml = '';
-      for (var j = 0; j < 48; j++) {
-        var isWake = j === 47;
-        var qh = isWake ? 16 : 3;
-        var col = isWake ? 'var(--sig-done)' : 'var(--line-strong)';
-        qHtml += '<span class="pulse-bar" style="height:' + qh + 'px;background-color:' + col + ';"></span>';
+      var q = '';
+      for (var j = 0; j < count; j++) {
+        var wake = j === count - 1;
+        q += '<span class="pulse-bar" style="height:' + (wake ? 20 : 3) + 'px;background-color:' + (wake ? 'var(--sig-done)' : 'var(--line-strong)') + ';"></span>';
       }
-      quiet.innerHTML = qHtml;
+      quiet.innerHTML = q;
     }
   }
-  buildPulseRulers();
+  buildRulers();
 
   /* ------------------------------------------------------------------------
-     5. Interactive ~/.loom/ File X-Ray Inspector
+     5. Compact ~/.loom/ File X-Ray Inspector
      ------------------------------------------------------------------------ */
-  var XRAY_FILES = {
+  var XRAY_DATA = {
     config: {
       path: '~/.loom/loom.toml',
-      meta: 'TOML · single config file',
-      rationale: 'Single TOML config · hot-reloaded without container restarts',
       body:
-        'provider = "agy"                   # "agy" | "claude" | "codex" | "openai" | "anthropic"\n' +
+        'provider = "agy"\n' +
         'default_worker_backend = "cli:codex"\n' +
-        'cli_worker_timeout_ms = 1800000    # 30m sliding inactivity timeout\n' +
-        'context_soft_cap = 120000          # triggers lossless handover\n' +
-        'auth_token = ""                    # required for remote WebUI access\n\n' +
-        '[[accounts]]\n' +
-        'id = "claude_primary"\n' +
-        'provider = "claude"\n\n' +
-        '[[mcp_servers]]\n' +
-        'name = "browser"\n' +
-        'command = "npx"\n' +
-        'args = ["-y", "@playwright/mcp@latest", "--headless"]'
+        'context_soft_cap = 120000\n' +
+        'auth_token = ""'
     },
     router: {
       path: '~/.loom/sessions/router.jsonl',
-      meta: 'O_APPEND JSONL · monotonic #seq',
-      rationale: 'Append-only JSONL · grep-friendly, crash-safe, zero database lockups',
       body:
-        '{"seq":41,"role":"user","source":"webui","topic":"storage-wal","text":"Benchmark adaptive WAL batching"}\n' +
-        '{"seq":42,"role":"router","action":"task_create","tid":"bench-wal-append","worktree":true}\n' +
-        '{"seq":43,"role":"worker_wake","tid":"bench-wal-append","status":"needs_input"}\n' +
-        '{"seq":44,"role":"user","source":"wechat","reply_to":"bench-wal-append","text":"Enable adaptive default"}\n' +
-        '{"seq":45,"role":"worker_wake","tid":"bench-wal-append","status":"done","summary":"24/24 tests green"}'
+        '{"seq":41,"role":"user","text":"Benchmark adaptive WAL batching"}\n' +
+        '{"seq":42,"role":"router","action":"task_create","tid":"wal-bench"}\n' +
+        '{"seq":43,"role":"worker_wake","tid":"wal-bench","status":"needs_input"}\n' +
+        '{"seq":44,"role":"worker_wake","tid":"wal-bench","status":"done"}'
     },
     task: {
-      path: '~/.loom/tasks/fix-quic-retry.json',
-      meta: 'Atomic JSON · crash-recoverable',
-      rationale: 'Atomic temp+rename snapshots · persists cliSessionId for native --resume',
+      path: '~/.loom/tasks/fix-quic.json',
       body:
         '{\n' +
-        '  "id": "fix-quic-retry",\n' +
-        '  "space": "main",\n' +
+        '  "id": "fix-quic",\n' +
         '  "backend": "cli:claude",\n' +
-        '  "status": "done",\n' +
-        '  "branch": "loom/fix-quic-retry",\n' +
-        '  "worktree": "/Users/you/.loom/worktrees/fix-quic-retry",\n' +
-        '  "cli_session_id": "ses_0196e8c2a4f0",\n' +
-        '  "last_result": "Capped retry backoff + jitter; 14/14 tests pass."\n' +
-        '}'
-    },
-    topic: {
-      path: '~/.loom/topics/storage-wal.json',
-      meta: 'Lightweight JSON index',
-      rationale: 'Filter related messages and tasks without splitting main-thread context',
-      body:
-        '{\n' +
-        '  "id": "storage-wal",\n' +
-        '  "title": "Storage & WAL",\n' +
-        '  "space": "main",\n' +
-        '  "seqs": [38, 41, 42, 43, 44, 45],\n' +
-        '  "task_ids": ["bench-wal-append", "wal-crc-check"]\n' +
+        '  "branch": "loom/fix-quic",\n' +
+        '  "cli_session_id": "ses_0196e8c2a4f0"\n' +
         '}'
     },
     memory: {
       path: '~/.loom/WORKSPACE_MEMORY.md',
-      meta: 'Plain Markdown · <= 4 KB',
-      rationale: 'Plain Markdown editable by you or CLI workers — no opaque vector store',
       body:
-        '# Workspace Memory\n\n' +
-        '- Prefer first-principles fixes over local workarounds.\n' +
-        '- Always pass MACOSX_DEPLOYMENT_TARGET=14.0 on macOS builds.\n' +
-        '- Keep UI strictly flat: zero gradients, zero drop shadows.\n' +
-        '- Per-space memory lives separately at ~/.loom/spaces/<id>/MEMORY.md.'
-    },
-    skill: {
-      path: '~/.loom/skills/office-docs/SKILL.md',
-      meta: 'YAML frontmatter · hot-reloaded',
-      rationale: 'Plain Markdown skills hot-reloaded every turn & projected into CLI workers',
-      body:
-        '---\n' +
-        'name: office-docs\n' +
-        'description: Inspect, edit, and verify docx/xlsx/pdf documents locally.\n' +
-        '---\n\n' +
-        '## Workflow\n' +
-        '1. Parse document structure with scripts/office_doc.py.\n' +
-        '2. Verify formulas and layout before returning results.\n' +
-        '# External read-only skills can also be mounted via [[external_skills]].'
+        '# Workspace Memory\n' +
+        '- Pure flat UI: zero gradients, zero shadows.\n' +
+        '- Pass MACOSX_DEPLOYMENT_TARGET=14.0 on macOS.\n' +
+        '- Space memory lives at spaces/<id>/MEMORY.md.'
     },
     worktree: {
-      path: '~/.loom/worktrees/fix-quic-retry/',
-      meta: 'Isolated git worktree',
-      rationale: 'Dedicated git branch per task · inspect diff in WebUI without touching main',
+      path: '~/.loom/worktrees/fix-quic/',
       body:
-        '$ git -C ~/.loom/worktrees/fix-quic-retry status --short --branch\n' +
-        '## loom/fix-quic-retry\n' +
+        '## loom/fix-quic\n' +
         ' M src/transport/quic_retry.rs\n' +
-        ' M tests/quic_backoff_test.rs\n\n' +
-        '# Main checkout at ~/code/velox-kv stays untouched while workers run in parallel.'
+        ' M tests/quic_backoff_test.rs\n' +
+        '# Isolated git checkout — main stays untouched.'
     }
   };
 
-  var xrayFilepathEl = document.getElementById('xray-filepath');
-  var xrayMetaEl = document.getElementById('xray-meta');
-  var xrayRationaleEl = document.getElementById('xray-rationale');
-  var xrayContentEl = document.getElementById('xray-content');
+  var xrayPath = document.getElementById('xray-filepath');
+  var xrayCode = document.getElementById('xray-content');
 
   function renderXray(key) {
-    var item = XRAY_FILES[key];
-    if (!item) return;
-    if (xrayFilepathEl) xrayFilepathEl.textContent = item.path;
-    if (xrayMetaEl) xrayMetaEl.textContent = item.meta;
-    if (xrayRationaleEl) xrayRationaleEl.textContent = item.rationale;
-    if (xrayContentEl) xrayContentEl.textContent = item.body;
-    document.querySelectorAll('.xray-node').forEach(function (btn) {
+    var d = XRAY_DATA[key];
+    if (!d) return;
+    if (xrayPath) xrayPath.textContent = d.path;
+    if (xrayCode) xrayCode.textContent = d.body;
+    document.querySelectorAll('.xray-btn').forEach(function (btn) {
       var active = btn.getAttribute('data-xray') === key;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
     });
   }
 
-  document.querySelectorAll('.xray-node').forEach(function (btn) {
+  document.querySelectorAll('.xray-btn').forEach(function (btn) {
     btn.addEventListener('click', function () {
       renderXray(btn.getAttribute('data-xray'));
     });
@@ -642,39 +806,14 @@
   renderXray('config');
 
   /* ------------------------------------------------------------------------
-     6. Code Tabs (Triggers & Quick Start) + Clipboard Copy
+     6. Quick Start Copy Button
      ------------------------------------------------------------------------ */
-  var TRIGGER_LANGS = {
-    guard: 'loom_trigger_create',
-    job: 'loom job CLI'
-  };
-  var triggerLangEl = document.getElementById('trigger-code-lang');
-
-  document.querySelectorAll('.cd-tab').forEach(function (tab) {
-    tab.addEventListener('click', function () {
-      var group = tab.getAttribute('data-code-group');
-      var target = tab.getAttribute('data-code-tab');
-      document.querySelectorAll('.cd-tab[data-code-group="' + group + '"]').forEach(function (t) {
-        var active = t === tab;
-        t.classList.toggle('is-active', active);
-        t.setAttribute('aria-selected', active ? 'true' : 'false');
-      });
-      document.querySelectorAll('[data-code-panel^="' + group + ':"]').forEach(function (panel) {
-        panel.classList.toggle('is-active', panel.getAttribute('data-code-panel') === group + ':' + target);
-      });
-      if (group === 'trigger' && triggerLangEl && TRIGGER_LANGS[target]) {
-        triggerLangEl.textContent = TRIGGER_LANGS[target];
-      }
-    });
-  });
-
   var copyBtn = document.getElementById('qs-copy-btn');
-  if (copyBtn) {
+  var qsSnippet = document.getElementById('qs-snippet');
+  if (copyBtn && qsSnippet) {
     copyBtn.addEventListener('click', function () {
-      var activePre = document.querySelector('[data-code-panel^="qs:"].is-active code');
-      if (!activePre) return;
-      var text = activePre.textContent || '';
-      function markCopied() {
+      var text = qsSnippet.textContent || '';
+      function done() {
         copyBtn.textContent = 'Copied';
         copyBtn.classList.add('is-copied');
         setTimeout(function () {
@@ -683,16 +822,14 @@
         }, 1600);
       }
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(markCopied, function () {
-          fallbackCopy(text, markCopied);
-        });
+        navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text, done); });
       } else {
-        fallbackCopy(text, markCopied);
+        fallbackCopy(text, done);
       }
     });
   }
 
-  function fallbackCopy(text, done) {
+  function fallbackCopy(text, cb) {
     var ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
@@ -702,11 +839,11 @@
     ta.select();
     try { document.execCommand('copy'); } catch (e) {}
     document.body.removeChild(ta);
-    done();
+    cb();
   }
 
   /* ------------------------------------------------------------------------
-     7. Continuous Warp Spine Scroll Tracker & Active Node Snap
+     7. Continuous Warp Spine Scroll Tracker
      ------------------------------------------------------------------------ */
   var spineRoot = document.getElementById('spine-root');
   var spineProgress = document.getElementById('spine-progress');
@@ -717,40 +854,31 @@
   function updateSpine() {
     if (!spineRoot || !branches.length) return;
     var rootRect = spineRoot.getBoundingClientRect();
-    var trackHeight = Math.max(1, spineRoot.offsetHeight - 72);
-    var viewportFocus = window.innerHeight * 0.32;
+    var trackHeight = Math.max(1, spineRoot.offsetHeight - 96);
+    var focusY = window.innerHeight * 0.35;
 
-    var activeBranch = branches[0];
+    var active = branches[0];
     for (var i = 0; i < branches.length; i++) {
-      var rect = branches[i].getBoundingClientRect();
-      if (rect.top <= viewportFocus) {
-        activeBranch = branches[i];
-      }
+      if (branches[i].getBoundingClientRect().top <= focusY) active = branches[i];
     }
 
-    var activeNode = activeBranch.querySelector('.spine-node');
-    if (activeNode && spineCursor) {
-      var nodeRect = activeNode.getBoundingClientRect();
-      var relTop = Math.max(0, Math.min(trackHeight - 7, nodeRect.top - rootRect.top));
+    var node = active.querySelector('.spine-node');
+    if (node && spineCursor) {
+      var relTop = Math.max(0, Math.min(trackHeight - 7, node.getBoundingClientRect().top - rootRect.top));
       spineCursor.style.top = Math.round(relTop) + 'px';
       if (spineProgress) {
-        var pct = Math.max(0, Math.min(100, (relTop / trackHeight) * 100));
-        spineProgress.style.height = pct.toFixed(2) + '%';
+        spineProgress.style.height = Math.max(0, Math.min(100, (relTop / trackHeight) * 100)).toFixed(2) + '%';
       }
     }
 
-    branches.forEach(function (b) {
-      b.classList.toggle('is-active-node', b === activeBranch);
-    });
-
-    var activeId = activeBranch.getAttribute('id');
-    navLinks.forEach(function (a) {
-      a.classList.toggle('is-current', a.getAttribute('href') === '#' + activeId);
-    });
+    branches.forEach(function (b) { b.classList.toggle('is-active-node', b === active); });
+    var inSpine = window.scrollY > 240;
+    var activeId = inSpine ? active.getAttribute('id') : '';
+    navLinks.forEach(function (a) { a.classList.toggle('is-current', Boolean(activeId) && a.getAttribute('href') === '#' + activeId); });
   }
 
   var ticking = false;
-  function onScrollOrResize() {
+  function onScroll() {
     if (!ticking) {
       ticking = true;
       window.requestAnimationFrame(function () {
@@ -760,7 +888,7 @@
     }
   }
 
-  window.addEventListener('scroll', onScrollOrResize, { passive: true });
-  window.addEventListener('resize', onScrollOrResize, { passive: true });
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onScroll, { passive: true });
   updateSpine();
 })();
