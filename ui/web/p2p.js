@@ -121,15 +121,22 @@
   }
 
   const statusListeners = new Set();
+  let lastNotifiedChannel = "";
+  let lastNotifiedRtt = -1;
 
   function mappedChannel() {
     if (state.mode === "p2p") return "p2p-webrtc";
     return state.mode || "local";
   }
 
-  function notifyStatus() {
+  function notifyStatus(force) {
     const channel = mappedChannel();
     const rttMs = typeof state.rttMs === "number" && isFinite(state.rttMs) ? Math.round(state.rttMs) : -1;
+    if (!force && channel === lastNotifiedChannel && (rttMs === lastNotifiedRtt || Math.abs(rttMs - lastNotifiedRtt) < 5)) {
+      return;
+    }
+    lastNotifiedChannel = channel;
+    lastNotifiedRtt = rttMs;
     for (const fn of statusListeners) {
       try { fn(channel, rttMs); } catch (_) {}
     }
@@ -173,7 +180,7 @@
       lastPongAt = Date.now();
       consecutiveTtfbTimeouts = 0;
       if (typeof meta.ts === "number") state.rttMs = Math.max(0, lastPongAt - meta.ts);
-      notifyStatus();
+      notifyStatus(false);
       return;
     }
     const entry = pendingReqs.get(meta.id);
