@@ -1,0 +1,663 @@
+/// First-class `Topic` thread persistence (`store.topics`):
+/// - Atomic flat JSON records under `<dataDir>/topics/<id>.json` (parallel to `tasks/<id>.json`)
+/// - Semantic lowercase slug allocation with automatic collision deduplication
+/// - Deterministic turn inheritance (Topic filter mode + quoted/replied seqs)
+/// - Incremental anchored summaries, Task linking, Topic merging, and full-thread search formatting
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{Value, VArr, VInt, VObj, VStr}
+use std.control.{contains, findMap, forEach}
+use std.hash.{hash}
+use std.list.{listAny, listAppend, listFilter, listFold, listLen, listMap, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strEndsWith, strJoin, strTrim}
+use sys.fs.{fileExists, readDir, readFile, removeFile, writeFileAtomic}
+use json_sdr.{parse as jsonParse, stringifyPretty as jsonStringifyPretty}
+use loom_wire.{valIntList}
+use types.*
+use util.{compactText, listFilterMap, sortBy, strCompare, toLowerAscii}
+use store.io.{ensureLayout, valField, valInt, valStr, valStrList}
+use store.tasks.{loadTask}
+
+// ---------------------------------------------------------------------------
+// Normalization & Deduplication Helpers
+// ---------------------------------------------------------------------------
+
+/// Sanitize a raw topic slug or title into a lowercase ASCII slug (`a-z`, `0-9`, `-`), max 40 bytes.
+pub def sanitizeTopicSlug(raw: String): String = {
+    let trimmed = strTrim(raw);
+    let n = strLen(trimmed);
+    if (n == 0) {
+        ""
+    } else {
+        let b = bytesNew();
+        let prevDash = cell false;
+        let outLen = cell 0;
+        let i = cell 0;
+        while (@i < n && @outLen < 40) {
+            let ch = strByteAt(trimmed, @i) & 255;
+            if (ch >= 65 && ch <= 90) {
+                let _ = bytesPushStr(b, strSlice("abcdefghijklmnopqrstuvwxyz", ch - 65, ch - 64));
+                prevDash <- false;
+                outLen <- @outLen + 1
+            } else if ((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)) {
+                let _ = bytesPushStr(b, strSlice(trimmed, @i, @i + 1));
+                prevDash <- false;
+                outLen <- @outLen + 1
+            } else if (ch == 45 || ch == 95 || ch == 32 || ch == 47 || ch == 46) {
+                if (!@prevDash && @outLen > 0) {
+                    let _ = bytesPushStr(b, "-");
+                    prevDash <- true;
+                    outLen <- @outLen + 1
+                }
+            };
+            i <- @i + 1
+        };
+        let s0 = bytesToString(b);
+        let len0 = strLen(s0);
+        if (len0 > 0 && strByteAt(s0, len0 - 1) == 45) {
+            strSlice(s0, 0, len0 - 1)
+        } else {
+            s0
+        }
+    }
+}
+
+pub def dedupStrings(xs: List String): List String = {
+    let outRev: Cell (List String) = cell Nil;
+    forEach(xs, (raw: String) -> {
+        let s = strTrim(raw);
+        if (s != "" && !contains(@outRev, s)) {
+            outRev <- Cons(s, @outRev)
+        }
+    });
+    listRev(@outRev)
+}
+
+pub def dedupSortInts(xs: List Int): List Int = {
+    let uniqRev: Cell (List Int) = cell Nil;
+    forEach(xs, (n: Int) -> {
+        if (n > 0 && !listAny(@uniqRev, (x: Int) -> x == n)) {
+            uniqRev <- Cons(n, @uniqRev)
+        }
+    });
+    sortBy(@uniqRev, (a: Int, b: Int) -> a < b)
+}
+
+// ---------------------------------------------------------------------------
+// Topic JSON Persistence (`<dataDir>/topics/<id>.json`)
+// ---------------------------------------------------------------------------
+
+def topicFilePath(dataDir: String, topicId: String): String =
+    pathJoin(pathJoin(dataDir, "topics"), topicId + ".json")
+
+def encodeTopicSummary(s: TopicSummaryEntry): Value = VObj([
+    ("text", VStr(s.text)),
+    ("from_seq", VInt(s.fromSeq)),
+    ("to_seq", VInt(s.toSeq)),
+    ("updated_at_ms", VInt(s.updatedAtMs)),
+])
+
+def decodeTopicSummary(v: Value): Option TopicSummaryEntry = match v {
+    VObj(_) -> {
+        let txt = strTrim(valStr(v, "text", ""));
+        if (txt == "") {
+            None
+        } else {
+            let fs0 = valInt(v, "from_seq", 0);
+            let fs = if (fs0 > 0) fs0 else valInt(v, "fromSeq", 0);
+            let ts0 = valInt(v, "to_seq", 0);
+            let ts = if (ts0 > 0) ts0 else valInt(v, "toSeq", fs);
+            let upd0 = valInt(v, "updated_at_ms", 0);
+            let upd = if (upd0 > 0) upd0 else valInt(v, "updatedAtMs", 0);
+            Some(TopicSummaryEntry {
+                text: txt,
+                fromSeq: fs,
+                toSeq: if (ts >= fs) ts else fs,
+                updatedAtMs: upd,
+            })
+        }
+    },
+    _ -> None,
+}
+
+def encodeTopic(t: TopicRecord): Value = VObj([
+    ("id", VStr(t.id)),
+    ("space_id", VStr(normalizeSpaceId(t.spaceId))),
+    ("title", VStr(t.title)),
+    ("status", VStr(topicStatusLabel(t.status))),
+    ("turn_seqs", VArr(listMap(dedupSortInts(t.turnSeqs), (n: Int) -> VInt(n)))),
+    ("task_ids", VArr(listMap(dedupStrings(t.taskIds), (s: String) -> VStr(s)))),
+    ("summaries", VArr(listMap(t.summaries, encodeTopicSummary))),
+    ("created_at_ms", VInt(t.createdAtMs)),
+    ("updated_at_ms", VInt(t.updatedAtMs)),
+])
+
+def decodeTopic(v: Value): Option TopicRecord = match v {
+    VObj(_) -> {
+        let id = strTrim(valStr(v, "id", ""));
+        if (id == "") {
+            None
+        } else {
+            let spRaw = valStr(v, "space_id", valStr(v, "spaceId", "main"));
+            let title = strTrim(valStr(v, "title", id));
+            let st = parseTopicStatus(valStr(v, "status", "active"));
+            let seqs0 = valIntList(v, "turn_seqs");
+            let seqs = match seqs0 {
+                Cons(_, _) -> dedupSortInts(seqs0),
+                Nil -> dedupSortInts(valIntList(v, "turnSeqs")),
+            };
+            let tids0 = valStrList(v, "task_ids");
+            let tids = match tids0 {
+                Cons(_, _) -> dedupStrings(tids0),
+                Nil -> dedupStrings(valStrList(v, "taskIds")),
+            };
+            let sums = match valField(v, "summaries") {
+                Some(VArr(items)) -> listFilterMap(items, decodeTopicSummary),
+                _ -> Nil,
+            };
+            let created = valInt(v, "created_at_ms", valInt(v, "createdAtMs", 0));
+            let updated = valInt(v, "updated_at_ms", valInt(v, "updatedAtMs", created));
+            Some(TopicRecord {
+                id: id,
+                spaceId: normalizeSpaceId(spRaw),
+                title: if (title != "") title else id,
+                status: st,
+                turnSeqs: seqs,
+                taskIds: tids,
+                summaries: sums,
+                createdAtMs: created,
+                updatedAtMs: updated,
+            })
+        }
+    },
+    _ -> None,
+}
+
+def isSafeTopicId(id: String): Bool = {
+    let t = strTrim(id);
+    t != "" && !strContains(t, "/") && !strContains(t, "\\") && !strContains(t, "..")
+}
+
+/// Allocate a unique lowercase slug ID for a new Topic under `<dataDir>/topics/`.
+pub def allocateTopicId(dataDir: String, title: String, slugRaw: String, nowMs: Int): String = {
+    let s1 = sanitizeTopicSlug(slugRaw);
+    let s2 = if (s1 != "") s1 else sanitizeTopicSlug(title);
+    let base = if (s2 != "" && s2 != "all" && s2 != "new") {
+        s2
+    } else {
+        let h = hash(strTrim(title) + ":" + intToStr(nowMs));
+        let pos = if (h < 0) -h else h;
+        "topic-" + intToStr(pos % 1000000)
+    };
+    if (!fileExists(topicFilePath(dataDir, base))) {
+        base
+    } else {
+        let n = cell 2;
+        let picked = cell (base + "-2");
+        let found = cell false;
+        while (!@found && @n < 1000) {
+            let cand = base + "-" + intToStr(@n);
+            if (!fileExists(topicFilePath(dataDir, cand))) {
+                picked <- cand;
+                found <- true
+            } else {
+                n <- @n + 1
+            }
+        };
+        @picked
+    }
+}
+
+pub def saveTopic(dataDir: String, topic: TopicRecord): Result Void String = {
+    if (!isSafeTopicId(topic.id)) {
+        Err("invalid topic id: " + topic.id)
+    } else {
+        let _ = ensureLayout(dataDir)?;
+        writeFileAtomic(topicFilePath(dataDir, topic.id), jsonStringifyPretty(encodeTopic(topic)) + "\n")
+    }
+}
+
+pub def loadTopic(dataDir: String, topicId: String): Result TopicRecord String = {
+    let tid = strTrim(topicId);
+    if (!isSafeTopicId(tid)) {
+        Err("invalid topic id: " + topicId)
+    } else {
+        let p = topicFilePath(dataDir, tid);
+        if (!fileExists(p)) {
+            Err("topic not found: " + tid)
+        } else {
+            let raw = readFile(p)?;
+            let v = jsonParse(raw)?;
+            match decodeTopic(v) {
+                Some(t) -> Ok(t),
+                None -> Err("corrupt topic file: " + p),
+            }
+        }
+    }
+}
+
+pub def deleteTopicFile(dataDir: String, topicId: String): Result Void String = {
+    let tid = strTrim(topicId);
+    if (!isSafeTopicId(tid)) {
+        Err("invalid topic id: " + topicId)
+    } else {
+        let p = topicFilePath(dataDir, tid);
+        if (fileExists(p)) {
+            removeFile(p)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub def topicPriorityRank(st: TopicStatus): Int = match st {
+    TopicActive -> 0,
+    TopicDormant -> 1,
+    TopicArchived -> 2,
+}
+
+pub def sortTopicsByActivity(topics: List TopicRecord): List TopicRecord =
+    sortBy(topics, (a: TopicRecord, b: TopicRecord) -> {
+        let ra = topicPriorityRank(a.status);
+        let rb = topicPriorityRank(b.status);
+        if (ra != rb) ra < rb
+        else if (a.updatedAtMs != b.updatedAtMs) a.updatedAtMs > b.updatedAtMs
+        else strCompare(a.id, b.id) < 0
+    })
+
+pub def listTopics(dataDir: String): List TopicRecord = {
+    let dir = pathJoin(dataDir, "topics");
+    if (!fileExists(dir)) {
+        Nil
+    } else {
+        match readDir(dir) {
+            Err(_) -> Nil,
+            Ok(names) -> sortTopicsByActivity(listFilterMap(names, (name: String) ->
+                if (strEndsWith(name, ".json")) {
+                    match readFile(pathJoin(dir, name)) {
+                        Ok(raw) -> match jsonParse(raw) {
+                            Ok(v) -> decodeTopic(v),
+                            Err(_) -> None,
+                        },
+                        Err(_) -> None,
+                    }
+                } else {
+                    None
+                }
+            )),
+        }
+    }
+}
+
+pub def listTopicsForSpace(dataDir: String, spaceId: String, includeArchived: Bool): List TopicRecord = {
+    let sid = normalizeSpaceId(spaceId);
+    listFilter(listTopics(dataDir), (t: TopicRecord) ->
+        normalizeSpaceId(t.spaceId) == sid
+            && (includeArchived || t.status != TopicArchived)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Pure Topic State Transitions & Incremental Anchored Summaries
+// ---------------------------------------------------------------------------
+
+pub def newTopicRecord(
+    id: String,
+    spaceId: String,
+    title: String,
+    initialSeqs: List Int,
+    nowMs: Int
+): TopicRecord = TopicRecord {
+    id: id,
+    spaceId: normalizeSpaceId(spaceId),
+    title: strTrim(title),
+    status: TopicActive,
+    turnSeqs: dedupSortInts(initialSeqs),
+    taskIds: Nil,
+    summaries: Nil,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+}
+
+/// Add turn sequence numbers to a Topic (auto-waking a `TopicDormant` topic back to `TopicActive`).
+pub def addTopicTurns(t: TopicRecord, seqs: List Int, nowMs: Int): TopicRecord = {
+    let nextSeqs = dedupSortInts(listAppend(t.turnSeqs, seqs));
+    let nextStatus = match t.status {
+        TopicDormant -> TopicActive,
+        other -> other,
+    };
+    TopicRecord {
+        ..t,
+        status: nextStatus,
+        turnSeqs: nextSeqs,
+        updatedAtMs: if (nowMs > t.updatedAtMs) nowMs else t.updatedAtMs,
+    }
+}
+
+/// Link a Task ID to a Topic (deduplicated).
+pub def addTopicTask(t: TopicRecord, taskId: String, nowMs: Int): TopicRecord = {
+    let cleanTid = strTrim(taskId);
+    if (cleanTid == "") {
+        t
+    } else {
+        TopicRecord {
+            ..t,
+            taskIds: dedupStrings(listAppend(t.taskIds, [cleanTid])),
+            updatedAtMs: if (nowMs > t.updatedAtMs) nowMs else t.updatedAtMs,
+        }
+    }
+}
+
+/// Latest anchored summary text (or `""` if none yet).
+pub def latestTopicSummaryText(t: TopicRecord): String = match listRev(t.summaries) {
+    Cons(last, _) -> last.text,
+    Nil -> "",
+}
+
+/// Incrementally append an anchored summary entry `[fromSeq..toSeq]` without overwriting prior summaries.
+pub def appendTopicSummary(
+    t: TopicRecord,
+    summaryText: String,
+    fromSeq: Int,
+    toSeq: Int,
+    nowMs: Int
+): TopicRecord = {
+    let clean = strTrim(summaryText);
+    if (clean == "") {
+        t
+    } else {
+        let alreadyLast = match listRev(t.summaries) {
+            Cons(last, _) -> strTrim(last.text) == clean,
+            Nil -> false,
+        };
+        if (alreadyLast) {
+            t
+        } else {
+            let effFrom = if (fromSeq > 0) fromSeq else if (toSeq > 0) toSeq else 0;
+            let effTo = if (toSeq >= effFrom) toSeq else effFrom;
+            let entry = TopicSummaryEntry {
+                text: clean,
+                fromSeq: effFrom,
+                toSeq: effTo,
+                updatedAtMs: nowMs,
+            };
+            TopicRecord {
+                ..t,
+                summaries: listAppend(t.summaries, [entry]),
+                updatedAtMs: if (nowMs > t.updatedAtMs) nowMs else t.updatedAtMs,
+            }
+        }
+    }
+}
+
+/// Merge `source` into `target`, preserving all turns, linked tasks, and chronologically ordered summaries.
+pub def mergeTopicRecords(source: TopicRecord, target: TopicRecord, nowMs: Int): TopicRecord = {
+    let mergedSeqs = dedupSortInts(listAppend(target.turnSeqs, source.turnSeqs));
+    let mergedTasks = dedupStrings(listAppend(target.taskIds, source.taskIds));
+    let rawSums = sortBy(
+        listAppend(target.summaries, source.summaries),
+        (a: TopicSummaryEntry, b: TopicSummaryEntry) ->
+            if (a.fromSeq != b.fromSeq) a.fromSeq < b.fromSeq
+            else if (a.toSeq != b.toSeq) a.toSeq < b.toSeq
+            else a.updatedAtMs < b.updatedAtMs
+    );
+    let dedupSumsRev: Cell (List TopicSummaryEntry) = cell Nil;
+    forEach(rawSums, (s: TopicSummaryEntry) -> {
+        let dup = listAny(@dedupSumsRev, (x: TopicSummaryEntry) ->
+            x.text == s.text && x.fromSeq == s.fromSeq && x.toSeq == s.toSeq
+        );
+        if (!dup) {
+            dedupSumsRev <- Cons(s, @dedupSumsRev)
+        }
+    });
+    let bestUpd0 = if (source.updatedAtMs > target.updatedAtMs) source.updatedAtMs else target.updatedAtMs;
+    let bestUpd = if (nowMs > bestUpd0) nowMs else bestUpd0;
+    let nextStatus = match (target.status, source.status) {
+        (TopicActive, _) -> TopicActive,
+        (_, TopicActive) -> TopicActive,
+        (TopicDormant, _) -> TopicDormant,
+        (_, TopicDormant) -> TopicDormant,
+        _ -> TopicArchived,
+    };
+    TopicRecord {
+        ..target,
+        status: nextStatus,
+        turnSeqs: mergedSeqs,
+        taskIds: mergedTasks,
+        summaries: listRev(@dedupSumsRev),
+        createdAtMs: if (source.createdAtMs > 0 && (target.createdAtMs == 0 || source.createdAtMs < target.createdAtMs)) source.createdAtMs else target.createdAtMs,
+        updatedAtMs: bestUpd,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Turn Inheritance, Filtering & Formatting
+// ---------------------------------------------------------------------------
+
+/// Resolve deterministic `topicIds` for an incoming user turn from:
+/// 1. Explicit `topic_id` (e.g. user sent a message inside WebUI/iOS Topic Filter Mode);
+/// 2. `reply_to_seq` / `quote_seqs` referencing prior turns that already belong to one or more Topics.
+/// Only returns valid Topic IDs belonging to `spaceId`.
+pub def resolveDeterministicTurnTopicIds(
+    dataDir: String,
+    spaceId: String,
+    entries: List TranscriptEntry,
+    explicitTopicId: String,
+    replyToSeq: Int,
+    quoteSeqs: List Int
+): List String = {
+    let sid = normalizeSpaceId(spaceId);
+    let spaceTopics = listTopicsForSpace(dataDir, sid, true);
+    let validTopicId = (tid: String) -> listAny(spaceTopics, (t: TopicRecord) -> t.id == tid);
+    let refSeqs = dedupSortInts(if (replyToSeq > 0) Cons(replyToSeq, quoteSeqs) else quoteSeqs);
+    let accRev: Cell (List String) = cell Nil;
+    let addIfValid = (rawTid: String) -> {
+        let tid = strTrim(rawTid);
+        if (tid != "" && validTopicId(tid) && !contains(@accRev, tid)) {
+            accRev <- Cons(tid, @accRev)
+        }
+    };
+    let exp = strTrim(explicitTopicId);
+    if (exp != "") {
+        addIfValid(exp)
+    };
+    forEach(refSeqs, (rsq: Int) -> {
+        match findMap(entries, (e: TranscriptEntry) -> if (e.seq == rsq) Some(e) else None) {
+            Some(e) -> forEach(e.topicIds, addIfValid),
+            None -> (),
+        };
+        forEach(spaceTopics, (t: TopicRecord) -> {
+            if (listAny(t.turnSeqs, (sq: Int) -> sq == rsq)) {
+                addIfValid(t.id)
+            }
+        })
+    });
+    listRev(@accRev)
+}
+
+/// Collect all visible chronological transcript entries belonging to `topic`
+/// (matching either `topic.turnSeqs` or `e.topicIds` containing `topic.id`).
+pub def collectTopicEntries(topic: TopicRecord, spaceEntries: List TranscriptEntry): List TranscriptEntry = {
+    let matched = listFilter(spaceEntries, (e: TranscriptEntry) -> {
+        let isVisibleRole = match e.role {
+            RoleUser -> true,
+            RoleAssistant -> e.toolName != "thought",
+            _ -> false,
+        };
+        if (!isVisibleRole) {
+            false
+        } else {
+            contains(e.topicIds, topic.id) || listAny(topic.turnSeqs, (sq: Int) -> sq == e.seq)
+        }
+    });
+    sortBy(matched, (a: TranscriptEntry, b: TranscriptEntry) -> a.seq < b.seq)
+}
+
+/// Format bounded `## Active Topics` block for Router's dynamic `CURRENT RUNTIME STATE` (top `maxItems`, omitted when empty).
+pub def formatActiveTopicsBoard(topics: List TopicRecord, maxItems: Int): String = {
+    let visible = listFilter(sortTopicsByActivity(topics), (t: TopicRecord) -> t.status != TopicArchived);
+    match visible {
+        Nil -> "",
+        Cons(_, _) -> {
+            let cap = if (maxItems > 0) maxItems else 8;
+            let b = bytesNew();
+            let shown = cell 0;
+            let cur = cell visible;
+            while (@shown < cap && match @cur { Nil -> false, Cons(_, _) -> true }) {
+                match @cur {
+                    Nil -> (),
+                    Cons(t, rest) -> {
+                        let _ = bytesPushStr(b, "- ");
+                        let _ = bytesPushStr(b, t.id);
+                        let _ = bytesPushStr(b, " [");
+                        let _ = bytesPushStr(b, t.title);
+                        let _ = bytesPushStr(b, "]");
+                        if (t.status == TopicDormant) {
+                            let _ = bytesPushStr(b, " (dormant");
+                            let _ = bytesPushStr(b, ", turns: ");
+                            let _ = bytesPushStr(b, intToStr(listLen(t.turnSeqs)));
+                            ()
+                        } else {
+                            let _ = bytesPushStr(b, " (turns: ");
+                            let _ = bytesPushStr(b, intToStr(listLen(t.turnSeqs)));
+                            ()
+                        };
+                        match t.taskIds {
+                            Nil -> (),
+                            Cons(_, _) -> {
+                                let _ = bytesPushStr(b, ", tasks: ");
+                                let _ = bytesPushStr(b, strJoin(t.taskIds, ", "));
+                                ()
+                            },
+                        };
+                        let _ = bytesPushStr(b, ")");
+                        match listRev(t.summaries) {
+                            Cons(lastSum, _) -> {
+                                let _ = bytesPushStr(b, " — ");
+                                if (lastSum.fromSeq > 0) {
+                                    let _ = bytesPushStr(b, "[#");
+                                    let _ = bytesPushStr(b, intToStr(lastSum.fromSeq));
+                                    if (lastSum.toSeq > lastSum.fromSeq) {
+                                        let _ = bytesPushStr(b, "..#");
+                                        let _ = bytesPushStr(b, intToStr(lastSum.toSeq));
+                                        ()
+                                    };
+                                    let _ = bytesPushStr(b, "] ");
+                                    ()
+                                };
+                                let _ = bytesPushStr(b, compactText(lastSum.text, 120));
+                                ()
+                            },
+                            Nil -> (),
+                        };
+                        let _ = bytesPushStr(b, "\n");
+                        shown <- @shown + 1;
+                        cur <- rest
+                    },
+                }
+            };
+            let total = listLen(visible);
+            if (total > @shown) {
+                let _ = bytesPushStr(b, "... (+");
+                let _ = bytesPushStr(b, intToStr(total - @shown));
+                let _ = bytesPushStr(b, " more topics)\n");
+                ()
+            };
+            strTrim(bytesToString(b))
+        },
+    }
+}
+
+/// Format a Topic's complete context (metadata, anchored summaries, linked tasks, and chronological turns)
+/// for Router's `search(topic_id=...)` tool.
+pub def formatTopicContextForSearch(
+    dataDir: String,
+    topic: TopicRecord,
+    spaceEntries: List TranscriptEntry
+): String = {
+    let b = bytesNew();
+    let _ = bytesPushStr(b, "## Topic: ");
+    let _ = bytesPushStr(b, topic.title);
+    let _ = bytesPushStr(b, " (`");
+    let _ = bytesPushStr(b, topic.id);
+    let _ = bytesPushStr(b, "`, status=");
+    let _ = bytesPushStr(b, topicStatusLabel(topic.status));
+    let _ = bytesPushStr(b, ", space=");
+    let _ = bytesPushStr(b, normalizeSpaceId(topic.spaceId));
+    let _ = bytesPushStr(b, ", turns=");
+    let _ = bytesPushStr(b, intToStr(listLen(topic.turnSeqs)));
+    let _ = bytesPushStr(b, ")\n");
+    match topic.taskIds {
+        Nil -> (),
+        Cons(_, _) -> {
+            let _ = bytesPushStr(b, "\n### Linked Tasks\n");
+            forEach(topic.taskIds, (tid: String) -> {
+                match loadTask(dataDir, tid) {
+                    Ok(t) -> {
+                        let _ = bytesPushStr(b, "- ");
+                        let _ = bytesPushStr(b, t.id);
+                        let _ = bytesPushStr(b, " [");
+                        let _ = bytesPushStr(b, taskStatusLabel(t.status));
+                        let _ = bytesPushStr(b, "] ");
+                        let _ = bytesPushStr(b, t.title);
+                        let _ = bytesPushStr(b, "\n");
+                        ()
+                    },
+                    Err(_) -> {
+                        let _ = bytesPushStr(b, "- ");
+                        let _ = bytesPushStr(b, tid);
+                        let _ = bytesPushStr(b, "\n");
+                        ()
+                    },
+                }
+            });
+            ()
+        },
+    };
+    match topic.summaries {
+        Nil -> (),
+        Cons(_, _) -> {
+            let _ = bytesPushStr(b, "\n### Anchored Summaries\n");
+            forEach(topic.summaries, (s: TopicSummaryEntry) -> {
+                let _ = bytesPushStr(b, "- ");
+                if (s.fromSeq > 0) {
+                    let _ = bytesPushStr(b, "[#");
+                    let _ = bytesPushStr(b, intToStr(s.fromSeq));
+                    if (s.toSeq > s.fromSeq) {
+                        let _ = bytesPushStr(b, "..#");
+                        let _ = bytesPushStr(b, intToStr(s.toSeq));
+                        ()
+                    };
+                    let _ = bytesPushStr(b, "] ");
+                    ()
+                };
+                let _ = bytesPushStr(b, s.text);
+                let _ = bytesPushStr(b, "\n");
+                ()
+            });
+            ()
+        },
+    };
+    let turns = collectTopicEntries(topic, spaceEntries);
+    let _ = bytesPushStr(b, "\n### Topic Turns (");
+    let _ = bytesPushStr(b, intToStr(listLen(turns)));
+    let _ = bytesPushStr(b, ")\n");
+    match turns {
+        Nil -> {
+            let _ = bytesPushStr(b, "(no recorded turns yet)\n");
+            ()
+        },
+        Cons(_, _) -> forEach(turns, (e: TranscriptEntry) -> {
+            let _ = bytesPushStr(b, "#");
+            let _ = bytesPushStr(b, intToStr(e.seq));
+            let _ = bytesPushStr(b, " [");
+            let _ = bytesPushStr(b, entryRoleLabel(e.role));
+            let _ = bytesPushStr(b, "] ");
+            let _ = bytesPushStr(b, e.content);
+            let _ = bytesPushStr(b, "\n");
+            ()
+        }),
+    };
+    strTrim(bytesToString(b))
+}
