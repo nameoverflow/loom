@@ -6,12 +6,14 @@
 
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.codec.{Value, VArr, VInt, VObj, VStr}
+use std.conc.{Actor, AtomicInt, MVar, actorAsk, actorSpawn, atomicAdd, atomicLoad, atomicNew, mvarNew, mvarPut, mvarTake}
 use std.control.{contains, findMap, forEach}
 use std.hash.{hash}
 use std.list.{listAny, listAppend, listFilter, listFold, listLen, listMap, listRev}
+use std.map.{Map, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove}
 use std.path.{pathJoin}
 use std.str.{intToStr, strContains, strEndsWith, strJoin, strSplitChar, strTrim}
-use sys.fs.{fileExists, readDir, readFile, removeFile, writeFileAtomic}
+use sys.fs.{fileExists, fileMtimeMs, fileSize, readDir, readFile, removeFile, writeFileAtomic}
 use json_sdr.{parse as jsonParse, stringifyPretty as jsonStringifyPretty}
 use loom_wire.{valIntList}
 use types.*
@@ -209,12 +211,64 @@ pub def allocateTopicId(dataDir: String, title: String, slugRaw: String, nowMs: 
     }
 }
 
+data CachedTopicsDir {
+    dirMtimeMs: Cell Int,
+    files: Map String (Int, Int, TopicRecord),
+    sortedCache: Cell (Option (List TopicRecord)),
+}
+
+data TopicsCacheState {
+    dirs: Map String CachedTopicsDir,
+}
+
+def topicsCacheActorBox: MVar (Option (Actor TopicsCacheState)) = mvarNew(None)
+def topicsWriteSeq: AtomicInt = atomicNew(0)
+
+def getTopicsCacheActor(): Actor TopicsCacheState = {
+    let cur = mvarTake(topicsCacheActorBox);
+    match cur {
+        Some(a) -> {
+            mvarPut(topicsCacheActorBox, Some(a));
+            a
+        },
+        None -> {
+            let a = actorSpawn(() -> TopicsCacheState { dirs: mapNew() });
+            mvarPut(topicsCacheActorBox, Some(a));
+            a
+        },
+    }
+}
+
+def topicDirMtime(dir: String): Int =
+    if (!fileExists(dir)) (-1)
+    else match fileMtimeMs(dir) { Ok(m) -> m, Err(_) -> 0 }
+
+pub def topicsDirStamp(dataDir: String): String =
+    intToStr(atomicLoad(topicsWriteSeq)) + ":" + intToStr(topicDirMtime(pathJoin(dataDir, "topics")))
+
 pub def saveTopic(dataDir: String, topic: TopicRecord): Result Void String = {
     if (!isSafeTopicId(topic.id)) {
         Err("invalid topic id: " + topic.id)
     } else {
         let _ = ensureLayout(dataDir)?;
-        writeFileAtomic(topicFilePath(dataDir, topic.id), jsonStringifyPretty(encodeTopic(topic)) + "\n")
+        let dir = pathJoin(dataDir, "topics");
+        let p = topicFilePath(dataDir, topic.id);
+        let _ = writeFileAtomic(p, jsonStringifyPretty(encodeTopic(topic)) + "\n")?;
+        let sz = match fileSize(p) { Some(n) -> n, None -> 0 };
+        let mt = match fileMtimeMs(p) { Ok(m) -> m, Err(_) -> 0 };
+        let dMt = topicDirMtime(dir);
+        let fname = topic.id + ".json";
+        let _ = atomicAdd(topicsWriteSeq, 1);
+        let actor = getTopicsCacheActor();
+        let _ = actorAsk(actor, (st: TopicsCacheState) -> match mapGet(st.dirs, dir) {
+            Some(cd) -> {
+                mapInsert(cd.files, fname, (sz, mt, topic));
+                cd.dirMtimeMs <- dMt;
+                cd.sortedCache <- None
+            },
+            None -> (),
+        });
+        Ok(())
     }
 }
 
@@ -242,11 +296,29 @@ pub def deleteTopicFile(dataDir: String, topicId: String): Result Void String = 
     if (!isSafeTopicId(tid)) {
         Err("invalid topic id: " + topicId)
     } else {
+        let dir = pathJoin(dataDir, "topics");
         let p = topicFilePath(dataDir, tid);
-        if (fileExists(p)) {
+        let res = if (fileExists(p)) {
             removeFile(p)
         } else {
             Ok(())
+        };
+        match res {
+            Ok(()) -> {
+                let dMt = topicDirMtime(dir);
+                let _ = atomicAdd(topicsWriteSeq, 1);
+                let actor = getTopicsCacheActor();
+                let _ = actorAsk(actor, (st: TopicsCacheState) -> match mapGet(st.dirs, dir) {
+                    Some(cd) -> {
+                        let _ = mapRemove(cd.files, tid + ".json");
+                        cd.dirMtimeMs <- dMt;
+                        cd.sortedCache <- None
+                    },
+                    None -> (),
+                });
+                Ok(())
+            },
+            Err(e) -> Err(e),
         }
     }
 }
@@ -268,24 +340,89 @@ pub def sortTopicsByActivity(topics: List TopicRecord): List TopicRecord =
 
 pub def listTopics(dataDir: String): List TopicRecord = {
     let dir = pathJoin(dataDir, "topics");
-    if (!fileExists(dir)) {
+    let dMt = topicDirMtime(dir);
+    let actor = getTopicsCacheActor();
+    if (dMt < 0) {
+        let _ = actorAsk(actor, (st: TopicsCacheState) -> { let _ = mapRemove(st.dirs, dir); () });
         Nil
     } else {
-        match readDir(dir) {
-            Err(_) -> Nil,
-            Ok(names) -> sortTopicsByActivity(listFilterMap(names, (name: String) ->
-                if (strEndsWith(name, ".json")) {
-                    match readFile(pathJoin(dir, name)) {
-                        Ok(raw) -> match jsonParse(raw) {
-                            Ok(v) -> decodeTopic(v),
+        let hitOpt = actorAsk(actor, (st: TopicsCacheState) -> match mapGet(st.dirs, dir) {
+            Some(cd) if (@(cd.dirMtimeMs) == dMt) -> match @(cd.sortedCache) {
+                Some(xs) -> Some(xs),
+                None -> {
+                    let allAcc: Cell (List TopicRecord) = cell Nil;
+                    forEach(mapEntries(cd.files), (pair: (String, (Int, Int, TopicRecord))) -> match pair {
+                        (_, (_, _, t)) -> allAcc <- Cons(t, @allAcc),
+                    });
+                    let sorted = sortTopicsByActivity(@allAcc);
+                    cd.sortedCache <- Some(sorted);
+                    Some(sorted)
+                },
+            },
+            _ -> None,
+        });
+        match hitOpt {
+            Some(xs) -> xs,
+            None -> match readDir(dir) {
+                Err(_) -> Nil,
+                Ok(names) -> {
+                    let jsonNames = listFilter(names, (name: String) -> strEndsWith(name, ".json"));
+                    let stamps = listMap(jsonNames, (name: String) -> {
+                        let p = pathJoin(dir, name);
+                        let sz = match fileSize(p) { Some(n) -> n, None -> -1 };
+                        let mt = match fileMtimeMs(p) { Ok(m) -> m, Err(_) -> 0 };
+                        (name, sz, mt)
+                    });
+                    let toRead = actorAsk(actor, (st: TopicsCacheState) -> match mapGet(st.dirs, dir) {
+                        None -> stamps,
+                        Some(cd) -> listFilter(stamps, (tri: (String, Int, Int)) -> match tri {
+                            (nm, sz, mt) -> match mapGet(cd.files, nm) {
+                                Some((csz, cmt, _)) if (csz == sz && cmt == mt) -> false,
+                                _ -> true,
+                            },
+                        }),
+                    });
+                    let decoded = listFilterMap(toRead, (tri: (String, Int, Int)) -> match tri {
+                        (nm, sz, mt) -> match readFile(pathJoin(dir, nm)) {
+                            Ok(raw) -> match jsonParse(raw) {
+                                Ok(v) -> match decodeTopic(v) {
+                                    Some(t) -> Some((nm, sz, mt, t)),
+                                    None -> None,
+                                },
+                                Err(_) -> None,
+                            },
                             Err(_) -> None,
                         },
-                        Err(_) -> None,
-                    }
-                } else {
-                    None
-                }
-            )),
+                    });
+                    actorAsk(actor, (st: TopicsCacheState) -> {
+                        let existingMap = match mapGet(st.dirs, dir) {
+                            Some(cd) -> cd.files,
+                            None -> mapNew(),
+                        };
+                        let nextFiles: Map String (Int, Int, TopicRecord) = mapNew();
+                        forEach(stamps, (tri: (String, Int, Int)) -> match tri {
+                            (nm, sz, mt) -> match mapGet(existingMap, nm) {
+                                Some((csz, cmt, t)) if (csz == sz && cmt == mt) -> mapInsert(nextFiles, nm, (csz, cmt, t)),
+                                _ -> (),
+                            },
+                        });
+                        forEach(decoded, (quad: (String, Int, Int, TopicRecord)) -> match quad {
+                            (nm, sz, mt, t) -> mapInsert(nextFiles, nm, (sz, mt, t)),
+                        });
+                        let allAcc: Cell (List TopicRecord) = cell Nil;
+                        forEach(mapEntries(nextFiles), (pair: (String, (Int, Int, TopicRecord))) -> match pair {
+                            (_, (_, _, t)) -> allAcc <- Cons(t, @allAcc),
+                        });
+                        let sorted = sortTopicsByActivity(@allAcc);
+                        mapInsert(st.dirs, dir, CachedTopicsDir {
+                            dirMtimeMs: cell dMt,
+                            files: nextFiles,
+                            sortedCache: cell (Some(sorted)),
+                        });
+                        sorted
+                    })
+                },
+            },
         }
     }
 }
@@ -594,9 +731,17 @@ pub def isVisibleTopicTurnEntry(e: TranscriptEntry): Bool = match e.role {
     _ -> false,
 }
 
-def entryBelongsToAnyTopic(e: TranscriptEntry, spaceTopics: List TopicRecord): Bool =
+def buildAssignedTopicSeqSet(spaceTopics: List TopicRecord): Map Int Bool = {
+    let assigned: Map Int Bool = mapNew();
+    forEach(spaceTopics, (tp: TopicRecord) ->
+        forEach(tp.turnSeqs, (sq: Int) -> if (sq > 0) mapInsert(assigned, sq, true))
+    );
+    assigned
+}
+
+def entryBelongsToAssignedSet(e: TranscriptEntry, assignedSeqs: Map Int Bool): Bool =
     listAny(e.topicIds, (tid: String) -> strTrim(tid) != "")
-        || listAny(spaceTopics, (tp: TopicRecord) -> listAny(tp.turnSeqs, (sq: Int) -> sq == e.seq))
+        || match mapGet(assignedSeqs, e.seq) { Some(true) -> true, _ -> false }
 
 /// Select all unassigned visible user/assistant turns within `[fromSeq..toSeq]` (inclusive),
 /// strictly skipping internal entries (`thought`, `tool_call`, `tool_result`, `system_wake`, `handover`)
@@ -619,11 +764,12 @@ pub def selectUnassignedVisibleTopicTurns(
         if (effTo < fromSeq) {
             Nil
         } else {
+            let assignedSeqs = buildAssignedTopicSeqSet(spaceTopics);
             let matched = listFilter(entries, (e: TranscriptEntry) ->
                 e.seq >= fromSeq
                     && e.seq <= effTo
                     && isVisibleTopicTurnEntry(e)
-                    && !entryBelongsToAnyTopic(e, spaceTopics)
+                    && !entryBelongsToAssignedSet(e, assignedSeqs)
             );
             sortBy(matched, (a: TranscriptEntry, b: TranscriptEntry) -> a.seq < b.seq)
         }
@@ -634,8 +780,10 @@ pub def selectUnassignedVisibleTopicTurns(
 /// `[#6066(u), #6116(a), #6125(u), #6158(a)]`.
 pub def formatTopicTurnTags(seqs: List Int, entries: List TranscriptEntry): String = {
     let uniq = dedupSortInts(seqs);
+    let bySeq: Map Int TranscriptEntry = mapNew();
+    forEach(entries, (e: TranscriptEntry) -> mapInsert(bySeq, e.seq, e));
     let tags = listMap(uniq, (sq: Int) ->
-        match findMap(entries, (e: TranscriptEntry) -> if (e.seq == sq) Some(e) else None) {
+        match mapGet(bySeq, sq) {
             Some(e) -> match e.role {
                 RoleUser -> "#" + intToStr(sq) + "(u)",
                 RoleAssistant if (e.toolName != "thought" && e.toolName != "progress_text") ->

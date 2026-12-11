@@ -11,6 +11,7 @@ use std.conc.{Chan}
 use std.control.{contains, findMap, forEach, tryFoldl}
 use std.generic.{Proxy}
 use std.list.{listAny, listAppend, listFilter, listFold, listLen, listMap, listRev}
+use std.map.{Map, mapEntries, mapGet, mapInsert, mapNew}
 use std.path.{pathJoin}
 use std.str.{intToStr, strContains, strJoin, strStartsWith, strTrim}
 use sys.fs.{fileExists, fileSize, isDir, removeDirAll}
@@ -23,13 +24,13 @@ use schedule.{parseTzOffsetMin, validateCronExpr}
 use handover.{checkHandoverTrigger, liveWindow, nextSeq, performHandover, performHandoverWithTopics}
 use store.{
     addSessionUsage, addTopicTask, addTopicTurns, allocateSemanticTaskId, allocateSemanticTaskIdInRepo, allocateTopicId,
-    appendSessionEntry, appendTopicSummary, clearRouterCliSession,
+    appendSessionEntry, appendTopicSummary, batchUpdateSessionEntryTopicIds, clearRouterCliSession,
     closeLinkedRouterCardsForTask, closePendingTaskCardsWithStatus,
     createPendingCardInSpaceWithRelatedTask, dedupSortInts, dedupStrings, deleteTaskRecordFiles, deleteTopicFile,
     ensureLayout, ensureTaskWorkspace,
     extractSingleLinkedTaskId, extractTaskIdsFromWakeNotice, findCardById, findConflictingRunningWorkdir,
     findSpace, findTopicIdsForTasks, formatActiveTopicsBoard, formatCardForImText, formatExternalMemoriesSection, formatTopicContextForSearch, formatTopicTurnTags,
-    listChildTasks, listOpenTasks, listOpenTasksForSpace,
+    isVisibleTopicTurnEntry, listChildTasks, listOpenTasks, listOpenTasksForSpace,
     listPendingCardsForSpace, listTasks, listTopicsForSpace, listUntoldExternalEventsForSpace, loadExternalMemories, loadMemory, loadRouterCliSession,
     loadRouterHandledSeqForSession, loadSession, loadSpaceMemory, loadSpaces, loadTask, loadTopic, markExternalEventsTold,
     markPendingTaskCardsReplied, mergeTopicRecords, newTopicRecord, parseCardOptionsList,
@@ -1181,23 +1182,6 @@ def allocateAndSaveTaskWithOriginEx(
     Ok(t)
 }
 
-def allocateAndSaveTaskEx(
-    cfg: LoomConfig,
-    hub: RuntimeHub,
-    spaceId: String,
-    title: String,
-    content: String,
-    backend: WorkerBackend,
-    model: String,
-    thinkingLevel: String,
-    workdir: String,
-    isolateBranch: Bool,
-    project: String,
-    tags: List String,
-    nowMs: Int
-): Result TaskRecord String =
-    allocateAndSaveTaskWithOriginEx(cfg, hub, spaceId, SourceInternal, title, content, backend, model, thinkingLevel, workdir, isolateBranch, project, tags, nowMs)
-
 /// Append a readable `[Attached files]` path block so Router and delegated Tasks
 /// immediately see exact disk paths and original filenames of uploaded attachments.
 /// When an oversized video or image has an auto-compressed model preview, point to the
@@ -1899,7 +1883,8 @@ def prepareSendMessageTopics(
 
 /// Commit turn sequence numbers, optional `new_topic.backfill_from_seq` range backfills, and
 /// optional anchored summary `[fromSeq..toSeq]` onto every Topic in `topicIds`, and backfill
-/// `topic_ids` on the paired user entry in `router*.jsonl` if needed.
+/// `topic_ids` on the paired user entry + backfilled entries in `router*.jsonl` in ONE batched pass
+/// (at most one `withTopicsLock`, one save per touched topic, and at most one `router*.jsonl` rewrite).
 /// Returns the concise `backfilled: [...]` metadata fragment when range backfill ran, or `""`.
 def commitSendMessageTopics(
     ctx: RouterToolCtx,
@@ -1912,52 +1897,128 @@ def commitSendMessageTopics(
 ): String = match topicIds {
     Nil -> "",
     Cons(_, _) -> {
-        let bfNotesRev: Cell (List String) = cell Nil;
-        let multiBf = listLen(backfillSpecs) > 1;
-        forEach(backfillSpecs, (spec: (String, Int)) -> {
-            let (bfTid, bfFrom) = spec;
-            if (bfFrom > 0) {
-                match backfillUnassignedVisibleTopicTurns(ctx.cfg.dataDir, ctx.hub, ctx.sid, bfTid, bfFrom, postedSeq, ctx.nowMs) {
-                    Ok((_, pickedEntries)) -> {
-                        let pickedSeqs = listMap(pickedEntries, (e: TranscriptEntry) -> e.seq);
-                        let tagList = formatTopicTurnTags(pickedSeqs, pickedEntries);
-                        let item = if (multiBf) bfTid + "=" + tagList else tagList;
-                        bfNotesRev <- Cons(item, @bfNotesRev)
-                    },
-                    Err(_) -> (),
-                }
-            }
+        let validBackfills = listFilter(backfillSpecs, (spec: (String, Int)) -> match spec {
+            (tid, bfFrom) -> strTrim(tid) != "" && bfFrom > 0,
         });
-        let needsUserBackfill = turnUserSeq > 0
-            && listAny(topicIds, (tid: String) -> !contains(inheritedUserTopics, tid));
-        if (needsUserBackfill) {
-            let _ = withSpaceSessionLock(ctx.hub, ctx.sid, () ->
-                updateSessionEntryTopicIds(ctx.cfg.dataDir, ctx.sessId, [turnUserSeq], topicIds)
-            );
-            ()
+        let hasBackfills = match validBackfills { Nil -> false, Cons(_, _) -> true };
+        let entries = if (hasBackfills) {
+            withSpaceSessionLock(ctx.hub, ctx.sid, () ->
+                loadSession(ctx.cfg.dataDir, ctx.sessId).entries
+            )
+        } else {
+            Nil
         };
+
         let seqsToAdd = dedupSortInts(if (turnUserSeq > 0 && postedSeq > 0) [turnUserSeq, postedSeq] else if (postedSeq > 0) [postedSeq] else if (turnUserSeq > 0) [turnUserSeq] else Nil);
         let sumFrom = if (turnUserSeq > 0) turnUserSeq else postedSeq;
         let sumTo = if (postedSeq > 0) postedSeq else turnUserSeq;
         let cleanSummary = strTrim(topicSummary);
-        withTopicsLock(ctx.hub, () -> {
+        let multiBf = listLen(backfillSpecs) > 1;
+
+        let (bfNotes, sessionUpdatesRev) = withTopicsLock(ctx.hub, () -> {
+            let topicMap: Map String TopicRecord = mapNew();
+            let dirtyTopics: Map String Bool = mapNew();
+            let assignedSeqs: Map Int Bool = mapNew();
+            let spaceTopics = listTopicsForSpace(ctx.cfg.dataDir, ctx.sid, true);
+            forEach(spaceTopics, (tp: TopicRecord) -> {
+                mapInsert(topicMap, tp.id, tp);
+                if (hasBackfills) {
+                    forEach(tp.turnSeqs, (sq: Int) -> if (sq > 0) mapInsert(assignedSeqs, sq, true))
+                }
+            });
+
+            let notesRev: Cell (List String) = cell Nil;
+            let updatesAcc: Cell (List (Int, List String)) = cell Nil;
+
+            if (hasBackfills) {
+                let effTo = if (postedSeq > 0) {
+                    postedSeq
+                } else {
+                    listFold(entries, 0, (best: Int, e: TranscriptEntry) -> if (e.seq > best) e.seq else best)
+                };
+                forEach(validBackfills, (spec: (String, Int)) -> {
+                    let (bfTid0, bfFrom) = spec;
+                    let bfTid = strTrim(bfTid0);
+                    match mapGet(topicMap, bfTid) {
+                        Some(t0) if (normalizeSpaceId(t0.spaceId) == ctx.sid && effTo >= bfFrom) -> {
+                            let pickedUnsorted = listFilter(entries, (e: TranscriptEntry) ->
+                                e.seq >= bfFrom
+                                    && e.seq <= effTo
+                                    && isVisibleTopicTurnEntry(e)
+                                    && !listAny(e.topicIds, (tid: String) -> strTrim(tid) != "")
+                                    && match mapGet(assignedSeqs, e.seq) { Some(true) -> false, _ -> true }
+                            );
+                            let picked = sortBy(pickedUnsorted, (a: TranscriptEntry, b: TranscriptEntry) -> a.seq < b.seq);
+                            let pickedSeqs = listMap(picked, (e: TranscriptEntry) -> e.seq);
+                            match pickedSeqs {
+                                Nil -> (),
+                                Cons(_, _) -> {
+                                    forEach(pickedSeqs, (sq: Int) -> {
+                                        mapInsert(assignedSeqs, sq, true);
+                                        updatesAcc <- Cons((sq, [bfTid]), @updatesAcc)
+                                    });
+                                    let t1 = addTopicTurns(t0, pickedSeqs, ctx.nowMs);
+                                    mapInsert(topicMap, bfTid, t1);
+                                    mapInsert(dirtyTopics, bfTid, true)
+                                },
+                            };
+                            let tagList = formatTopicTurnTags(pickedSeqs, picked);
+                            let item = if (multiBf) bfTid + "=" + tagList else tagList;
+                            notesRev <- Cons(item, @notesRev)
+                        },
+                        _ -> (),
+                    }
+                })
+            };
+
             forEach(topicIds, (tid: String) -> {
-                match loadTopic(ctx.cfg.dataDir, tid) {
-                    Ok(tp0) if (normalizeSpaceId(tp0.spaceId) == ctx.sid) -> {
+                match mapGet(topicMap, tid) {
+                    Some(tp0) if (normalizeSpaceId(tp0.spaceId) == ctx.sid) -> {
                         let tp1 = addTopicTurns(tp0, seqsToAdd, ctx.nowMs);
                         let tp2 = if (cleanSummary != "") {
                             appendTopicSummary(tp1, cleanSummary, sumFrom, sumTo, ctx.nowMs)
                         } else {
                             tp1
                         };
-                        let _ = saveTopic(ctx.cfg.dataDir, tp2);
-                        ()
+                        mapInsert(topicMap, tid, tp2);
+                        mapInsert(dirtyTopics, tid, true)
                     },
                     _ -> (),
                 }
-            })
+            });
+
+            forEach(mapEntries(dirtyTopics), (pair: (String, Bool)) -> match pair {
+                (tid, true) -> match mapGet(topicMap, tid) {
+                    Some(tp) -> {
+                        let _ = saveTopic(ctx.cfg.dataDir, tp);
+                        ()
+                    },
+                    None -> (),
+                },
+                _ -> (),
+            });
+
+            (listRev(@notesRev), @updatesAcc)
         });
-        match listRev(@bfNotesRev) {
+
+        let needsUserBackfill = turnUserSeq > 0
+            && listAny(topicIds, (tid: String) -> !contains(inheritedUserTopics, tid));
+        let finalUpdates = if (needsUserBackfill) {
+            Cons((turnUserSeq, topicIds), sessionUpdatesRev)
+        } else {
+            sessionUpdatesRev
+        };
+        match finalUpdates {
+            Nil -> (),
+            Cons(_, _) -> {
+                let _ = withSpaceSessionLock(ctx.hub, ctx.sid, () ->
+                    batchUpdateSessionEntryTopicIds(ctx.cfg.dataDir, ctx.sessId, finalUpdates)
+                );
+                ()
+            },
+        };
+
+        match bfNotes {
             Nil -> "",
             notes -> "backfilled: " + strJoin(notes, ", "),
         }
@@ -2901,17 +2962,6 @@ def runRouterPendingTurnForSpaceCore(
     let spaceMem = loadSpaceMemory(effCfg.dataDir, sid);
     let skills = loadSkillsForConfig(effCfg);
     let sess = cell sess0;
-    let staticCliSysPrompt = buildRouterStaticSystemPrompt(true);
-    let turnStatePrompt = buildRouterTurnStateWithTopicsForSpace(source, openTasks, activeTopics, turnTopicIds, pendingCards, untoldEvents, nowMs);
-    let sessionContextPrompt = buildRouterSessionContextForSpace(effCfg, sp, allSpaces, globalMem, spaceMem, skills);
-    let dynamicStatePrompt = buildRouterDynamicStatePromptWithTopicsForSpace(
-        effCfg, sp, allSpaces, source, openTasks, activeTopics, turnTopicIds, pendingCards, untoldEvents, nowMs, globalMem, spaceMem, skills
-    );
-    let sysPrompt = buildRouterSystemPromptWithTopicsForSpace(
-        effCfg, sp, allSpaces, source, openTasks, activeTopics, turnTopicIds, pendingCards, untoldEvents, nowMs, globalMem, spaceMem, skills
-    );
-    let tools = routerToolSpecs();
-
     let step = cell 0;
     let doneTurn = cell false;
     let visibleReplies: Cell (List String) = cell Nil;
@@ -2921,6 +2971,9 @@ def runRouterPendingTurnForSpaceCore(
 
     match cliEngineForProvider(effCfg.providerKind) {
         Some(_) -> {
+            let staticCliSysPrompt = buildRouterStaticSystemPrompt(true);
+            let turnStatePrompt = buildRouterTurnStateWithTopicsForSpace(source, openTasks, activeTopics, turnTopicIds, pendingCards, untoldEvents, nowMs);
+            let sessionContextPrompt = buildRouterSessionContextForSpace(effCfg, sp, allSpaces, globalMem, spaceMem, skills);
             let win = liveWindow(@sess);
             let sentMaxSeq = highestEntrySeq(win);
             turnDeliveredSeq <- sentMaxSeq;
@@ -2964,6 +3017,13 @@ def runRouterPendingTurnForSpaceCore(
             }
         },
         None -> {
+            let dynamicStatePrompt = buildRouterDynamicStatePromptWithTopicsForSpace(
+                effCfg, sp, allSpaces, source, openTasks, activeTopics, turnTopicIds, pendingCards, untoldEvents, nowMs, globalMem, spaceMem, skills
+            );
+            let sysPrompt = buildRouterSystemPromptWithTopicsForSpace(
+                effCfg, sp, allSpaces, source, openTasks, activeTopics, turnTopicIds, pendingCards, untoldEvents, nowMs, globalMem, spaceMem, skills
+            );
+            let tools = routerToolSpecs();
             while (@step < 16 && !@doneTurn) {
         if (isSpaceRouterAborted(hub, sid)) {
             let _ = appendRouterEntryLockedForSpace(hub, effCfg.dataDir, sid, (sq, gn) -> plainEntry(
@@ -2998,6 +3058,9 @@ def runRouterPendingTurnForSpaceCore(
                         match cliFb {
                             Cons(fbAcc, _) if (@step == 0) -> {
                                 let fbCfg = configForAccount(effCfg, fbAcc);
+                                let staticCliSysPrompt = buildRouterStaticSystemPrompt(true);
+                                let turnStatePrompt = buildRouterTurnStateWithTopicsForSpace(source, openTasks, activeTopics, turnTopicIds, pendingCards, untoldEvents, nowMs);
+                                let sessionContextPrompt = buildRouterSessionContextForSpace(effCfg, sp, allSpaces, globalMem, spaceMem, skills);
                                 let srcJson = encodeTurnSourceJson(source);
                                 match runCliRouterTurnForSpaceWithHub(
                                     fbCfg, hub, sid, staticCliSysPrompt, sessionContextPrompt, turnStatePrompt, (@sess).entries, sentMaxSeq, (@sess).generation, srcJson, @seenUserSeq

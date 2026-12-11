@@ -2,7 +2,7 @@
 
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.codec.{DecodeErr, VInt, VObj, VStr}
-use std.conc.{atomicLoad, mvarNew, spawn}
+use std.conc.{atomicLoad, await, mvarNew, spawn, waitAll}
 use std.list.{listAny, listLen, listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, strContains}
@@ -12,10 +12,10 @@ use sys.time.{nowMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use codec.{fieldToJsonKey, fromVal, toVal}
 use types.*
-use util.{stripSidraThreadEnv}
+use util.{findSubstrIdx, fnv64Hex, stripSidraThreadEnv}
 use schedule.{cronMatchesEpochMs, epochMsToCivil, isCronDue, nextCronFireMs, parseTzOffsetMin, validateCronExpr}
 use handover.{checkHandoverTrigger, computeToolClosedBoundary, estimateLiveTokens, resolveEffectiveColdCachePolicy}
-use store.{ConfigPatch, SessionAppendCursor, allocateSemanticTaskId, appendSessionEntry, appendSessionEntryWithCursor, ensureLayout, extractTitleTaskSlug, fallbackPairTaskSlug, formatExternalMemoriesSection, loadBgJob, loadConfig, loadDrafts, loadExternalMemories, loadMemory, loadSession, loadSessionLastTsAndSeq, loadTask, newSessionAppendCursor, partitionSpaceTasks, saveEditableConfig, saveTask, sanitizeTaskSlug, truncateOrSpill, upsertDraft, upsertSpace}
+use store.{ConfigPatch, SessionAppendCursor, VisRouterState, allocateSemanticTaskId, appendFileJsonlLine, appendNotification, appendSessionEntry, appendSessionEntryWithCursor, appendUsageLedgerEntry, batchUpdateSessionEntryTopicIds, ensureLayout, extractTitleTaskSlug, fallbackPairTaskSlug, formatExternalMemoriesSection, loadBgJob, loadConfig, loadDrafts, loadExternalMemories, loadMemory, loadSession, loadSessionLastTsAndSeq, loadTask, loadUsageLedgerEntries, newSessionAppendCursor, partitionSpaceTasks, querySessionPaged, readRecentNoticeRecords, saveEditableConfig, saveTask, sanitizeTaskSlug, truncateOrSpill, upsertDraft, upsertSpace}
 use skills.{loadSkills, loadSkillsForConfig, matchSkillGlob, parseSkillFile, renderSkillsPrompt, renderSkillsSection, syncCliSkillLinks}
 use runtime.{hubVersion, newStandaloneHub, shutdownHub}
 use shim.{ShimServerOpts, loadShimMeta, runnerLogPath, runnerMetaPath, runnerSockPath, runShimServer, shimAckDone}
@@ -2113,6 +2113,156 @@ def testMultiQuoteDraftsPersistenceAndCompat(): Void = {
 }
 
 
+def testOAppendTruncatedRecoveryCacheCoherenceAndBatchTopics(): Void = {
+    let dir = freshDir("oappend_cache_batch");
+    let _ = ensureLayout(dir);
+
+    // 1. Crash-truncated trailing line (no newline + corrupt JSON) -> O_APPEND starts new line cleanly & recovers!
+    let sessId = "router";
+    let sessPath = pathJoin(pathJoin(dir, "sessions"), "router.jsonl");
+    let s0 = loadSession(dir, sessId);
+    let s1 = match appendSessionEntry(dir, s0, plainEntry(1, 1000, 1, RoleUser, "hello", "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic("append 1 failed: " + e),
+    };
+    let rawBefore = match readFile(sessPath) { Ok(r) -> r, Err(e) -> panic(e) };
+    // Simulate a power-loss truncated partial JSON line without trailing '\n'
+    let _ = match writeFileAtomic(sessPath, rawBefore + "{\"seq\":999,\"role\":\"user\",\"content\":\"trunc") {
+        Ok(()) -> (),
+        Err(e) -> panic(e),
+    };
+    // Next appendSessionEntry detects missing trailing newline and writes seq 2 on a clean line
+    let _ = match appendSessionEntry(dir, s1, plainEntry(2, 1001, 1, RoleAssistant, "recovered", "send_message", "")) {
+        Ok(_) -> (),
+        Err(e) -> panic("append after truncated line failed: " + e),
+    };
+    let reloaded = loadSession(dir, sessId);
+    assert(listLen(reloaded.entries) == 2);
+    assert(listAny(reloaded.entries, (e: TranscriptEntry) -> e.seq == 1 && e.content == "hello"));
+    assert(listAny(reloaded.entries, (e: TranscriptEntry) -> e.seq == 2 && e.content == "recovered"));
+    let (lastTs, lastSq) = loadSessionLastTsAndSeq(dir, sessId);
+    assert(lastTs == 1001 && lastSq == 2);
+
+    // 2. Hot cache write-through + querySessionPaged (after_seq, before_seq, limit) consistency
+    let curSess = cell reloaded;
+    let i = cell 3;
+    while (@i <= 20) {
+        let idx = @i;
+        let role = if (idx % 2 == 1) RoleUser else RoleAssistant;
+        let tn = if (idx % 2 == 1) "" else "send_message";
+        curSess <- match appendSessionEntry(dir, @curSess, plainEntry(idx, 1000 + idx, 1, role, "msg " + intToStr(idx), tn, "")) {
+            Ok(ns) -> ns,
+            Err(e) -> panic(e),
+        };
+        i <- idx + 1
+    };
+    assert(listLen(loadSession(dir, sessId).entries) == 20);
+    assert(loadSession(dir, sessId).estPromptTokens == estimateLiveTokens(loadSession(dir, sessId).entries, 0));
+
+    let idleDelta = querySessionPaged(dir, sessId, VisRouterState, Some(60), Some(20), None, None, Some(1), None, 60, 60);
+    assert(idleDelta.incremental && listLen(idleDelta.entries) == 0 && idleDelta.totalEntries == 20);
+
+    let delta2 = querySessionPaged(dir, sessId, VisRouterState, Some(60), Some(18), None, None, Some(1), None, 60, 60);
+    assert(delta2.incremental && listLen(delta2.entries) == 2);
+
+    let olderPage = querySessionPaged(dir, sessId, VisRouterState, Some(5), None, Some(12), None, None, None, 60, 60);
+    assert(!olderPage.incremental && listLen(olderPage.entries) == 5 && olderPage.hasMore);
+    match olderPage.entries {
+        Cons(first, _) -> assert(first.seq == 7),
+        Nil -> panic("expected olderPage entries"),
+    };
+
+    // 3. Batched topic_ids update merges multiple (seq, topicIds) in one rewrite & updates hot cache in-place
+    let changed = match batchUpdateSessionEntryTopicIds(dir, sessId, [
+        (3, ["topic-a"]),
+        (4, ["topic-a"]),
+        (3, ["topic-b"]),
+        (5, ["topic-b"]),
+    ]) {
+        Ok(b) -> b,
+        Err(e) -> panic("batchUpdateSessionEntryTopicIds failed: " + e),
+    };
+    assert(changed);
+    let afterBatch = loadSession(dir, sessId);
+    assert(listAny(afterBatch.entries, (e: TranscriptEntry) ->
+        e.seq == 3 && listLen(e.topicIds) == 2
+            && listAny(e.topicIds, (t: String) -> t == "topic-a")
+            && listAny(e.topicIds, (t: String) -> t == "topic-b")
+    ));
+    assert(listAny(afterBatch.entries, (e: TranscriptEntry) ->
+        e.seq == 5 && listAny(e.topicIds, (t: String) -> t == "topic-b")
+    ));
+
+    // 4. Concurrent O_APPEND safety: 6 threads x 10 lines = 60 valid JSONL lines, zero corruption
+    let concPath = pathJoin(dir, "concurrent_test.jsonl");
+    let tasks = cell Nil;
+    let w = cell 0;
+    while (@w < 6) {
+        let wid = @w;
+        let t = spawn(() -> {
+            let k = cell 0;
+            while (@k < 10) {
+                let line = "{\"w\":" + intToStr(wid) + ",\"k\":" + intToStr(@k) + "}";
+                match appendFileJsonlLine(concPath, line, false) {
+                    Ok(_) -> (),
+                    Err(e) -> panic("concurrent append failed: " + e),
+                };
+                k <- @k + 1
+            }
+        });
+        tasks <- Cons(t, @tasks);
+        w <- wid + 1
+    };
+    let _ = waitAll(@tasks);
+    let concRaw = match readFile(concPath) { Ok(r) -> r, Err(e) -> panic(e) };
+    let validLines = cell 0;
+    for ln in std.str.strSplitChar(concRaw, '\n') {
+        let tr = std.str.strTrim(ln);
+        if (tr != "") {
+            match jsonParse(tr) {
+                Ok(_) -> validLines <- @validLines + 1,
+                Err(e) -> panic("corrupted concurrent JSONL line: " + tr + " (" + e + ")"),
+            }
+        }
+    };
+    assert(@validLines == 60);
+
+    // 5. appendNotification & appendUsageLedgerEntry O_APPEND sanity + findSubstrIdx byte compare
+    let _ = match appendNotification(dir, 1000, "info", "n1") { Ok(()) -> (), Err(e) -> panic(e) };
+    let _ = match appendNotification(dir, 1001, "warn", "n2") { Ok(()) -> (), Err(e) -> panic(e) };
+    assert(listLen(readRecentNoticeRecords(dir, 10)) == 2);
+    let _ = match appendUsageLedgerEntry(dir, UsageLedgerEntry {
+        tsMs: 1700000000000,
+        dayKey: "2026-12-11",
+        sessionId: "router",
+        targetKind: "router",
+        targetId: "router",
+        spaceId: "main",
+        provider: "mock",
+        accountId: "a1",
+        accountName: "A1",
+        model: "m1",
+        modelCalls: 1,
+        inputTokens: 100,
+        cachedTokens: 0,
+        outputTokens: 50,
+        thinkingTokens: 0,
+        durationMs: 10,
+    }) { Ok(()) -> (), Err(e) -> panic(e) };
+    assert(listLen(loadUsageLedgerEntries(dir)) == 1);
+
+    assert(findSubstrIdx("hello world", "world") == 6);
+    assert(findSubstrIdx("aaaaaaab", "aaab") == 4);
+    assert(findSubstrIdx("hello", "xyz") == -1);
+    assert(findSubstrIdx("hello", "") == -1);
+    assert(findSubstrIdx("中文测试字符串", "测试") == 6);
+    assert(strLen(fnv64Hex("hello")) == 16);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testOAppendTruncatedRecoveryCacheCoherenceAndBatchTopics")
+}
+
+
 def main(): Void = {
     testZeroLlmHandoverAndRecall();
     testWorkspaceMemoryAndFlatSkillHotReload();
@@ -2130,5 +2280,6 @@ def main(): Void = {
     testSemanticShortTaskIds();
     testLoadSessionLastTsAndSeqAndNonActiveSpaceSummary();
     testStripSidraThreadEnvSubprocessIsolation();
+    testOAppendTruncatedRecoveryCacheCoherenceAndBatchTopics();
     printLn("ALL STORE_TEST PASSED")
 }

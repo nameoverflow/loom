@@ -5,20 +5,23 @@
 
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
+use std.conc.{Actor, AtomicInt, MVar, actorAsk, actorSpawn, atomicAdd, atomicLoad, atomicNew, mvarNew, mvarPut, mvarTake}
 use std.control.{contains, findMap, forEach}
 use std.list.{listAny, listAppend, listFilter, listFold, listLen, listMap, listRev}
-use std.map.{Map, mapGet}
+use std.map.{Map, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strEndsWith, strJoin, strSplitChar, strStartsWith, strTrim}
+use std.vec.{Vec, vecGet, vecLen, vecNew, vecPush, vecSet, vecToList, vecWithCap}
 use sys.fs.{fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, mmapByteAt, mmapLen, mmapSliceToString, readDir, readFile, withMmap, writeFileAtomic}
+use sys.time.{monotonicMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use codec.{LenientFromVal, ToVal, fromVal, toVal}
 use loom_wire.{DraftTargetRouter, DraftTargetTask, parseDraftTarget}
 use media.{artifactFullPath, artifactNameStr, mimeTypeFromName, parseArtifactName}
 use types.*
-use util.{listFilterMap, strCompare, toLowerAscii}
-use handover.{estimateLiveTokens, listAppendOne}
-use store.io.{ensureLayout, loadJsonValue, objGet, saveJsonPrettyFile, valBool, valField, valInt, valStr, valStrList}
+use util.{listFilterMap, strCompare, takeFirstN, toLowerAscii, utf8SafeCut}
+use handover.{estimateEntryTokenUnits, estimateLiveTokens, listAppendOne}
+use store.io.{appendFileJsonlLine, ensureLayout, loadJsonValue, objGet, saveJsonPrettyFile, valBool, valField, valInt, valStr, valStrList}
 
 // ---------------------------------------------------------------------------
 // Session append-only JSONL transcript persistence
@@ -317,21 +320,16 @@ def monthKeyFromDayKey(dayKey: String): String = {
 pub def usageShardPath(dataDir: String, monthKey: String): String =
     pathJoin(usageLedgerDir(dataDir), monthKey + ".jsonl")
 
-/// Append one fine-grained incremental usage event to `<dataDir>/usage/<YYYY-MM>.jsonl`.
-/// Propagates any `readFile` error instead of overwriting an unreadable ledger with empty contents.
+/// Append one fine-grained incremental usage event to `<dataDir>/usage/<YYYY-MM>.jsonl` via `O_APPEND`.
+/// Never truncates or overwrites existing data on failure.
 /// Callers in multi-threaded runtime contexts should serialize via `withUsageLock(hub, ...)`.
 pub def appendUsageLedgerEntry(dataDir: String, entry: UsageLedgerEntry): Result Void String = {
     let _ = ensureLayout(dataDir)?;
     let mk = monthKeyFromDayKey(entry.dayKey);
     let p = usageShardPath(dataDir, mk);
-    let existing = if (fileExists(p)) {
-        readFile(p)?
-    } else {
-        ""
-    };
-    let line = jsonStringify(toVal(entry)) + "\n";
-    let body = if (existing != "" && !strEndsWith(existing, "\n")) existing + "\n" + line else existing + line;
-    writeFileAtomic(p, body)
+    let line = jsonStringify(toVal(entry));
+    let _ = appendFileJsonlLine(p, line, true)?;
+    Ok(())
 }
 
 def parseUsageLedgerLinesRev(raw: String, acc0: List UsageLedgerEntry): List UsageLedgerEntry =
@@ -631,138 +629,780 @@ def parseSessionEntryTsAndSeq(rawLine: String): Option (Int, Int) = {
     }
 }
 
-/// Read only the `(tsMs, seq)` of the last valid entry in a session's `.jsonl` file in O(last line)
-/// via zero-copy `withMmap` backward scan (falling back to `readFile` if `withMmap` fails).
-pub def loadSessionLastTsAndSeq(dataDir: String, sessionId: String): (Int, Int) = {
-    let p = sessionFilePath(dataDir, sessionId);
-    if (!fileExists(p)) {
-        (0, 0)
-    } else match fileSize(p) {
-        Some(sz) if (sz > 0) -> match withMmap(p, (mm) -> {
-            let endPos = cell mmapLen(mm);
-            let found: Cell (Option (Int, Int)) = cell None;
-            while (@endPos > 0 && match @found { Some(_) -> false, None -> true }) {
-                while (@endPos > 0 && {
-                    let b = mmapByteAt(mm, @endPos - 1);
-                    b == 10 || b == 13 || b == 32 || b == 9
-                }) {
-                    endPos <- @endPos - 1
-                };
-                if (@endPos > 0) {
-                    let lineEnd = @endPos;
-                    let startPos = cell (lineEnd - 1);
-                    while (@startPos > 0 && mmapByteAt(mm, @startPos - 1) != 10) {
-                        startPos <- @startPos - 1
-                    };
-                    let lineStart = @startPos;
-                    let line = mmapSliceToString(mm, lineStart, lineEnd - lineStart);
-                    match parseSessionEntryTsAndSeq(line) {
-                        Some(pair) -> found <- Some(pair),
-                        None -> endPos <- lineStart,
-                    }
-                }
-            };
-            match @found {
-                Some(pair) -> pair,
-                None -> (0, 0),
-            }
-        }) {
-            Ok(pair) -> pair,
-            Err(_) -> match readFile(p) {
-                Err(_) -> (0, 0),
-                Ok(raw) -> {
-                    let lastPair = cell (0, 0);
-                    for line in strSplitChar(raw, '\n') {
-                        match parseSessionEntryTsAndSeq(line) {
-                            Some(pair) -> lastPair <- pair,
-                            None -> (),
-                        }
-                    };
-                    @lastPair
-                },
-            },
+/// Visibility filter mode for fast `Vec`-backed session tail slicing.
+pub data SessionVisMode : Eq {
+    VisAll,
+    VisRouterState,
+    VisTaskDetail,
+}
+
+/// Paginated or incremental session query result produced directly from the hot session cache
+/// without copying or scanning the full transcript.
+pub data SessionPageResult {
+    sessionId: String,
+    generation: Int,
+    compactedThrough: Int,
+    estPromptTokens: Int,
+    lastPromptTokens: Int,
+    lastCallAtMs: Int,
+    lastModel: String,
+    totalEntries: Int,
+    firstEntryTsMs: Int,
+    lastEntryTsMs: Int,
+    lastEntrySeq: Int,
+    hasMore: Bool,
+    incremental: Bool,
+    entries: List TranscriptEntry,
+    contentVersion: Int,
+}
+
+def isRouterStateVisibleToolLocal(toolName: String): Bool =
+    toolName == "task_create"
+    || toolName == "trigger_create"
+    || toolName == "loop_create"
+    || toolName == "task_send"
+    || toolName == "task_message"
+    || toolName == "task_reply"
+    || toolName == "memory_update"
+
+def isRouterStateHiddenSystemLocal(toolName: String): Bool =
+    toolName == "system_wake"
+    || toolName == "router_auto_recovery"
+    || toolName == "auto_recovery"
+    || toolName == "cli_recovery"
+    || toolName == "external_state_sync"
+
+def isTaskDetailVisibleToolLocal(toolName: String): Bool =
+    strEndsWith(toolName, "task_send")
+    || strEndsWith(toolName, "task_create")
+    || strEndsWith(toolName, "task_cancel")
+    || strEndsWith(toolName, "task_message")
+    || strEndsWith(toolName, "task_reply")
+
+pub def matchesSessionVisMode(mode: SessionVisMode, e: TranscriptEntry): Bool = match mode {
+    VisAll -> true,
+    VisRouterState -> match e.role {
+        RoleToolCall -> isRouterStateVisibleToolLocal(e.toolName),
+        RoleToolResult -> isRouterStateVisibleToolLocal(e.toolName),
+        RoleSystem -> !isRouterStateHiddenSystemLocal(e.toolName),
+        RoleAssistant -> e.toolName != "thought",
+        _ -> true,
+    },
+    VisTaskDetail -> match e.role {
+        RoleToolCall -> isTaskDetailVisibleToolLocal(e.toolName),
+        RoleToolResult -> isTaskDetailVisibleToolLocal(e.toolName),
+        RoleSystem -> !isRouterStateHiddenSystemLocal(e.toolName),
+        RoleAssistant -> e.toolName != "thought",
+        _ -> true,
+    },
+}
+
+data CachedSession {
+    path: String,
+    sessionId: String,
+    fileSize: Cell Int,
+    mtimeMs: Cell Int,
+    metaSize: Cell Int,
+    metaMtimeMs: Cell Int,
+    metaModel: Cell String,
+    metaTokens: Cell Int,
+    metaCallAt: Cell Int,
+    entries: Vec TranscriptEntry,
+    generation: Cell Int,
+    compactedThrough: Cell Int,
+    lastAssistantTsMs: Cell Int,
+    liveTokenUnits: Cell Int,
+    maxSeq: Cell Int,
+    monoAll: Cell Bool,
+    endsWithNewline: Cell Bool,
+    contentVersion: Cell Int,
+    lastAccessMonoMs: Cell Int,
+    entriesListCache: Cell (Option (List TranscriptEntry)),
+}
+
+data SessionCacheState {
+    sessions: Map String CachedSession,
+    nextVersion: Cell Int,
+}
+
+def sessionCacheActorBox: MVar (Option (Actor SessionCacheState)) = mvarNew(None)
+
+def getSessionCacheActor(): Actor SessionCacheState = {
+    let cur = mvarTake(sessionCacheActorBox);
+    match cur {
+        Some(a) -> {
+            mvarPut(sessionCacheActorBox, Some(a));
+            a
         },
-        _ -> (0, 0),
+        None -> {
+            let a = actorSpawn(() -> SessionCacheState {
+                sessions: mapNew(),
+                nextVersion: cell 1,
+            });
+            mvarPut(sessionCacheActorBox, Some(a));
+            a
+        },
     }
 }
 
-/// Load a Session from its append-only JSONL file (creates empty generation 1 if absent).
-pub def loadSession(dataDir: String, sessionId: String): SessionState = {
-    let p = sessionFilePath(dataDir, sessionId);
-    if (!fileExists(p)) {
-        emptySession(sessionId)
+def statFileStamp(p: String): (Int, Int) = match fileSize(p) {
+    None -> (-1, 0),
+    Some(sz) -> {
+        let mt = match fileMtimeMs(p) {
+            Ok(m) -> m,
+            Err(_) -> 0,
+        };
+        (sz, mt)
+    },
+}
+
+def parseHandoverCompactedThrough(e: TranscriptEntry, curComp: Int): Int =
+    if (e.role == RoleHandover) {
+        match parseInt(e.toolCallId) {
+            Ok(b) if (b > curComp) -> b,
+            _ -> curComp,
+        }
     } else {
-        match readFile(p) {
-            Err(_) -> emptySession(sessionId),
-            Ok(raw) -> {
-                let (entriesRev, gen, compacted, lastTs) = listFold(
-                    strSplitChar(raw, '\n'),
-                    (Nil, 1, 0, 0),
-                    (acc: (List TranscriptEntry, Int, Int, Int), line: String) -> {
-                        let (eRev, g, comp, lt) = acc;
-                        let trimmed = strTrim(line);
-                        if (trimmed == "") {
-                            acc
-                        } else match jsonParse(trimmed) {
-                            Ok(v) -> match decodeEntry(v) {
-                                Some(e) -> {
-                                    let ng = if (e.generation > g) e.generation else g;
-                                    let nc = if (e.role == RoleHandover) {
-                                        match parseInt(e.toolCallId) {
-                                            Ok(b) if (b > comp) -> b,
-                                            _ -> comp,
-                                        }
-                                    } else {
-                                        comp
+        curComp
+    }
+
+def recomputeLiveTokenUnitsVec(v: Vec TranscriptEntry, compacted: Int): Int = {
+    let n = vecLen(v);
+    let units = cell 0;
+    let i = cell (n - 1);
+    while (@i >= 0) {
+        match vecGet(v, @i) {
+            Some(e) if (e.seq > compacted) -> units <- @units + estimateEntryTokenUnits(e),
+            _ -> (),
+        };
+        i <- @i - 1
+    };
+    @units
+}
+
+def buildCachedSessionFromEntries(
+    path: String,
+    sessionId: String,
+    sz: Int,
+    mt: Int,
+    metaSz: Int,
+    metaMt: Int,
+    metaModel: String,
+    metaTokens: Int,
+    metaCallAt: Int,
+    entriesList: List TranscriptEntry,
+    endsWithNl: Bool,
+    ver: Int,
+    nowMono: Int
+): CachedSession = {
+    let v: Vec TranscriptEntry = vecWithCap(listLen(entriesList) + 16);
+    let gen = cell 1;
+    let comp = cell 0;
+    let lastAsst = cell 0;
+    let maxSq = cell 0;
+    let prevSq = cell 0;
+    let mono = cell true;
+    forEach(entriesList, (e: TranscriptEntry) -> {
+        vecPush(v, e);
+        if (e.generation > @gen) { gen <- e.generation };
+        comp <- parseHandoverCompactedThrough(e, @comp);
+        if (e.role == RoleAssistant && e.tsMs > @lastAsst) { lastAsst <- e.tsMs };
+        if (e.seq <= @prevSq) { mono <- false };
+        prevSq <- e.seq;
+        if (e.seq > @maxSq) { maxSq <- e.seq }
+    });
+    let liveUnits = recomputeLiveTokenUnitsVec(v, @comp);
+    CachedSession {
+        path: path,
+        sessionId: sessionId,
+        fileSize: cell sz,
+        mtimeMs: cell mt,
+        metaSize: cell metaSz,
+        metaMtimeMs: cell metaMt,
+        metaModel: cell metaModel,
+        metaTokens: cell metaTokens,
+        metaCallAt: cell metaCallAt,
+        entries: v,
+        generation: gen,
+        compactedThrough: comp,
+        lastAssistantTsMs: lastAsst,
+        liveTokenUnits: cell liveUnits,
+        maxSeq: maxSq,
+        monoAll: mono,
+        endsWithNewline: cell endsWithNl,
+        contentVersion: cell ver,
+        lastAccessMonoMs: cell nowMono,
+        entriesListCache: cell (Some(entriesList)),
+    }
+}
+
+def evictOldestCachedSessionIfNeeded(st: SessionCacheState, keepPath: String): Void = {
+    if (mapLen(st.sessions) >= 64) {
+        let oldestKey = cell "";
+        let oldestMono = cell 9223372036854775807;
+        forEach(mapEntries(st.sessions), (pair: (String, CachedSession)) -> match pair {
+            (k, cs) -> if (k != keepPath && @(cs.lastAccessMonoMs) < @oldestMono) {
+                oldestMono <- @(cs.lastAccessMonoMs);
+                oldestKey <- k
+            },
+        });
+        if (@oldestKey != "") {
+            let _ = mapRemove(st.sessions, @oldestKey);
+            ()
+        }
+    }
+}
+
+def cachedSessionToState(cs: CachedSession): SessionState = {
+    let listEnt = match @(cs.entriesListCache) {
+        Some(xs) -> xs,
+        None -> {
+            let xs = vecToList(cs.entries);
+            cs.entriesListCache <- Some(xs);
+            xs
+        },
+    };
+    let lastAsst = @(cs.lastAssistantTsMs);
+    let mCallAt = @(cs.metaCallAt);
+    let effLastTs = if (mCallAt > lastAsst) mCallAt else lastAsst;
+    SessionState {
+        sessionId: cs.sessionId,
+        generation: @(cs.generation),
+        compactedThrough: @(cs.compactedThrough),
+        lastCallAtMs: effLastTs,
+        lastModel: @(cs.metaModel),
+        lastPromptTokens: @(cs.metaTokens),
+        estPromptTokens: (@(cs.liveTokenUnits) + 3) / 4,
+        entries: listEnt,
+        lastHandover: None,
+    }
+}
+
+def cachedSessionAppendEntryInActor(cs: CachedSession, e: TranscriptEntry, newSz: Int, newMt: Int, nextVer: Int, nowMono: Int): Int = {
+    let n = vecLen(cs.entries);
+    if (n > 0) {
+        match vecGet(cs.entries, n - 1) {
+            Some(prev) if (e.seq <= prev.seq) -> cs.monoAll <- false,
+            _ -> (),
+        }
+    };
+    vecPush(cs.entries, e);
+    if (e.generation > @(cs.generation)) { cs.generation <- e.generation };
+    let oldComp = @(cs.compactedThrough);
+    let newComp = parseHandoverCompactedThrough(e, oldComp);
+    if (newComp != oldComp) {
+        cs.compactedThrough <- newComp;
+        cs.liveTokenUnits <- recomputeLiveTokenUnitsVec(cs.entries, newComp)
+    } else if (e.seq > newComp) {
+        cs.liveTokenUnits <- @(cs.liveTokenUnits) + estimateEntryTokenUnits(e)
+    };
+    if (e.role == RoleAssistant && e.tsMs > @(cs.lastAssistantTsMs)) {
+        cs.lastAssistantTsMs <- e.tsMs
+    };
+    if (e.seq > @(cs.maxSeq)) { cs.maxSeq <- e.seq };
+    cs.fileSize <- newSz;
+    cs.mtimeMs <- newMt;
+    cs.endsWithNewline <- true;
+    cs.contentVersion <- nextVer;
+    cs.lastAccessMonoMs <- nowMono;
+    cs.entriesListCache <- None;
+    (@(cs.liveTokenUnits) + 3) / 4
+}
+
+def parseRawSessionEntries(raw: String): (List TranscriptEntry, Bool) = {
+    let endsNl = strLen(raw) == 0 || strEndsWith(raw, "\n");
+    let entriesRev = listFold(
+        strSplitChar(raw, '\n'),
+        Nil,
+        (acc: List TranscriptEntry, line: String) -> {
+            let trimmed = strTrim(line);
+            if (trimmed == "") {
+                acc
+            } else match jsonParse(trimmed) {
+                Ok(v) -> match decodeEntry(v) {
+                    Some(e) -> Cons(e, acc),
+                    None -> acc,
+                },
+                Err(_) -> acc,
+            }
+        }
+    );
+    (listRev(entriesRev), endsNl)
+}
+
+/// Ensure the hot session cache contains an up-to-date snapshot of `(dataDir, sessionId)`.
+/// Returns `true` if the session file exists and is cached, `false` if absent/empty.
+def ensureSessionCached(dataDir: String, sessionId: String): Bool = {
+    let p = sessionFilePath(dataDir, sessionId);
+    let (sz, mt) = statFileStamp(p);
+    let actor = getSessionCacheActor();
+    if (sz < 0) {
+        let _ = actorAsk(actor, (st: SessionCacheState) -> {
+            let _ = mapRemove(st.sessions, p);
+            ()
+        });
+        false
+    } else {
+        let metaP = sessionMetaPath(dataDir, sessionId);
+        let (metaSz, metaMt) = statFileStamp(metaP);
+        let nowMono = monotonicMs();
+        // 0 = miss, 1 = full hit, 2 = entries hit & meta stale
+        let hitKind = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+            Some(cs) if (@(cs.fileSize) == sz && @(cs.mtimeMs) == mt) -> {
+                cs.lastAccessMonoMs <- nowMono;
+                if (@(cs.metaSize) == metaSz && @(cs.metaMtimeMs) == metaMt) 1 else 2
+            },
+            _ -> 0,
+        });
+        if (hitKind == 1) {
+            true
+        } else if (hitKind == 2) {
+            let (metaModel, metaTokens, metaCallAt) = loadSessionMeta(dataDir, sessionId);
+            let _ = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+                Some(cs) -> {
+                    cs.metaSize <- metaSz;
+                    cs.metaMtimeMs <- metaMt;
+                    cs.metaModel <- metaModel;
+                    cs.metaTokens <- metaTokens;
+                    cs.metaCallAt <- metaCallAt;
+                    let nv = @(st.nextVersion) + 1;
+                    st.nextVersion <- nv;
+                    cs.contentVersion <- nv;
+                    cs.lastAccessMonoMs <- nowMono
+                },
+                None -> (),
+            });
+            true
+        } else {
+            match readFile(p) {
+                Err(_) -> false,
+                Ok(raw) -> {
+                    let (entriesList, endsNl) = parseRawSessionEntries(raw);
+                    let (metaModel, metaTokens, metaCallAt) = loadSessionMeta(dataDir, sessionId);
+                    let _ = actorAsk(actor, (st: SessionCacheState) -> {
+                        evictOldestCachedSessionIfNeeded(st, p);
+                        let nv = @(st.nextVersion) + 1;
+                        st.nextVersion <- nv;
+                        let cs = buildCachedSessionFromEntries(
+                            p, sessionId, sz, mt, metaSz, metaMt, metaModel, metaTokens, metaCallAt,
+                            entriesList, endsNl, nv, nowMono
+                        );
+                        mapInsert(st.sessions, p, cs)
+                    });
+                    true
+                },
+            }
+        }
+    }
+}
+
+/// Remove a session from the hot in-memory session cache (called when deleting session files).
+pub def invalidateSessionCache(dataDir: String, sessionId: String): Void = {
+    let p = sessionFilePath(dataDir, sessionId);
+    let actor = getSessionCacheActor();
+    let _ = actorAsk(actor, (st: SessionCacheState) -> {
+        let _ = mapRemove(st.sessions, p);
+        ()
+    });
+    ()
+}
+
+def checkVecTailMonotonic(v: Vec TranscriptEntry, afterSeq: Int): Bool = {
+    let n = vecLen(v);
+    let prevSeq = cell 0;
+    let monoAll = cell true;
+    let sawAfter = cell false;
+    let afterCount = cell 0;
+    let tailMono = cell true;
+    let i = cell 0;
+    while (@i < n) {
+        match vecGet(v, @i) {
+            Some(e) -> {
+                if (e.seq <= @prevSeq) {
+                    monoAll <- false
+                };
+                if (afterSeq > 0) {
+                    if (e.seq == afterSeq) {
+                        afterCount <- @afterCount + 1;
+                        if (@afterCount > 1 || (@sawAfter && @prevSeq > afterSeq)) {
+                            tailMono <- false
+                        };
+                        sawAfter <- true
+                    } else if (e.seq > afterSeq) {
+                        if (@sawAfter && e.seq <= @prevSeq) {
+                            tailMono <- false
+                        };
+                        sawAfter <- true
+                    } else if (@sawAfter) {
+                        tailMono <- false
+                    }
+                };
+                prevSeq <- e.seq
+            },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+    if (afterSeq > 0) @tailMono else @monoAll
+}
+
+/// Find the rightmost index `i` in a strictly monotonic `Vec` where `v[i].seq < targetSeq`, or `-1`.
+def findLastIdxSeqLess(v: Vec TranscriptEntry, targetSeq: Int): Int = {
+    let lo = cell 0;
+    let hi = cell (vecLen(v) - 1);
+    let best = cell (-1);
+    while (@lo <= @hi) {
+        let mid = @lo + ((@hi - @lo) / 2);
+        match vecGet(v, mid) {
+            Some(e) if (e.seq < targetSeq) -> {
+                best <- mid;
+                lo <- mid + 1
+            },
+            _ -> hi <- mid - 1,
+        }
+    };
+    @best
+}
+
+/// Backward-scan `v[0..endIdx]` collecting visible entries up to `limit` (extending up to `hardMax`
+/// for `seq >= minSeq` to preserve `takeTailEntriesWithMinSeq` semantics), returning `(entries, hasMore)`.
+def sliceVecTailVisible(
+    v: Vec TranscriptEntry,
+    endIdx: Int,
+    visMode: SessionVisMode,
+    limit: Int,
+    minSeq: Int,
+    filterBeforeSeq: Int
+): (List TranscriptEntry, Bool) = {
+    if (endIdx < 0) {
+        (Nil, false)
+    } else if (limit <= 0) {
+        let acc: Cell (List TranscriptEntry) = cell Nil;
+        let i = cell endIdx;
+        while (@i >= 0) {
+            match vecGet(v, @i) {
+                Some(e) if ((filterBeforeSeq <= 0 || e.seq < filterBeforeSeq) && matchesSessionVisMode(visMode, e)) ->
+                    acc <- Cons(e, @acc),
+                _ -> (),
+            };
+            i <- @i - 1
+        };
+        (@acc, false)
+    } else {
+        let hardMax = if (limit > 120) limit else 120;
+        let kept: Cell (List TranscriptEntry) = cell Nil;
+        let keptCnt = cell 0;
+        let hasMore = cell false;
+        let i = cell endIdx;
+        while (@i >= 0 && !@hasMore) {
+            match vecGet(v, @i) {
+                Some(e) if ((filterBeforeSeq <= 0 || e.seq < filterBeforeSeq) && matchesSessionVisMode(visMode, e)) -> {
+                    let takeIt = @keptCnt < limit || (minSeq > 0 && e.seq >= minSeq && @keptCnt < hardMax);
+                    if (takeIt) {
+                        kept <- Cons(e, @kept);
+                        keptCnt <- @keptCnt + 1
+                    } else {
+                        hasMore <- true
+                    }
+                },
+                _ -> (),
+            };
+            i <- @i - 1
+        };
+        (@kept, @hasMore)
+    }
+}
+
+/// Query a session's paginated or incremental delta entries directly from the hot in-memory cache
+/// using O(1) idle delta check, O(log N + K) `before_seq` pagination, and O(K) tail slicing.
+pub def querySessionPaged(
+    dataDir: String,
+    sessionId: String,
+    visMode: SessionVisMode,
+    limitOpt: Option Int,
+    afterSeqOpt: Option Int,
+    beforeSeqOpt: Option Int,
+    minSeqOpt: Option Int,
+    genOpt: Option Int,
+    sessionIdOpt: Option String,
+    defaultBeforeLimit: Int,
+    defaultAfterFallbackLimit: Int
+): SessionPageResult = {
+    let minSeq = match minSeqOpt { Some(m) if (m > 0) -> m, _ -> 0 };
+    let afterSeq = match afterSeqOpt { Some(a) if (a > 0) -> a, _ -> 0 };
+    let beforeSeq = match beforeSeqOpt { Some(b) if (b > 0) -> b, _ -> 0 };
+    if (!ensureSessionCached(dataDir, sessionId)) {
+        SessionPageResult {
+            sessionId: sessionId,
+            generation: 1,
+            compactedThrough: 0,
+            estPromptTokens: 0,
+            lastPromptTokens: 0,
+            lastCallAtMs: 0,
+            lastModel: "",
+            totalEntries: 0,
+            firstEntryTsMs: 0,
+            lastEntryTsMs: 0,
+            lastEntrySeq: 0,
+            hasMore: false,
+            incremental: false,
+            entries: Nil,
+            contentVersion: 0,
+        }
+    } else {
+        let p = sessionFilePath(dataDir, sessionId);
+        let actor = getSessionCacheActor();
+        actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+            None -> SessionPageResult {
+                sessionId: sessionId,
+                generation: 1,
+                compactedThrough: 0,
+                estPromptTokens: 0,
+                lastPromptTokens: 0,
+                lastCallAtMs: 0,
+                lastModel: "",
+                totalEntries: 0,
+                firstEntryTsMs: 0,
+                lastEntryTsMs: 0,
+                lastEntrySeq: 0,
+                hasMore: false,
+                incremental: false,
+                entries: Nil,
+                contentVersion: 0,
+            },
+            Some(cs) -> {
+                let v = cs.entries;
+                let n = vecLen(v);
+                let gen = @(cs.generation);
+                let comp = @(cs.compactedThrough);
+                let maxSq = @(cs.maxSeq);
+                let isMono = if (@(cs.monoAll)) true else checkVecTailMonotonic(v, afterSeq);
+                let genOk = match genOpt {
+                    Some(g) if (g > 0) -> g == gen,
+                    _ -> true,
+                };
+                let sidOk = match sessionIdOpt {
+                    Some(sid) if (strTrim(sid) != "") -> strTrim(sid) == cs.sessionId,
+                    _ -> true,
+                };
+                let canDelta = afterSeq > 0
+                    && beforeSeq <= 0
+                    && isMono
+                    && genOk
+                    && sidOk
+                    && afterSeq <= maxSq
+                    && comp <= afterSeq;
+                let (selected, hasMore, isIncremental) = if (canDelta) {
+                    if (@(cs.monoAll)) {
+                        // O(delta) backward scan from tail; 0 iterations when afterSeq == maxSq!
+                        let acc: Cell (List TranscriptEntry) = cell Nil;
+                        let i = cell (n - 1);
+                        let scanning = cell true;
+                        while (@i >= 0 && @scanning) {
+                            match vecGet(v, @i) {
+                                Some(e) if (e.seq > afterSeq) -> {
+                                    if (matchesSessionVisMode(visMode, e)) {
+                                        acc <- Cons(e, @acc)
                                     };
-                                    let nlt = if (e.role == RoleAssistant && e.tsMs > lt) e.tsMs else lt;
-                                    (Cons(e, eRev), ng, nc, nlt)
+                                    i <- @i - 1
                                 },
-                                None -> acc,
-                            },
-                            Err(_) -> acc,
+                                _ -> scanning <- false,
+                            }
+                        };
+                        (@acc, false, true)
+                    } else {
+                        let acc: Cell (List TranscriptEntry) = cell Nil;
+                        let i = cell (n - 1);
+                        while (@i >= 0) {
+                            match vecGet(v, @i) {
+                                Some(e) if (e.seq > afterSeq && matchesSessionVisMode(visMode, e)) ->
+                                    acc <- Cons(e, @acc),
+                                _ -> (),
+                            };
+                            i <- @i - 1
+                        };
+                        (@acc, false, true)
+                    }
+                } else if (beforeSeq > 0) {
+                    let lim0 = match limitOpt { Some(l) if (l > 0) -> l, _ -> defaultBeforeLimit };
+                    let lim = if (lim0 > 500) 500 else lim0;
+                    if (@(cs.monoAll)) {
+                        let hi = findLastIdxSeqLess(v, beforeSeq);
+                        let (page, more) = sliceVecTailVisible(v, hi, visMode, lim, minSeq, 0);
+                        (page, more, false)
+                    } else {
+                        let (page, more) = sliceVecTailVisible(v, n - 1, visMode, lim, minSeq, beforeSeq);
+                        (page, more, false)
+                    }
+                } else {
+                    match limitOpt {
+                        Some(l) if (l > 0) -> {
+                            let lim = if (l > 500) 500 else l;
+                            let (page, more) = sliceVecTailVisible(v, n - 1, visMode, lim, minSeq, 0);
+                            (page, more, false)
+                        },
+                        _ -> if (afterSeq > 0) {
+                            let (page, more) = sliceVecTailVisible(v, n - 1, visMode, defaultAfterFallbackLimit, minSeq, 0);
+                            (page, more, false)
+                        } else {
+                            let (page, more) = sliceVecTailVisible(v, n - 1, visMode, 0, 0, 0);
+                            (page, more, false)
+                        },
+                    }
+                };
+                let firstTs = if (n > 0) match vecGet(v, 0) { Some(e) -> e.tsMs, None -> 0 } else 0;
+                let (lastTs, lastSq) = if (n > 0) match vecGet(v, n - 1) { Some(e) -> (e.tsMs, e.seq), None -> (0, 0) } else (0, 0);
+                let lastAsst = @(cs.lastAssistantTsMs);
+                let mCallAt = @(cs.metaCallAt);
+                SessionPageResult {
+                    sessionId: cs.sessionId,
+                    generation: gen,
+                    compactedThrough: comp,
+                    estPromptTokens: (@(cs.liveTokenUnits) + 3) / 4,
+                    lastPromptTokens: @(cs.metaTokens),
+                    lastCallAtMs: if (mCallAt > lastAsst) mCallAt else lastAsst,
+                    lastModel: @(cs.metaModel),
+                    totalEntries: n,
+                    firstEntryTsMs: firstTs,
+                    lastEntryTsMs: lastTs,
+                    lastEntrySeq: lastSq,
+                    hasMore: hasMore,
+                    incremental: isIncremental,
+                    entries: selected,
+                    contentVersion: @(cs.contentVersion),
+                }
+            },
+        })
+    }
+}
+
+/// Read only the `(tsMs, seq)` of the last valid entry in a session's `.jsonl` file in O(1) on hot cache hit,
+/// or O(last line) via zero-copy `withMmap` backward scan when uncached.
+pub def loadSessionLastTsAndSeq(dataDir: String, sessionId: String): (Int, Int) = {
+    let p = sessionFilePath(dataDir, sessionId);
+    let (sz, mt) = statFileStamp(p);
+    if (sz <= 0) {
+        (0, 0)
+    } else {
+        let actor = getSessionCacheActor();
+        let cachedOpt = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+            Some(cs) if (@(cs.fileSize) == sz && @(cs.mtimeMs) == mt) -> {
+                let n = vecLen(cs.entries);
+                if (n > 0) match vecGet(cs.entries, n - 1) {
+                    Some(e) -> Some((e.tsMs, e.seq)),
+                    None -> Some((0, 0)),
+                } else Some((0, 0))
+            },
+            _ -> None,
+        });
+        match cachedOpt {
+            Some(pair) -> pair,
+            None -> match withMmap(p, (mm) -> {
+                let endPos = cell mmapLen(mm);
+                let found: Cell (Option (Int, Int)) = cell None;
+                while (@endPos > 0 && match @found { Some(_) -> false, None -> true }) {
+                    while (@endPos > 0 && {
+                        let b = mmapByteAt(mm, @endPos - 1);
+                        b == 10 || b == 13 || b == 32 || b == 9
+                    }) {
+                        endPos <- @endPos - 1
+                    };
+                    if (@endPos > 0) {
+                        let lineEnd = @endPos;
+                        let startPos = cell (lineEnd - 1);
+                        while (@startPos > 0 && mmapByteAt(mm, @startPos - 1) != 10) {
+                            startPos <- @startPos - 1
+                        };
+                        let lineStart = @startPos;
+                        let line = mmapSliceToString(mm, lineStart, lineEnd - lineStart);
+                        match parseSessionEntryTsAndSeq(line) {
+                            Some(pair) -> found <- Some(pair),
+                            None -> endPos <- lineStart,
                         }
                     }
-                );
-                let entries = listRev(entriesRev);
-                let (metaModel, metaTokens, metaCallAt) = loadSessionMeta(dataDir, sessionId);
-                let effLastTs = if (metaCallAt > lastTs) metaCallAt else lastTs;
-                SessionState {
-                    sessionId: sessionId,
-                    generation: gen,
-                    compactedThrough: compacted,
-                    lastCallAtMs: effLastTs,
-                    lastModel: metaModel,
-                    lastPromptTokens: metaTokens,
-                    estPromptTokens: estimateLiveTokens(entries, compacted),
-                    entries: entries,
-                    lastHandover: None,
+                };
+                match @found {
+                    Some(pair) -> pair,
+                    None -> (0, 0),
                 }
+            }) {
+                Ok(pair) -> pair,
+                Err(_) -> match readFile(p) {
+                    Err(_) -> (0, 0),
+                    Ok(raw) -> {
+                        let lastPair = cell (0, 0);
+                        for line in strSplitChar(raw, '\n') {
+                            match parseSessionEntryTsAndSeq(line) {
+                                Some(pair) -> lastPair <- pair,
+                                None -> (),
+                            }
+                        };
+                        @lastPair
+                    },
+                },
             },
         }
     }
 }
 
-/// Append a single entry to the session's JSONL file and return the updated SessionState.
+/// Load a Session from its append-only JSONL file (hitting hot in-memory cache validated by `(size, mtime)`).
+pub def loadSession(dataDir: String, sessionId: String): SessionState = {
+    if (!ensureSessionCached(dataDir, sessionId)) {
+        emptySession(sessionId)
+    } else {
+        let p = sessionFilePath(dataDir, sessionId);
+        let actor = getSessionCacheActor();
+        actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+            Some(cs) -> cachedSessionToState(cs),
+            None -> emptySession(sessionId),
+        })
+    }
+}
+
+/// Append a single entry to the session's JSONL file via true `O_APPEND` and update the hot session cache in O(1).
 pub def appendSessionEntry(dataDir: String, session: SessionState, entry: TranscriptEntry): Result SessionState String = {
     let _ = ensureLayout(dataDir)?;
     let p = sessionFilePath(dataDir, session.sessionId);
-    let existing = if (fileExists(p)) {
-        match readFile(p) {
-            Ok(s) -> s,
-            Err(_) -> "",
-        }
+    let (preSz, preMt) = statFileStamp(p);
+    let actor = getSessionCacheActor();
+    let skipNlCheck = if (preSz <= 0) {
+        true
     } else {
-        ""
+        actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+            Some(cs) -> @(cs.fileSize) == preSz && @(cs.mtimeMs) == preMt && @(cs.endsWithNewline),
+            None -> false,
+        })
     };
-    let line = jsonStringify(encodeEntry(entry)) + "\n";
-    let _ = writeFileAtomic(p, existing + line)?;
+    let line = jsonStringify(encodeEntry(entry));
+    let _ = appendFileJsonlLine(p, line, !skipNlCheck)?;
+    let (newSz, newMt) = statFileStamp(p);
+    let nowMono = monotonicMs();
+    let cachedEstOpt = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+        Some(cs) if (@(cs.fileSize) == preSz && @(cs.mtimeMs) == preMt) -> {
+            let nv = @(st.nextVersion) + 1;
+            st.nextVersion <- nv;
+            Some(cachedSessionAppendEntryInActor(cs, entry, newSz, newMt, nv, nowMono))
+        },
+        Some(_) -> {
+            let _ = mapRemove(st.sessions, p);
+            None
+        },
+        None -> None,
+    });
     let nextEntries = listAppendOne(session.entries, entry);
     let nextLastCall = if (entry.role == RoleAssistant) entry.tsMs else session.lastCallAtMs;
+    let nextComp = parseHandoverCompactedThrough(entry, session.compactedThrough);
+    let nextGen = if (entry.generation > session.generation) entry.generation else session.generation;
+    let nextEst = match cachedEstOpt {
+        Some(est) -> est,
+        None -> estimateLiveTokens(nextEntries, nextComp),
+    };
     Ok(SessionState {
         ..session,
+        generation: nextGen,
+        compactedThrough: nextComp,
         lastCallAtMs: nextLastCall,
-        estPromptTokens: estimateLiveTokens(nextEntries, session.compactedThrough),
+        estPromptTokens: nextEst,
         entries: nextEntries,
     })
 }
@@ -784,29 +1424,8 @@ pub def newSessionAppendCursor(): SessionAppendCursor = SessionAppendCursor {
     resyncCount: cell 0,
 }
 
-def scanSessionSeqAndGen(raw: String): (Int, Int) = {
-    let maxSeq = cell 0;
-    let maxGen = cell 1;
-    forEach(strSplitChar(raw, '\n'), (line: String) -> {
-        let trimmed = strTrim(line);
-        if (trimmed != "") {
-            match jsonParse(trimmed) {
-                Ok(v) -> {
-                    let sq = valInt(v, "seq", 0);
-                    let gn = valInt(v, "generation", 1);
-                    if (sq > @maxSeq) { maxSeq <- sq };
-                    if (gn > @maxGen) { maxGen <- gn }
-                },
-                Err(_) -> (),
-            }
-        }
-    });
-    (@maxSeq, @maxGen)
-}
-
 /// Append a single `TranscriptEntry` using an in-memory `SessionAppendCursor` (call under
-/// `withTaskSessionLock` / `withSpaceSessionLock`). Skips full `.jsonl` JSON parsing whenever
-/// the file size matches `cursor.lastFileSize`, resyncing transparently if modified externally.
+/// `withTaskSessionLock` / `withSpaceSessionLock`) via true `O_APPEND` and O(1) cache write-through.
 pub def appendSessionEntryWithCursor(
     dataDir: String,
     sessionId: String,
@@ -815,31 +1434,54 @@ pub def appendSessionEntryWithCursor(
 ): Result TranscriptEntry String = {
     let _ = ensureLayout(dataDir)?;
     let p = sessionFilePath(dataDir, sessionId);
-    let diskSize = match fileSize(p) {
-        Some(sz) -> sz,
-        None -> 0,
-    };
-    let existing = if (fileExists(p)) {
-        match readFile(p) {
-            Ok(s) -> s,
-            Err(_) -> "",
-        }
-    } else {
-        ""
-    };
+    let (preSz0, preMt0) = statFileStamp(p);
+    let diskSize = if (preSz0 < 0) 0 else preSz0;
+    let actor = getSessionCacheActor();
     if (@(cursor.lastFileSize) != diskSize) {
-        let (maxSeq, maxGen) = scanSessionSeqAndGen(existing);
-        cursor.lastSeq <- maxSeq;
-        cursor.generation <- maxGen;
+        if (diskSize == 0) {
+            cursor.lastSeq <- 0;
+            cursor.generation <- 1
+        } else {
+            let _ = ensureSessionCached(dataDir, sessionId);
+            let (maxSeq, maxGen) = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+                Some(cs) -> (@(cs.maxSeq), @(cs.generation)),
+                None -> (0, 1),
+            });
+            cursor.lastSeq <- maxSeq;
+            cursor.generation <- maxGen
+        };
         cursor.resyncCount <- @(cursor.resyncCount) + 1
     };
     let nextSq = @(cursor.lastSeq) + 1;
     let gen = @(cursor.generation);
     let entry = makeEntry(nextSq, gen);
-    let line = jsonStringify(encodeEntry(entry)) + "\n";
-    let _ = writeFileAtomic(p, existing + line)?;
+    let skipNlCheck = if (diskSize == 0) {
+        true
+    } else {
+        actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+            Some(cs) -> @(cs.fileSize) == preSz0 && @(cs.mtimeMs) == preMt0 && @(cs.endsWithNewline),
+            None -> false,
+        })
+    };
+    let line = jsonStringify(encodeEntry(entry));
+    let _ = appendFileJsonlLine(p, line, !skipNlCheck)?;
+    let (newSz, newMt) = statFileStamp(p);
+    let nowMono = monotonicMs();
+    let _ = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+        Some(cs) if (@(cs.fileSize) == preSz0 && @(cs.mtimeMs) == preMt0) -> {
+            let nv = @(st.nextVersion) + 1;
+            st.nextVersion <- nv;
+            let _ = cachedSessionAppendEntryInActor(cs, entry, newSz, newMt, nv, nowMono);
+            ()
+        },
+        Some(_) -> {
+            let _ = mapRemove(st.sessions, p);
+            ()
+        },
+        None -> (),
+    });
     cursor.lastSeq <- nextSq;
-    cursor.lastFileSize <- strLen(existing) + strLen(line);
+    cursor.lastFileSize <- if (newSz < 0) diskSize + strLen(line) + 1 else newSz;
     Ok(entry)
 }
 
@@ -856,6 +1498,112 @@ def mergeUniqueTopicIds(existing: List String, added: List String): (List String
     (listRev(@outRev), @changed)
 }
 
+/// Apply a batched map of `(seq, addTopicIds)` updates to `<sessionId>.jsonl` in a single atomic rewrite
+/// (only rewriting disk when at least one entry actually changes) and updating the hot session cache in-place.
+/// Caller should hold `spaceSessionLock`.
+pub def batchUpdateSessionEntryTopicIds(
+    dataDir: String,
+    sessionId: String,
+    updates: List (Int, List String)
+): Result Bool String = {
+    let seqMap: Map Int (List String) = mapNew();
+    forEach(updates, (pair: (Int, List String)) -> match pair {
+        (sq, rawTopics) if (sq > 0) -> {
+            let existing = match mapGet(seqMap, sq) { Some(xs) -> xs, None -> Nil };
+            let (merged, _) = mergeUniqueTopicIds(existing, rawTopics);
+            match merged {
+                Nil -> (),
+                Cons(_, _) -> mapInsert(seqMap, sq, merged),
+            }
+        },
+        _ -> (),
+    });
+    if (mapLen(seqMap) == 0) {
+        Ok(false)
+    } else {
+        let p = sessionFilePath(dataDir, sessionId);
+        if (!fileExists(p)) {
+            Ok(false)
+        } else {
+            let (preSz, preMt) = statFileStamp(p);
+            let raw = readFile(p)?;
+            let outBuf = bytesNew();
+            let changed = cell false;
+            let updatedEntriesRev: Cell (List (Int, List String)) = cell Nil;
+            forEach(strSplitChar(raw, '\n'), (rawLn: String) -> {
+                let ln = strTrim(rawLn);
+                if (ln != "") {
+                    let outLine = match jsonParse(ln) {
+                        Ok(v) -> match decodeEntry(v) {
+                            Some(e) -> match mapGet(seqMap, e.seq) {
+                                Some(addIds) -> {
+                                    let (merged, didChange) = mergeUniqueTopicIds(e.topicIds, addIds);
+                                    if (didChange) {
+                                        changed <- true;
+                                        updatedEntriesRev <- Cons((e.seq, merged), @updatedEntriesRev);
+                                        jsonStringify(encodeEntry(TranscriptEntry { ..e, topicIds: merged }))
+                                    } else {
+                                        ln
+                                    }
+                                },
+                                None -> ln,
+                            },
+                            None -> ln,
+                        },
+                        Err(_) -> ln,
+                    };
+                    let _ = bytesPushStr(outBuf, outLine);
+                    let _ = bytesPushStr(outBuf, "\n");
+                    ()
+                }
+            });
+            if (@changed) {
+                let _ = writeFileAtomic(p, bytesToString(outBuf))?;
+                let (newSz, newMt) = statFileStamp(p);
+                let updatedList = listRev(@updatedEntriesRev);
+                let nowMono = monotonicMs();
+                let actor = getSessionCacheActor();
+                let _ = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+                    Some(cs) if (@(cs.fileSize) == preSz && @(cs.mtimeMs) == preMt) -> {
+                        let updMap: Map Int (List String) = mapNew();
+                        forEach(updatedList, (pair: (Int, List String)) -> match pair {
+                            (sq, tids) -> mapInsert(updMap, sq, tids),
+                        });
+                        let n = vecLen(cs.entries);
+                        let i = cell 0;
+                        while (@i < n) {
+                            match vecGet(cs.entries, @i) {
+                                Some(e) -> match mapGet(updMap, e.seq) {
+                                    Some(newTids) -> vecSet(cs.entries, @i, TranscriptEntry { ..e, topicIds: newTids }),
+                                    None -> (),
+                                },
+                                None -> (),
+                            };
+                            i <- @i + 1
+                        };
+                        cs.fileSize <- newSz;
+                        cs.mtimeMs <- newMt;
+                        cs.endsWithNewline <- true;
+                        let nv = @(st.nextVersion) + 1;
+                        st.nextVersion <- nv;
+                        cs.contentVersion <- nv;
+                        cs.lastAccessMonoMs <- nowMono;
+                        cs.entriesListCache <- None
+                    },
+                    Some(_) -> {
+                        let _ = mapRemove(st.sessions, p);
+                        ()
+                    },
+                    None -> (),
+                });
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
 /// Tag specific transcript sequence numbers in `<sessionId>.jsonl` with additional `topic_ids`
 /// (atomically rewriting only when at least one entry actually changes). Caller should hold `spaceSessionLock`.
 pub def updateSessionEntryTopicIds(
@@ -863,55 +1611,8 @@ pub def updateSessionEntryTopicIds(
     sessionId: String,
     targetSeqs: List Int,
     addTopicIds: List String
-): Result Bool String = {
-    let cleanTopics = listFilterMap(addTopicIds, (s: String) -> {
-        let t = strTrim(s);
-        if (t != "") Some(t) else None
-    });
-    match (targetSeqs, cleanTopics) {
-        (Nil, _) -> Ok(false),
-        (_, Nil) -> Ok(false),
-        _ -> {
-            let p = sessionFilePath(dataDir, sessionId);
-            if (!fileExists(p)) {
-                Ok(false)
-            } else {
-                let raw = readFile(p)?;
-                let outBuf = bytesNew();
-                let changed = cell false;
-                forEach(strSplitChar(raw, '\n'), (rawLn: String) -> {
-                    let ln = strTrim(rawLn);
-                    if (ln != "") {
-                        let outLine = match jsonParse(ln) {
-                            Ok(v) -> match decodeEntry(v) {
-                                Some(e) if (listAny(targetSeqs, (sq: Int) -> sq == e.seq)) -> {
-                                    let (merged, didChange) = mergeUniqueTopicIds(e.topicIds, cleanTopics);
-                                    if (didChange) {
-                                        changed <- true;
-                                        jsonStringify(encodeEntry(TranscriptEntry { ..e, topicIds: merged }))
-                                    } else {
-                                        ln
-                                    }
-                                },
-                                _ -> ln,
-                            },
-                            Err(_) -> ln,
-                        };
-                        let _ = bytesPushStr(outBuf, outLine);
-                        let _ = bytesPushStr(outBuf, "\n");
-                        ()
-                    }
-                });
-                if (@changed) {
-                    let _ = writeFileAtomic(p, bytesToString(outBuf))?;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-        },
-    }
-}
+): Result Bool String =
+    batchUpdateSessionEntryTopicIds(dataDir, sessionId, listMap(targetSeqs, (sq: Int) -> (sq, addTopicIds)))
 
 /// Remove specific `topic_ids` from the given transcript sequence numbers in `<sessionId>.jsonl`
 /// (atomically rewriting only when at least one entry actually changes). Caller should hold `spaceSessionLock`.
@@ -933,6 +1634,8 @@ pub def removeSessionEntryTopicIds(
             if (!fileExists(p)) {
                 Ok(false)
             } else {
+                let targetMap: Map Int Bool = mapNew();
+                forEach(targetSeqs, (sq: Int) -> mapInsert(targetMap, sq, true));
                 let raw = readFile(p)?;
                 let outBuf = bytesNew();
                 let changed = cell false;
@@ -941,7 +1644,7 @@ pub def removeSessionEntryTopicIds(
                     if (ln != "") {
                         let outLine = match jsonParse(ln) {
                             Ok(v) -> match decodeEntry(v) {
-                                Some(e) if (listAny(targetSeqs, (sq: Int) -> sq == e.seq)) -> {
+                                Some(e) if (match mapGet(targetMap, e.seq) { Some(true) -> true, _ -> false }) -> {
                                     let kept = listFilter(e.topicIds, (tid: String) -> !contains(cleanDrop, tid));
                                     if (listLen(kept) != listLen(e.topicIds)) {
                                         changed <- true;
@@ -961,6 +1664,7 @@ pub def removeSessionEntryTopicIds(
                 });
                 if (@changed) {
                     let _ = writeFileAtomic(p, bytesToString(outBuf))?;
+                    invalidateSessionCache(dataDir, sessionId);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -1017,6 +1721,7 @@ pub def remapSessionEntryTopicId(
             });
             if (@changed) {
                 let _ = writeFileAtomic(p, bytesToString(outBuf))?;
+                invalidateSessionCache(dataDir, sessionId);
                 Ok(true)
             } else {
                 Ok(false)
@@ -1035,51 +1740,89 @@ def memoryPath(dataDir: String): String = pathJoin(dataDir, "WORKSPACE_MEMORY.md
 pub def spaceMemoryPath(dataDir: String, spaceId: String): String =
     pathJoin(pathJoin(pathJoin(dataDir, "spaces"), normalizeSpaceId(spaceId)), "MEMORY.md")
 
+data CachedMemoryEntry {
+    path: String,
+    size: Int,
+    mtimeMs: Int,
+    mem: WorkspaceMemory,
+}
+
+def memoryCacheBox: MVar (List CachedMemoryEntry) = mvarNew(Nil)
+def memoryWriteSeq: AtomicInt = atomicNew(0)
+
+pub def memoryFileStamp(dataDir: String): String = {
+    let (sz, mt) = statFileStamp(memoryPath(dataDir));
+    intToStr(atomicLoad(memoryWriteSeq)) + ":" + intToStr(sz) + ":" + intToStr(mt)
+}
+
+pub def spaceMemoryFileStamp(dataDir: String, spaceId: String): String = {
+    let (sz, mt) = statFileStamp(spaceMemoryPath(dataDir, spaceId));
+    intToStr(atomicLoad(memoryWriteSeq)) + ":" + intToStr(sz) + ":" + intToStr(mt)
+}
+
 def loadMemoryFromPath(p: String): WorkspaceMemory = {
-    if (!fileExists(p)) {
+    let (sz, mt) = statFileStamp(p);
+    if (sz < 0) {
         WorkspaceMemory { version: 0, updatedAtMs: 0, content: "" }
     } else {
-        match readFile(p) {
-            Err(_) -> WorkspaceMemory { version: 0, updatedAtMs: 0, content: "" },
-            Ok(raw) -> {
-                let lines = strSplitChar(raw, '\n');
-                let ver = cell 1;
-                let ts = cell 0;
-                let body = bytesNew();
-                let first = cell true;
-                forEach(lines, (line: String) -> {
-                    if (@first && strStartsWith(line, "<!-- loom-memory:")) {
-                        forEach(strSplitChar(line, ':'), (part: String) -> {
-                            if (strStartsWith(part, "v=")) {
-                                match parseInt(strSlice(part, 2, strLen(part))) {
-                                    Ok(v) -> ver <- v,
-                                    Err(_) -> (),
+        let cur = mvarTake(memoryCacheBox);
+        let hitOpt = findMap(cur, (e: CachedMemoryEntry) ->
+            if (e.path == p && e.size == sz && e.mtimeMs == mt) Some(e.mem) else None
+        );
+        mvarPut(memoryCacheBox, cur);
+        match hitOpt {
+            Some(m) -> m,
+            None -> match readFile(p) {
+                Err(_) -> WorkspaceMemory { version: 0, updatedAtMs: 0, content: "" },
+                Ok(raw) -> {
+                    let lines = strSplitChar(raw, '\n');
+                    let ver = cell 1;
+                    let ts = cell 0;
+                    let body = bytesNew();
+                    let first = cell true;
+                    forEach(lines, (line: String) -> {
+                        if (@first && strStartsWith(line, "<!-- loom-memory:")) {
+                            forEach(strSplitChar(line, ':'), (part: String) -> {
+                                if (strStartsWith(part, "v=")) {
+                                    match parseInt(strSlice(part, 2, strLen(part))) {
+                                        Ok(v) -> ver <- v,
+                                        Err(_) -> (),
+                                    }
+                                } else if (strStartsWith(part, "ts=")) {
+                                    let restStr = strSlice(part, 3, strLen(part));
+                                    let numPart = match strSplitChar(restStr, ' ') {
+                                        Cons(h, _) -> h,
+                                        Nil -> restStr,
+                                    };
+                                    match parseInt(numPart) {
+                                        Ok(t) -> ts <- t,
+                                        Err(_) -> (),
+                                    }
                                 }
-                            } else if (strStartsWith(part, "ts=")) {
-                                let restStr = strSlice(part, 3, strLen(part));
-                                let numPart = match strSplitChar(restStr, ' ') {
-                                    Cons(h, _) -> h,
-                                    Nil -> restStr,
-                                };
-                                match parseInt(numPart) {
-                                    Ok(t) -> ts <- t,
-                                    Err(_) -> (),
-                                }
-                            }
-                        });
-                        first <- false
-                    } else {
-                        first <- false;
-                        let _ = bytesPushStr(body, line);
-                        let _ = bytesPushStr(body, "\n");
-                        ()
-                    }
-                });
-                WorkspaceMemory {
-                    version: @ver,
-                    updatedAtMs: @ts,
-                    content: strTrim(bytesToString(body)),
-                }
+                            });
+                            first <- false
+                        } else {
+                            first <- false;
+                            let _ = bytesPushStr(body, line);
+                            let _ = bytesPushStr(body, "\n");
+                            ()
+                        }
+                    });
+                    let mem = WorkspaceMemory {
+                        version: @ver,
+                        updatedAtMs: @ts,
+                        content: strTrim(bytesToString(body)),
+                    };
+                    let cur2 = mvarTake(memoryCacheBox);
+                    let cleaned = listFilter(cur2, (e: CachedMemoryEntry) -> e.path != p);
+                    mvarPut(memoryCacheBox, takeFirstN(Cons(CachedMemoryEntry {
+                        path: p,
+                        size: sz,
+                        mtimeMs: mt,
+                        mem: mem,
+                    }, cleaned), 32));
+                    mem
+                },
             },
         }
     }
@@ -1090,16 +1833,32 @@ pub def loadMemory(dataDir: String): WorkspaceMemory = loadMemoryFromPath(memory
 pub def loadSpaceMemory(dataDir: String, spaceId: String): WorkspaceMemory =
     loadMemoryFromPath(spaceMemoryPath(dataDir, spaceId))
 
+def cachePutMemory(p: String, mem: WorkspaceMemory): Void = {
+    let (sz, mt) = statFileStamp(p);
+    let _ = atomicAdd(memoryWriteSeq, 1);
+    let cur = mvarTake(memoryCacheBox);
+    let cleaned = listFilter(cur, (e: CachedMemoryEntry) -> e.path != p);
+    mvarPut(memoryCacheBox, takeFirstN(Cons(CachedMemoryEntry {
+        path: p,
+        size: sz,
+        mtimeMs: mt,
+        mem: mem,
+    }, cleaned), 32))
+}
+
 pub def saveMemory(dataDir: String, prevVersion: Int, content: String, nowMs: Int): Result WorkspaceMemory String = {
     let _ = ensureLayout(dataDir)?;
     let nextVer = prevVersion + 1;
     let header = "<!-- loom-memory:v=" + intToStr(nextVer) + ":ts=" + intToStr(nowMs) + " -->\n";
-    let _ = writeFileAtomic(memoryPath(dataDir), header + content + "\n")?;
-    Ok(WorkspaceMemory {
+    let p = memoryPath(dataDir);
+    let _ = writeFileAtomic(p, header + content + "\n")?;
+    let res = WorkspaceMemory {
         version: nextVer,
         updatedAtMs: nowMs,
         content: content,
-    })
+    };
+    cachePutMemory(p, WorkspaceMemory { ..res, content: strTrim(content) });
+    Ok(res)
 }
 
 pub def saveSpaceMemory(
@@ -1115,12 +1874,15 @@ pub def saveSpaceMemory(
     let _ = mkdirAll(spDir)?;
     let nextVer = prevVersion + 1;
     let header = "<!-- loom-memory:v=" + intToStr(nextVer) + ":ts=" + intToStr(nowMs) + " -->\n";
-    let _ = writeFileAtomic(pathJoin(spDir, "MEMORY.md"), header + content + "\n")?;
-    Ok(WorkspaceMemory {
+    let p = pathJoin(spDir, "MEMORY.md");
+    let _ = writeFileAtomic(p, header + content + "\n")?;
+    let res = WorkspaceMemory {
         version: nextVer,
         updatedAtMs: nowMs,
         content: content,
-    })
+    };
+    cachePutMemory(p, WorkspaceMemory { ..res, content: strTrim(content) });
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,11 +1980,7 @@ def truncateUtf8Bytes(s: String, maxBytes: Int): (String, Bool) = {
     if (maxBytes <= 0 || n <= maxBytes) {
         (s, false)
     } else {
-        let endIdx = cell maxBytes;
-        while (@endIdx > 0 && strByteAt(s, @endIdx) >= 128 && strByteAt(s, @endIdx) < 192) {
-            endIdx <- @endIdx - 1
-        };
-        (strTrim(strSlice(s, 0, @endIdx)), true)
+        (strTrim(strSlice(s, 0, utf8SafeCut(s, maxBytes))), true)
     }
 }
 
@@ -1420,21 +2178,81 @@ def decodeComposerDraftEntry(dataDir: String, rawKey: String, v: Value): Option 
         },
     }
 
+data CachedDraftsEntry {
+    path: String,
+    size: Int,
+    mtimeMs: Int,
+    drafts: List ComposerDraft,
+}
+
+def draftsCacheBox: MVar (List CachedDraftsEntry) = mvarNew(Nil)
+def draftsWriteSeq: AtomicInt = atomicNew(0)
+
+pub def draftsFileStamp(dataDir: String): String = {
+    let (sz, mt) = statFileStamp(draftsFilePath(dataDir));
+    let artMt = match fileMtimeMs(pathJoin(dataDir, "artifacts")) { Ok(m) -> m, Err(_) -> 0 };
+    intToStr(atomicLoad(draftsWriteSeq)) + ":" + intToStr(sz) + ":" + intToStr(mt) + ":" + intToStr(artMt)
+}
+
+def pruneMissingDraftAttachments(dataDir: String, ds: List ComposerDraft): List ComposerDraft =
+    listFilterMap(ds, (d: ComposerDraft) -> match d.attachments {
+        Nil -> Some(d),
+        Cons(_, _) -> {
+            let validAtts = filterValidDraftAttachments(dataDir, d.attachments);
+            let next = ComposerDraft { ..d, attachments: validAtts };
+            if (isComposerDraftEmpty(next)) None else Some(next)
+        },
+    })
+
 /// Load all valid non-empty persisted composer drafts from `<dataDir>/drafts.json`,
-/// filtering out any missing/deleted artifact references.
-pub def loadDrafts(dataDir: String): List ComposerDraft =
-    match loadJsonValue(draftsFilePath(dataDir)) {
-        Some(VObj(entries)) -> listFilterMap(entries, (pair: (String, Value)) -> match pair {
-            (k, v) -> decodeComposerDraftEntry(dataDir, k, v),
-        }),
-        _ -> Nil,
+/// filtering out any missing/deleted artifact references (cached by `(size, mtimeMs)`).
+pub def loadDrafts(dataDir: String): List ComposerDraft = {
+    let p = draftsFilePath(dataDir);
+    let (sz, mt) = statFileStamp(p);
+    let cur = mvarTake(draftsCacheBox);
+    let hitOpt = findMap(cur, (e: CachedDraftsEntry) ->
+        if (e.path == p && e.size == sz && e.mtimeMs == mt) Some(e.drafts) else None
+    );
+    mvarPut(draftsCacheBox, cur);
+    match hitOpt {
+        Some(ds) -> pruneMissingDraftAttachments(dataDir, ds),
+        None -> {
+            let ds = match loadJsonValue(p) {
+                Some(VObj(entries)) -> listFilterMap(entries, (pair: (String, Value)) -> match pair {
+                    (k, v) -> decodeComposerDraftEntry(dataDir, k, v),
+                }),
+                _ -> Nil,
+            };
+            let cur2 = mvarTake(draftsCacheBox);
+            let cleaned = listFilter(cur2, (e: CachedDraftsEntry) -> e.path != p);
+            mvarPut(draftsCacheBox, takeFirstN(Cons(CachedDraftsEntry {
+                path: p,
+                size: sz,
+                mtimeMs: mt,
+                drafts: ds,
+            }, cleaned), 16));
+            ds
+        },
     }
+}
 
 /// Atomically persist the full non-empty composer drafts map to `<dataDir>/drafts.json`.
 pub def saveDrafts(dataDir: String, drafts: List ComposerDraft): Result Void String = {
     let nonEmpty = listFilter(drafts, (d: ComposerDraft) -> !isComposerDraftEmpty(d));
     let fields = listMap(nonEmpty, (d: ComposerDraft) -> (d.targetKey, encodeComposerDraftValue(d)));
-    saveJsonPrettyFile(dataDir, draftsFilePath(dataDir), VObj(fields))
+    let p = draftsFilePath(dataDir);
+    let _ = saveJsonPrettyFile(dataDir, p, VObj(fields))?;
+    let (sz, mt) = statFileStamp(p);
+    let _ = atomicAdd(draftsWriteSeq, 1);
+    let cur = mvarTake(draftsCacheBox);
+    let cleaned = listFilter(cur, (e: CachedDraftsEntry) -> e.path != p);
+    mvarPut(draftsCacheBox, takeFirstN(Cons(CachedDraftsEntry {
+        path: p,
+        size: sz,
+        mtimeMs: mt,
+        drafts: nonEmpty,
+    }, cleaned), 16));
+    Ok(())
 }
 
 /// Upsert or prune a single target's composer draft with multi-quote support in `<dataDir>/drafts.json`.
