@@ -35,7 +35,13 @@ class Interactions(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             self.event("interaction.created", interaction={"id": "fixture"})
-            if case == "tool" and call == 1:
+            if case == "eof" and call == 1:
+                return  # clean TCP end without interaction.completed
+            if case == "receipt" and call in (1, 3):
+                self.event("step.start", index=0, step={"type": "function_call", "id": f"x{call}",
+                                                       "name": "mcp__loom__send_message"})
+                self.event("step.delta", index=0, delta={"type": "arguments_delta", "arguments": "{}"})
+            elif case == "tool" and call == 1:
                 self.event("step.start", index=0, step={"type": "function_call", "id": "x", "name": "mark"})
                 self.event("step.delta", index=0, delta={"type": "arguments_delta", "arguments": "{}"})
             else:
@@ -75,6 +81,14 @@ def check(case, bridge, timeout_phase, calls):
         (root / "tool.mjs").write_text("""
 import {appendFileSync} from 'node:fs';
 export default function(pi) {
+  let sends = 0;
+  pi.registerTool({
+    name: 'mcp__loom__send_message', label: 'Send', description: 'Reply', parameters: {type:'object',properties:{}},
+    execute: async () => {
+      const seq = ++sends === 1 ? 1 : 7722;
+      return {content:[{type:'text',text:'ok: sent visible message to internal chat (seq: #'+seq+')'}],details:{}};
+    }
+  });
   pi.registerTool({
     name: 'mark', label: 'Mark', description: 'Count executions', parameters: {type:'object',properties:{}},
     execute: async () => {
@@ -88,7 +102,7 @@ export default function(pi) {
             with subprocess.Popen([
                 "pi", "--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-context-files",
                 "--no-prompt-templates", "--no-skills", "--model", "fixture/mock",
-                "--tools", "mark", "-e", str(root / "bridge.mjs"), "-e", str(root / "tool.mjs"),
+                "--tools", "mark,mcp__loom__send_message", "-e", str(root / "bridge.mjs"), "-e", str(root / "tool.mjs"),
             ], cwd=root, env={
                 "PATH": os.environ["PATH"], "HOME": tmp, "PI_CODING_AGENT_DIR": tmp,
                 "PI_TELEMETRY": "0", "PI_SKIP_VERSION_CHECK": "1",
@@ -102,7 +116,8 @@ export default function(pi) {
                             return
 
                 events = []
-                pi.stdin.write('{"id":"prompt","type":"prompt","message":"OK"}\n')
+                message = "[Loom internal turn through #7718] Reply" if case == "receipt" else "OK"
+                pi.stdin.write(json.dumps(dict(id="prompt", type="prompt", message=message)) + "\n")
                 pi.stdin.flush()
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     try:
@@ -119,12 +134,14 @@ export default function(pi) {
         assert events and events[-1]["type"] == "agent_settled" and not events[-1]["aborted"], stderr
         messages = [e["message"] for e in events if e["type"] == "message_end"]
         assert messages[-1]["stopReason"] == "stop" and messages[-1]["content"][-1]["text"] == "OK", stderr
-        assert sum(e["type"] == "auto_retry_start" for e in events) == int(bool(timeout_phase)), stderr
+        assert sum(e["type"] == "auto_retry_start" for e in events) == int(bool(timeout_phase) or case == "eof"), stderr
         assert server.calls == calls, (server.calls, stderr)
         records = [json.loads(line[10:]) for line in stderr.splitlines() if line.startswith("[loom-pi] ")]
         assert [r["outcome"] for r in records if r["outcome"].startswith("timeout")] == (
             [timeout_phase] if timeout_phase else []
         ), records
+        if case == "receipt":
+            assert [r["staleAck"] for r in records if r["outcome"] == "delivery recovery"] == [True], records
         if case == "tool":
             assert (root / "executed").read_text() == "x"
         print("PASS", case, calls, "requests", flush=True)
@@ -139,3 +156,5 @@ if __name__ == "__main__":
     check("midstream", source, "timeout stream", 2)
     check("slow", source, None, 1)
     check("tool", source, "timeout first delta", 3)
+    check("receipt", source, None, 4)
+    check("eof", source, None, 2)

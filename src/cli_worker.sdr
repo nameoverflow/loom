@@ -40,7 +40,7 @@ use runtime.{
     advanceSpaceRouterStep, advanceTaskStep,
     bumpHubVersion, clearSpaceRouterTurnContext, clearTaskProgress, clearTaskSteerSeqs, disposePersistentSession, evictPersistentHandle,
     getHubShimBin, getPersistentActiveTurnId, getPersistentCurrentModelId, getPersistentRemoteSessionId,
-    getPersistentSession, getServerApiEndpoint, hubAccountPool, isHubDraining, isPersistentHandleClosed,
+    getPersistentSession, getRouterApiEndpoint, getServerApiEndpoint, hubAccountPool, isHubDraining, isPersistentHandleClosed,
     isShimBackedPersistentHandle, isSpaceRouterAborted, markPersistentOffsetPersisted, markPersistentOffsetPersistedThrottled, markSpaceRouterShimHosted,
     markSpaceRouterWakePending, markTaskShimHosted, newStandaloneHub, putPersistentSession,
     registerShimTaskCancel, registerSlidingChildDeadline, registerSlidingShimDeadline, registerTaskChild,
@@ -67,6 +67,7 @@ use shim.{
     unixShutdown,
 }
 use usage.{recordUsageWithHub}
+use pi_bridge.{piReplyPrefix, piReplyPrompt}
 use mcp.{withBuiltinLoomMcp, withBuiltinLoomRouterMcpForSpace}
 use accounts.{
     AccountLease, AgyStructuredError, FailAuth, FailRateLimit,
@@ -83,7 +84,7 @@ use models.{
     routingAccountPool, workerBackendForProvider,
 }
 use failover.{
-    FailoverDone, FailoverDowngradeModel, FailoverErr, FailoverNextAccount, FailoverHooks, FailoverRetryAuth,
+    FailoverDone, FailoverTerminal, FailoverDowngradeModel, FailoverErr, FailoverNextAccount, FailoverHooks, FailoverRetryAuth,
     FailoverRetryModelOnNextAccount, FailoverRetryRateLimit, FailoverSpec,
     decideFailoverAction, defaultFailoverHooks, recordAccountFailureCooldown,
     runWithAccountFailover,
@@ -577,7 +578,6 @@ def runPersistentWorkerAttempt(
                 acc.name,
                 resolveActiveModel,
                 persistTaskSid,
-                () -> (),
                 false,
                 () -> markPersistentOffsetPersistedThrottled(handle, atomicLoad(handle.lastConsumedOffset), 2000)
             );
@@ -1088,7 +1088,6 @@ def makePersistentEventHandlerEx(
     accountName: String,
     resolveModel: () -> String,
     onSessionId: (String) -> Void,
-    onSendMessageOk: () -> Void,
     preseedFromSession: Bool,
     onPersisted: () -> Void
 ): (PersistentEvent) -> Void = {
@@ -1204,9 +1203,6 @@ def makePersistentEventHandlerEx(
                     else "tool"
                 } else {
                     if (toolName != "") toolName else "tool"
-                };
-                if (isRouter && effName == "send_message" && !isError && !strContains(output, "held:")) {
-                    onSendMessageOk()
                 };
                 appendLocked((sq, gn) -> toolResultEntry(
                     sq, nowMs(), gn, clipTraceText(output, 4000), effName, callId, !isError, durationMs
@@ -3364,12 +3360,16 @@ data CliRouterAttemptResult {
     RouterAttemptDetached,
 }
 
+// Verify delivery against the destination transcript. Both fresh
+// and reattached turns must see a new visible entry in the owning Space.
 def interpretRouterPersistentTurn(
+    dataDir: String,
     hub: RuntimeHub,
     sid: String,
     sessId: String,
     discoveredSid: String,
-    sawSentVisible: Bool,
+    sentMaxSeq: Int,
+    prompt: String,
     turnRes: PersistentTurnResult
 ): CliRouterAttemptResult = match turnRes {
     PTurnDetached -> RouterAttemptDetached,
@@ -3385,7 +3385,21 @@ def interpretRouterPersistentTurn(
                 Nil -> (),
             };
             let finalSid = if (sessionId != "") sessionId else discoveredSid;
-            if (!sawSentVisible) {
+            let entries = loadSession(dataDir, sessId).entries;
+            let after = listFilter(entries, (e: TranscriptEntry) -> e.seq > sentMaxSeq);
+            let visible = listAny(after, (e: TranscriptEntry) -> e.role == RoleAssistant && e.toolName == "send_message");
+            let pending = listAny(after, (e: TranscriptEntry) -> e.role == RoleUser);
+            let sent = listAny(after, (e: TranscriptEntry) ->
+                e.role == RoleToolResult && e.toolName == "send_message" && !strStartsWith(e.content, "ok: withdrew card"));
+            if (!visible && !pending && (sent || (strStartsWith(prompt, piReplyPrefix()) && strTrim(text) != "NO_REPLY"))) {
+                // The bridge has already had its one opportunity to continue.
+                // Never restart a turn with uncertain delivery or replay its tools.
+                RouterAttemptErr {
+                    err: "No visible reply in " + sessId + " after #" + intToStr(sentMaxSeq)
+                        + (if (sent) " (send_message delivery unconfirmed)" else " (Pi stopped without send_message)"),
+                    hadSideEffects: true,
+                }
+            } else if (!visible) {
                 let logText = if (strTrim(logFilePath) != "" && fileExists(logFilePath)) {
                     match readFile(logFilePath) { Ok(s) -> s, Err(_) -> "" }
                 } else {
@@ -3396,7 +3410,7 @@ def interpretRouterPersistentTurn(
                         let _ = disposePersistentSession(hub, sessId);
                         RouterAttemptErr {
                             err: "loom MCP tools lost: " + reason,
-                            hadSideEffects: false,
+                            hadSideEffects: hadSideEffects,
                         }
                     },
                     None -> RouterAttemptOk { sid: finalSid, text: text },
@@ -3413,7 +3427,7 @@ def interpretRouterPersistentTurn(
             let effErr = if (toolsLost) "loom MCP tools lost: " + err else err;
             RouterAttemptErr {
                 err: effErr,
-                hadSideEffects: hadSideEffects && !toolsLost,
+                hadSideEffects: hadSideEffects,
             }
         },
     },
@@ -3443,12 +3457,12 @@ def runSingleCliRouterAttempt(
 ): CliRouterAttemptResult = {
     let sid = normalizeSpaceId(spaceId);
     let sessId = routerSessionIdForSpace(sid);
-    let (apiUrl, apiTok) = getServerApiEndpoint(hub);
+    let (apiUrl, apiTok) = getRouterApiEndpoint(hub);
     let artifactsDir = pathJoin(cfg.dataDir, "artifacts");
     let mcpPerProc = withBuiltinLoomRouterMcpForSpace(cfg.dataDir, sid, apiUrl, apiTok, sourceJson, seenUserSeq, cfg.mcpServers, true);
 
     let env0 = [("LOOM_MCP_ROLE", "router"), ("LOOM_ROUTER_SPACE_ID", sid), ("LOOM_DATA_DIR", cfg.dataDir)];
-    let env1 = if (apiUrl != "") listAppend(env0, [("LOOM_API_URL", apiUrl)]) else env0;
+    let env1 = if (apiUrl != "") listAppend(env0, [("LOOM_API_URL", apiUrl), ("LOOM_ROUTER_LIVE_DIR", cfg.dataDir)]) else env0;
     let env2 = if (apiTok != "") listAppend(env1, [("LOOM_API_TOKEN", apiTok)]) else env1;
     let env3 = if (strTrim(sourceJson) != "") listAppend(env2, [("LOOM_ROUTER_SOURCE_JSON", strTrim(sourceJson))]) else env2;
     let loomEnv = if (seenUserSeq > 0) listAppend(env3, [("LOOM_ROUTER_SEEN_USER_SEQ", intToStr(seenUserSeq))]) else env3;
@@ -3460,6 +3474,10 @@ def runSingleCliRouterAttempt(
     let hasImgs = match imagePaths { Nil -> false, Cons(_, _) -> true };
     let addDirs = if (hasImgs && strTrim(artifactsDir) != "") [artifactsDir] else Nil;
 
+    let guardedPrompt = if (engine == EnginePi && sentMaxSeq > 0 && match jsonParse(sourceJson) {
+        Ok(src) -> valStr(src, "kind", "") == "internal",
+        Err(_) -> false,
+    }) piReplyPrompt(sentMaxSeq, prompt) else prompt;
     let res = match protocolForCliEngine(engine) {
         Some(proto) -> {
             let openSpec = PersistentOpenSpec {
@@ -3485,7 +3503,6 @@ def runSingleCliRouterAttempt(
             };
             let isAborted = () -> isSpaceRouterAborted(hub, sid);
             let discoveredSid = cell resumeSid;
-            let sawSentVisible = cell false;
             let turnRes = runFreshPersistentTurn(hub, openSpec, None, isAborted,
                 (handle: PersistentHandle, openSid: String) -> {
                     markSpaceRouterShimHosted(hub, sid, isShimBackedPersistentHandle(handle));
@@ -3507,7 +3524,6 @@ def runSingleCliRouterAttempt(
                         acc.name,
                         resolveActiveModel,
                         (dsid: String) -> if (dsid != "") { discoveredSid <- dsid },
-                        () -> { sawSentVisible <- true },
                         false,
                         () -> markPersistentOffsetPersistedThrottled(handle, atomicLoad(handle.lastConsumedOffset), 2000)
                     );
@@ -3538,13 +3554,13 @@ def runSingleCliRouterAttempt(
                                 startReqId: stReqId,
                                 turnStartOffset: turnStartOff,
                                 turnStartedAtMs: nowTurnTs,
-                                promptText: prompt,
+                                promptText: guardedPrompt,
                                 sourceJson: sourceJson,
                                 seenUserSeq: seenUserSeq,
                             }),
                         });
                     PersistentTurnOptions {
-                        promptText: prompt,
+                        promptText: guardedPrompt,
                         imagePaths: imagePaths,
                         timeoutMs: resolveCliWorkerTimeoutMs(cfg.cliWorkerTimeoutMs),
                         attach: AttachFresh { onBeforeSendPrompt: onBeforePrompt },
@@ -3556,7 +3572,7 @@ def runSingleCliRouterAttempt(
                 PTurnDetached -> (),
                 _ -> markSpaceRouterShimHosted(hub, sid, false),
             };
-            interpretRouterPersistentTurn(hub, sid, sessId, @discoveredSid, @sawSentVisible, turnRes)
+            interpretRouterPersistentTurn(cfg.dataDir, hub, sid, sessId, @discoveredSid, sentMaxSeq, guardedPrompt, turnRes)
         },
         None -> {
             let baseCmd = match engine {
@@ -3632,6 +3648,9 @@ def runSingleCliRouterAttempt(
 pub def piRouterStreamFailure(err: String): Bool =
     err == "pi turn stalled (no output)"
         || strContains(err, "Google interactions connection timed out waiting for ")
+        || strStartsWith(err, "fetch failed")
+        || strContains(err, "ECONNRESET")
+        || strContains(err, "ENOTFOUND")
         || strContains(err, "UND_ERR_SOCKET")
         || strContains(err, "Google stream ended before interaction.completed")
 
@@ -3801,7 +3820,7 @@ pub def runCliRouterTurnForSpaceWithHub(
                         RouterAttemptErr { err: errMsg, hadSideEffects } -> {
                             let cls = classifyProviderFailure(errMsg);
                             if (isSpaceRouterAborted(hub, sid) || cls == FailRateLimit || cls == FailAuth || isTransientNetworkFailure(errMsg)
-                                || (accEngine == EnginePi && piRouterStreamFailure(errMsg))) {
+                                || (accEngine == EnginePi && (piRouterStreamFailure(errMsg) || !shouldResetPersistentResumeError(errMsg)))) {
                                 RouterAttemptErr { err: errMsg, hadSideEffects: hadSideEffects }
                             } else {
                                 // Resumed session expired/corrupted/incompatible (e.g. `unknown model key`,
@@ -3928,13 +3947,18 @@ pub def runCliRouterTurnForSpaceWithHub(
                     match runWithAccount(acc, modelDowngraded, false) {
                         RouterAttemptDetached -> FailoverDone(""),
                         RouterAttemptOk { sid: _, text: s } -> FailoverDone(s),
-                        RouterAttemptErr { err: errMsg, hadSideEffects: false }
-                            if (acc.providerKind == ProviderPiCli && piRouterStreamFailure(errMsg) && !isSpaceRouterAborted(hub, sid)) ->
+                        RouterAttemptErr { err: errMsg, hadSideEffects }
+                            if (hadSideEffects || isSpaceRouterAborted(hub, sid)) -> {
+                                recordAccountFailureCooldown(pool, effCfg, acc, effModelUsed, errMsg, nowMs());
+                                FailoverTerminal(errMsg)
+                            },
+                        RouterAttemptErr { err: errMsg, hadSideEffects: _ }
+                            if (acc.providerKind == ProviderPiCli && piRouterStreamFailure(errMsg)) ->
                             FailoverNextAccount(errMsg),
-                        RouterAttemptErr { err: errMsg, hadSideEffects } -> FailoverErr {
+                        RouterAttemptErr { err: errMsg, hadSideEffects: _ } -> FailoverErr {
                             err: errMsg,
                             modelUsed: effModelUsed,
-                            allowModelFallback: !hadSideEffects && !isSpaceRouterAborted(hub, sid),
+                            allowModelFallback: true,
                         },
                     }
                 }
@@ -4055,7 +4079,7 @@ pub def reattachCliWorkerTurnWithReady(
         let accNm = resolveShimAccountName(cfg.accounts, ctx.accountId);
         let onEv = makePersistentEventHandlerEx(
             cfg, hub, WorkerTarget(taskId), sessId, taskSpaceId, taskId, provLbl, ctx.accountId, accNm,
-            resolveReattachModel, persistTaskSid, () -> (), true,
+            resolveReattachModel, persistTaskSid, true,
             () -> markPersistentOffsetPersistedThrottled(handle, atomicLoad(handle.lastConsumedOffset), 2000)
         );
         let timeoutMs = resolveCliWorkerTimeoutMs(cfg.cliWorkerTimeoutMs);
@@ -4210,13 +4234,6 @@ pub def reattachCliRouterTurnWithReady(
     };
     onReady();
     let discoveredSid = cell ctx.remoteSessionId;
-    let sawSentVisible = cell false;
-    let preSess = loadSession(cfg.dataDir, sessId);
-    forEach(preSess.entries, (e: TranscriptEntry) -> {
-        if (e.seq > ctx.sentMaxSeq && e.role == RoleToolResult && e.toolName == "send_message" && e.ok && !strContains(e.content, "held:")) {
-            sawSentVisible <- true
-        }
-    });
     let resolveReattachRouterModel = () -> {
         let liveMdl = getPersistentCurrentModelId(handle);
         if (liveMdl != "") liveMdl else ctx.model
@@ -4236,7 +4253,6 @@ pub def reattachCliRouterTurnWithReady(
         accNm,
         resolveReattachRouterModel,
         (dsid: String) -> if (dsid != "") { discoveredSid <- dsid },
-        () -> { sawSentVisible <- true },
         true,
         () -> markPersistentOffsetPersistedThrottled(handle, atomicLoad(handle.lastConsumedOffset), 2000)
     );
@@ -4262,7 +4278,7 @@ pub def reattachCliRouterTurnWithReady(
                 releaseAccount(pool, ctx.accountId)
             };
             markSpaceRouterShimHosted(hub, sid, false);
-            let attemptRes = interpretRouterPersistentTurn(hub, sid, sessId, @discoveredSid, @sawSentVisible, turnRes);
+            let attemptRes = interpretRouterPersistentTurn(cfg.dataDir, hub, sid, sessId, @discoveredSid, ctx.sentMaxSeq, turn.promptText, turnRes);
             clearSpaceRouterTurnContext(hub, sid);
             let finalOut = match attemptRes {
                 RouterAttemptDetached -> Ok(""),
