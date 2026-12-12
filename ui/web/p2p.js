@@ -21,6 +21,9 @@
   const LARGE_BODY_THRESHOLD = 65536;
   const TTFB_TIMEOUT_SMALL_MS = 4500;
   const TTFB_TIMEOUT_LARGE_MS = 15000;
+  const BODY_IDLE_TIMEOUT_MS = 12000;
+  const BUFFERED_BODY_TIMEOUT_MS = 20000;
+  const BUFFERED_API_MAX_BYTES = 16777216;
   const MAX_CONSECUTIVE_TTFB_TIMEOUTS = 2;
 
   function isLocalHost(host) {
@@ -111,8 +114,9 @@
     for (const [id, entry] of pendingReqs.entries()) {
       pendingReqs.delete(id);
       if (entry.clearTtfb) entry.clearTtfb();
+      if (entry.clearBodyTimers) entry.clearBodyTimers();
       if (entry.cleanupAbort) entry.cleanupAbort();
-      if (!entry.headersReceived) {
+      if (!entry.headersResolved) {
         entry.rejectHeaders(new Error(reason));
       } else if (entry.controller) {
         try { entry.controller.error(new Error(reason)); } catch (_) {}
@@ -167,6 +171,73 @@
     }
   }
 
+  function concatUint8Arrays(chunks, totalBytes) {
+    const out = new Uint8Array(totalBytes);
+    let off = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], off);
+      off += chunks[i].byteLength;
+    }
+    return out;
+  }
+
+  async function finalizeBufferedResponse(entry) {
+    try {
+      const chunks = entry.bufferedChunks || [];
+      const totalBytes = entry.bufferedBytes || 0;
+      let bodyBytes;
+      if (entry.bufferedGunzip && totalBytes > 0 && typeof DecompressionStream === "function") {
+        const src = new ReadableStream({
+          start(controller) {
+            for (let i = 0; i < chunks.length; i++) {
+              if (chunks[i].byteLength > 0) controller.enqueue(chunks[i]);
+            }
+            controller.close();
+          },
+        });
+        const buf = await new Response(src.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+        bodyBytes = new Uint8Array(buf);
+      } else {
+        bodyBytes = concatUint8Arrays(chunks, totalBytes);
+      }
+      if (!entry.aborted) {
+        entry.headersResolved = true;
+        entry.resolveHeaders(new Response(bodyBytes, { status: entry.status, headers: entry.headers }));
+      }
+    } catch (err) {
+      if (!entry.aborted && !entry.headersResolved) {
+        entry.rejectHeaders(err instanceof Error ? err : new Error(String(err || "p2p body decode error")));
+      }
+    }
+  }
+
+  function promoteBufferedToStream(entry, reqId) {
+    entry.buffering = false;
+    const prevChunks = entry.bufferedChunks || [];
+    entry.bufferedChunks = null;
+    entry.bufferedBytes = 0;
+    const canGunzip = !!entry.bufferedGunzip;
+    const stream = new ReadableStream({
+      start(controller) {
+        entry.controller = controller;
+        for (let i = 0; i < prevChunks.length; i++) {
+          if (prevChunks[i].byteLength > 0) controller.enqueue(prevChunks[i]);
+        }
+      },
+      cancel() {
+        pendingReqs.delete(reqId);
+        if (entry.clearBodyTimers) entry.clearBodyTimers();
+        if (entry.cleanupAbort) entry.cleanupAbort();
+        if (dc && dc.readyState === "open") {
+          try { dc.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+        }
+      },
+    });
+    const resBody = canGunzip ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
+    entry.headersResolved = true;
+    entry.resolveHeaders(new Response(resBody, { status: entry.status, headers: entry.headers }));
+  }
+
   function handleMessage(ev) {
     let parsed;
     try {
@@ -206,8 +277,20 @@
         hdrs.delete("content-length");
       }
       hdrs.set("X-Loom-Transport", "p2p");
+      entry.status = status;
+      entry.headers = hdrs;
       if (isNullBody) {
+        pendingReqs.delete(meta.id);
+        if (entry.clearBodyTimers) entry.clearBodyTimers();
+        if (entry.cleanupAbort) entry.cleanupAbort();
+        entry.headersResolved = true;
         entry.resolveHeaders(new Response(null, { status, headers: hdrs }));
+      } else if (entry.bufferForFallback) {
+        entry.buffering = true;
+        entry.bufferedGunzip = canGunzip;
+        entry.bufferedChunks = [];
+        entry.bufferedBytes = 0;
+        if (entry.armBodyTimers) entry.armBodyTimers();
       } else {
         const stream = new ReadableStream({
           start(controller) {
@@ -215,6 +298,7 @@
           },
           cancel() {
             pendingReqs.delete(meta.id);
+            if (entry.clearBodyTimers) entry.clearBodyTimers();
             if (entry.cleanupAbort) entry.cleanupAbort();
             if (dc && dc.readyState === "open") {
               try { dc.send(encodeFrame({ t: "abort", id: meta.id })); } catch (_) {}
@@ -222,24 +306,41 @@
           },
         });
         const resBody = canGunzip ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
+        if (entry.armBodyTimers) entry.armBodyTimers();
+        entry.headersResolved = true;
         entry.resolveHeaders(new Response(resBody, { status, headers: hdrs }));
       }
     } else if (meta.t === "res_c") {
-      if (entry.controller && payload && payload.byteLength > 0) {
-        try { entry.controller.enqueue(new Uint8Array(payload)); } catch (_) {}
+      if (entry.touchBodyActivity) entry.touchBodyActivity();
+      if (payload && payload.byteLength > 0) {
+        const copy = new Uint8Array(payload);
+        if (entry.buffering) {
+          entry.bufferedChunks.push(copy);
+          entry.bufferedBytes += copy.byteLength;
+          if (entry.bufferedBytes > BUFFERED_API_MAX_BYTES) {
+            promoteBufferedToStream(entry, meta.id);
+          }
+        } else if (entry.controller) {
+          try { entry.controller.enqueue(copy); } catch (_) {}
+        }
       }
     } else if (meta.t === "res_e") {
       pendingReqs.delete(meta.id);
+      if (entry.clearBodyTimers) entry.clearBodyTimers();
       if (entry.cleanupAbort) entry.cleanupAbort();
-      if (entry.controller) {
+      if (entry.buffering) {
+        entry.buffering = false;
+        finalizeBufferedResponse(entry);
+      } else if (entry.controller) {
         try { entry.controller.close(); } catch (_) {}
       }
     } else if (meta.t === "err") {
       pendingReqs.delete(meta.id);
       if (entry.clearTtfb) entry.clearTtfb();
+      if (entry.clearBodyTimers) entry.clearBodyTimers();
       if (entry.cleanupAbort) entry.cleanupAbort();
       const err = new Error(meta.message || "p2p upstream error");
-      if (!entry.headersReceived) entry.rejectHeaders(err);
+      if (!entry.headersResolved) entry.rejectHeaders(err);
       else if (entry.controller) {
         try { entry.controller.error(err); } catch (_) {}
       }
@@ -461,7 +562,10 @@
       h.forEach((v, k) => { hdrObj[k] = v; });
     }
     const acceptHdr = String(hdrObj["accept"] || "").toLowerCase();
-    const isSse = acceptHdr.includes("text/event-stream");
+    const rawPath = String(path || "");
+    const qIdx = rawPath.indexOf("?");
+    const pathname = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath;
+    const isSse = acceptHdr.includes("text/event-stream") || pathname === "/api/events";
     if (typeof DecompressionStream === "function" && !hdrObj["accept-encoding"] && !isSse) {
       hdrObj["accept-encoding"] = "gzip";
     }
@@ -495,10 +599,17 @@
     const totalLen = bodyBytes ? bodyBytes.byteLength : 0;
     const ttfbMs = totalLen > LARGE_BODY_THRESHOLD ? TTFB_TIMEOUT_LARGE_MS : TTFB_TIMEOUT_SMALL_MS;
     const canFastFallback = isIdempotentP2pRequest(method, path, bodyBytes);
+    const bufferForFallback = canFastFallback
+      && !isSse
+      && method === "GET"
+      && !pathname.startsWith("/api/artifacts/")
+      && !hdrObj["range"];
 
     return new Promise((resolveHeaders, rejectHeaders) => {
       let settled = false;
       let ttfbTimer = null;
+      let bodyIdleTimer = null;
+      let bodyTotalTimer = null;
       let sentHeader = false;
       let sentFull = false;
       const clearTtfb = () => {
@@ -507,8 +618,64 @@
           ttfbTimer = null;
         }
       };
+      const clearBodyTimers = () => {
+        if (bodyIdleTimer) {
+          clearTimeout(bodyIdleTimer);
+          bodyIdleTimer = null;
+        }
+        if (bodyTotalTimer) {
+          clearTimeout(bodyTotalTimer);
+          bodyTotalTimer = null;
+        }
+      };
+      const failBodyTimeout = (reason) => {
+        clearBodyTimers();
+        pendingReqs.delete(reqId);
+        if (entry.cleanupAbort) entry.cleanupAbort();
+        if (chan === dc && chan.readyState === "open") {
+          try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+        }
+        consecutiveTtfbTimeouts++;
+        const err = new Error(reason);
+        if (!entry.headersResolved && !settled) {
+          entry.rejectHeaders(err);
+        } else if (entry.controller) {
+          try { entry.controller.error(err); } catch (_) {}
+        }
+        if (consecutiveTtfbTimeouts >= MAX_CONSECUTIVE_TTFB_TIMEOUTS) {
+          consecutiveTtfbTimeouts = 0;
+          teardown(reason, true);
+        }
+      };
+      const resetBodyIdleTimer = () => {
+        if (isSse) return;
+        if (bodyIdleTimer) clearTimeout(bodyIdleTimer);
+        bodyIdleTimer = setTimeout(() => {
+          bodyIdleTimer = null;
+          failBodyTimeout("p2p body idle timeout");
+        }, BODY_IDLE_TIMEOUT_MS);
+      };
+      const armBodyTimers = () => {
+        if (isSse) return;
+        resetBodyIdleTimer();
+        if (bufferForFallback && !bodyTotalTimer) {
+          bodyTotalTimer = setTimeout(() => {
+            bodyTotalTimer = null;
+            failBodyTimeout("p2p body total timeout");
+          }, BUFFERED_BODY_TIMEOUT_MS);
+        }
+      };
       const entry = {
         headersReceived: false,
+        headersResolved: false,
+        aborted: false,
+        bufferForFallback,
+        buffering: false,
+        bufferedGunzip: false,
+        bufferedChunks: null,
+        bufferedBytes: 0,
+        status: 200,
+        headers: null,
         resolveHeaders: (res) => {
           settled = true;
           clearTtfb();
@@ -517,24 +684,30 @@
         rejectHeaders: (err) => {
           settled = true;
           clearTtfb();
+          clearBodyTimers();
           if (err && typeof err === "object" && sentFull && !canFastFallback) {
             err.p2pNoReplay = true;
           }
           rejectHeaders(err);
         },
         clearTtfb,
+        clearBodyTimers,
+        armBodyTimers,
+        touchBodyActivity: resetBodyIdleTimer,
         cleanupAbort: null,
         controller: null,
       };
       pendingReqs.set(reqId, entry);
 
       const onAbort = () => {
+        entry.aborted = true;
         pendingReqs.delete(reqId);
         clearTtfb();
+        clearBodyTimers();
         if (chan === dc && chan.readyState === "open") {
           try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
         }
-        if (!entry.headersReceived && !settled) entry.rejectHeaders(new DOMException("Aborted", "AbortError"));
+        if (!entry.headersResolved && !settled) entry.rejectHeaders(new DOMException("Aborted", "AbortError"));
         else if (entry.controller) {
           try { entry.controller.error(new DOMException("Aborted", "AbortError")); } catch (_) {}
         }
@@ -607,11 +780,12 @@
         } catch (err) {
           pendingReqs.delete(reqId);
           clearTtfb();
+          clearBodyTimers();
           if (entry.cleanupAbort) entry.cleanupAbort();
           if (sentHeader && chan === dc && chan.readyState === "open") {
             try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
           }
-          if (!settled && !entry.headersReceived) {
+          if (!settled && !entry.headersResolved) {
             entry.rejectHeaders(err);
           }
         }
