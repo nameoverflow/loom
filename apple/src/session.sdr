@@ -1,0 +1,160 @@
+use std.codec.*
+use std.conc.*
+use std.list.{listLen, listAny}
+use std.str.strContains
+use sys.time.{monotonicMs, sleepMs}
+use net.udp.{UdpSocket, udpBindDualStack, udpClose}
+use net.quic.*
+use loom_wire.node_protocol.canonical
+use loom_wire.valStrList
+use identity.*
+use candidates.Candidate
+use signal.*
+use pair.Profile
+use channel.*
+
+pub data Link {
+    conn: QuicConn, stream: QuicStream, negotiated: Negotiated, boot: String, path: String,
+    rtt: Int, previous: MVar String, renewed: AtomicInt, closed: AtomicInt,
+}
+pub def close(link: Link): Void = {
+    if (atomicCas(link.closed, 0, 1)) {
+        quicStreamClose(link.stream);
+        quicConnClose(link.conn)
+    }
+}
+pub def usable(link: Link): Bool = atomicLoad(link.closed) == 0 && !quicConnIsClosed(link.conn) &&
+    monotonicMs() - atomicLoad(link.renewed) < 900000
+def exchangeControl(n: Negotiated, st: QuicStream, tag: String, extra: List (String, Value), expected: String): Result Value String = {
+    let p = n.profile;
+    let base = VObj([("id", VInt(0)), ("sid", VStr(n.sid)), ("path", VStr("quic")), ("node", VStr(p.node)),
+        ("device", VStr(p.device.id)), ("t", VStr(tag))]);
+    let msg = sign(p.device, "loom/quic/1/" + tag, plus(base, extra))?;
+    sendControl(st, canonical(msg)?)?;
+    let r = receiveControl(st)?;
+    require(field(r, "t") == expected && number(r, "id") == 0 && field(r, "sid") == n.sid &&
+        field(r, "node") == p.node && field(r, "device") == p.device.id && field(r, "path") == "quic" &&
+        field(r, "prev") == digest(msg)?, "QUIC 通道绑定失败")?;
+    verify(p.ed, "loom/quic/1/" + expected, r)?;
+    Ok(r)
+}
+def welcome(n: Negotiated, st: QuicStream, prev: String): Result Value String = {
+    let caps = exchangeControl(n, st, "hello", [("prev", VStr(prev)), ("c", VStr(n.c)), ("s", VStr(n.s)),
+        ("api", VArr([VInt(1)])), ("rpc", VArr([VInt(1)])), ("max_frame", VInt(16384)),
+        ("require", VArr([VStr("device_auth")])), ("want", VArr([VStr("events.resume"), VStr("chunks"), VStr("range")]))], "welcome")?;
+    require(number(caps, "api") == 1 && number(caps, "rpc") == 1 && number(caps, "max_frame") == 16384 &&
+        listAny(valStrList(caps, "caps"), k -> k == "device_auth"), "请升级 Loom")?;
+    let _ = decode(field(caps, "challenge"), 16)?;
+    let _ = decode(field(caps, "boot_id"), 16)?;
+    Ok(caps)
+}
+def finish(n: Negotiated, st: QuicStream, w: Value, pairing: Bool): Result String String = {
+    let grant = exchangeControl(n, st, if (pairing) "PAIR_FINISH" else "finish",
+        [("prev", VStr(digest(w)?)), ("challenge", VStr(field(w, "challenge"))), ("label", VStr("Apple"))], "grant")?;
+    require(number(grant, "grant_epoch") == n.profile.epoch && number(grant, "lease") == 900 &&
+        (field(grant, "role") == "operator" || field(grant, "role") == "owner"), "设备授权失败")?;
+    digest(grant)
+}
+pub def renew(link: Link): Result Void String = {
+    let prev = mvarTake(link.previous);
+    let result = match welcome(link.negotiated, link.stream, prev) {
+        Err(e) -> Err(e),
+        Ok(w) -> if (field(w, "boot_id") != link.boot) Err("节点已重启") else finish(link.negotiated, link.stream, w, false),
+    };
+    match result {
+        Err(e) -> { mvarPut(link.previous, prev); close(link); Err(e) },
+        Ok(hash) -> { mvarPut(link.previous, hash); atomicStore(link.renewed, monotonicMs()); Ok(()) },
+    }
+}
+def authenticate(n: Negotiated, conn: QuicConn, c: Candidate, start: Int, won: AtomicInt, save: Profile -> Result Void String): Result Link String = {
+    require(quicConnPeerFingerprint(conn) == Some(n.fp), "节点证书指纹不匹配")?;
+    let prev = binding(conn, n.prev)?;
+    let st = quicConnOpenStream(conn)?;
+    let result = match welcome(n, st, prev) {
+        Err(e) -> Err(e),
+        Ok(w) -> if (!atomicCas(won, 0, 1)) Err("another path selected")
+            else {
+                let saved = if (n.pairing) save(n.profile) else Ok(());
+                match saved {
+                    Err(e) -> Err(e),
+                    Ok(_) -> match finish(n, st, w, n.pairing) {
+                        Err(e) -> Err(e),
+                        Ok(next) -> Ok(Link { conn: conn, stream: st, negotiated: n, boot: field(w, "boot_id"),
+                            path: if (c.delay == 0) "lan-quic" else if (c.delay == 250) "ipv6-quic" else "p2p-quic",
+                            rtt: monotonicMs() - start, previous: mvarNew(next), renewed: atomicNew(monotonicMs()), closed: atomicNew(0) }),
+                    },
+                }
+            },
+    };
+    match result { Err(_) -> quicStreamClose(st), _ -> () };
+    result
+}
+def dialOne(n: Negotiated, sock: Option UdpSocket, c: Candidate, won: AtomicInt, deadline: Int,
+    save: Profile -> Result Void String): Result Link String = {
+    let start = monotonicMs();
+    let conn = match sock {
+        Some(s) -> match quicConnectOnSocket(s, c.ip, c.port, alpn(), n.fp, deadline - start) {
+            Ok(v) -> Ok(v), Err(e) -> { udpClose(s); Err(e) },
+        },
+        None -> quicConnect(c.ip, c.port, alpn(), n.fp, deadline - start),
+    }?;
+    let done = atomicNew(0);
+    let _ = spawn(() -> {
+        while (atomicLoad(done) == 0 && monotonicMs() < deadline) { sleepMs(100) };
+        if (atomicLoad(done) == 0) quicConnClose(conn)
+    });
+    let r = authenticate(n, conn, c, start, won, save);
+    atomicStore(done, 1);
+    match r { Err(_) -> quicConnClose(conn), _ -> () };
+    r
+}
+/// Race pinned connections, allow only one verified welcome to consume the invitation.
+/// Transfer the actual STUN socket to the reflexive attempt.
+pub def dial(n: Negotiated, sock: UdpSocket, deadline: Int, save: Profile -> Result Void String): Result Link String = {
+    let won = atomicNew(0);
+    let out = chanNew(16);
+    let started = monotonicMs();
+    let reuse = cell true;
+    let mapped = listAny(n.targets, (c: Candidate) -> c.kind == "srflx");
+    for target in n.targets {
+        let owns = @reuse && (!mapped || target.kind == "srflx");
+        if (owns) reuse <- false;
+        let _ = spawn(() -> {
+            while (atomicLoad(won) == 0 && monotonicMs() < started + target.delay && monotonicMs() < deadline) { sleepMs(10) };
+            let result = if (atomicLoad(won) != 0 || monotonicMs() >= deadline) {
+                if (owns) udpClose(sock);
+                Err("skipped")
+            } else dialOne(n, if (owns) Some(sock) else None, target, won, deadline, save);
+            if (!chanSend(out, result)) match result { Ok(link) -> close(link), _ -> () }
+        });
+        ()
+    };
+    if (@reuse) udpClose(sock);
+    let left = cell listLen(n.targets);
+    let result = cell Err("无法直连，请检查局域网权限、IPv6 或 UDP 网络");
+    while (@left > 0 && monotonicMs() < deadline) {
+        match chanTryRecv(out) {
+            Some(Ok(link)) -> { result <- Ok(link); break },
+            Some(Err(e)) -> {
+                left <- @left - 1;
+                if (strContains(e, "fingerprint")) result <- Err("节点证书指纹不匹配")
+                else if (e != "skipped" && e != "another path selected" && atomicLoad(won) != 0) result <- Err(e)
+            },
+            None -> sleepMs(10),
+        }
+    };
+    atomicStore(won, 1);
+    chanClose(out);
+    while (true) {
+        match chanTryRecv(out) { Some(Ok(extra)) -> close(extra), Some(Err(_)) -> (), None -> break }
+    };
+    @result
+}
+pub def connect(open: Open, login: Login, save: Profile -> Result Void String): Result Link String = {
+    let end = monotonicMs() + 12000;
+    let socket = udpBindDualStack(0)?;
+    match rendezvous(open, login, socket) {
+        Err(e) -> { udpClose(socket); Err(e) },
+        Ok(n) -> dial(n, socket, end, save),
+    }
+}

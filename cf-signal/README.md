@@ -42,7 +42,10 @@ a zero byte and canonical UTF-8 JSON excluding sig. The node sends ping every
 30 seconds for a 90 second lease. The client echoes its challenge in join,
 waits for joined, then sends a single encrypted offer. The node sends one
 encrypted answer. Invitation rooms additionally require pair.init followed by
-pair.accept before the offer. Candidates travel inside signed encrypted SDP.
+pair.accept before the offer. The invitation contains exactly one transport
+in paths, either ["dc"] or ["quic"]. The signed HPKE exchange carries SDP
+for WebRTC or numeric UDP endpoints, ALPN and a SHA-256 certificate pin for
+QUIC. Both transports share the same frame budget and routing rules.
 Only canonical JSON text is accepted. See room.js and the local tests for
 exact keys, lengths and direction checks.
 
@@ -57,4 +60,4 @@ pairing message. Five failed invitation attempts require a new ticket.
 The host sees IP addresses, room identifiers, timing and sizes. It cannot
 inspect HPKE ciphertext. Official clients send only handshake data here. Once
 connected they send requests, events and attachments over the authenticated
-DataChannel. Removing the Worker interrupts new connections only.
+DataChannel or QUIC streams. Removing the Worker interrupts new connections only.

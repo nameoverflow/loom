@@ -1,92 +1,19 @@
-import jsQR from "jsqr";
+import { startNode, decodeTerminalQR } from "./local_node.mjs";
 // Run from the source root with a built Loom binary, local Miniflare 4 and Chrome.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { mkdtemp, readFile, writeFile, rm, stat } from "node:fs/promises";
-import { createHash, X509Certificate } from "node:crypto";
+import { readFile, writeFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { tmpdir } from "node:os";
 import { chromium } from "playwright";
 import shellWorker from "../cf-shell/worker.js";
-const { Miniflare } = createRequire(new URL("../cf-signal/package.json", import.meta.url))("miniflare");
 const exec = promisify(execFile);
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, async (t) => {
-  const dir = await mkdtemp(resolve(process.env.LOOM_WORKSPACE || tmpdir(), "rtc-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const key = dir + "/key.pem",
-    cert = dir + "/cert.pem";
-  await exec(process.env.OPENSSL || "openssl", [
-    "req",
-    "-nodes",
-    "-x509",
-    "-newkey",
-    "rsa:2048",
-    "-keyout",
-    key,
-    "-out",
-    cert,
-    "-subj",
-    "/CN=localhost",
-    "-days",
-    "1",
-    "-addext",
-    "subjectAltName=DNS:localhost",
-  ]);
-  const pin = createHash("sha256")
-    .update(new X509Certificate(await readFile(cert)).publicKey.export({ type: "spki", format: "der" }))
-    .digest("base64");
-  const mf = new Miniflare({
-    modules: true,
-    modulesRules: [{ type: "ESModule", include: ["**/*.js"] }],
-    scriptPath: resolve("cf-signal/worker.js"),
-    durableObjects: { ROOM: "Room" },
-    compatibilityDate: "2025-06-01",
-    https: true,
-    httpsKeyPath: key,
-    httpsCertPath: cert,
-    host: "127.0.0.1",
-    verbose: false,
-  });
-  let stopped = false;
-  t.after(() => (stopped ? undefined : mf.dispose()));
-  const signal = "wss://localhost:" + (await mf.ready).port + "/v1/ws";
-  const bin = resolve("build/loom");
-  const env = { ...process.env, SSL_CERT_FILE: cert, LOOM_DISABLE_SHIM: "1" };
-  for (const k of Object.keys(env)) if (k.startsWith("LOOM_") && k !== "LOOM_DISABLE_SHIM") delete env[k];
-  const home = dir + "/a";
-  const { mkdir } = await import("node:fs/promises");
-  await mkdir(home);
-  await writeFile(
-    home + "/loom.toml",
-    'provider = "mock"\n[remote]\nenabled = true\nsignal_url = "' + signal + '"\nstun_urls = []\n',
-  );
-  const portPicker = createServer().listen(0, "127.0.0.1");
-  await once(portPicker, "listening");
-  const port = String(portPicker.address().port);
-  await new Promise((r) => portPicker.close(r));
-  const proc = spawn(bin, ["--data", home, "serve", "--port", port, "--no-daemon"], { env });
-  proc.on("exit", (code, signal) => console.log("node exit", code, signal));
-  t.after(() => proc.kill());
-  proc.stderr.on("data", (b) => console.error(b.toString().slice(0, 180)));
-  const cli = async (...a) => (await exec(bin, ["--data", home, ...a], { env })).stdout;
-  for (let i = 0; i < 80; i++) {
-    try {
-      await stat(home + "/runtime/pair.sock");
-      break;
-    } catch {
-      await pause(100);
-    }
-  }
-  const output = await cli("pair", "--owner");
-  const code = output.trim().split("\n").at(-1);
-  assert.ok(code.startsWith("L1-"));
-  console.log("CLI ready");
+  const { cli, dir, code, cert, key, pin, bin, env, mkdir, stopSignal } = await startNode(t);
   const leaks = [];
   const shell = createServer(async (req, res) => {
     const url = new URL(req.url, "http://" + req.headers.host);
@@ -354,18 +281,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
     console.log("isolated direct TLS node, request signatures, replay, role and revocation passed");
   }
   const invitation2 = await cli("pair");
-  // Decode the real terminal QR independently from the printed manual code.
-  const rows = invitation2.split("\n").filter((line) => /^[█▀▄ ]{89}$/.test(line));
-  assert.equal(rows.length, 45);
-  const side = 356,
-    rgba = new Uint8ClampedArray(side * side * 4).fill(255);
-  for (let y = 0; y < side; y++)
-    for (let x = 0; x < side; x++) {
-      const ch = rows[y >> 3][x >> 2];
-      if (((y >> 2) % 2 ? " ▀" : " ▄").includes(ch)) rgba.fill(0, (y * side + x) * 4, (y * side + x) * 4 + 3);
-    }
-  const code2 = jsQR(rgba, side, side)?.data;
-  assert.ok(code2?.startsWith("loom://pair/v1#"));
+  const { code2, rgba, side } = decodeTerminalQR(invitation2);
   const other = await browser.newPage();
   other.setDefaultTimeout(15000);
   other.on("dialog", (d) => d.accept());
@@ -424,8 +340,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
     if (!new TextDecoder().decode(value).includes("event:")) throw Error("missing event");
   });
   if (process.env.LOOM_SOAK) {
-    stopped = true;
-    await mf.dispose();
+    await stopSignal();
     await new Promise((resolve) => shell.close(resolve));
     console.log("signaling and shell stopped", Date.now());
     for (let i = 0; i < 16; i++) {

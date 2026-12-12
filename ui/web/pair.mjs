@@ -497,7 +497,7 @@ export async function connectPeer({
       return await httpsPeer(profile, keys, sid, c, pair, signal, life, persist);
     if (!ws) ws = await mailbox(signal_url, node_id, sid, life);
     check(
-      stun_urls.length <= 4 && stun_urls.every((s) => /^stun:[a-zA-Z0-9.-]+(:[0-9]+)?$/.test(s)),
+      stun_urls.length <= 4 && stun_urls.every((s) => /^stun:(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(:[0-9]+)?$/.test(s)),
       "仅支持 STUN",
     );
     stage((phase = "收集候选"));
@@ -613,7 +613,7 @@ async function keyProbe(store) {
     return restored;
   } catch {
     fail(
-      "无法安全保存设备密钥。请使用支持 Ed25519、X25519 和 IndexedDB 的浏览器，例如新版 Chrome。",
+      "无法安全保存设备密钥。请使用支持 Ed25519、X25519 和 IndexedDB 的浏览器，或改用 Loom App。",
       "PLATFORM",
     );
   } finally {
@@ -653,7 +653,7 @@ export async function storedKeys() {
     });
     if (!keys?.signing || !keys?.decrypt || keys.signing.extractable || keys.decrypt.extractable)
       fail(
-        "无法安全保存设备密钥。请换用支持 Ed25519、X25519 和 IndexedDB 的浏览器，例如新版 Chrome。",
+        "无法安全保存设备密钥。请换用支持 Ed25519、X25519 和 IndexedDB 的浏览器，或改用 Loom App。",
         "PLATFORM",
       );
     return keys;

@@ -1,0 +1,166 @@
+/// One v2 listener per remote context. A stream can only reach the business
+/// service via the Session authenticated on its own connection.
+use std.conc.*
+use std.codec.*
+use std.control.findMap
+use std.list.{listFilter, listLen}
+use std.vec.{vecNew, vecPush}
+use std.str.{strContains, strStartsWith}
+use sys.time.{monotonicMs, sleepMs}
+use net_sdr.udp.{UdpSocket, udpBindDualStack, udpBind, udpClose}
+use net_sdr.quic.*
+use web_sdr.core.{Service, Request, Response, headersGet, responseEmpty}
+use web_sdr.server.{ServerConfig, serverConfig, serveStreamWithHooks}
+use loom_apple.channel.*
+use loom_apple.candidates.localCandidates
+use remote.identity.*
+use remote.session.*
+use remote.dispatch.serveBusiness
+use webui.static.WebState
+use types.RemoteConfig
+
+data Reservation { attempt: Attempt, hash: String }
+pub opaque data Listener {
+    srv: QuicServer, socket: UdpSocket, ctx: Context, web: WebState, cfg: RemoteConfig,
+    pending: MVar(List Reservation), count: AtomicInt,
+}
+data Business { web: WebState, session: Session, events: AtomicInt, large: AtomicInt, slot: AtomicInt }
+instance Service Business Request Response {
+    def call(b: Business, req: Request): Response = {
+        let hs = req.parts.headers;
+        let path = req.parts.path;
+        let events = path == "/api/events";
+        let large = strStartsWith(path, "/api/artifacts/") || strStartsWith(path, "/api/uploads/");
+        if (!ready(b.session) || headersGet(hs, "authorization") != None || headersGet(hs, "cookie") != None)
+            responseEmpty(403)
+        else if (events && !atomicCas(b.events, 0, 1)) responseEmpty(429)
+        else if (large && atomicAdd(b.large, 1) >= 2) { let _ = atomicAdd(b.large, -1); responseEmpty(429) }
+        else {
+            atomicStore(b.slot, if (events) 1 else if (large) 2 else 0);
+            match serveBusiness(b.web, b.session, req) { Ok(resp) -> resp, Err(_) -> responseEmpty(403) }
+        }
+    }
+}
+
+def prune(l: Listener, sid: String): List Reservation =
+    listFilter(mvarTake(l.pending), (r: Reservation) -> r.attempt.expires > monotonicMs() && r.attempt.principal.sid != sid)
+
+pub def offer(l: Listener, a: Attempt): Result Value String = {
+    require(a.transport == "quic" && a.principal.device.revoked == 0, "invalid QUIC attempt")?;
+    let servers = vecNew();
+    for u in l.cfg.stunUrls { vecPush(servers, u) };
+    let mapped = if (l.cfg.stunUrls == Nil) None else quicServerGatherSrflx(l.srv, servers, 900);
+    let inner = VObj([("path", VStr("quic")), ("version", VInt(1)), ("alpn", VStr(alpn())), ("end", VBool(true)),
+        ("c", VStr(a.c)), ("s", VStr(a.s)), ("fp", VStr("sha-256 " + quicServerFingerprint(l.srv))),
+        ("candidates", localCandidates(l.socket, mapped, l.cfg.ipv6))]);
+    let msg = encryptedAnswer(l.ctx, a, inner)?;
+    let entry = Reservation { attempt: a, hash: digest(msg)? };
+    let old = prune(l, "");
+    let space = listLen(old) < l.cfg.maxPeers * 2;
+    mvarPut(l.pending, if (space) Cons(entry, old) else old);
+    require(space, "QUIC busy")?;
+    for c in a.candidates {
+        if (l.cfg.ipv6 || !strContains(c.ip, ":")) { let _ = quicServerPunch(l.srv, c.ip, c.port, 2); () }
+    };
+    Ok(msg)
+}
+def handshake(l: Listener, conn: QuicConn, stream: QuicStream): Result Session String = {
+    let hello = receiveControl(stream)?;
+    let sid = field(hello, "sid");
+    let r = match findMap(mvarRead(l.pending), (x: Reservation) ->
+        if (x.attempt.principal.sid == sid) Some(x) else None) {
+        Some(v) -> Ok(v), None -> Err("no reservation"),
+    }?;
+    let s = newSession(l.ctx, r.attempt);
+    let prev = binding(conn, r.hash)?;
+    let _ = mvarTake(s.control);
+    mvarPut(s.control, AwaitHello(prev));
+    sendControl(stream, control(s, hello)?)?;
+    let grant = control(s, receiveControl(stream)?)?;
+    require(ready(s), "grant required")?;
+    mvarPut(l.pending, prune(l, sid));
+    sendControl(stream, grant)?;
+    Ok(s)
+}
+def runBusiness(b: Business, stream: QuicStream, count: AtomicInt): Void = {
+    let cfg = ServerConfig { ..serverConfig("", 0), maxBodyBytes: 2097152, maxRequestsPerConn: 1, maxHeaderBytes: 16384 };
+    let done = atomicNew(0);
+    let _ = spawn(() -> {
+        let end = monotonicMs() + 30000;
+        while (atomicLoad(done) == 0 && monotonicMs() < end) { sleepMs(250) };
+        if (atomicLoad(done) == 0 && atomicLoad(b.slot) != 1) quicStreamClose(stream)
+    });
+    serveStreamWithHooks(stream, b, cfg, () -> !ready(b.session), _ -> ());
+    atomicStore(done, 1);
+    quicStreamClose(stream);
+    let slot = atomicLoad(b.slot);
+    if (slot != 0) { let _ = atomicAdd(if (slot == 1) b.events else b.large, -1); () };
+    let _ = atomicAdd(count, -1);
+    ()
+}
+def serve(l: Listener, conn: QuicConn, stream: QuicStream, established: AtomicInt): Result Void String = {
+    let s = handshake(l, conn, stream)?;
+    atomicStore(established, 1);
+    let p = s.attempt.principal;
+    let registry = l.ctx.access.connections;
+    mvarPut(registry, Cons((p.device.id, p.sid, s.stopped), mvarTake(registry)));
+    let _ = spawn(() -> {
+        while (live(s)) {
+            match receiveControl(stream) {
+                Err(_) -> break,
+                Ok(m) -> match control(s, m) {
+                    Err(_) -> break,
+                    Ok(raw) -> match sendControl(stream, raw) { Err(_) -> break, _ -> () },
+                },
+            }
+        };
+        atomicStore(s.stopped, 1)
+    });
+    let count = atomicNew(0);
+    let service = Business { web: l.web, session: s, events: atomicNew(0), large: atomicNew(0), slot: atomicNew(0) };
+    while (ready(s)) {
+        match quicConnAcceptStream(conn, 100) {
+            Err(_) -> break, Ok(None) -> (),
+            Ok(Some(st)) -> if (atomicLoad(count) >= 16) quicStreamClose(st)
+                else {
+                    let _ = atomicAdd(count, 1);
+                    let _ = spawn(() -> runBusiness(Business { ..service, slot: atomicNew(0) }, st, count));
+                    ()
+                },
+        }
+    };
+    atomicStore(s.stopped, 1);
+    mvarPut(registry, listFilter(mvarTake(registry), ((_, id, _)) -> id != p.sid));
+    Ok(())
+}
+def handle(l: Listener, conn: QuicConn): Void = {
+    let established = atomicNew(0);
+    let _ = spawn(() -> { sleepMs(8000); if (atomicLoad(established) == 0) quicConnClose(conn) });
+    match quicConnAcceptStream(conn, 5000) {
+        Ok(Some(st)) -> { let _ = serve(l, conn, st, established); quicStreamClose(st) },
+        _ -> (),
+    };
+    atomicStore(established, 1);
+    quicConnClose(conn);
+    let _ = atomicAdd(l.count, -1);
+    ()
+}
+pub def listen(ctx: Context, web: WebState, cfg: RemoteConfig): Result Listener String = {
+    let sock = if (cfg.ipv6) udpBindDualStack(0)? else udpBind("0.0.0.0", 0)?;
+    let srv = match quicServerOnSocket(sock, alpn()) {
+        Ok(v) -> Ok(v), Err(e) -> { udpClose(sock); Err(e) },
+    }?;
+    let l = Listener { srv: srv, socket: sock, ctx: ctx, web: web, cfg: cfg, pending: mvarNew(Nil), count: atomicNew(0) };
+    let _ = spawn(() -> {
+        while (atomicLoad(ctx.stopped) == 0 && atomicLoad(web.shutdownFlag) == 0) {
+            match quicServerAcceptConn(srv, 250) {
+                Ok(Some(c)) -> if (atomicLoad(l.count) >= cfg.maxPeers) quicConnClose(c)
+                    else { let _ = atomicAdd(l.count, 1); let _ = spawn(() -> handle(l, c)); () },
+                Ok(None) -> mvarPut(l.pending, prune(l, "")),
+                Err(_) -> sleepMs(100),
+            }
+        };
+        quicServerClose(srv)
+    });
+    Ok(l)
+}

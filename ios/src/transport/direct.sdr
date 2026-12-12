@@ -1,5 +1,9 @@
-/// A single immutable origin per mount. Workers receive only the HTTP
-/// context and a private completion queue. No discovery or replay capability.
+/// A mount chooses its transport once. A disconnected paired node retains its
+/// QUIC policy and never enters the legacy HTTP or cookie path.
+use transport.session.{Paired,startPaired,redial,current,invalidate,changed}
+use loom_apple.session.Link
+use transport.state.pairsToHttpHeaders
+use transport.wire.{quicExchange,sseLoop,readFileSliceToByteString,download}
 use std.conc.{AtomicInt, atomicLoad, atomicNew, atomicStore, atomicAdd, spawn}
 use std.codec.{VObj, VArr, VBool, VInt, VStr}
 use std.list.{listFilter}
@@ -26,6 +30,7 @@ use transport.cf_auth.{nativeHttpRequest, nativeHttpAbort, runNativeSseLoop, cfC
 use transport.cache.{readArtifactFromDiskCache, writeArtifactToDiskCache, isLikelyImageBytes, artifactCacheFileName}
 
 pub data DirectRuntime {
+    session: Option Paired,
     scope: NodeScope,
     core: TransportCore,
     alive: AtomicInt,
@@ -89,15 +94,25 @@ pub def mountedDirect(profile: NodeProfile, token: String, epoch: Int, cache: St
     let core = newTransportCore(LoomIosConfig { ..loadLoomIosConfig(), apiBase: profile.origin, apiToken: token });
     updateState(core, s -> TransportState { ..s, artifactCache: ArtifactCacheCfg { cacheDir: cache, maxBytes: 134217728 } });
     DirectRuntime {
-        scope: NodeScope { nodeId: profile.nodeId, deviceId: profile.deviceId, alias: profile.alias, epoch: epoch, embedded: false },
+        session: None, scope: NodeScope { nodeId: profile.nodeId, deviceId: profile.deviceId, alias: profile.alias, epoch: epoch, embedded: false },
         core: core, alive: atomicNew(if (directAddress(profile.origin)) 1 else 0), downloads: cell Nil, textures: cell Nil, pickRequests: cell Nil,
     }
+}
+
+pub def mountedPaired(profile:NodeProfile,link:Link,epoch:Int,cache:String):DirectRuntime = {
+    let base = mountedDirect(NodeProfile { ..profile, origin:"" },"",epoch,cache);
+    atomicStore(base.alive,1);
+    let session = startPaired(profile,link,base.core,base.alive,redial);
+    DirectRuntime { ..base,session:Some(session) }
 }
 
 pub def closeDirect(rt: DirectRuntime): Void = {
     atomicStore(rt.alive, 0);
     let st = readState(rt.core);
-    for r in st.dispatchedToBase { nativeHttpAbort(r) };
+    match rt.session {
+        Some(p) -> changed(p,false),
+        None -> for r in st.dispatchedToBase { nativeHttpAbort(r) },
+    };
     for sub in st.sseCancels { let _ = cancelSseEntry(rt.core, sub.subId); () };
     for key in @rt.textures { uploadImage(key, "") };
     rt.textures <- Nil
@@ -108,16 +123,60 @@ pub def directPath(path: String): Bool =
 
 def resourceSeq: AtomicInt = atomicNew(1000000000)
 
+def submit(core:TransportCore,session:Option Paired,g:Int,id:Int,method:String,path:String,headers:String,
+    payload:HttpPayload,exportPath:String):(Int,String) = match session {
+    None -> nativeHttpRequest(id,method,core.cfg.apiBase+path,directHeaders(core.cfg.apiToken,headers),payload,30000),
+    Some(p) -> match current(p) {
+        None -> (0,"OFFLINE"),
+        Some(link) -> {
+            let cancelled = () -> atomicLoad(p.epoch) != g || !contains(readState(core).dispatchedToBase,id);
+            let body = match payload {
+                PayloadText(s) -> Ok(s), PayloadBytesStr(s) -> Ok(s),
+                PayloadFileSlice {fileHandleId:_,filePathStr,offset,len} ->
+                    if (filePathStr == "" || len > 2097152) Err("文件不可用") else readFileSliceToByteString(filePathStr,offset,len),
+            };
+            let hs = match parse(directHeaders("",headers)) { Ok(VObj(items)) -> pairsToHttpHeaders(items), _ -> Nil };
+            if (cancelled()) (0,"OFFLINE")
+            else if (exportPath != "") match download(link.conn,path,exportPath,cancelled) {
+                Ok(()) -> (200,exportPath), Err(e) -> (0,e),
+            } else match body {
+                Err(e) -> (0,e),
+                Ok(raw) -> match quicExchange(link.conn,method,"loom.local",path,hs,raw,cancelled) {
+                    Ok(result) -> if (cancelled()) (0,"OFFLINE") else result,
+                    Err(_) -> { if (!cancelled()) invalidate(p,g,true); (0,"OFFLINE") },
+                },
+            }
+        },
+    },
+}
+def generation(s:Option Paired):Int = match s { Some(p) -> atomicLoad(p.epoch),None -> 0 }
+def exportName(scope:NodeScope,path:String):String = {
+    let leaf = strSlice(path,strLen("/api/artifacts/"),strLen(path));
+    let name = match strSplitChar(leaf,'?') { Cons(first,_) -> first, _ -> "" };
+    let safe = if (name == "" || name == "." || name == ".." || strContains(name,"/") || strContains(name,"%"))
+        artifactCacheFileName(path) else name;
+    pathJoin(exportDir(scope),safe)
+}
+
 def send(rt: DirectRuntime, id: Int, method: String, path: String, headers: String, payload: HttpPayload): Void = {
     let core = rt.core;
     let alive = rt.alive;
+    let session = rt.session;
+    let g = generation(session);
     if (atomicLoad(alive) == 0 || !directPath(path)) {
         enqueueMainEvent(core, MtHttpResp { reqId: id, status: 0, body: "OFFLINE" })
     } else {
+        let dest = match session {
+            Some(_) if (id >= 1000000000 && strStartsWith(path,"/api/artifacts/")) -> {
+                let _ = mkdirAll(exportDir(rt.scope));
+                exportName(rt.scope,path)
+            },
+            _ -> "",
+        };
         recordDispatchedToBase(core,id);
         let _ = spawn(() -> {
             let (code, body) = if (atomicLoad(alive) == 0) (0, "OFFLINE")
-                else nativeHttpRequest(id, method, core.cfg.apiBase + path, directHeaders(core.cfg.apiToken,headers), payload, 30000);
+                else submit(core,session,g,id,method,path,headers,payload,dest);
             if (consumeDispatchedToBase(core,id) && atomicLoad(alive) != 0) {
                 let status = if (code == cfChallengeSentinelStatus()) 401 else code;
                 let result = if (code == 0 && method != "GET") "RESULT_UNCONFIRMED" else body;
@@ -131,6 +190,8 @@ def send(rt: DirectRuntime, id: Int, method: String, path: String, headers: Stri
 pub def directImage(rt: DirectRuntime, key: String): Void = {
     let core = rt.core;
     let alive = rt.alive;
+    let session = rt.session;
+    let g = generation(session);
     match imagePath(rt.scope, key) {
         Some(path) if (atomicLoad(alive) != 0 && directPath(path)) -> {
             rt.textures <- Cons(key, @rt.textures);
@@ -141,7 +202,7 @@ pub def directImage(rt: DirectRuntime, key: String): Void = {
                 let raw = match cached {
                     Some(bytes) -> bytes,
                     None -> {
-                        let (status, payload) = nativeHttpRequest(id, "GET", core.cfg.apiBase + path, directHeaders(core.cfg.apiToken,"{}"), PayloadText(""),30000);
+                        let (status, payload) = submit(core,session,g,id,"GET",path,"{}",PayloadText(""),"");
                         if (status == 200 && isLikelyImageBytes(payload) && atomicLoad(alive) != 0) {
                             writeArtifactToDiskCache(core,path,payload);
                             payload
@@ -172,15 +233,29 @@ pub def directHost(rt: DirectRuntime, base: HostBridge, picker: Bool -> Void): H
         httpSendFileSlice: (id,m,path,hdr,f,off,n) -> send(rt,id,m,path,hdr,PayloadFileSlice {
             fileHandleId: f, filePathStr: h.filePath(f), offset: off, len: n,
         }),
-        httpAbort: id -> if (consumeDispatchedToBase(core,id)) { nativeHttpAbort(id) },
+        httpAbort: id -> if (consumeDispatchedToBase(core,id)) match rt.session { None -> nativeHttpAbort(id), _ -> () },
         sseOpen: (id,path) -> {
             if (atomicLoad(rt.alive) == 0 || !directPath(path)) {
                 enqueueMainEvent(core, MtSseError { subId: id, err: "OFFLINE" })
             } else {
                 let flag = registerSseCancel(core,id);
-                let _ = spawn(() -> runNativeSseLoop(core,id,core.cfg.apiBase + path,directHeaders(core.cfg.apiToken,"{}"),flag,
-                    _ -> enqueueMainEvent(core,MtSseError { subId: id, err: "HTTP 401" })));
-                ()
+                match rt.session {
+                    None -> {
+                        let _ = spawn(() -> runNativeSseLoop(core,id,core.cfg.apiBase + path,directHeaders(core.cfg.apiToken,"{}"),flag,
+                            _ -> enqueueMainEvent(core,MtSseError { subId: id, err: "HTTP 401" })));
+                        ()
+                    },
+                    Some(p) -> {
+                        let g = atomicLoad(p.epoch);
+                        match current(p) {
+                            Some(l) -> {
+                                let _ = spawn(() -> sseLoop(core,g,l.conn,id,path,flag,old -> invalidate(p,old,true),true));
+                                ()
+                            },
+                            None -> { let _ = cancelSseEntry(core,id); enqueueMainEvent(core,MtSseError {subId:id,err:"OFFLINE"}) },
+                        }
+                    },
+                }
             }
         },
         sseClose: id -> { let _ = cancelSseEntry(core,id); () },
@@ -199,16 +274,14 @@ pub def directHost(rt: DirectRuntime, base: HostBridge, picker: Bool -> Void): H
 }
 
 pub def exportDir(scope: NodeScope): String =
-    pathJoin(pathJoin(readEnvTrim("TMPDIR"),"CarafeExports"),scope.nodeId)
+    pathJoin(pathJoin(readEnvTrim("TMPDIR"),"CarafeExports"),scope.nodeId+"/"+scope.deviceId)
 
 def exportFile(rt: DirectRuntime, path: String, payload: String, host: HostBridge): Bool = {
     let dir = exportDir(rt.scope);
-    let leaf = strSlice(path,strLen("/api/artifacts/"),strLen(path));
-    let name = match strSplitChar(leaf,'?') { Cons(first,_) -> first, _ -> "" };
-    let safe = if (name == "" || name == "." || name == ".." || strContains(name,"/") || strContains(name,"%"))
-        artifactCacheFileName(path) else name;
-    let file = pathJoin(dir, safe);
-    match mkdirAll(dir) {
+    let file = exportName(rt.scope,path);
+    if (match rt.session { Some(_) -> true, _ -> false }) {
+        if (payload == file) { host.asyncHost.openUrl("file://"+file); true } else false
+    } else match mkdirAll(dir) {
         Ok(_) -> match writeFileAtomicMode(file,payload,384) {
             Ok(_) -> { host.asyncHost.openUrl("file://" + file); true },
             Err(_) -> false,

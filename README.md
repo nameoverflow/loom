@@ -191,7 +191,7 @@ args = []
 
 ## Direct nodes and the static WebUI
 
-### Pair a trusted browser
+### Pair a browser or Apple device
 
 Keep Loom bound to 127.0.0.1. Pairing is opt-in. To use the
 [standalone WebUI](https://app.loomd.dev/) with Loom's public signaling
@@ -204,6 +204,8 @@ enabled = true
 signal_url = "wss://signal.loomd.dev/v1/ws"
 stun_urls = []
 max_peers = 8
+quic = true
+ipv6 = true
 ~~~
 
 Run **loom serve**, then **loom pair --owner** in a second terminal using the
@@ -228,7 +230,63 @@ node's OS permissions. Only owners can manage devices and node settings.
   failed. Drafts stay local. Check the node, local network permission and UDP.
   There is no automatic HTTP or relay fallback.
 - Disable remote access by setting enabled to false. The node keeps its identity
-  and grant table. iOS continues using explicitly configured direct nodes.
+  and grant table. Set `quic = false` to keep WebRTC only or `ipv6 = false`
+  to limit both listeners to IPv4. An explicit legacy bookmark is independent.
+
+### Native Apple direct connections
+
+Use a **self-hosted copy of the updated cf-signal** for initial testing. The
+previous version accepts only WebRTC invitations. Updating a node or the
+static site alone does not update a deployed signaling service.
+
+1. Start the node with the WSS settings above, then run `loom pair`. In
+   **添加 Loom**, scan that invitation or paste the full code. Grant camera
+   permission for scanning and local network access for LAN connections.
+   Enter your own STUN addresses on both sides for IPv4 traversal, for
+   example `stun:stun.example.org:3478`. An empty list sends no STUN discovery.
+2. The device checks the node signing key, encrypted answer and ephemeral
+   certificate pin. It proves possession of its own keys on the QUIC control
+   stream using the signed transcript and the [TLS exporter](https://www.rfc-editor.org/rfc/rfc9266.html).
+   The node applies the same device permissions as WebRTC to every stream.
+3. Hosts on the LAN including ULA get the first attempt. Global IPv6 follows
+   at 250 ms and IPv4 server-reflexive candidates at 600 ms. The first
+   authenticated path wins. Browser ICE still controls final WebRTC nomination.
+   If direct UDP fails, check local network access, IPv6, STUN and firewall
+   rules. There is no automatic fallback to HTTP, TURN or a Tunnel.
+4. The device-only Keychain record holds the keys, node identity and WSS
+   settings. The profile list in Application Support contains only public
+   metadata. Reopen the saved node after an interrupted grant. Network changes
+   trigger fresh signed signaling with the same device. A boot change resets
+   replay cursors while keeping drafts and queued messages. After six failed
+   attempts, foreground the app or select the node again. A revoked device
+   needs a new invitation. Remove its old profile only after saving local drafts.
+
+Build an iPhone app with `./scripts/build_ios.sh`. Verify that the output
+includes a provisioning profile and an Apple Development signature. For a
+local macOS Metal build use the shared Apple entry point under ios/.
+
+~~~sh
+cd ios
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target macos-app --release -o build/mac/Loom.app
+codesign --verify --deep --strict build/mac/Loom.app
+build/mac/Loom.app/Contents/MacOS/Loom --smoke
+~~~
+
+This macOS development bundle uses ad hoc signing and the local OpenSSL 3.6+
+installation. Distribution signing, notarization and clean-machine testing
+are separate release checks.
+
+### Safari key storage
+
+[WebKit 328001](https://bugs.webkit.org/show_bug.cgi?id=328001) was fixed in
+[326139@main](https://commits.webkit.org/326139@main). Test the actual engine
+instead of inferring support from a Safari version. Before contacting a node,
+Loom tests structured cloning and IndexedDB readback, checks that both private
+keys remain non-exportable, then signs and decrypts with the restored keys.
+Wrapping an exportable X25519 key would allow private-key extraction during
+enrollment. Passkeys also do not supply the same X25519 decryption identity.
+If the probe fails or times out, use the native app or a compatible browser.
+No private bytes, bearer token or alternative key type are stored as a workaround.
 
 ### Optional signed HTTPS
 
@@ -251,7 +309,7 @@ allowed_web_origins = ["https://app.example.org"]
 
 Set bind to the intended network interface when remote access is required.
 This version accepts one direct origin. With signal_url also configured, new
-invitations select WebRTC. A signed challenge, proof of key possession and
+invitations select WebRTC or native QUIC. A signed challenge, proof of key possession and
 per-request HTTP signatures protect the dedicated TLS entry point. Legacy
 cookies and API tokens grant no access here.
 
@@ -269,7 +327,7 @@ allowed_web_origins = ["https://app.example.org"]
 
 Use the actual static site's origin including any non-default port and no trailing slash. The browser uses a Bearer token held in memory and refuses redirects. A legacy connection requires a missing capabilities endpoint (HTTP 404) and valid auth and state responses. Legacy nodes have no verified key. Use an older node's own UI if it lacks CORS support. Check the certificate, browser local network permission and allowed origin on connection failure.
 
-Each window selects its own node. Switch from the sidebar or mobile header. Edit the name and token from the picker. A different origin requires a new bookmark to keep the old drafts and queue isolated. Sign-out closes the node in other tabs. Deleting it also removes its local data. Unattributed pre-upgrade data is never replayed. A file interrupted by a switch must be selected again. iOS starts in the same direct-only mode and ignores the old gateway configuration.
+Each window selects its own node. Switch from the sidebar or mobile header. Edit the name and token from the picker. A different origin requires a new bookmark to keep the old drafts and queue isolated. Sign-out closes the node in other tabs. Deleting it also removes its local data. Unattributed pre-upgrade data is never replayed. A file interrupted by a switch must be selected again. Apple clients keep legacy bookmarks separate from paired profiles and ignore the old gateway configuration.
 
 ### Cloudflare deployment
 
@@ -294,11 +352,21 @@ with npm ci in cf-signal/ and tests/.
 
 ~~~sh
 node tests/p2p_spec.mjs
+node --test tests/quic_e2e.mjs
 node --test tests/signal_spec.mjs cf-signal/tests/room.test.mjs
 LOOM_BROWSER_TEST=1 CHROME_CHANNEL=chrome node --test tests/shell_direct_spec.mjs
 LOOM_BYTES=75497472 LOOM_NUMERIC_HOSTS=1 node --test tests/rtc_e2e.mjs
 LOOM_SOAK=1 node --test --test-force-exit tests/rtc_e2e.mjs
 ~~~
+
+The native integration test runs the shared Apple transport on macOS against
+an isolated mock-provider node and a local TLS signaling Worker. It injects
+network changes and a test-only IPv6 loopback destination, checks revocation
+and validates a 72 MiB transfer. It uses an in-memory credential round trip
+and a test CA. Set PROBE_KEYCHAIN=1 to also write, read and delete a fresh
+test credential in the local Keychain. Camera, keychain unlock on iOS,
+public IPv6 and carrier NAT still
+require separate physical-device checks.
 
 The numeric-host run uses Chrome's synthetic media device. The soak run
 disconnects both local services and verifies the DataChannel past renewal.

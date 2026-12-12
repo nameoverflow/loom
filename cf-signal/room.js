@@ -62,7 +62,7 @@ export function validFrame(m, expected, room) {
     return (
       exact(m, "c ed mac paths r rid sid sig t v versions x") &&
       JSON.stringify(m.versions) === "[1]" &&
-      JSON.stringify(m.paths) === '["dc"]' &&
+      Array.isArray(m.paths) && m.paths.length === 1 && ["dc", "quic"].includes(m.paths[0]) &&
       typeof m.r === "string" &&
       /^wss:\/\/[a-z0-9.-]+(:\d+)?\/[a-zA-Z0-9_./-]+$/.test(m.r)
     );

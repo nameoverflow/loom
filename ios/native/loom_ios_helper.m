@@ -1547,3 +1547,238 @@ int32_t loom_net_monitor_wait(int64_t last_gen, int32_t timeout_ms) {
     pthread_mutex_unlock(&g_net_mu);
     return changed;
 }
+
+// Paired profiles use an independent, device-only keychain service. No CF
+// credentials, shared session storage, or app-group access.
+#import <Security/Security.h>
+static NSMutableDictionary *loom_device_query(const char *account) {
+    return [@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
+              (__bridge id)kSecAttrService:@"com.hcyue.loom.device.v1",
+              (__bridge id)kSecAttrAccount:[NSString stringWithUTF8String:account],
+              (__bridge id)kSecAttrSynchronizable:@NO} mutableCopy];
+}
+int32_t loom_device_save(const char *account, const char *record) {
+    @autoreleasepool {
+        NSMutableDictionary *q = loom_device_query(account);
+        q[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
+        q[(__bridge id)kSecValueData] = [NSData dataWithBytes:record length:strlen(record)];
+        return SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+    }
+}
+int32_t loom_device_read(const char *account, uint8_t **out, int32_t *len) {
+    @autoreleasepool {
+        NSMutableDictionary *q = loom_device_query(account);
+        q[(__bridge id)kSecReturnData] = @YES;
+        CFTypeRef value = NULL;
+        OSStatus rc = SecItemCopyMatching((__bridge CFDictionaryRef)q, &value);
+        if (rc != errSecSuccess) return rc;
+        NSData *data = CFBridgingRelease(value);
+        return loom_copy_bytes_out(data.bytes, data.length, out, len);
+    }
+}
+int32_t loom_device_delete(const char *account) {
+    @autoreleasepool {
+        OSStatus rc = SecItemDelete((__bridge CFDictionaryRef)loom_device_query(account));
+        return rc == errSecItemNotFound ? 0 : rc;
+    }
+}
+
+// URLSession owns platform TLS trust and the system resolver on iOS.
+@interface LoomRendezvous : NSObject <NSURLSessionTaskDelegate>
+@property(nonatomic,strong) NSURLSession *session;
+@property(nonatomic,strong) NSURLSessionWebSocketTask *socket;
+@end
+@implementation LoomRendezvous
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler { completionHandler(nil); }
+@end
+
+int64_t loom_rendezvous_open(const char *raw) {
+    @autoreleasepool {
+        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:raw]];
+        if (![url.scheme isEqual:@"wss"] || !url.host.length || url.user || url.password) return 0;
+        NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        cfg.HTTPCookieStorage = nil;
+        cfg.HTTPShouldSetCookies = NO;
+        cfg.URLCredentialStorage = nil;
+        cfg.URLCache = nil;
+        cfg.timeoutIntervalForRequest = 8;
+        cfg.timeoutIntervalForResource = 12;
+        LoomRendezvous *ws = [LoomRendezvous new];
+        ws.session = [NSURLSession sessionWithConfiguration:cfg delegate:ws delegateQueue:nil];
+        ws.socket = [ws.session webSocketTaskWithURL:url];
+        ws.socket.maximumMessageSize = 32768;
+        [ws.socket resume];
+        return (int64_t)(intptr_t)CFBridgingRetain(ws);
+    }
+}
+int32_t loom_rendezvous_step(int64_t handle, const char *raw, uint8_t **out, int32_t *len) {
+    @autoreleasepool {
+        LoomRendezvous *ws = (__bridge LoomRendezvous *)(void *)(intptr_t)handle;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block NSString *reply;
+        void (^receive)(NSError *) = ^(NSError *error) {
+            if (error) { dispatch_semaphore_signal(done); return; }
+            [ws.socket receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *err) {
+                if (!err && message.type == NSURLSessionWebSocketMessageTypeString) reply = message.string;
+                dispatch_semaphore_signal(done);
+            }];
+        };
+        if (*raw) [ws.socket sendMessage:[[NSURLSessionWebSocketMessage alloc]
+            initWithString:[NSString stringWithUTF8String:raw]] completionHandler:receive];
+        else receive(nil);
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)) || !reply) return -1;
+        NSData *data = [reply dataUsingEncoding:NSUTF8StringEncoding];
+        return loom_copy_bytes_out(data.bytes, data.length, out, len);
+    }
+}
+void loom_rendezvous_close(int64_t handle) {
+    @autoreleasepool {
+        LoomRendezvous *ws = CFBridgingRelease((void *)(intptr_t)handle);
+        [ws.session invalidateAndCancel];
+    }
+}
+
+#import <AVFoundation/AVFoundation.h>
+#if TARGET_OS_IPHONE
+@interface LoomQR : UIViewController <AVCaptureMetadataOutputObjectsDelegate>
+#else
+#import <Cocoa/Cocoa.h>
+@interface LoomQR : NSWindowController <AVCaptureMetadataOutputObjectsDelegate, NSWindowDelegate>
+#endif
+@property(nonatomic,strong) AVCaptureSession *capture;
+@property(nonatomic,strong) AVCaptureVideoPreviewLayer *preview;
+@property(nonatomic,copy) void (^finish)(NSString *);
+@end
+@implementation LoomQR
+#if TARGET_OS_IPHONE
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    [self beginCapture];
+}
+#else
+- (void)present {
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 420)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+    self.window = window;
+    window.delegate = self;
+    window.title = @"Loom · 扫码配对";
+    window.contentView.wantsLayer = YES;
+    [window center];
+    [self showWindow:nil];
+    [self beginCapture];
+}
+- (void)windowWillClose:(NSNotification *)notification { [self complete:nil]; }
+#endif
+- (void)beginCapture {
+    AVCaptureSession *session = [AVCaptureSession new];
+    self.capture = session;
+    AVCaptureDevice *camera = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    AVCaptureDeviceInput *input = camera ? [AVCaptureDeviceInput deviceInputWithDevice:camera error:nil] : nil;
+    AVCaptureMetadataOutput *output = [AVCaptureMetadataOutput new];
+    if (!input || ![session canAddInput:input]) { dispatch_async(dispatch_get_main_queue(), ^{ [self cancel]; }); return; }
+    [session addInput:input];
+    if (![session canAddOutput:output]) { dispatch_async(dispatch_get_main_queue(), ^{ [self cancel]; }); return; }
+    [session addOutput:output];
+    [output setMetadataObjectsDelegate:self queue:dispatch_get_main_queue()];
+    output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
+    self.preview = [AVCaptureVideoPreviewLayer layerWithSession:session];
+    self.preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
+#if TARGET_OS_IPHONE
+    [self.view.layer addSublayer:self.preview];
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"取消扫码" forState:UIControlStateNormal];
+    [cancel setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    cancel.backgroundColor = UIColor.blackColor;
+    [cancel addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+    cancel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:cancel];
+    [NSLayoutConstraint activateConstraints:@[
+        [cancel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [cancel.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-20],
+        [cancel.widthAnchor constraintEqualToConstant:132], [cancel.heightAnchor constraintEqualToConstant:48]]];
+#else
+    self.preview.frame = self.window.contentView.bounds;
+    [self.window.contentView.layer addSublayer:self.preview];
+#endif
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ [session startRunning]; });
+}
+#if TARGET_OS_IPHONE
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.preview.frame = self.view.bounds;
+}
+#endif
+- (void)cancel { [self complete:nil]; }
+- (void)complete:(NSString *)value {
+    if (!self.finish) return;
+    void (^callback)(NSString *) = self.finish;
+    self.finish = nil;
+    AVCaptureSession *session = self.capture;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ [session stopRunning]; });
+#if TARGET_OS_IPHONE
+    [self dismissViewControllerAnimated:YES completion:^{ callback(value); }];
+#else
+    self.window.delegate = nil;
+    [self.window orderOut:nil];
+    callback(value);
+#endif
+}
+- (void)captureOutput:(AVCaptureOutput *)out didOutputMetadataObjects:(NSArray *)objects fromConnection:(AVCaptureConnection *)c {
+    for (AVMetadataMachineReadableCodeObject *code in objects) {
+        if ([code.stringValue hasPrefix:@"loom://pair/v1#"] && code.stringValue.length <= 2048) {
+            [self complete:code.stringValue];
+            break;
+        }
+    }
+}
+@end
+int32_t loom_scan_invite(uint8_t **out, int32_t *len) {
+    @autoreleasepool {
+        if (NSThread.isMainThread) return -1;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block NSString *result;
+        __block BOOL expired = NO;
+        __block LoomQR *scanner;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL allowed) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (expired || !allowed) { dispatch_semaphore_signal(done); return; }
+#if TARGET_OS_IPHONE
+                UIViewController *vc = loom_top_presenting_vc();
+                if (!vc) { dispatch_semaphore_signal(done); return; }
+#endif
+                scanner = [LoomQR new];
+                scanner.finish = ^(NSString *value) { result = value; dispatch_semaphore_signal(done); };
+#if TARGET_OS_IPHONE
+                scanner.modalPresentationStyle = UIModalPresentationFullScreen;
+                [vc presentViewController:scanner animated:YES completion:nil];
+#else
+                [scanner present];
+#endif
+            });
+        }];
+        if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,90*NSEC_PER_SEC))) {
+            dispatch_async(dispatch_get_main_queue(), ^{ expired = YES; [scanner cancel]; });
+            return -1;
+        }
+        if (!result.length) return -1;
+        loom_copy_nsstring_out(result,out,len);
+        return 0;
+    }
+}
+
+// Apply the platform's data-protection class to each new node directory.
+int32_t loom_protect_directory(const char *path) {
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        NSString *dir = [NSString stringWithUTF8String:path];
+        NSDictionary *attributes = @{NSFileProtectionKey:NSFileProtectionCompleteUntilFirstUserAuthentication};
+        return [[NSFileManager defaultManager] setAttributes:attributes ofItemAtPath:dir error:NULL] ? 0 : -1;
+    }
+#else
+    (void)path;
+    return 0;
+#endif
+}
