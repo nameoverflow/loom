@@ -1,19 +1,10 @@
-// Loom transparent WebRTC DataChannel P2P transport (progressive upgrade + instant CF Tunnel fallback).
-// Loaded before Carafe boots so all `/api/*` REST calls, `/api/events` SSE streams, and `/api/artifacts/*`
-// images automatically route over P2P once ICE+DTLS+SCTP connects, while keeping CF Tunnel as zero-wait fallback.
-(function () {
+// Data plane only. The owner must supply its own channel. No discovery,
+// reconnect or HTTP capability is available to this transport.
+function createDataChannelTransport(channel) {
   "use strict";
-  if (typeof window === "undefined" || typeof window.fetch !== "function" || typeof window.RTCPeerConnection !== "function") {
-    return;
-  }
-
-  const nativeFetch = window.fetch.bind(window);
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
-  const ICE_SERVERS = [
-    { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.miwifi.com:3478", "stun:stun.l.google.com:19302"] },
-  ];
   const CHUNK_SIZE = 32768;
   const BUFFER_LOW_WATER = 262144;
   const BUFFER_HIGH_WATER = 1048576;
@@ -25,28 +16,6 @@
   const BUFFERED_BODY_TIMEOUT_MS = 20000;
   const BUFFERED_API_MAX_BYTES = 16777216;
   const MAX_CONSECUTIVE_TTFB_TIMEOUTS = 2;
-
-  function isLocalHost(host) {
-    if (!host) return true;
-    const h = host.toLowerCase();
-    if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".local")) return true;
-    if (h.startsWith("192.168.") || h.startsWith("10.")) return true;
-    const m = /^172\.(\d+)\./.exec(h);
-    if (m) {
-      const n = parseInt(m[1], 10);
-      if (n >= 16 && n <= 31) return true;
-    }
-    return false;
-  }
-
-  function resolveEnabled() {
-    try {
-      const qs = new URLSearchParams(location.search);
-      if (qs.get("p2p") === "0") return false;
-      if (qs.get("p2p") === "1") return true;
-    } catch (_) {}
-    return !isLocalHost(location.hostname);
-  }
 
   function encodeFrame(meta, payloadBytes) {
     const metaBytes = encoder.encode(JSON.stringify(meta));
@@ -69,40 +38,17 @@
     return { meta, payload };
   }
 
-  function parseSameOriginApiPath(input) {
-    try {
-      const raw = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : "");
-      if (!raw) return null;
-      const u = new URL(raw, location.href);
-      if (u.origin !== location.origin) return null;
-      if (!u.pathname.startsWith("/api/")) return null;
-      if (u.pathname.startsWith("/api/p2p/")) return null;
-      return u.pathname + u.search;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  let pc = null;
-  let dc = null;
-  let connecting = false;
+  let dc = channel;
   let nextReqId = 1;
   let pingTimer = null;
-  let reconnectTimer = null;
-  let reconnectDelayMs = 2000;
   let lastPongAt = 0;
   let consecutiveTtfbTimeouts = 0;
 
   const pendingReqs = new Map();
   const pendingSendWaiters = new Set();
   const state = {
-    enabled: resolveEnabled(),
-    mode: "local", // "local" | "relay" | "connecting" | "p2p"
+    mode: "connecting",
     rttMs: null,
-    peerId: "",
-    srflx: "",
-    p2pRequests: 0,
-    relayRequests: 0,
     lastError: "",
   };
 
@@ -146,29 +92,18 @@
     }
   }
 
-  function teardown(reason, scheduleRetry) {
+  function teardown(reason) {
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     if (dc) {
       try { dc.onopen = dc.onclose = dc.onerror = dc.onmessage = null; dc.close(); } catch (_) {}
       dc = null;
     }
-    if (pc) {
-      try { pc.oniceconnectionstatechange = pc.onconnectionstatechange = null; pc.close(); } catch (_) {}
-      pc = null;
-    }
-    connecting = false;
     consecutiveTtfbTimeouts = 0;
-    state.mode = state.enabled ? "relay" : "local";
+    state.mode = "offline";
     state.rttMs = null;
     if (reason) state.lastError = reason;
     notifyStatus();
     failAllPending(reason || "p2p closed");
-    if (scheduleRetry && state.enabled && !document.hidden) {
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      const wait = reconnectDelayMs;
-      reconnectDelayMs = Math.min(30000, Math.round(reconnectDelayMs * 1.6));
-      reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, wait);
-    }
   }
 
   function concatUint8Arrays(chunks, totalBytes) {
@@ -285,7 +220,7 @@
         if (entry.cleanupAbort) entry.cleanupAbort();
         entry.headersResolved = true;
         entry.resolveHeaders(new Response(null, { status, headers: hdrs }));
-      } else if (entry.bufferForFallback) {
+      } else if (entry.bufferResponse) {
         entry.buffering = true;
         entry.bufferedGunzip = canGunzip;
         entry.bufferedChunks = [];
@@ -347,106 +282,26 @@
     }
   }
 
-  async function gatherOffer(conn) {
-    const offer = await conn.createOffer();
-    await conn.setLocalDescription(offer);
-    if (conn.iceGatheringState === "complete") return conn.localDescription.sdp;
-    await new Promise((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        conn.removeEventListener("icegatheringstatechange", onState);
-        conn.removeEventListener("icecandidate", onCand);
-        resolve();
+  if (dc) {
+    dc.binaryType = "arraybuffer";
+    dc.onmessage = handleMessage;
+    dc.onclose = () => teardown("datachannel closed");
+    dc.onerror = () => teardown("datachannel error");
+    dc.onopen = () => {
+      dc.bufferedAmountLowThreshold = BUFFER_LOW_WATER;
+      state.mode = "p2p";
+      lastPongAt = Date.now();
+      notifyStatus();
+      const ping = () => {
+        if (Date.now() - lastPongAt > 35000) return teardown("p2p ping timeout");
+        try { dc.send(encodeFrame({ t: "ping", ts: Date.now() })); }
+        catch (_) { teardown("ping failed"); }
       };
-      const timer = setTimeout(finish, 1500);
-      const onState = () => { if (conn.iceGatheringState === "complete") finish(); };
-      const onCand = (e) => {
-        if (!e.candidate) finish();
-      };
-      conn.addEventListener("icegatheringstatechange", onState);
-      conn.addEventListener("icecandidate", onCand);
-    });
-    return conn.localDescription.sdp;
-  }
-
-  async function connect() {
-    if (!state.enabled || connecting) return;
-    if (dc && dc.readyState === "open") return;
-    connecting = true;
-    state.mode = "connecting";
-    notifyStatus();
-    try {
-      const conn = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-      pc = conn;
-      const chan = conn.createDataChannel("loom-http", { ordered: true });
-      chan.binaryType = "arraybuffer";
-      try { chan.bufferedAmountLowThreshold = BUFFER_LOW_WATER; } catch (_) {}
-      dc = chan;
-
-      conn.oniceconnectionstatechange = () => {
-        if (conn !== pc) return;
-        const st = conn.iceConnectionState;
-        if (st === "failed" || st === "closed") teardown("ice " + st, true);
-      };
-      chan.onmessage = handleMessage;
-      chan.onclose = () => { if (chan === dc) teardown("datachannel closed", true); };
-      chan.onerror = () => { if (chan === dc) teardown("datachannel error", true); };
-      chan.onopen = () => {
-        if (chan !== dc) return;
-        connecting = false;
-        reconnectDelayMs = 2000;
-        consecutiveTtfbTimeouts = 0;
-        try { chan.bufferedAmountLowThreshold = BUFFER_LOW_WATER; } catch (_) {}
-        state.mode = "p2p";
-        state.lastError = "";
-        lastPongAt = Date.now();
-        notifyStatus();
-        try { chan.send(encodeFrame({ t: "ping", ts: Date.now() })); } catch (_) {}
-        if (pingTimer) clearInterval(pingTimer);
-        pingTimer = setInterval(() => {
-          if (!dc || dc.readyState !== "open") return;
-          if (Date.now() - lastPongAt > 35000) {
-            teardown("p2p ping timeout", true);
-            return;
-          }
-          try { dc.send(encodeFrame({ t: "ping", ts: Date.now() })); } catch (_) {}
-        }, 12000);
-      };
-
-      const offerSdp = await gatherOffer(conn);
-      if (conn !== pc) return;
-      const sigRes = await nativeFetch("/api/p2p/signal", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "offer", sdp: offerSdp }),
-        cache: "no-store",
-      });
-      if (!sigRes.ok) {
-        teardown("signal HTTP " + sigRes.status, true);
-        return;
-      }
-      const ans = await sigRes.json();
-      if (conn !== pc || !ans || !ans.sdp) {
-        teardown("invalid signal answer", true);
-        return;
-      }
-      state.peerId = ans.peerId || "";
-      state.srflx = ans.srflx || "";
-      await conn.setRemoteDescription({ type: "answer", sdp: ans.sdp });
-
-      // Bound handshake wait so symmetric NAT falls back cleanly without hanging
-      setTimeout(() => {
-        if (conn === pc && (!dc || dc.readyState !== "open")) {
-          teardown("ice connect timeout", true);
-        }
-      }, 6500);
-    } catch (err) {
-      teardown(String(err || "p2p connect error"), true);
-    }
-  }
+      pingTimer = setInterval(ping, 12000);
+      ping();
+    };
+    if (dc.readyState === "open") dc.onopen();
+  } else state.mode = "offline";
 
   function isIdempotentP2pRequest(method, path, bodyBytes) {
     const m = String(method || "GET").toUpperCase();
@@ -598,8 +453,8 @@
 
     const totalLen = bodyBytes ? bodyBytes.byteLength : 0;
     const ttfbMs = totalLen > LARGE_BODY_THRESHOLD ? TTFB_TIMEOUT_LARGE_MS : TTFB_TIMEOUT_SMALL_MS;
-    const canFastFallback = isIdempotentP2pRequest(method, path, bodyBytes);
-    const bufferForFallback = canFastFallback
+    const idempotent = isIdempotentP2pRequest(method, path, bodyBytes);
+    const bufferResponse = idempotent
       && !isSse
       && method === "GET"
       && !pathname.startsWith("/api/artifacts/")
@@ -658,7 +513,7 @@
       const armBodyTimers = () => {
         if (isSse) return;
         resetBodyIdleTimer();
-        if (bufferForFallback && !bodyTotalTimer) {
+        if (bufferResponse && !bodyTotalTimer) {
           bodyTotalTimer = setTimeout(() => {
             bodyTotalTimer = null;
             failBodyTimeout("p2p body total timeout");
@@ -669,7 +524,7 @@
         headersReceived: false,
         headersResolved: false,
         aborted: false,
-        bufferForFallback,
+        bufferResponse,
         buffering: false,
         bufferedGunzip: false,
         bufferedChunks: null,
@@ -685,8 +540,8 @@
           settled = true;
           clearTtfb();
           clearBodyTimers();
-          if (err && typeof err === "object" && sentFull && !canFastFallback) {
-            err.p2pNoReplay = true;
+          if (err && typeof err === "object" && sentFull && !idempotent) {
+            err.code = "RESULT_UNCONFIRMED";
           }
           rejectHeaders(err);
         },
@@ -720,7 +575,7 @@
       }
 
       const armTtfbTimer = () => {
-        if (isSse || !canFastFallback || settled || entry.headersReceived || ttfbTimer) return;
+        if (isSse || !idempotent || settled || entry.headersReceived || ttfbTimer) return;
         ttfbTimer = setTimeout(() => {
           ttfbTimer = null;
           if (settled || entry.headersReceived) return;
@@ -733,7 +588,7 @@
           entry.rejectHeaders(new Error("p2p ttfb timeout"));
           if (consecutiveTtfbTimeouts >= MAX_CONSECUTIVE_TTFB_TIMEOUTS) {
             consecutiveTtfbTimeouts = 0;
-            teardown("p2p ttfb timeout", true);
+            teardown("p2p ttfb timeout");
           }
         }, ttfbMs);
       };
@@ -793,35 +648,8 @@
     });
   }
 
-  window.fetch = function (input, init) {
-    const apiPath = state.enabled ? parseSameOriginApiPath(input) : null;
-    const isLightProbe = apiPath && (apiPath.startsWith("/api/state") || apiPath.startsWith("/api/version") || apiPath.startsWith("/api/health"));
-    if (apiPath && dc && dc.readyState === "open") {
-      state.p2pRequests++;
-      return p2pFetch(apiPath, init).catch((err) => {
-        if (err && (err.name === "AbortError" || err.p2pNoReplay)) throw err;
-        // Seamless automatic fallback to CF Tunnel HTTP!
-        state.relayRequests++;
-        return nativeFetch(input, init);
-      });
-    }
-    if (apiPath) state.relayRequests++;
-    if (isLightProbe || (!state.enabled && typeof input === "string" && (input.startsWith("/api/state") || input.startsWith("/api/version") || input.startsWith("/api/health")))) {
-      const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-      return nativeFetch(input, init).then((res) => {
-        if (res && (res.ok || res.status === 304) && state.mode !== "p2p") {
-          const dt = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
-          state.rttMs = Math.max(0, Math.round(dt));
-          notifyStatus();
-        }
-        return res;
-      });
-    }
-    return nativeFetch(input, init);
-  };
-
-  window.__loomP2P = {
-    state,
+  return {
+    state, request: p2pFetch, close: () => teardown("closed"),
     isReady: () => !!(dc && dc.readyState === "open"),
     getStatus: () => ({
       channel: mappedChannel(),
@@ -832,31 +660,5 @@
       statusListeners.add(fn);
       return () => statusListeners.delete(fn);
     },
-    reconnect: () => { teardown("manual reconnect", false); reconnectDelayMs = 2000; connect(); },
-    disable: () => { state.enabled = false; teardown("disabled", false); },
-    nativeFetch,
   };
-
-  if (state.enabled) {
-    state.mode = "relay";
-    notifyStatus();
-    // Start P2P handshake in background immediately after first paint/boot tick
-    setTimeout(connect, 150);
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && state.enabled) {
-        if (!dc || dc.readyState !== "open") {
-          reconnectDelayMs = 2000;
-          connect();
-        } else {
-          try { dc.send(encodeFrame({ t: "ping", ts: Date.now() })); } catch (_) {}
-        }
-      }
-    });
-    window.addEventListener("online", () => {
-      if (state.enabled && (!dc || dc.readyState !== "open")) {
-        reconnectDelayMs = 2000;
-        connect();
-      }
-    });
-  }
-})();
+}

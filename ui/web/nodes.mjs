@@ -1,0 +1,723 @@
+// A legacy profile is a local bookmark, never proof of node identity.
+// Changing origin creates a new partition. No secrets in profiles or URLs.
+function randomId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(
+    "",
+  );
+}
+
+function directOrigin(address, shell, embedded) {
+  let url;
+  try {
+    url = new URL(address.trim());
+  } catch {}
+  if (
+    !url ||
+    !/^https?:\/\//i.test(address.trim()) ||
+    url.username ||
+    url.password ||
+    url.href !== url.origin + "/" ||
+    (url.origin === shell) !== embedded
+  ) {
+    throw Error("请输入节点的 HTTP(S) 来源地址，不含路径、凭据或查询参数。独立壳不能连接自身。");
+  }
+  return url;
+}
+
+export function directProfile(address, alias, shell, embedded = false) {
+  const url = directOrigin(address, shell, embedded);
+  return Object.freeze({
+    schema: 2,
+    node_id: "legacy_" + randomId(),
+    device_id: randomId(),
+    alias: alias.trim().slice(0, 48) || url.host,
+    origin: url.origin,
+    mode: embedded ? "embedded" : "legacy",
+  });
+}
+
+export class DirectError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export class HttpTransport {
+  #origin;
+  #token;
+  constructor(origin, token, fetchImpl, embedded = false) {
+    this.embedded = embedded;
+    this.#origin = origin;
+    this.#token = token;
+    this.fetchImpl = fetchImpl;
+  }
+  clear() {
+    this.#token = "";
+  }
+  async send(path, init, signal) {
+    const url = new URL(path, this.#origin);
+    if (
+      typeof path !== "string" ||
+      !path.startsWith("/api/") ||
+      url.origin !== this.#origin ||
+      !url.pathname.startsWith("/api/") ||
+      url.hash ||
+      /[\\\r\n]/.test(path) ||
+      /^\/api\/(p2p|worker|router\/tool|auth\/(login|logout))(\/|$)/.test(url.pathname) ||
+      (!this.embedded && url.pathname.startsWith("/api/dev/"))
+    ) {
+      throw new DirectError("PATH", "无效的节点路径");
+    }
+    const headers = new Headers();
+    for (const [key, value] of new Headers(init.headers)) {
+      if (["accept", "content-type", "if-none-match", "range", "if-range", "last-event-id"].includes(key))
+        headers.set(key, value);
+    }
+    if (this.#token) headers.set("Authorization", "Bearer " + this.#token);
+    return this.fetchImpl(url.href, {
+      method: init.method || "GET",
+      body: init.body,
+      headers,
+      signal,
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+      referrerPolicy: "no-referrer",
+    });
+  }
+}
+
+export class NodeRuntime {
+  #life = new AbortController();
+  #transport;
+  #blobs = new Set();
+  #ready = false;
+  constructor(
+    profile,
+    epoch,
+    { shell, embedded = false, fetchImpl = globalThis.fetch.bind(globalThis), valid = () => true },
+  ) {
+    if (profile.mode !== "legacy" && !(profile.mode === "embedded" && embedded))
+      throw new DirectError("MODE", "不支持此节点模式");
+    const checked = directOrigin(profile.origin, shell, profile.mode === "embedded");
+    if (
+      checked.origin !== profile.origin ||
+      !/^legacy_[a-f0-9]{32}$/.test(profile.node_id) ||
+      !/^[a-f0-9]{32}$/.test(profile.device_id)
+    )
+      throw Error("无效的节点记录");
+    this.profile = Object.freeze({ ...profile });
+    this.scope = "loom:v2:" + profile.node_id + ":" + profile.device_id + ":";
+    this.epoch = epoch;
+    this.valid = valid;
+    this.fetchImpl = fetchImpl;
+    this.status = "offline";
+    this.rtt = -1;
+  }
+  get signal() {
+    return this.#life.signal;
+  }
+  check() {
+    this.signal.throwIfAborted();
+    if (!this.valid()) throw new DirectError("REMOVED", "节点已移除或退出");
+  }
+  setStatus(status) {
+    this.status = status;
+    this.onStatus?.(status, this.rtt);
+  }
+  async connect(token = "") {
+    this.check();
+    if (this.#transport) throw Error("请重新挂载");
+    this.setStatus("connecting");
+    const probe = new HttpTransport(this.profile.origin, "", this.fetchImpl);
+    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(12000)]);
+    try {
+      // Never supply legacy credentials to an unrecognised protocol.
+      const caps = await probe.send("/api/capabilities", {}, signal);
+      if (caps.status !== 404) throw new DirectError("VERSION", "无法确认旧版接口，请检查地址或升级客户端");
+      this.check();
+      const http = new HttpTransport(
+        this.profile.origin,
+        token,
+        this.fetchImpl,
+        this.profile.mode === "embedded",
+      );
+      const read = async (path) => {
+        this.check();
+        const r = await http.send(path, {}, signal);
+        if (r.status === 401 || r.status === 403) throw new DirectError("AUTH", "需要有效的节点访问令牌");
+        if (!r.ok || !r.headers.get("content-type")?.includes("application/json"))
+          throw Error("未找到 Loom API");
+        return r.json();
+      };
+      const auth = await read("/api/auth/status");
+      if (typeof auth.required !== "boolean" || auth.authenticated !== true)
+        throw new DirectError("AUTH", "需要有效的节点访问令牌");
+      const started = performance.now();
+      const state = await read("/api/state?space=main&limit=1");
+      if (!Number.isInteger(state.version) || !Array.isArray(state.tasks)) throw Error("节点状态格式不兼容");
+      this.check();
+      this.#transport = http;
+      this.#ready = true;
+      this.rtt = Math.round(performance.now() - started);
+      this.setStatus("direct");
+    } catch (err) {
+      this.setStatus(err.code === "AUTH" ? "auth" : "offline");
+      throw err;
+    }
+  }
+  async request(path, init = {}) {
+    this.check();
+    if (
+      this.frozen ||
+      !this.#ready ||
+      (this.status === "offline" && !["HEAD", "GET"].includes(init.method || "GET"))
+    )
+      throw new DirectError("OFFLINE", "尚未连接节点");
+    if (path.startsWith("/api/auth/")) throw new DirectError("AUTH", "请通过节点管理登录");
+    const signals = [this.signal];
+    if (init.signal) signals.push(init.signal);
+    if (path.split("?")[0] !== "/api/events") signals.push(AbortSignal.timeout(90000));
+    const signal = AbortSignal.any(signals);
+    const started = performance.now();
+    let response;
+    try {
+      response = await this.#transport.send(path, init, signal);
+      this.check();
+    } catch (err) {
+      if (signal.aborted || err instanceof DirectError) throw err;
+      this.setStatus("offline");
+      if (!["HEAD", "GET"].includes(init.method || "GET"))
+        throw new DirectError("RESULT_UNCONFIRMED", "连接中断，写入结果待确认");
+      throw err;
+    }
+    if (response.status === 401 || response.headers.get("content-type")?.includes("text/html")) {
+      this.#ready = false;
+      this.#transport.clear();
+      this.setStatus("auth");
+      throw new DirectError("AUTH", "请重新连接节点");
+    } else if (
+      this.#ready &&
+      (response.ok || response.status === 304) &&
+      /^\/api\/(state|version)\b/.test(path)
+    ) {
+      this.rtt = Math.round(performance.now() - started);
+      this.setStatus("direct");
+    }
+    return response;
+  }
+  subscribe(path, init = {}) {
+    return this.request(path, { ...init, headers: { Accept: "text/event-stream" } });
+  }
+  async resource(path) {
+    const res = await this.request(path);
+    if (!res.ok) throw Error("HTTP " + res.status);
+    const blob = await res.blob();
+    this.check();
+    return blob;
+  }
+  async objectUrl(path) {
+    const blob = await this.resource(path);
+    this.check();
+    const url = URL.createObjectURL(blob);
+    this.#blobs.add(url);
+    return url;
+  }
+  release(url) {
+    if (this.#blobs.delete(url)) URL.revokeObjectURL(url);
+  }
+  close() {
+    this.#ready = false;
+    this.#life.abort();
+    this.#transport?.clear();
+    for (const url of this.#blobs) this.release(url);
+    this.setStatus("closed");
+  }
+}
+
+// Native fetch, images and navigation remain untouched outside this mount.
+export function hostBridge(runtime, command, report, beforeSend) {
+  return {
+    async fetchImpl(path, init) {
+      if (path.split("?")[0] === "/api/events") return runtime.subscribe(path, init);
+      if (init.method === "POST" && /^\/api\/(chat|tasks\/[^/]+\/message)$/.test(path)) await beforeSend?.();
+      return runtime.request(path, init);
+    },
+    async loadImage(img, path) {
+      if (path.startsWith("data:image/")) {
+        img.src = path;
+        return;
+      }
+      const prefix = runtime.scope + runtime.epoch + ":";
+      if (!path.startsWith(prefix)) throw Error("Stale image");
+      const url = await runtime.objectUrl(path.slice(prefix.length));
+      runtime.check();
+      const release = () => runtime.release(url);
+      img.addEventListener("load", release, { once: true });
+      img.addEventListener("error", release, { once: true });
+      img.src = url;
+    },
+    openUrl(path) {
+      if (runtime.signal.aborted) return;
+      if (path.startsWith("loom://")) return command(path);
+      if (path.startsWith("/api/")) {
+        runtime
+          .objectUrl(path)
+          .then((url) => {
+            runtime.check();
+            const a = document.createElement("a");
+            a.download = decodeURIComponent(new URL(path, runtime.profile.origin).pathname.split("/").pop());
+            a.href = url;
+            a.click();
+            setTimeout(() => runtime.release(url), 30000);
+          })
+          .catch(report);
+      } else if (/^https?:\/\//i.test(path)) {
+        const url = new URL(path);
+        if (url.origin !== location.origin && !url.pathname.startsWith("/api/"))
+          window.open(url.href, "_blank", "noopener,noreferrer");
+      }
+    },
+  };
+}
+
+function database(name) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(name, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("kv");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+}
+function transaction(db, fn, mode = "readwrite") {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("kv", mode);
+    const result = fn(tx.objectStore("kv"));
+    tx.oncomplete = () => resolve(result?.result);
+    tx.onabort = () => reject(tx.error || Error("无法写入本机存储"));
+  });
+}
+const read = (db, key) => transaction(db, (store) => store.get(key), "readonly");
+const write = (db, key, value) => transaction(db, (store) => store.put(value, key));
+const invalidateKey = (id) => "loom:closed:" + id;
+const activeKey = "loom:active:v2";
+
+// Each window exclusively owns one recovery slot per node. Claim before
+// hydrating so a duplicated tab can never dispatch its opener's outbox.
+async function claimSlot(runtime, db) {
+  const key = runtime.scope + "slot";
+  const slots = await transaction(db, (s) => s.getAllKeys(), "readonly");
+  const preferred = sessionStorage.getItem(key);
+  const candidates = new Set([
+    preferred,
+    ...slots.filter((s) => s.startsWith("window:")),
+    "window:" + randomId(),
+  ]);
+  for (const slot of candidates) {
+    if (!slot || !/^window:[0-9a-f]{32}$/.test(slot)) continue;
+    if (navigator.locks) {
+      const held = await new Promise((resolve, reject) => {
+        navigator.locks
+          .request(runtime.scope + slot, { ifAvailable: true }, (lock) => {
+            resolve(!!lock);
+            if (lock)
+              return new Promise((done) => runtime.signal.addEventListener("abort", done, { once: true }));
+          })
+          .catch(reject);
+      });
+      if (!held) continue;
+    } else {
+      // HTTP LAN contexts may lack Web Locks. Serialize ownership in IDB.
+      const owner = randomId();
+      let expires = 0;
+      const renew = async () => {
+        let acquired = false;
+        await transaction(db, (s) => {
+          const r = s.get("owner:" + slot);
+          r.onsuccess = () => {
+            if (r.result && r.result.owner !== owner && (expires || r.result.until > Date.now())) return;
+            acquired = true;
+            expires = Date.now() + 30000;
+            s.put({ owner, until: expires }, "owner:" + slot);
+          };
+        });
+        return acquired;
+      };
+      if (!(await renew())) continue;
+      const valid = runtime.valid;
+      runtime.valid = () => Date.now() < expires && valid();
+      const timer = setInterval(async () => {
+        try {
+          if (!(await renew())) runtime.close();
+        } catch {
+          runtime.close();
+        }
+      }, 5000);
+      runtime.signal.addEventListener(
+        "abort",
+        () => {
+          clearInterval(timer);
+          transaction(db, (s) => {
+            const r = s.get("owner:" + slot);
+            r.onsuccess = () => {
+              if (r.result?.owner === owner) s.delete("owner:" + slot);
+            };
+          }).catch(() => {});
+        },
+        { once: true },
+      );
+    }
+    sessionStorage.setItem(key, slot);
+    return slot;
+  }
+  throw Error("无法独占发件箱");
+}
+
+async function openPartition(runtime, report) {
+  const db = await database(runtime.scope);
+  db.onversionchange = () => {
+    runtime.close();
+    db.close();
+  };
+  try {
+    const slot = await claimSlot(runtime, db);
+    runtime.signal.addEventListener("abort", () => db.close(), { once: true });
+    const saved = (await read(db, slot)) || {};
+    let journal = Promise.resolve();
+    const save = (state, cache) => {
+      runtime.check();
+      Object.assign(saved, state);
+      return transaction(db, (s) => {
+        s.put(saved, slot);
+        if (cache) s.put(cache, "snapshot");
+      });
+    };
+    await save({});
+    return {
+      saved,
+      save,
+      slot,
+      snapshot: await read(db, "snapshot"),
+      cache: (data) => write(db, "snapshot", data).catch(report),
+      outbox: (data) => {
+        journal = save({ "loom.outbox": data });
+        journal.catch(report);
+      },
+      beforeSend: () => journal,
+    };
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
+
+const element = (tag, text) => {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  return el;
+};
+
+export async function startNodes(mount) {
+  const mode = document.querySelector("meta[name=loom-mode]")?.content;
+  const embedded =
+    mode === "embedded" || (mode === "standalone" && !!document.querySelector("meta[name=carafe-hmr]"));
+  const shell = location.origin;
+  const dialog = document.getElementById("nodes");
+  const form = dialog.querySelector("form");
+  const list = dialog.querySelector("section");
+  const error = dialog.querySelector("[role=alert]");
+  const token = form.elements.token,
+    alias = form.elements.alias,
+    address = form.elements.address;
+  const close = dialog.querySelector("[data-close]");
+  const boot = document.getElementById("boot-loader");
+  const secrets = new Map();
+  let current,
+    editing,
+    profiles,
+    epoch = 0,
+    busy = false;
+  function showError(err) {
+    error.textContent =
+      err instanceof TypeError ? "浏览器无法访问此地址，请检查节点、证书和允许的来源。" : err.message;
+    if (!dialog.open) dialog.showModal();
+    boot?.classList.add("done");
+  }
+  function action(fn) {
+    return async (ev) => {
+      ev?.preventDefault();
+      if (busy) return;
+      busy = true;
+      dialog.setAttribute("aria-busy", "true");
+      error.textContent = "";
+      try {
+        await fn();
+      } catch (err) {
+        showError(err);
+      } finally {
+        busy = false;
+        dialog.removeAttribute("aria-busy");
+      }
+    };
+  }
+  function button(parent, label, fn) {
+    const b = element("button", label);
+    b.type = "button";
+    b.onclick = action(fn);
+    parent.append(b);
+    return b;
+  }
+  function edit(p) {
+    editing = p;
+    alias.value = p?.alias || "";
+    address.value = p?.origin || "";
+    address.readOnly = !!p;
+    token.value = "";
+    form.querySelector("button").textContent = p ? "保存并连接" : "添加并连接";
+    form.hidden = false;
+  }
+  async function manage() {
+    const rows = (await transaction(profiles, (s) => s.getAll(), "readonly")).filter((p) => p.node_id);
+    close.hidden = !current;
+    list.replaceChildren();
+    for (const p of rows) {
+      const selected = current?.runtime.profile.node_id === p.node_id;
+      const row = element("div", "");
+      const connect = button(row, (selected ? "✓ " : "") + p.alias, () => activate(p));
+      connect.append(
+        element(
+          "small",
+          p.node_id.slice(-8) +
+            " · " +
+            (selected
+              ? current.runtime.status === "direct"
+                ? "直达 HTTP · " + current.runtime.rtt + " ms"
+                : "离线 · 重试"
+              : p.last_ok_at
+                ? "上次连接 " + new Date(p.last_ok_at).toLocaleString()
+                : "尚未连接"),
+        ),
+      );
+      button(row, "编辑", () => {
+        edit(p);
+        alias.focus();
+      });
+      button(row, "删除", async () => {
+        if (!confirm("删除「" + p.alias + "」的本机草稿、发件箱和缓存？")) return;
+        await invalidate(p, true);
+      });
+      list.append(row);
+    }
+    edit(null);
+    form.hidden = !!rows.length;
+    if (rows.length)
+      button(list, "＋ 添加节点", () => {
+        edit(null);
+        alias.focus();
+      });
+    if (current) button(list, "退出节点", () => invalidate(current.runtime.profile, false));
+    if (sessionStorage.getItem("loom.ui.resume")) {
+      button(list, "导出旧版未归属草稿", () => {
+        const a = element("a", "");
+        a.href = URL.createObjectURL(
+          new Blob([sessionStorage.getItem("loom.ui.resume")], { type: "application/json" }),
+        );
+        a.download = "loom-drafts-legacy.json";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+      });
+      button(list, "丢弃旧版草稿", () => {
+        if (confirm("删除旧版草稿？")) {
+          sessionStorage.removeItem("loom.ui.resume");
+          return manage();
+        }
+      });
+    }
+    if (localStorage.getItem("loom.outbox")) {
+      button(list, "导出旧版未归属发件箱", () => {
+        const a = element("a", "");
+        a.href = URL.createObjectURL(
+          new Blob([localStorage.getItem("loom.outbox")], { type: "application/json" }),
+        );
+        a.download = "loom-outbox-legacy.json";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+      });
+      button(list, "丢弃旧版发件箱", () => {
+        if (confirm("删除旧版发件箱？")) {
+          localStorage.removeItem("loom.outbox");
+          return manage();
+        }
+      });
+    }
+    boot?.classList.add("done");
+    if (!dialog.open) dialog.showModal();
+  }
+  function detach() {
+    if (current) {
+      const old = current;
+      current = null;
+      old.runtime.close();
+      old.dispose();
+    }
+    sessionStorage.setItem(activeKey, "");
+    history.replaceState(null, "", location.pathname);
+    close.hidden = true;
+  }
+  async function persistCurrent() {
+    const previous = current;
+    previous.runtime.frozen = true;
+    try {
+      await previous.persist();
+    } catch (err) {
+      previous.runtime.frozen = false;
+      throw Error("无法保存本机草稿，已保留当前节点。请检查存储空间。");
+    }
+  }
+  async function invalidate(p, remove) {
+    if (current?.runtime.profile.node_id === p.node_id) {
+      if (!remove) await persistCurrent();
+      detach();
+    }
+    secrets.delete(p.node_id);
+    localStorage.setItem(invalidateKey(p.node_id), remove ? "removed" : randomId());
+    if (remove) {
+      await transaction(profiles, (s) => {
+        s.delete(p.node_id);
+        if (p.mode === "embedded") s.delete("embedded");
+      });
+      const prefix = "loom:v2:" + p.node_id + ":" + p.device_id + ":";
+      for (const storage of [localStorage, sessionStorage]) {
+        for (const key of Object.keys(storage)) if (key.startsWith(prefix)) storage.removeItem(key);
+      }
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.deleteDatabase(prefix);
+        req.onsuccess = resolve;
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => showError(Error("请关闭仍占用该节点的标签页"));
+      });
+    }
+    await manage();
+  }
+  async function activate(p, credential = secrets.get(p.node_id) || "") {
+    const key = invalidateKey(p.node_id),
+      stamp = localStorage.getItem(key);
+    const runtime = new NodeRuntime(p, ++epoch, {
+      shell,
+      embedded,
+      valid: () => stamp !== "removed" && localStorage.getItem(key) === stamp,
+    });
+    try {
+      await runtime.connect(credential);
+      if (current) {
+        await persistCurrent();
+        detach();
+      }
+      runtime.check();
+      const partition = await openPartition(runtime, (err) => {
+        if (!runtime.signal.aborted) showError(err);
+      });
+      const profile = { ...p, last_ok_at: Date.now() };
+      await write(profiles, p.node_id, profile);
+      runtime.check();
+      secrets.set(p.node_id, credential);
+      const mounted = await mount(runtime, partition, {
+        manage: action(manage),
+        logout: action(() => invalidate(p, false)),
+        report: (err) => {
+          if (!runtime.signal.aborted) showError(err);
+        },
+      });
+      current = { runtime, ...mounted };
+      runtime.check();
+      sessionStorage.setItem(activeKey, p.node_id);
+      close.hidden = false;
+      token.value = "";
+      dialog.close();
+    } catch (err) {
+      runtime.close();
+      if (current?.runtime === runtime) detach();
+      await manage();
+      edit(p);
+      token.focus();
+      throw err;
+    }
+  }
+  form.onsubmit = action(async () => {
+    const p = editing
+      ? { ...editing, alias: alias.value.trim() || editing.alias }
+      : directProfile(address.value, alias.value, shell);
+    if (!editing) await write(profiles, p.node_id, p);
+    if (
+      p.origin.startsWith("http:") &&
+      p.mode !== "embedded" &&
+      token.value &&
+      !["localhost", "127.0.0.1", "[::1]"].includes(new URL(p.origin).hostname) &&
+      !confirm("HTTP 会明文传输令牌和工作内容。确认这是可信网络并继续连接？")
+    )
+      return;
+    await activate(p, token.value.trim() || secrets.get(p.node_id) || "");
+  });
+  dialog.oncancel = (e) => {
+    if (!current || busy) e.preventDefault();
+  };
+  close.onclick = () => {
+    if (!busy && current) dialog.close();
+  };
+  dialog.onclose = () => {
+    token.value = "";
+    error.textContent = "";
+  };
+  window.addEventListener("storage", (event) => {
+    if (!event.key?.startsWith("loom:closed:")) return;
+    const id = event.key.slice("loom:closed:".length);
+    secrets.delete(id);
+    if (current?.runtime.profile.node_id === id) {
+      const scope = current.runtime.scope;
+      detach();
+      for (const key of Object.keys(sessionStorage))
+        if (key.startsWith(scope)) sessionStorage.removeItem(key);
+      manage().catch(showError);
+    } else if (dialog.open) manage().catch(showError);
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) location.reload();
+  });
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key.toLowerCase() === "j" && (e.ctrlKey || e.metaKey) && e.shiftKey) action(manage)(e);
+    },
+    true,
+  );
+  document.getElementById("open-nodes").onclick = action(manage);
+  await action(async () => {
+    profiles = await database("loom_profiles_v2");
+    // Never adopt v1 global data into an arbitrary first profile.
+    if (!localStorage.getItem("loom:migration:v2")) localStorage.setItem("loom:migration:v2", "quarantined");
+    const selected = sessionStorage.getItem(activeKey);
+    if ((mode === "standalone" || embedded) && selected) {
+      const p = await read(profiles, selected);
+      if (p) return activate(p);
+    }
+    if (embedded && selected === null) {
+      let local;
+      await transaction(profiles, (s) => {
+        const r = s.get("embedded");
+        r.onsuccess = () => {
+          if (r.result) local = r.result;
+          else {
+            const p = directProfile(shell, "本机 Loom", shell, true);
+            local = p.node_id;
+            s.put(p, local);
+            s.put(local, "embedded");
+          }
+        };
+      });
+      const p = await read(profiles, local);
+      if (p) return activate(p);
+    }
+    await manage();
+  })();
+}

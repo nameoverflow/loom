@@ -41,5 +41,5 @@ loom handover [note] | skills | memory | trigger-tick
 - **`loom dev` 热重载**：检测到后端改动后会先编 Staging，等待活跃任务排空（`pending_reload`）再切换并探活回滚；如需立即切换可调用 `POST /api/dev/reload`。
 - **重启后任务变 `NeedsInput`**：崩溃保护机制，避免盲目重放副作用；直接向该任务续发消息即可通过 `cliSessionId` 无缝恢复。
 - **修改仓库内置 Skill 未生效**：`ensureStarterSkills` 不会覆盖 `~/.loom/skills/` 下已存在的同名文件，需手动同步复制。
-- **非回环监听报 401**：配置 `auth_token` 或 `LOOM_AUTH_TOKEN`。
+- **直达连接**：401 请检查 `auth_token` 或 `LOOM_AUTH_TOKEN`。跨域还需在节点顶层设置 `allowed_web_origins = ["https://app.example.org"]`（壳的精确来源，不带尾斜杠）。
 - **Office / WPS 读取失败**：依赖 `uv` 运行 `~/.loom/skills/office-docs/scripts/office_doc.py`；旧格式 `.doc`/`.xls`/`.wps`/`.et` 需本机安装 LibreOffice（`soffice`）。

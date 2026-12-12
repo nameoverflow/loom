@@ -67,8 +67,10 @@ def publish_shell(build: bool) -> tuple[str, str]:
         host = Path(os.environ.get("CARAFE_JS") or ROOT.parent / "carafe/host/web/carafe.js")
         if not build:
             host = BUILD_DIR / "host.js"
+        if "opts?.fetchImpl" not in host.read_text(encoding="utf-8"):
+            raise SystemExit("Update Carafe first: mount IO hooks required")
         shutil.copyfile(host, stage / "host.js")
-        files = ["index.html", "p2p.js", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
+        files = ["index.html", "nodes.mjs", "p2p.js", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
         for name in files:
             shutil.copyfile(WEB_DIR / name, stage / name)
 
@@ -155,6 +157,10 @@ def main() -> None:
     if args.shell_only:
         return
     html = (BUILD_DIR / "index.html").read_text(encoding="utf-8")
+    # Both delivery modes use exactly the same manifest. Only the node's
+    # embedded document grants permission to bootstrap its own origin.
+    html = html.replace('name="loom-mode" content="standalone"', 'name="loom-mode" content="embedded"')
+    nodes = (BUILD_DIR / "nodes.mjs").read_text(encoding="utf-8")
     host_js = (BUILD_DIR / "host.js").read_text(encoding="utf-8")
     p2p_js = (BUILD_DIR / "p2p.js").read_text(encoding="utf-8")
     glue_mjs = (BUILD_DIR / "loom_ui.mjs").read_text(encoding="utf-8")
@@ -209,6 +215,8 @@ def main() -> None:
         emit_str_fn("uiHostJsGzipBase64", host_js_gz_b64, chunk_size=2048),
         "",
         emit_str_fn("uiHostJsBrotliBase64", host_js_br_b64, chunk_size=2048),
+        "",
+        emit_str_fn("uiNodesMjs", nodes),
         "",
         emit_str_fn("uiP2pJs", p2p_js, chunk_size=2048),
         "",

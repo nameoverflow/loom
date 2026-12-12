@@ -1,21 +1,5 @@
-/// Pure-Sidra 4-Tier Local-First + Dual-Path Transport Facade for Loom Native iOS/macOS App (`transport`).
-///
-/// Probing & Transport Waterfall:
-/// 1. Localhost (macOS, ~1-5ms): `http://127.0.0.1:<localHttpPort>/api/p2p/quic-status` -> loopback QUIC.
-/// 2. LAN Direct (iOS & macOS on same Wi-Fi, ~5-30ms):
-///    - Tier 2A: 0-HTTP fast path using persisted `Documents/loom-ios-peer.json`.
-///    - Tier 2B: Unicast HTTP status discovery on cached `lanIp` and mDNS `localHost` (never leaks CF Access headers).
-/// 3. Gateway Signaling + STUN/QUIC Upgrade (5G / remote network):
-///    Binds dual-stack UDP, gathers STUN reflexive address, exchanges candidates via `POST <apiBase>/api/p2p/quic-signal`,
-///    then dials LAN IPv4 -> IPv6 -> STUN NAT hole-punch.
-/// 4. CF Tunnel HTTPS Fallback: seamless fallback on `apiBase` when QUIC is unavailable or during Wi-Fi <-> 5G handoff.
-///
-/// Architecture:
-/// - `transport.state`: closed ADTs (`ChannelKind`, `NetInterfaceKind`, `BackoffState`, `BootstrapState`,
-///   `ConnState`, `HttpPayload`) + single-MVar `TransportState` nucleus (zero nested locks, zero I/O under lock).
-/// - `transport.wire`: HTTP/1.1 & SSE over QUIC framing, streaming gzip decompression, Base64, mmap file slicing.
-/// - `transport.cache`: disk artifact LRU cache (`artifactCacheLock`), binary HTTP image fallback, outbox/snapshot persistence.
-
+/// Legacy QUIC codec and discovery harness. Production mounts use
+/// transport.direct and never instantiate discovery or the CF login gate.
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.codec.{Value, VInt, VObj, VStr}
@@ -95,16 +79,8 @@ pub use transport.cache.{
 }
 use transport.cache.{handleImageRequestWithQuic}
 
-extern "loom_net_monitor_start" def c_loom_net_monitor_start(): Int32
-extern "loom_net_monitor_stop" def c_loom_net_monitor_stop(): Void
-extern "loom_net_monitor_snapshot" def c_loom_net_monitor_snapshot(
-    outBufOut: ScopedPtr,
-    outLenOut: ScopedPtr,
-): Int32
-extern "loom_net_monitor_wait" def c_loom_net_monitor_wait(
-    lastGen: Int,
-    timeoutMs: Int32,
-): Int32
+pub use transport.network.{readNativeNetworkPathSnapshot}
+use transport.network.{observeNetwork, stopNetwork, waitForPath}
 extern "arc4random" def c_arc4random(): Int32
 
 // ---------------------------------------------------------------------------
@@ -118,22 +94,6 @@ pub def newLoomTransport(cfg: LoomIosConfig, baseHost: HostBridge): LoomTranspor
     onStatusChange: cell ((_, _) -> ()),
     onNetworkPathChange: cell ((_, _, _, _, _) -> ()),
     onCfAuthRequest: cell ((_, _, _) -> ()),
-}
-
-/// Construct a production native Apple `LoomTransport`:
-/// - Redirect-safe `NSURLSession` HTTP/SSE (intercepts Cloudflare Access 302 & 200 HTML)
-/// - Keychain + `NSHTTPCookieStorage` `CF_Authorization` cookie persistence
-/// - Native iOS `WKWebView` single-flight Cloudflare Access sign-in modal
-pub def newNativeLoomTransport(cfg: LoomIosConfig, baseHost: HostBridge): LoomTransport = {
-    let tr = newLoomTransport(cfg, baseHost);
-    let restoredCookie = nativeCfCookieLoad(cfg.apiBase);
-    updateState(tr.core, st -> TransportState {
-        ..st,
-        useNativeHttpSse: true,
-        cfAuthBackend: CfAuthBackendNative,
-        cfAuthCookie: restoredCookie,
-    });
-    tr
 }
 
 /// Enable redirect-safe native `NSURLSession` HTTP & SSE transport (also usable in live TCP tests).
@@ -847,19 +807,6 @@ pub def transportStartBootstrap(tr: LoomTransport): Void = {
 // Native `NWPathMonitor` Integration
 // ---------------------------------------------------------------------------
 
-/// Read current native `NWPathMonitor` snapshot via C/ObjC bridge.
-pub def readNativeNetworkPathSnapshot(): Option NetworkPathSnapshot =
-    withStack(16, (outBox: ScopedPtr) -> {
-        let outLenPtr = offset(outBox, 8);
-        let rc = c_loom_net_monitor_snapshot(outBox, outLenPtr);
-        let raw = readOwnedCBuffer(outBox);
-        if (rc != 0i32 || strLen(raw) == 0) None
-        else match parseNetworkPathSnapshot(raw) {
-            Ok(snap) -> Some(snap),
-            Err(_) -> None,
-        }
-    })
-
 def coreApplyNetworkPath(core: TransportCore, snap: NetworkPathSnapshot): Void = {
     let eff = applyNetworkPathAtomic(core, snap);
     if (!eff.stale) {
@@ -878,48 +825,10 @@ pub def transportApplyNetworkPath(tr: LoomTransport, snap: NetworkPathSnapshot):
     coreApplyNetworkPath(tr.core, snap)
 
 pub def networkMonitorWaitForTest(lastGen: Int, timeoutMs: Int): Int =
-    i32ToInt(c_loom_net_monitor_wait(lastGen, intToI32(timeoutMs)))
+    waitForPath(lastGen,timeoutMs)
 
-/// Start native `NWPathMonitor` and watch path changes in the background.
-pub def transportStartNetworkMonitor(tr: LoomTransport): Void = {
-    let core = tr.core;
-    let started = modifyState(core, st ->
-        if (st.netMonitorRunning) (st, false)
-        else (TransportState { ..st, netMonitorRunning: true }, true)
-    );
-    if (started) {
-        let _ = c_loom_net_monitor_start();
-        let _ = spawn(() -> {
-            let lastGen = cell 0;
-            match readNativeNetworkPathSnapshot() {
-                Some(initSnap) if (initSnap.generation > 0) -> {
-                    lastGen <- initSnap.generation;
-                    coreApplyNetworkPath(core, initSnap)
-                },
-                _ -> (),
-            };
-            while (readState(core).netMonitorRunning) {
-                let rc = c_loom_net_monitor_wait(@lastGen, 2000i32);
-                if (rc > 0i32 && readState(core).netMonitorRunning) {
-                    match readNativeNetworkPathSnapshot() {
-                        Some(nextSnap) if (nextSnap.generation > @lastGen) -> {
-                            lastGen <- nextSnap.generation;
-                            coreApplyNetworkPath(core, nextSnap)
-                        },
-                        _ -> (),
-                    }
-                }
-            }
-        });
-        ()
-    }
-}
-
-/// Stop native `NWPathMonitor` and wake/terminate its watcher fiber.
-pub def transportStopNetworkMonitor(tr: LoomTransport): Void = {
-    updateState(tr.core, st -> TransportState { ..st, netMonitorRunning: false });
-    c_loom_net_monitor_stop()
-}
+pub def transportStartNetworkMonitor(tr: LoomTransport): Void = observeNetwork(tr.core,coreApplyNetworkPath)
+pub def transportStopNetworkMonitor(tr: LoomTransport): Void = stopNetwork(tr.core)
 
 // ---------------------------------------------------------------------------
 // Unified `HttpPayload` Dispatch, SSE, Image Request & Main-Thread Event Replay
@@ -1111,25 +1020,15 @@ def dispatchUiHttpPayloadWithRetry(
                                         Err(_) -> {
                                             dropFailedQuicConn(core, connId);
                                             if (!consumeHttpAborted(core, reqId)) {
-                                                enqueueMainEvent(core, MtHostHttpSend {
-                                                    reqId: reqId,
-                                                    method: method,
-                                                    url: core.cfg.apiBase + path,
-                                                    headersJson: headersJson,
-                                                    payload: payload,
+                                                enqueueMainEvent(core, MtHttpResp {
+                                                    reqId: reqId, status: 0, body: "RESULT_UNCONFIRMED",
                                                 })
                                             }
                                         },
                                     }
                                 },
                                 Err(_) -> if (!consumeHttpAborted(core, reqId)) {
-                                    enqueueMainEvent(core, MtHostHttpSend {
-                                        reqId: reqId,
-                                        method: method,
-                                        url: activeBase + path,
-                                        headersJson: headersJson,
-                                        payload: payload,
-                                    })
+                                    enqueueMainEvent(core, MtHttpResp { reqId: reqId, status: 0, body: "File unavailable" })
                                 },
                             }
                         }

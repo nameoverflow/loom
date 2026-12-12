@@ -1,17 +1,11 @@
-/// Loom Native iOS App Entrypoint (`loom_ios`, 100% pure Sidra, zero FFI).
-///
-/// Shares the entire Carafe Loom UI from `loom_ui` and plugs in `LoomTransport`
-/// (CF Tunnel HTTPS fallback via iOS `NSURLSession` + transparent STUN/OpenSSL 3.6 QUIC P2P upgrade).
-
+/// A new Carafe runtime and private HTTP completion queue per mount.
 use std.option.{Option, Some, None}
 use std.conc.{spawn}
-use carafe.{
-    Runtime, onImageRequest, onLifecycle,
-    runtimeOnHttpResponse
-}
+use carafe.{onImageRequest, onLifecycle}
+use std.control.{contains}
 use carafe.host.{envHost, carafeHostRequestRedraw}
 use loom_ui.state.{
-    loadState, connectSse, setTransportStatus, setNetworkPathInfo,
+    setTransportStatus, setNetworkPathInfo,
     setOutboxStorageHooks, setSnapCacheStorageHooks, setInitialSessionNonce, onAppLifecycleEvent
 }
 use loom_ui.main.{
@@ -60,91 +54,225 @@ use loom_ui.main.{
     carafe_hmr_restore as ui_hmr_restore,
     carafe_hmr_dispose as ui_hmr_dispose
 }
-use transport.{
-    LoomTransport, loadLoomIosConfig, newNativeLoomTransport, transportOnQuicReady, transportOnStatusChange,
-    transportOnNetworkPathChange, transportStartNetworkMonitor, transportStopNetworkMonitor,
-    transportSetForeground, transportNotifySseClosed,
-    transportStatus, transportWakeHandle, transportWaitForWake, transportStartBootstrap,
-    transportWrapHost, transportDrainMainThread,
-    transportHandleHostHttpResponse, transportHandleImageRequest,
-    loadPersistedOutboxJson, savePersistedOutboxJsonAtomic,
-    loadPersistedSnapCacheJson, savePersistedSnapCacheJsonAtomic, generateHighEntropyIosNonce
+use std.conc.{MVar, mvarEmpty, mvarTryTake, mvarTake, mvarPut, atomicLoad}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
+use std.path.{pathJoin}
+use std.list.{listFilter}
+use sys.fs.{writeFileAtomicMode, mkdirAll, readFile}
+use carafe.{signal, Signal, (:=)}
+use carafe.hmr.{hmrReset}
+use loom_wire.node_protocol.{NodeProfile, TransportError, AuthenticationRequired, UnsupportedProtocol}
+use loom_ui.main.{initNodePicker}
+use loom_ui.views.nodes.{nodePicker}
+use loom_ui.state.types.{showToast}
+use transport.direct.{DirectRuntime, directHost, directAddress, mountedDirect, directImage, closeDirect, probeDirect, drainDirect}
+use transport.cache.{generateHighEntropyIosNonce, loadOutboxJsonAt, loadSnapCacheJsonAt, saveSnapCacheJsonAtomicAt}
+use transport.network.{observeNetwork, stopNetwork}
+use transport.state.{TransportState, updateState, enqueueMainEvent, MtNetworkPathChanged, modifyState, fireWakeIf}
+use profiles.{supportRoot, newProfile, loadProfiles, saveProfiles, forgetProfile, profileDir, cacheDir}
+
+data MountCommand {
+    ShowPicker(Bool),
+    OpenNode(NodeProfile, String, Int),
 }
 
-def iosTransport: Cell (Option LoomTransport) = cell None
+def active: Cell (Option DirectRuntime) = cell None
+def pending: Cell (Option MountCommand) = cell None
+def epoch: Cell Int = cell 0
+def credentials: Map String String = mapNew()
+def probe: Cell (Option (MVar (Result Int TransportError), NodeProfile, String, Signal Bool, Signal String)) = cell None
 
-pub def carafe_init(w: Float, h: Float): Void = {
-    let cfg = loadLoomIosConfig();
-    let tr = newNativeLoomTransport(cfg, envHost());
-    iosTransport <- Some(tr);
-    let wakeH = transportWakeHandle(tr);
+def schedule(cmd: MountCommand): Void = {
+    pending <- Some(cmd);
+    carafeHostRequestRedraw()
+}
+
+def warn(message: String): Void = match loomStore() {
+    Some(st) -> showToast(st,message,true),
+    None -> (),
+}
+
+def persist(rt: DirectRuntime): Bool = {
+    let root = pathJoin(supportRoot(),"nodes/" + rt.scope.nodeId + "/" + rt.scope.deviceId);
+    match writeFileAtomicMode(pathJoin(root,"window.json"),ui_hmr_save(),384) {
+        Ok(_) -> true,
+        Err(_) -> { warn("无法保存草稿，请检查本机存储空间"); false },
+    }
+}
+
+def bindNode(w: Float, h: Float, p: NodeProfile, token: String, rtt: Int): Void = {
+    let root = profileDir(p);
+    let outbox = pathJoin(root,"outbox.json");
+    let cache = pathJoin(root,"snapshot.json");
+    epoch <- @epoch + 1;
+    let rt = mountedDirect(p,token,@epoch,cacheDir(p));
+    active <- Some(rt);
+    mapInsert(credentials,p.nodeId,token);
+    let core = rt.core;
+    let alive = rt.alive;
+    updateState(core, s -> TransportState { ..s, wakeEnabled: true });
     let _ = spawn(() -> {
-        while (true) {
-            transportWaitForWake(wakeH);
+        while (atomicLoad(alive) != 0) {
+            let _ = mvarTake(core.wakeSignalBox);
+            updateState(core,s -> TransportState { ..s, wakePending: false });
             carafeHostRequestRedraw()
         }
     });
-    // Start Tier 1/2A/2B local/LAN probe BEFORE UI init so initial `/api/state` rides QUIC directly (~10-60ms)
-    transportStartBootstrap(tr);
+    observeNetwork(core,(c,snap) -> enqueueMainEvent(c,MtNetworkPathChanged {
+        snap: snap, pathSwitched: snap.generation > 1,
+    }));
     setInitialSessionNonce(generateHighEntropyIosNonce());
-    setOutboxStorageHooks(() -> loadPersistedOutboxJson(), (json) -> savePersistedOutboxJsonAtomic(json));
-    setSnapCacheStorageHooks(() -> loadPersistedSnapCacheJson(), (json) -> savePersistedSnapCacheJsonAtomic(json));
-    let wrappedHost = transportWrapHost(tr);
-    let _ = initLoomWithHost(w, h, wrappedHost, cfg.apiBase);
-    let (initChan, initRtt) = transportStatus(tr);
+    setOutboxStorageHooks(() -> loadOutboxJsonAt(outbox), raw -> match writeFileAtomicMode(outbox,raw,384) {
+        Ok(_) -> (),
+        Err(_) -> warn("无法保存发件箱"),
+    });
+    setSnapCacheStorageHooks(() -> loadSnapCacheJsonAt(cache), raw -> saveSnapCacheJsonAtomicAt(cache,raw));
+    match readFile(pathJoin(root,"window.json")) {
+        Ok(raw) -> { let _ = ui_hmr_restore(raw); () },
+        Err(_) -> (),
+    };
+    let host = directHost(rt,envHost(),logout -> schedule(ShowPicker(logout)));
+    let _ = initLoomWithHost(w,h,host,rt.scope);
     match loomStore() {
-        Some(st) -> setTransportStatus(st, initChan, initRtt),
+        Some(st) -> setTransportStatus(st,"direct",rtt),
         None -> (),
     };
-    transportOnStatusChange(tr, (ch, rtt) -> match loomStore() {
-        Some(st) -> setTransportStatus(st, ch, rtt),
+    onImageRequest(url -> directImage(rt,url));
+    onLifecycle(fg -> {
+        if (!fg) { let _ = persist(rt); () };
+        match loomStore() {
+            Some(st) -> onAppLifecycleEvent(st,if (fg) "visible" else "hidden",fg),
+            None -> (),
+        }
+    })
+}
+
+def showPicker(w: Float,h: Float,last: String): Void = {
+    let status = signal("");
+    let busy = signal(false);
+    let rows = match loadProfiles() {
+        Ok(ps) -> ps,
+        Err(e) -> { status := e; busy := true; Nil },
+    };
+    initNodePicker(w,h,envHost(),() -> nodePicker(rows,last,status,busy,
+        (selected,alias,address,secret) -> {
+            if (!directAddress(address)) {
+                status := "请填写不含路径的 HTTP(S) 节点地址"
+            } else {
+                let name = if (alias == "") address else alias;
+                let p = match selected {
+                    Some(existing) -> NodeProfile { ..existing, alias: name },
+                    None -> newProfile(address,name),
+                };
+                let token = if (secret != "") secret else match mapGet(credentials,p.nodeId) {
+                    Some(value) -> value, None -> "",
+                };
+                busy := true;
+                status := "";
+                let result = mvarEmpty();
+                probe <- Some((result,p,token,busy,status));
+                let _ = spawn(() -> {
+                    mvarPut(result,probeDirect(p.origin,token));
+                    carafeHostRequestRedraw()
+                });
+                ()
+            }
+        },
+        p -> match forgetProfile(p,rows) {
+            Ok(_) -> { let _ = mapRemove(credentials,p.nodeId); schedule(ShowPicker(false)) },
+            Err(e) -> status := e,
+        }
+    ))
+}
+
+def stopMount(rt: DirectRuntime): Void = {
+    closeDirect(rt);
+    stopNetwork(rt.core);
+    let wake = modifyState(rt.core,s -> (TransportState { ..s, wakeEnabled: false },s.wakeEnabled && !s.wakePending));
+    fireWakeIf(rt.core,wake)
+}
+
+def commitProfile(p: NodeProfile): Result Void String = {
+    let rows = loadProfiles()?;
+    let _ = mkdirAll(profileDir(p))?;
+    saveProfiles(Cons(p,listFilter(rows,(other: NodeProfile) -> other.nodeId != p.nodeId)))
+}
+
+def processMount(w: Float,h: Float): Void = {
+    match @probe {
+        Some((result,p,token,busy,status)) -> match mvarTryTake(result) {
+            Some(outcome) -> {
+                probe <- None;
+                match outcome {
+                    Ok(rtt) -> match commitProfile(p) {
+                        Ok(_) -> schedule(OpenNode(p,token,rtt)),
+                        Err(e) -> { busy := false; status := e },
+                    },
+                    Err(err) -> {
+                        busy := false;
+                        let _ = mapRemove(credentials,p.nodeId);
+                        status := match err {
+                            AuthenticationRequired -> "请编辑节点并输入有效令牌",
+                            UnsupportedProtocol -> "无法确认旧版接口，请核对地址",
+                            _ -> "节点离线，请检查地址、网络或证书后重试",
+                        }
+                    },
+                }
+            },
+            None -> (),
+        },
         None -> (),
-    });
-    transportOnNetworkPathChange(tr, (sat, kind, exp, con, switched) -> match loomStore() {
-        Some(st) -> {
-            setNetworkPathInfo(st, kind, exp, con);
-            if (switched) {
-                if (!sat) {
-                    onAppLifecycleEvent(st, "offline", false)
-                } else {
-                    onAppLifecycleEvent(st, "online", true)
+    };
+    match @pending {
+        Some(cmd) -> {
+            pending <- None;
+            let logout = match cmd { ShowPicker(v) -> v, _ -> false };
+            let canLeave = match @active {
+                Some(rt) -> persist(rt) || logout,
+                None -> true,
+            };
+            if (canLeave) {
+                let last = match @active {
+                    Some(rt) -> {
+                        if (logout) { let _ = mapRemove(credentials,rt.scope.nodeId); () };
+                        stopMount(rt);
+                        rt.scope.nodeId
+                    },
+                    None -> "",
+                };
+                active <- None;
+                ui_blur();
+                ui_hmr_dispose();
+                hmrReset();
+                match cmd {
+                    ShowPicker(_) -> showPicker(w,h,last),
+                    OpenNode(p,token,rtt) -> bindNode(w,h,p,token,rtt),
                 }
             }
         },
         None -> (),
-    });
-    transportStartNetworkMonitor(tr);
-    transportOnQuicReady(tr, () -> match loomStore() {
-        Some(st) -> {
-            loadState(st, true);
-            connectSse(st)
-        },
-        None -> (),
-    });
-    onImageRequest(url -> transportHandleImageRequest(tr, url));
-    onLifecycle(fg -> transportSetForeground(tr, fg))
-}
-
-pub def carafe_step_frame(w: Float, h: Float): Bool = {
-    match (@iosTransport, loomRuntime()) {
-        (Some(tr), Some(rt)) -> {
-            let _ = transportDrainMainThread(tr, rt);
-            ()
-        },
-        _ -> (),
-    };
-    ui_step_frame(w, h)
-}
-
-pub def carafe_on_http_response(reqId: Int32, status: Int32, body: String): Void = {
-    let id = i32ToInt(reqId);
-    let st = i32ToInt(status);
-    match (@iosTransport, loomRuntime()) {
-        (Some(tr), Some(rt)) -> transportHandleHostHttpResponse(tr, rt, id, st, body),
-        (_, Some(rt)) -> runtimeOnHttpResponse(rt, id, st, body),
-        _ -> (),
     }
 }
+
+pub def carafe_init(w: Float, h: Float): Void = showPicker(w,h,"")
+
+pub def carafe_step_frame(w: Float, h: Float): Bool = {
+    processMount(w,h);
+    match (@active,loomRuntime()) {
+        (Some(rt),Some(ui)) -> drainDirect(rt,ui,envHost(),() -> schedule(ShowPicker(true)),() -> warn("文件下载失败"),
+            (online,kind,expensive,limited,changed) -> match loomStore() {
+                Some(st) -> {
+                    setNetworkPathInfo(st,kind,expensive,limited);
+                    if (changed || !online) { onAppLifecycleEvent(st,if (online) "online" else "offline",online) }
+                },
+                None -> (),
+            }),
+        _ -> (),
+    };
+    ui_step_frame(w,h)
+}
+
+pub def carafe_on_http_response(reqId: Int32, status: Int32, body: String): Void = ()
 
 pub def carafe_pointer_move(x: Float, y: Float): Void = ui_pointer_move(x, y)
 pub def carafe_pointer_drag(x: Float, y: Float): Void = ui_pointer_drag(x, y)
@@ -169,7 +297,11 @@ pub def carafe_edge_swipe_end(vx: Float, cancelled: Bool): Bool = ui_edge_swipe_
 pub def carafe_on_file_picked(reqId: Int32, name: String, mimeType: String, sizeBytes: Int32, contentBase64: String, err: String): Void =
     ui_on_file_picked(reqId, name, mimeType, sizeBytes, contentBase64, err)
 pub def carafe_on_file_handle(kind: String, targetId: Int32, handleId: Int32, name: String, mimeType: String, sizeBytes: Int32, err: String): Bool =
-    ui_on_file_handle(kind, targetId, handleId, name, mimeType, sizeBytes, err)
+    match @active {
+        Some(rt) if (kind == "pick" && contains(@rt.pickRequests,i32ToInt(targetId))) ->
+            ui_on_file_handle(kind, targetId, handleId, name, mimeType, sizeBytes, err),
+        _ -> { if (handleId > 0i32) { envHost().asyncHost.fileClose(i32ToInt(handleId)) }; true },
+    }
 pub def carafe_key_down(key: String, shift: Bool, cmd: Bool): Void = ui_key_down(key, shift, cmd)
 pub def carafe_text_input(txt: String): Void = ui_text_input(txt)
 pub def carafe_ime_preedit(pre: String): Void = ui_ime_preedit(pre)
@@ -183,21 +315,15 @@ pub def carafe_ime_move_vertical(u16Pos: Int32, lines: Int32): Int32 = ui_ime_mo
 pub def carafe_blur(): Void = ui_blur()
 pub def carafe_on_sse_event(subId: Int32, evType: String, payload: String): Void = ui_on_sse_event(subId, evType, payload)
 pub def carafe_on_sse_chunk(subId: Int32, chunk: String): Void = ui_on_sse_chunk(subId, chunk)
-pub def carafe_on_sse_error(subId: Int32, err: String): Void = {
-    match @iosTransport {
-        Some(tr) -> transportNotifySseClosed(tr, i32ToInt(subId)),
-        None -> (),
-    };
-    ui_on_sse_error(subId, err)
-}
+pub def carafe_on_sse_error(subId: Int32, err: String): Void = ui_on_sse_error(subId, err)
 pub def carafe_on_timer(timerId: Int32): Void = ui_on_timer(timerId)
 pub def carafe_on_clipboard(txt: String): Void = ui_on_clipboard(txt)
 pub def carafe_on_image_loaded(url: String, w: Float, h: Float): Void = ui_on_image_loaded(url, w, h)
 pub def carafe_hmr_save(): String = ui_hmr_save()
 pub def carafe_hmr_restore(snap: String): Bool = ui_hmr_restore(snap)
 pub def carafe_hmr_dispose(): Void = {
-    match @iosTransport {
-        Some(tr) -> transportStopNetworkMonitor(tr),
+    match @active {
+        Some(rt) -> { let _ = persist(rt); stopMount(rt); active <- None },
         None -> (),
     };
     ui_hmr_dispose()

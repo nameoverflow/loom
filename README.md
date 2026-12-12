@@ -177,8 +177,27 @@ args = []
 #    Configured via [[im_channels]] entries (supports optional `default_space = "<space_id>"`).
 ```
 
+## Direct nodes and the static WebUI
+
+Open the node's own WebUI for a same-origin session. The standalone site opens its node picker without probing its host. Select **添加并连接** with a name, an exact HTTP(S) origin such as `https://node.example.org`, and the node's access token. Use HTTPS outside a trusted development network. The browser can block insecure requests from an HTTPS page.
+
+For a cross-origin WebUI, set both top-level keys in the **node's** `loom.toml` before any tables.
+
+```toml
+auth_token = "replace-with-a-private-random-value"
+allowed_web_origins = ["https://app.example.org"]
+```
+
+Use the actual static site's origin including any non-default port and no trailing slash. The browser uses a Bearer token held in memory and refuses redirects. A legacy connection requires a missing capabilities endpoint (HTTP 404) and valid auth and state responses. Legacy nodes have no verified key. Use an older node's own UI if it lacks CORS support. Check the certificate, browser local network permission and allowed origin on connection failure.
+
+Each window selects its own node. Switch from the sidebar or mobile header. Edit the name and token from the picker. A different origin requires a new bookmark to keep the old drafts and queue isolated. Sign-out closes the node in other tabs. Deleting it also removes its local data. Unattributed pre-upgrade data is never replayed. A file interrupted by a switch must be selected again. iOS starts in the same direct-only mode and ignores the old gateway configuration.
+
+To migrate an existing deployment, first verify direct access to each node. Deploy the static site on an independent origin with `scripts/deploy_cf_shell.sh`, then retire the previous Worker route and Tunnel mapping in the hosting account. Only static assets are served. No automatic WebRTC or QUIC upgrade is enabled.
+
+Run `node --test tests/shell_direct_spec.mjs` with Node 22+. For the two-tab Wasm test, install Playwright and Chromium and set `LOOM_BROWSER_TEST=1` (optionally `CHROME_CHANNEL=chrome`).
+
 ## WebUI updates
 
-Run `MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build` before building the native binary after a UI edit. The same builder stamps the HTML and `/ui-version.json` for `serve --hmr` and `./scripts/deploy_cf_shell.sh`. Deploy the Cloudflare shell separately from the tunnel backend.
+Run `MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build` before building the native binary after a UI edit. The same builder stamps the HTML and `/ui-version.json` for `serve --hmr` and `./scripts/deploy_cf_shell.sh`.
 
 Open tabs check the static origin on resume, SSE reconnect, supervisor generation change and every 30 seconds while visible. Only dev HTML subscribes to `/__hmr`, where Wasm-only builds swap in place. Other updates restore the route and Carafe view state after navigation. Compare the page’s `meta[name=loom-ui]` with the same origin’s manifest to diagnose a stale deployment. The backend health ETag can legitimately differ.

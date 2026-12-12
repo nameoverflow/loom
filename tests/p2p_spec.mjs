@@ -80,14 +80,6 @@ function createHarness() {
 
   const sentFrames = [];
   const nativeCalls = [];
-  let activeDc = null;
-  let activePc = null;
-  let nativeResponseFactory = (input, init) =>
-    new Response(JSON.stringify({ via: "relay", url: String(input) }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    });
-
   class MockDataChannel {
     constructor(label) {
       this.label = label;
@@ -146,52 +138,7 @@ function createHarness() {
     }
   }
 
-  class MockRTCPeerConnection {
-    constructor() {
-      this.iceGatheringState = "complete";
-      this.iceConnectionState = "new";
-      this.localDescription = { sdp: "v=0-offer" };
-      this.listeners = new Map();
-      activePc = this;
-    }
-    createDataChannel(label) {
-      activeDc = new MockDataChannel(label);
-      return activeDc;
-    }
-    async createOffer() {
-      return { type: "offer", sdp: "v=0-offer" };
-    }
-    async setLocalDescription(desc) {
-      this.localDescription = desc;
-    }
-    async setRemoteDescription() {}
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-      this.listeners.get(type).add(fn);
-    }
-    removeEventListener(type, fn) {
-      const s = this.listeners.get(type);
-      if (s) s.delete(fn);
-    }
-    close() {
-      this.iceConnectionState = "closed";
-    }
-  }
-
-  const nativeFetch = async (input, init) => {
-    const u = String(input);
-    nativeCalls.push({ url: u, init });
-    if (u === "/api/p2p/signal") {
-      return new Response(JSON.stringify({ sdp: "v=0-answer", peerId: "peer1", srflx: "1.2.3.4:5555" }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-    return nativeResponseFactory(input, init);
-  };
-
-  const docListeners = new Map();
-  const winListeners = new Map();
+  const nativeFetch = url => { nativeCalls.push({ url }); throw Error("unexpected HTTP"); };
   const ctx = {
     console,
     TextEncoder,
@@ -218,50 +165,26 @@ function createHarness() {
     clearTimeout: vClearTimeout,
     setInterval: vSetInterval,
     clearInterval: vClearInterval,
-    location: {
-      href: "https://loom.example.test/",
-      origin: "https://loom.example.test",
-      hostname: "loom.example.test",
-      search: "",
-    },
-    document: {
-      hidden: false,
-      addEventListener: (t, fn) => {
-        if (!docListeners.has(t)) docListeners.set(t, new Set());
-        docListeners.get(t).add(fn);
-      },
-    },
-    window: null,
-    RTCPeerConnection: MockRTCPeerConnection,
+    window: { fetch: nativeFetch },
   };
-  ctx.window = {
-    fetch: nativeFetch,
-    RTCPeerConnection: MockRTCPeerConnection,
-    addEventListener: (t, fn) => {
-      if (!winListeners.has(t)) winListeners.set(t, new Set());
-      winListeners.get(t).add(fn);
-    },
-  };
-  ctx.globalThis = ctx;
-
   vm.runInNewContext(p2pCode, ctx, { filename: "p2p.js" });
 
+  assert.equal(ctx.window.fetch, nativeFetch);
+  const dc = new MockDataChannel("loom-http");
+  const transport = ctx.createDataChannelTransport(dc);
   return {
-    ctx,
-    get dc() { return activeDc; },
-    get pc() { return activePc; },
+    transport, dc,
     sentFrames,
     nativeCalls,
     timers,
     advanceTime,
     flushMicrotasks,
-    setNativeResponseFactory: (fn) => { nativeResponseFactory = fn; },
     connectAndOpen: async () => {
-      await advanceTime(200);
-      assert.ok(activeDc, "expected DataChannel to be created");
-      activeDc.open();
+      await assert.rejects(transport.request("/api/state"));
+      assert.deepEqual(nativeCalls, []);
+      dc.open();
       await flushMicrotasks();
-      assert.equal(ctx.window.__loomP2P.isReady(), true);
+      assert.equal(transport.isReady(), true);
       sentFrames.length = 0; // clear initial ping
     },
   };
@@ -281,7 +204,7 @@ async function testBackpressurePauseAndResume() {
   for (let i = 0; i < payload.length; i++) payload[i] = i & 255;
 
   let resolved = false;
-  const p = h.ctx.window.fetch("/api/upload", {
+  const p = h.transport.request("/api/upload", {
     method: "POST",
     body: payload,
   }).then((res) => {
@@ -325,7 +248,7 @@ async function testBackpressurePauseAndResume() {
       dc.bufferedAmount = 1048576; // spike right after first chunk!
     }
   };
-  const p2 = h.ctx.window.fetch("/api/upload2", { method: "POST", body: payload });
+  const p2 = h.transport.request("/api/upload2", { method: "POST", body: payload });
   await h.flushMicrotasks();
   assert.equal(h.sentFrames.length, 1, "must pause after chunk 0 when bufferedAmount hits 1 MiB");
   dc.emitLow(200000);
@@ -341,7 +264,7 @@ async function testBackpressurePauseAndResume() {
   const [r1, r2] = await Promise.all([p, p2]);
   assert.equal(r1.status, 200);
   assert.equal(r2.status, 200);
-  assert.equal(h.nativeCalls.filter((c) => c.url !== "/api/p2p/signal").length, 0);
+  assert.equal(h.nativeCalls.length, 0);
 }
 
 async function testAbortDuringBackpressure() {
@@ -351,7 +274,7 @@ async function testAbortDuringBackpressure() {
   dc.bufferedAmount = 1048576;
 
   const ac = new AbortController();
-  const p = h.ctx.window.fetch("/api/aborted-upload", {
+  const p = h.transport.request("/api/aborted-upload", {
     method: "POST",
     body: "hello",
     signal: ac.signal,
@@ -361,27 +284,25 @@ async function testAbortDuringBackpressure() {
   ac.abort();
   await assert.rejects(p, (err) => err && err.name === "AbortError");
   // Must NOT fall back to nativeFetch on user AbortError
-  assert.equal(h.nativeCalls.filter((c) => c.url !== "/api/p2p/signal").length, 0);
+  assert.equal(h.nativeCalls.length, 0);
 }
 
-async function testTeardownDuringBackpressureFallback() {
+async function testTeardownDuringBackpressure() {
   const h = createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
   dc.bufferedAmount = 1048576;
 
-  const p = h.ctx.window.fetch("/api/teardown-during-bp", {
+  const p = h.transport.request("/api/teardown-during-bp", {
     method: "POST",
     body: "payload-data",
   });
   await h.flushMicrotasks();
   assert.equal(h.sentFrames.length, 0);
 
-  // Close DataChannel while paused in waitForBufferLow -> must fall back immediately to nativeFetch
   dc.close();
-  const res = await p;
-  const json = await res.json();
-  assert.equal(json.via, "relay");
+  await assert.rejects(p);
+  assert.deepEqual(h.nativeCalls, []);
 }
 
 async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
@@ -389,22 +310,20 @@ async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
   await h.connectAndOpen();
   const dc = h.dc;
 
-  // 1. Small request times out at 4500ms, sends abort frame, and seamlessly falls back to CF Tunnel!
-  const pSmall = h.ctx.window.fetch("/api/state?space=main", { method: "GET" });
+  // 1. Small request times out at 4500ms, sends abort frame, without any HTTP retry.
+  const pSmall = h.transport.request("/api/state?space=main", { method: "GET" });
   await h.flushMicrotasks();
   assert.equal(h.sentFrames.length, 1);
   const smallId = h.sentFrames[0].frame.meta.id;
 
   await h.advanceTime(4400);
-  assert.equal(h.nativeCalls.filter((c) => c.url !== "/api/p2p/signal").length, 0, "must not timeout before 4500ms");
+  assert.equal(h.nativeCalls.length, 0, "must not timeout before 4500ms");
 
   await h.advanceTime(150); // total 4550ms -> TTFB timeout!
-  const smallRes = await pSmall;
-  const smallJson = await smallRes.json();
-  assert.equal(smallJson.via, "relay", "timed-out P2P request must immediately fall back to relay");
+  await assert.rejects(pSmall, /timeout/);
   const abortFrames1 = h.sentFrames.filter((f) => f.frame.meta.t === "abort" && f.frame.meta.id === smallId);
   assert.equal(abortFrames1.length, 1, "must send abort frame to peer on TTFB timeout");
-  assert.equal(h.ctx.window.__loomP2P.state.mode, "p2p", "1st timeout alone must NOT teardown");
+  assert.equal(h.transport.state.mode, "p2p", "1st timeout alone must NOT teardown");
 
   // 2. Receiving a pong (or valid res) resets consecutive TTFB timeout counter!
   dc.emitServerFrame({ t: "pong", ts: 1000000 });
@@ -413,7 +332,7 @@ async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
   // 3. Large idempotent upload chunk (> 64 KiB) uses 15000ms TTFB timeout (survives 6000ms without timing out, times out at 15000ms!)
   h.sentFrames.length = 0;
   const bigBody = new Uint8Array(70 * 1024);
-  const pLarge = h.ctx.window.fetch("/api/uploads/sessions/sess-1/chunks/0", { method: "PUT", body: bigBody });
+  const pLarge = h.transport.request("/api/uploads/sessions/sess-1/chunks/0", { method: "PUT", body: bigBody });
   await h.flushMicrotasks();
   const largeId = h.sentFrames[0].frame.meta.id;
   await h.advanceTime(6000);
@@ -425,7 +344,7 @@ async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
 
   // 4. SSE request must NOT trigger TTFB timeout even after 20s idle
   h.sentFrames.length = 0;
-  const pSse = h.ctx.window.fetch("/api/events", { headers: { Accept: "text/event-stream" } });
+  const pSse = h.transport.request("/api/events", { headers: { Accept: "text/event-stream" } });
   await h.flushMicrotasks();
   const sseId = h.sentFrames[0].frame.meta.id;
   await h.advanceTime(20000);
@@ -439,21 +358,21 @@ async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
   // 5. Two consecutive TTFB timeouts trigger teardown("p2p ttfb timeout", true)!
   h.sentFrames.length = 0;
   h.nativeCalls.length = 0;
-  const pFail1 = h.ctx.window.fetch("/api/hang-1");
+  const pFail1 = h.transport.request("/api/hang-1");
   await h.flushMicrotasks();
   await h.advanceTime(4600);
-  const rFail1 = await pFail1;
-  assert.equal((await rFail1.json()).via, "relay");
-  assert.equal(h.ctx.window.__loomP2P.state.mode, "p2p");
+  await assert.rejects(pFail1, /timeout/);
+  assert.deepEqual(h.nativeCalls, []);
+  assert.equal(h.transport.state.mode, "p2p");
 
-  const pFail2 = h.ctx.window.fetch("/api/hang-2");
+  const pFail2 = h.transport.request("/api/hang-2");
   await h.flushMicrotasks();
   await h.advanceTime(4600);
-  const rFail2 = await pFail2;
-  assert.equal((await rFail2.json()).via, "relay");
-  assert.equal(h.ctx.window.__loomP2P.state.mode, "relay", "2 consecutive TTFB timeouts must trigger teardown");
-  assert.equal(h.ctx.window.__loomP2P.state.lastError, "p2p ttfb timeout");
-  assert.equal(h.ctx.window.__loomP2P.isReady(), false);
+  await assert.rejects(pFail2, /timeout/);
+  assert.deepEqual(h.nativeCalls, []);
+  assert.equal(h.transport.state.mode, "offline", "2 consecutive TTFB timeouts must trigger teardown");
+  assert.equal(h.transport.state.lastError, "p2p ttfb timeout");
+  assert.equal(h.transport.isReady(), false);
 }
 
 async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
@@ -462,7 +381,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   const dc = h.dc;
 
   // 1. Non-idempotent POST (/api/router/compact) already sent -> MUST NOT fast-timeout/replay at 4500ms or count toward teardown
-  const pCompact = h.ctx.window.fetch("/api/router/compact", {
+  const pCompact = h.transport.request("/api/router/compact", {
     method: "POST",
     body: JSON.stringify({ space: "main" }),
   });
@@ -471,29 +390,28 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   await h.advanceTime(12000);
   assert.equal(h.nativeCalls.filter((c) => c.url === "/api/router/compact").length, 0, "non-idempotent POST must NOT replay over relay");
   assert.equal(h.sentFrames.filter((f) => f.frame.meta.t === "abort" && f.frame.meta.id === compactId).length, 0);
-  assert.equal(h.ctx.window.__loomP2P.state.mode, "p2p");
+  assert.equal(h.transport.state.mode, "p2p");
   dc.emitServerFrame({ t: "res", id: compactId, status: 200, headers: { "content-type": "application/json" } });
   dc.emitServerFrame({ t: "res_e", id: compactId });
   const compactRes = await pCompact;
   assert.equal(compactRes.status, 200);
 
-  // 2. Idempotent POST /api/chat WITH client_msg_id DOES fast fallback after 4500ms;
+  // 2. Idempotent POST /api/chat WITH client_msg_id times out after 4500ms;
   //    POST /api/chat WITHOUT client_msg_id does NOT!
   h.sentFrames.length = 0;
   h.nativeCalls.length = 0;
-  const pChatSafe = h.ctx.window.fetch("/api/chat", {
+  const pChatSafe = h.transport.request("/api/chat", {
     method: "POST",
     body: JSON.stringify({ content: "hi", client_msg_id: "cmsg-1" }),
   });
   await h.flushMicrotasks();
   await h.advanceTime(4600);
-  const rChatSafe = await pChatSafe;
-  assert.equal((await rChatSafe.json()).via, "relay", "chat with client_msg_id must fast-fallback");
-  assert.equal(h.nativeCalls.filter((c) => c.url === "/api/chat").length, 1);
+  await assert.rejects(pChatSafe, /timeout/);
+  assert.deepEqual(h.nativeCalls, []);
 
   h.sentFrames.length = 0;
   h.nativeCalls.length = 0;
-  const pChatUnsafe = h.ctx.window.fetch("/api/chat", {
+  const pChatUnsafe = h.transport.request("/api/chat", {
     method: "POST",
     body: JSON.stringify({ content: "hi" }),
   });
@@ -505,19 +423,19 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   dc.emitServerFrame({ t: "res_e", id: unsafeId });
   assert.equal((await pChatUnsafe).status, 200);
 
-  // 3. Non-idempotent POST failing in waitForBufferLow BEFORE send DOES fall back cleanly to relay
+  // 3. Non-idempotent POST failing in waitForBufferLow BEFORE send is rejected
   dc.bufferedAmount = 1048576;
   h.sentFrames.length = 0;
   h.nativeCalls.length = 0;
-  const pTaskPreFail = h.ctx.window.fetch("/api/tasks", {
+  const pTaskPreFail = h.transport.request("/api/tasks", {
     method: "POST",
     body: JSON.stringify({ title: "T" }),
   });
   await h.flushMicrotasks();
   assert.equal(h.sentFrames.length, 0);
   dc.close();
-  const rTaskPreFail = await pTaskPreFail;
-  assert.equal((await rTaskPreFail.json()).via, "relay", "unsent non-idempotent POST can fall back to relay");
+  await assert.rejects(pTaskPreFail);
+  assert.deepEqual(h.nativeCalls, []);
 
   // 4. Two concurrent large uploads both blocked in waitForBufferLow both resume cleanly on bufferedamountlow!
   const h2 = createHarness();
@@ -526,8 +444,8 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   dc2.bufferedAmount = 1048576;
   const body1 = new Uint8Array(70 * 1024);
   const body2 = new Uint8Array(70 * 1024);
-  const pUp1 = h2.ctx.window.fetch("/api/uploads/sessions/s1/chunks/0", { method: "PUT", body: body1 });
-  const pUp2 = h2.ctx.window.fetch("/api/uploads/sessions/s1/chunks/1", { method: "PUT", body: body2 });
+  const pUp1 = h2.transport.request("/api/uploads/sessions/s1/chunks/0", { method: "PUT", body: body1 });
+  const pUp2 = h2.transport.request("/api/uploads/sessions/s1/chunks/1", { method: "PUT", body: body2 });
   await h2.flushMicrotasks();
   assert.equal(h2.sentFrames.length, 0, "both concurrent uploads must wait while bufferedAmount >= 1 MiB");
 
@@ -544,7 +462,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   assert.equal(resUp2.status, 200);
 
   // 5. Non-idempotent POST that already sent full body (sentFull) must NOT replay if channel closes mid-response!
-  const pTaskSent = h2.ctx.window.fetch("/api/tasks", {
+  const pTaskSent = h2.transport.request("/api/tasks", {
     method: "POST",
     body: JSON.stringify({ title: "NoDup" }),
   });
@@ -557,7 +475,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
 
 await testBackpressurePauseAndResume();
 await testAbortDuringBackpressure();
-await testTeardownDuringBackpressureFallback();
+await testTeardownDuringBackpressure();
 await testTtfbSmallLargeSseAndConsecutiveTeardown();
 await testNonIdempotentPostSafetyAndConcurrentBackpressure();
-console.log("PASS: ui/web/p2p.js backpressure flow control + TTFB fast fallback + consecutive teardown + non-idempotent guard");
+console.log("PASS: ui/web/p2p.js backpressure flow control + TTFB with zero fallback + consecutive teardown + non-idempotent guard");

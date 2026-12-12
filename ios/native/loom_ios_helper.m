@@ -284,29 +284,18 @@ static void loom_apply_headers_json(NSMutableURLRequest *req, const char *header
             }];
         }
     }
-    if (explicitCookie && explicitCookie.length > 0) {
-        // CFNetwork ignores/overwrites manual Cookie headers when HTTPShouldHandleCookies == YES.
-        // Merge any non-conflicting cookies from sharedHTTPCookieStorage (e.g. loom_session)
-        // with our explicit Cookie header and disable automatic overwrite so CF_Authorization
-        // is guaranteed to be sent on every HTTP, binary, and SSE request.
-        NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObject:explicitCookie];
-        BOOL hasCfInExplicit = [explicitCookie containsString:@"CF_Authorization="];
-        if (req.URL) {
-            NSArray<NSHTTPCookie *> *stored = [[NSHTTPCookieStorage sharedHTTPCookieStorage] cookiesForURL:req.URL];
-            for (NSHTTPCookie *c in stored) {
-                if (hasCfInExplicit && [c.name isEqualToString:@"CF_Authorization"]) {
-                    continue;
-                }
-                if (c.name.length > 0 && c.value.length > 0) {
-                    [parts addObject:[NSString stringWithFormat:@"%@=%@", c.name, c.value]];
-                }
-            }
-        }
-        req.HTTPShouldHandleCookies = NO;
-        [req setValue:[parts componentsJoinedByString:@"; "] forHTTPHeaderField:@"Cookie"];
-    } else {
-        req.HTTPShouldHandleCookies = YES;
-    }
+    req.HTTPShouldHandleCookies = NO;
+    if (explicitCookie.length) [req setValue:explicitCookie forHTTPHeaderField:@"Cookie"];
+}
+
+static NSURLSessionConfiguration *loom_ephemeral_config(void) {
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    cfg.HTTPShouldSetCookies = NO;
+    cfg.HTTPCookieStorage = nil;
+    cfg.URLCache = nil;
+    cfg.URLCredentialStorage = nil;
+    return cfg;
 }
 
 // ---------------------------------------------------------------------------
@@ -352,13 +341,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         completionHandler(nil);
         return;
     }
-    completionHandler(request);
+    completionHandler(nil);
 }
 
 @end
 
-static NSURLSession *g_loom_http_session = nil;
-static LoomCfRedirectDelegate *g_loom_http_delegate = nil;
 static NSMutableDictionary<NSNumber *, NSURLSessionDataTask *> *g_loom_active_http_tasks = nil;
 static NSMutableSet<NSNumber *> *g_loom_aborted_http_ids = nil;
 static pthread_mutex_t g_loom_http_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -366,16 +353,6 @@ static pthread_mutex_t g_loom_http_mu = PTHREAD_MUTEX_INITIALIZER;
 static void loom_ensure_http_session(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        g_loom_http_delegate = [[LoomCfRedirectDelegate alloc] init];
-        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
-        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-        cfg.HTTPShouldSetCookies = YES;
-        cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyAlways;
-        cfg.HTTPCookieStorage = [NSHTTPCookieStorage sharedHTTPCookieStorage];
-        NSOperationQueue *q = [[NSOperationQueue alloc] init];
-        q.name = @"com.hcyue.loom.http";
-        q.maxConcurrentOperationCount = 8;
-        g_loom_http_session = [NSURLSession sessionWithConfiguration:cfg delegate:g_loom_http_delegate delegateQueue:q];
         g_loom_active_http_tasks = [[NSMutableDictionary alloc] init];
         g_loom_aborted_http_ids = [[NSMutableSet alloc] init];
     });
@@ -439,7 +416,7 @@ int32_t loom_ios_http_request(
                                                            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                                        timeoutInterval:timeoutSec];
         req.HTTPMethod = (method_c && method_c[0] != '\0') ? [NSString stringWithUTF8String:method_c] : @"GET";
-        req.HTTPShouldHandleCookies = YES;
+        req.HTTPShouldHandleCookies = NO;
         loom_apply_headers_json(req, headers_json_c);
 
         if (![req.HTTPMethod isEqualToString:@"GET"] && ![req.HTTPMethod isEqualToString:@"HEAD"]) {
@@ -455,7 +432,11 @@ int32_t loom_ios_http_request(
                 [fh seekToFileOffset:offU];
                 NSData *slice = [fh readDataOfLength:lenU];
                 [fh closeFile];
-                req.HTTPBody = slice ?: [NSData data];
+                if (slice.length != lenU) {
+                    loom_copy_nsstring_out(@"short file read", out_buf, out_len);
+                    return 0;
+                }
+                req.HTTPBody = slice;
             } else if (body_buf && body_len > 0) {
                 req.HTTPBody = [NSData dataWithBytes:body_buf length:(NSUInteger)body_len];
             }
@@ -480,9 +461,14 @@ int32_t loom_ios_http_request(
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
         __block NSUInteger taskIdent = 0;
-        NSURLSessionDataTask *task = [g_loom_http_session dataTaskWithRequest:req
+        // Even two profiles on the same host must never share an auth
+        // challenge, cookie jar, cache or redirect delegate.
+        LoomCfRedirectDelegate *redirects = [[LoomCfRedirectDelegate alloc] init];
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:loom_ephemeral_config()
+                                                             delegate:redirects delegateQueue:nil];
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:req
             completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-                NSURL *blocked = [g_loom_http_delegate takeBlockedRedirectForTaskId:taskIdent];
+                NSURL *blocked = [redirects takeBlockedRedirectForTaskId:taskIdent];
                 BOOL wasAborted = NO;
                 if (req_id > 0) {
                     pthread_mutex_lock(&g_loom_http_mu);
@@ -522,6 +508,7 @@ int32_t loom_ios_http_request(
             if ([g_loom_aborted_http_ids containsObject:@(req_id)]) {
                 [g_loom_aborted_http_ids removeObject:@(req_id)];
                 pthread_mutex_unlock(&g_loom_http_mu);
+                [session invalidateAndCancel];
                 return LOOM_HTTP_ABORTED;
             }
             g_loom_active_http_tasks[@(req_id)] = task;
@@ -529,10 +516,11 @@ int32_t loom_ios_http_request(
         }
 
         [task resume];
+        [session finishTasksAndInvalidate];
         dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeoutSec + 2.0) * (double)NSEC_PER_SEC));
         if (dispatch_semaphore_wait(sem, dl) != 0) {
             [task cancel];
-            (void)[g_loom_http_delegate takeBlockedRedirectForTaskId:taskIdent];
+            (void)[redirects takeBlockedRedirectForTaskId:taskIdent];
             if (req_id > 0) {
                 pthread_mutex_lock(&g_loom_http_mu);
                 [g_loom_active_http_tasks removeObjectForKey:@(req_id)];
@@ -613,12 +601,8 @@ int32_t loom_ios_http_get_binary(
     pthread_cond_init(&_cond, NULL);
     _chunks = [[NSMutableArray alloc] init];
 
-    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+    NSURLSessionConfiguration *cfg = loom_ephemeral_config();
     cfg.timeoutIntervalForRequest = 3600;
-    cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    cfg.HTTPShouldSetCookies = YES;
-    cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyAlways;
-    cfg.HTTPCookieStorage = [NSHTTPCookieStorage sharedHTTPCookieStorage];
     NSOperationQueue *q = [[NSOperationQueue alloc] init];
     q.name = @"com.hcyue.loom.sse";
     q.maxConcurrentOperationCount = 1;
@@ -628,7 +612,7 @@ int32_t loom_ios_http_get_binary(
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                                    timeoutInterval:3600];
     req.HTTPMethod = @"GET";
-    req.HTTPShouldHandleCookies = YES;
+    req.HTTPShouldHandleCookies = NO;
     loom_apply_headers_json(req, headersJson);
     if (![req valueForHTTPHeaderField:@"Accept"]) {
         [req setValue:@"text/event-stream" forHTTPHeaderField:@"Accept"];
@@ -680,7 +664,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         [task cancel];
         return;
     }
-    completionHandler(request);
+    completionHandler(nil);
 }
 
 - (void)URLSession:(NSURLSession *)session
