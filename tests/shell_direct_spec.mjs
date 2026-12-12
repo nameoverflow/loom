@@ -508,3 +508,84 @@ if (process.env.LOOM_BROWSER_TEST)
     await page.locator("#storage-warning").waitFor({ state: "hidden" });
     assert.deepEqual(errors, []);
   });
+
+if (process.env.LOOM_BROWSER_TEST)
+  test("sent composer stays empty across interrupted save, resume and remount", async (t) => {
+    const { chromium, webkit } = await import("playwright");
+    const browser = process.env.WEBKIT_EXECUTABLE
+      ? await webkit.launch({ executablePath: process.env.WEBKIT_EXECUTABLE })
+      : await chromium.launch({
+          channel: process.env.CHROME_CHANNEL || undefined,
+          args: ["--enable-unsafe-swiftshader"],
+        });
+    t.after(() => browser.close());
+    const node = await fakeNode(t, "", null);
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.addInitScript(() => {
+      window.hide = (hidden) => {
+        Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+      window.writes = [];
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (value, key) {
+        const request = put.call(this, value, key);
+        if (String(key).startsWith("window:")) {
+          const tx = this.transaction;
+          const copy = structuredClone(value);
+          window.slotKey = key;
+          tx.addEventListener("complete", () => writes.push(copy));
+          if (window.interrupt) {
+            window.interrupt = false;
+            tx.addEventListener("abort", () => (window.interrupted = true));
+            queueMicrotask(() => tx.abort());
+          }
+        }
+        return request;
+      };
+    });
+    const ready = () => page.waitForFunction(() => !!window.__loomUi && !!window.__loomSync);
+    await page.goto(node.origin);
+    await ready();
+    await page.evaluate(() => {
+      __loomUi.api.loom_a11y_action("set_composer", "send once");
+      window.dispatchEvent(new Event("input"));
+    });
+    await page.waitForFunction(() => writes.at(-1)?.["loom.chatDraft"] === "send once");
+    await page.evaluate(() => {
+      window.interrupt = true;
+      hide(true);
+    });
+    await page.waitForFunction(() => window.interrupted);
+    const sent = page.waitForResponse(node.origin + "/api/chat");
+    await page.evaluate(() => {
+      __loomUi.api.loom_a11y_action("submit_composer", "");
+      hide(false);
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    assert.ok((await sent).ok());
+    await page.waitForFunction(() => writes.at(-1)?.["loom.outbox"] === "[]");
+    const slot = await page.evaluate(() => writes.filter((s) => s["loom.outbox"]?.includes("send once")));
+    assert.ok(slot.length);
+    for (const s of slot) {
+      assert.equal(s["loom.chatDraft"], "", "outbox must commit with the cleared composer");
+      assert.ok(!s["loom.localDrafts"].includes("send once"));
+    }
+    // Simulate a discard without a final successful lifecycle save.
+    const [slotKey, previous] = await page.evaluate(() => {
+      for (const event of ["pagehide", "visibilitychange"])
+        window.addEventListener(event, (e) => e.stopImmediatePropagation(), true);
+      return [window.slotKey, writes.at(-1)];
+    });
+    assert.equal(previous["loom.chatDraft"], "");
+    assert.ok(!previous["loom.localDrafts"].includes("send once"));
+    await page.reload();
+    await ready();
+    assert.equal(await page.evaluate(() => window.slotKey), slotKey);
+    assert.equal(await page.evaluate(() => JSON.parse(__loomUi.saveState())["loom.chatDraft"]), "");
+    assert.equal(node.requests.filter((r) => r.path === "/api/chat").length, 1);
+    assert.deepEqual(errors, []);
+  });

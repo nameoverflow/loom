@@ -479,13 +479,12 @@ async function claimSlot(runtime, db) {
   throw Error("无法独占发件箱");
 }
 
-async function openPartition(runtime, storageStatus) {
+async function openPartition(runtime) {
   const db = new LocalStore(runtime.scope, () => runtime.close());
   try {
     const slot = await claimSlot(runtime, db);
     runtime.signal.addEventListener("abort", () => db.close(), { once: true });
     const saved = (await db.read(slot)) || {};
-    let journal = Promise.resolve();
     // A delayed retry must write the latest data, never roll back a newer
     // draft, outbox or cache that arrived while the connection was down.
     let latestCache;
@@ -518,11 +517,6 @@ async function openPartition(runtime, storageStatus) {
             if (!runtime.signal.aborted) console.warn("Loom snapshot unavailable", err);
           });
       },
-      outbox: (data) => {
-        journal = save({ "loom.outbox": data });
-        journal.then(() => storageStatus(null), storageStatus);
-      },
-      beforeSend: () => journal,
     };
   } catch (err) {
     db.close();
@@ -746,7 +740,7 @@ export async function startNodes(mount) {
         },
         { once: true },
       );
-      const partition = await openPartition(runtime, storageStatus);
+      const partition = await openPartition(runtime);
       const profile = { ...p, last_ok_at: Date.now() };
       await profiles.write(p.node_id, profile);
       runtime.check();
