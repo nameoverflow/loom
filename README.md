@@ -142,6 +142,18 @@ consuming allowance. For isolated profiles, a successful request is reported
 as `quota=ok` for one hour. Otherwise Pi reports no balance (`unsupported`).
 No remaining percentage or reset time is inferred.
 
+Pi Router exposes Loom's orchestration and lookup tools plus read-only `grep`,
+`find` and `ls`. Use `search` for Loom history and `web_search` for the web
+via `search_cli`. Pi Workers also get the configured external MCP servers and
+native coding tools. Delegate browser, desktop and shell work to a Worker.
+
+Router `read_file` returns text and image pixels for PNG, JPEG, WebP and GIF
+files up to 2 MiB. Use a smaller crop or preview for larger local files.
+Pi receives uploaded images directly on prompts and steers, preferring Loom's
+compressed previews (up to six images, 2 MiB each and 4 MiB total per input).
+Run `python3 tests/pi_vision_spec.py` to check both paths with a local Google
+Interactions fixture and a temporary Pi profile.
+
 ## Configuration (`~/.loom/loom.toml`)
 
 ```toml
