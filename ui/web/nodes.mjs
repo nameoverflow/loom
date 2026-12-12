@@ -168,6 +168,10 @@ export class NodeRuntime {
     }
   }
   async request(path, init = {}) {
+    // A suspended LAN tab may wake before its lease timer. Fence the first
+    // request (including SSE and outbox dispatch) on confirmed ownership.
+    const pending = this.ensureLease?.();
+    if (pending) await pending;
     this.check();
     if (
       this.frozen ||
@@ -282,24 +286,105 @@ export function hostBridge(runtime, command, report, beforeSend) {
   };
 }
 
-function database(name) {
+function waitForForeground(signal) {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(name, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore("kv");
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve(request.result);
+    const cancel = () => reject(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
+    const resume = () => {
+      if (document.hidden) return;
+      signal.removeEventListener("abort", cancel);
+      document.removeEventListener("visibilitychange", resume);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", resume, { signal });
   });
 }
-function transaction(db, fn, mode = "readwrite") {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction("kv", mode);
-    const result = fn(tx.objectStore("kv"));
-    tx.oncomplete = () => resolve(result?.result);
-    tx.onabort = () => reject(tx.error || Error("无法写入本机存储"));
-  });
+
+// An IDB connection belongs to the browser process, not the lifetime of a
+// mount. Reopen on unexpected close, including when the close event arrives
+// after a failed transaction. Explicit close/versionchange is terminal.
+class LocalStore {
+  #db;
+  #opening;
+  #life = new AbortController();
+  constructor(name, onVersionChange) {
+    this.name = name;
+    this.onVersionChange = onVersionChange;
+  }
+  close() {
+    this.#life.abort();
+    this.#db?.close();
+    this.#db = null;
+  }
+  #open() {
+    if (this.#opening) return this.#opening;
+    this.#opening = new Promise((resolve, reject) => {
+      const request = indexedDB.open(this.name, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("kv");
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        if (this.#life.signal.aborted) {
+          db.close();
+          return reject(this.#life.signal.reason);
+        }
+        db.onclose = () => {
+          if (this.#db === db) this.#db = null;
+        };
+        db.onversionchange = () => {
+          this.close();
+          this.onVersionChange?.();
+        };
+        this.#db = db;
+        resolve(db);
+      };
+    }).finally(() => {
+      this.#opening = null;
+    });
+    return this.#opening;
+  }
+  // Only retry an uncommitted local transaction, never a network operation.
+  // Keep the caller's promise pending (notably the outbox send barrier).
+  async run(fn, mode = "readwrite", prepare) {
+    const { signal } = this.#life;
+    for (let attempt = 0; ; attempt++) {
+      const pending = prepare?.();
+      if (pending) await pending;
+      signal.throwIfAborted();
+      const db = this.#db || (await this.#open());
+      signal.throwIfAborted();
+      try {
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction("kv", mode);
+          tx.onabort = () => reject(tx.error || new DOMException("无法写入本机存储", "AbortError"));
+          try {
+            const result = fn(tx.objectStore("kv"));
+            tx.oncomplete = () => resolve(result?.result);
+          } catch (err) {
+            tx.abort();
+            reject(err);
+          }
+        });
+      } catch (err) {
+        if (signal.aborted || !["AbortError", "InvalidStateError"].includes(err.name)) throw err;
+        if (this.#db === db) {
+          this.#db = null;
+          db.close();
+        }
+        if (attempt) throw err;
+        // WebKit may abort in-flight writes during suspension. A second
+        // transaction while still hidden can be interrupted the same way.
+        if (document.hidden) await waitForForeground(signal);
+      }
+    }
+  }
+  read(key) {
+    return this.run((store) => store.get(key), "readonly");
+  }
+  write(key, value) {
+    return this.run((store) => store.put(value, key));
+  }
 }
-const read = (db, key) => transaction(db, (store) => store.get(key), "readonly");
-const write = (db, key, value) => transaction(db, (store) => store.put(value, key));
 const invalidateKey = (id) => "loom:closed:" + id;
 const activeKey = "loom:active:v2";
 
@@ -307,7 +392,7 @@ const activeKey = "loom:active:v2";
 // hydrating so a duplicated tab can never dispatch its opener's outbox.
 async function claimSlot(runtime, db) {
   const key = runtime.scope + "slot";
-  const slots = await transaction(db, (s) => s.getAllKeys(), "readonly");
+  const slots = await db.run((s) => s.getAllKeys(), "readonly");
   const preferred = sessionStorage.getItem(key);
   const candidates = new Set([
     preferred,
@@ -332,33 +417,53 @@ async function claimSlot(runtime, db) {
       const owner = randomId();
       let expires = 0;
       const renew = async () => {
-        let acquired = false;
-        await transaction(db, (s) => {
+        let until = 0;
+        await db.run((s) => {
+          until = 0;
           const r = s.get("owner:" + slot);
           r.onsuccess = () => {
-            if (r.result && r.result.owner !== owner && (expires || r.result.until > Date.now())) return;
-            acquired = true;
-            expires = Date.now() + 30000;
-            s.put({ owner, until: expires }, "owner:" + slot);
+            // Only a new mount can claim an abandoned slot. A waking tab
+            // must still own its original slot, even if the new owner left.
+            if (expires ? r.result?.owner !== owner : r.result?.until > Date.now()) return;
+            until = Date.now() + 30000;
+            s.put({ owner, until }, "owner:" + slot);
           };
         });
-        return acquired;
+        // An aborted put must never extend the in-memory lease.
+        expires = until;
+        return !!expires;
       };
       if (!(await renew())) continue;
       const valid = runtime.valid;
       runtime.valid = () => Date.now() < expires && valid();
-      const timer = setInterval(async () => {
-        try {
-          if (!(await renew())) runtime.close();
-        } catch {
-          runtime.close();
+      let renewing;
+      const refresh = () => {
+        if (!renewing) {
+          renewing = renew()
+            .then((held) => {
+              if (!held) runtime.close();
+              runtime.check();
+            })
+            .finally(() => {
+              renewing = null;
+            });
         }
+        return renewing;
+      };
+      runtime.ensureLease = () => Date.now() >= expires && refresh();
+      // Failed storage IO grants no time. The next request must renew
+      // after expiry, but a transient failure need not tear down the mount.
+      const timer = setInterval(() => {
+        if (!renewing)
+          refresh().catch((err) => {
+            if (!runtime.signal.aborted) console.warn("Loom slot renewal failed", err);
+          });
       }, 5000);
       runtime.signal.addEventListener(
         "abort",
         () => {
           clearInterval(timer);
-          transaction(db, (s) => {
+          db.run((s) => {
             const r = s.get("owner:" + slot);
             r.onsuccess = () => {
               if (r.result?.owner === owner) s.delete("owner:" + slot);
@@ -374,35 +479,48 @@ async function claimSlot(runtime, db) {
   throw Error("无法独占发件箱");
 }
 
-async function openPartition(runtime, report) {
-  const db = await database(runtime.scope);
-  db.onversionchange = () => {
-    runtime.close();
-    db.close();
-  };
+async function openPartition(runtime, storageStatus) {
+  const db = new LocalStore(runtime.scope, () => runtime.close());
   try {
     const slot = await claimSlot(runtime, db);
     runtime.signal.addEventListener("abort", () => db.close(), { once: true });
-    const saved = (await read(db, slot)) || {};
+    const saved = (await db.read(slot)) || {};
     let journal = Promise.resolve();
+    // A delayed retry must write the latest data, never roll back a newer
+    // draft, outbox or cache that arrived while the connection was down.
+    let latestCache;
     const save = (state, cache) => {
-      runtime.check();
       Object.assign(saved, state);
-      return transaction(db, (s) => {
-        s.put(saved, slot);
-        if (cache) s.put(cache, "snapshot");
-      });
+      if (cache) latestCache = cache;
+      return db.run(
+        (s) => {
+          runtime.check();
+          s.put(saved, slot);
+          if (cache) s.put(latestCache, "snapshot");
+        },
+        "readwrite",
+        runtime.ensureLease,
+      );
     };
     await save({});
     return {
       saved,
       save,
       slot,
-      snapshot: await read(db, "snapshot"),
-      cache: (data) => write(db, "snapshot", data).catch(report),
+      snapshot: await db.read("snapshot"),
+      // The snapshot is a rebuildable read cache. Only failed durable saves
+      // (drafts and outbox) need a visible warning.
+      cache: (data) => {
+        latestCache = data;
+        return db
+          .run((store) => store.put(latestCache, "snapshot"))
+          .catch((err) => {
+            if (!runtime.signal.aborted) console.warn("Loom snapshot unavailable", err);
+          });
+      },
       outbox: (data) => {
         journal = save({ "loom.outbox": data });
-        journal.catch(report);
+        journal.then(() => storageStatus(null), storageStatus);
       },
       beforeSend: () => journal,
     };
@@ -478,7 +596,7 @@ export async function startNodes(mount) {
     form.hidden = false;
   }
   async function manage() {
-    const rows = (await transaction(profiles, (s) => s.getAll(), "readonly")).filter((p) => p.node_id);
+    const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p.node_id);
     close.hidden = !current;
     list.replaceChildren();
     for (const p of rows) {
@@ -583,7 +701,7 @@ export async function startNodes(mount) {
     secrets.delete(p.node_id);
     localStorage.setItem(invalidateKey(p.node_id), remove ? "removed" : randomId());
     if (remove) {
-      await transaction(profiles, (s) => {
+      await profiles.run((s) => {
         s.delete(p.node_id);
         if (p.mode === "embedded") s.delete("embedded");
       });
@@ -615,14 +733,26 @@ export async function startNodes(mount) {
         detach();
       }
       runtime.check();
-      const partition = await openPartition(runtime, (err) => {
-        if (!runtime.signal.aborted) showError(err);
-      });
+      const warning = document.getElementById("storage-warning");
+      const storageStatus = (err) => {
+        if (runtime.signal.aborted) return;
+        warning.textContent = err ? "本机保存失败，请保留此页面并检查浏览器存储空间。" : "";
+        if (err) console.warn("Loom local save failed", err);
+      };
+      runtime.signal.addEventListener(
+        "abort",
+        () => {
+          warning.textContent = "";
+        },
+        { once: true },
+      );
+      const partition = await openPartition(runtime, storageStatus);
       const profile = { ...p, last_ok_at: Date.now() };
-      await write(profiles, p.node_id, profile);
+      await profiles.write(p.node_id, profile);
       runtime.check();
       secrets.set(p.node_id, credential);
       const mounted = await mount(runtime, partition, {
+        storageStatus,
         manage: action(manage),
         logout: action(() => invalidate(p, false)),
         report: (err) => {
@@ -648,7 +778,7 @@ export async function startNodes(mount) {
     const p = editing
       ? { ...editing, alias: alias.value.trim() || editing.alias }
       : directProfile(address.value, alias.value, shell);
-    if (!editing) await write(profiles, p.node_id, p);
+    if (!editing) await profiles.write(p.node_id, p);
     if (
       p.origin.startsWith("http:") &&
       p.mode !== "embedded" &&
@@ -693,17 +823,17 @@ export async function startNodes(mount) {
   );
   document.getElementById("open-nodes").onclick = action(manage);
   await action(async () => {
-    profiles = await database("loom_profiles_v2");
+    profiles = new LocalStore("loom_profiles_v2");
     // Never adopt v1 global data into an arbitrary first profile.
     if (!localStorage.getItem("loom:migration:v2")) localStorage.setItem("loom:migration:v2", "quarantined");
     const selected = sessionStorage.getItem(activeKey);
     if ((mode === "standalone" || embedded) && selected) {
-      const p = await read(profiles, selected);
+      const p = await profiles.read(selected);
       if (p) return activate(p);
     }
     if (embedded && selected === null) {
       let local;
-      await transaction(profiles, (s) => {
+      await profiles.run((s) => {
         const r = s.get("embedded");
         r.onsuccess = () => {
           if (r.result) local = r.result;
@@ -715,7 +845,7 @@ export async function startNodes(mount) {
           }
         };
       });
-      const p = await read(profiles, local);
+      const p = await profiles.read(local);
       if (p) return activate(p);
     }
     await manage();

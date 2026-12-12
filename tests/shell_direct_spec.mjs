@@ -57,10 +57,32 @@ async function server(t, serve) {
   return { origin: "http://127.0.0.1:" + s.address().port, stop };
 }
 
+async function serveBundle(req, res, embedded = false) {
+  const url = new URL(req.url, "http://" + req.headers.host);
+  const response = await worker.fetch(new Request(url, { method: req.method }), {
+    ASSETS: {
+      fetch: async () => {
+        const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+        const data = await readFile(new URL("../ui/build/web/" + file, import.meta.url));
+        return new Response(
+          embedded && file === "index.html"
+            ? data
+                .toString()
+                .replace('name="loom-mode" content="standalone"', 'name="loom-mode" content="embedded"')
+            : data,
+        );
+      },
+    },
+  });
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+}
+
 async function fakeNode(t, name, shell) {
   const requests = [];
   const node = await server(t, async (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", shell);
+    if (!shell && !req.url.startsWith("/api/")) return serveBundle(req, res, true);
+    if (shell) res.setHeader("Access-Control-Allow-Origin", shell);
     res.setHeader("Access-Control-Allow-Headers", "authorization,content-type,if-none-match");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE");
     if (req.method === "OPTIONS") return res.writeHead(204).end();
@@ -80,9 +102,12 @@ async function fakeNode(t, name, shell) {
     res.setHeader("Content-Type", "application/json");
     if (path === "/api/auth/status")
       return res.end(
-        JSON.stringify({ required: true, authenticated: req.headers.authorization === "Bearer " + name }),
+        JSON.stringify({
+          required: !!name,
+          authenticated: !name || req.headers.authorization === "Bearer " + name,
+        }),
       );
-    if (req.headers.authorization !== "Bearer " + name) return res.writeHead(401).end();
+    if (name && req.headers.authorization !== "Bearer " + name) return res.writeHead(401).end();
     res.end(
       JSON.stringify({ version: 1, activeSpaceId: "main", tasks: [{ id: "same", title: name }], name }),
     );
@@ -176,18 +201,8 @@ if (process.env.LOOM_BROWSER_TEST)
     const leaks = [],
       errors = [];
     const shell = await server(t, async (req, res) => {
-      const url = new URL(req.url, "http://" + req.headers.host);
-      if (url.pathname.startsWith("/api")) leaks.push(req.url);
-      const response = await worker.fetch(new Request(url, { method: req.method }), {
-        ASSETS: {
-          fetch: async () => {
-            const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
-            return new Response(await readFile(new URL("../ui/build/web/" + file, import.meta.url)));
-          },
-        },
-      });
-      res.writeHead(response.status, Object.fromEntries(response.headers));
-      res.end(Buffer.from(await response.arrayBuffer()));
+      if (req.url.startsWith("/api")) leaks.push(req.url);
+      return serveBundle(req, res);
     });
     const a = await fakeNode(t, "A", shell.origin),
       b = await fakeNode(t, "B", shell.origin);
@@ -353,3 +368,143 @@ test("late upload acknowledgement cannot enter the next generation of A", async 
   assert.equal(current.status, "direct");
   current.close();
 });
+
+test("interrupted embedded requests recover without logout, a real 401 still locks the node", async () => {
+  const { NodeRuntime, directProfile } = await import("../ui/web/nodes.mjs");
+  const shell = "http://192.168.1.2:7420";
+  let reply;
+  const runtime = new NodeRuntime(directProfile(shell, "local", shell, true), 1, {
+    shell,
+    embedded: true,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/capabilities")) return new Response(null, { status: 404 });
+      if (url.endsWith("/auth/status")) return Response.json({ required: false, authenticated: true });
+      if (url.includes("/state?")) return Response.json({ tasks: [], version: 1 });
+      return reply();
+    },
+  });
+  await runtime.connect();
+  reply = () => {
+    throw new TypeError("network interrupted");
+  };
+  await assert.rejects(runtime.subscribe("/api/events"), TypeError);
+  assert.equal(runtime.status, "offline");
+  reply = () => Response.error();
+  assert.equal((await runtime.request("/api/state")).status, 0);
+  reply = () => Response.json({ version: 2 });
+  await runtime.request("/api/version");
+  assert.equal(runtime.status, "direct");
+  reply = () => Response.json({ auth_required: true }, { status: 401 });
+  await assert.rejects(runtime.subscribe("/api/events"), { code: "AUTH" });
+  assert.equal(runtime.status, "auth");
+  await assert.rejects(runtime.request("/api/state"), { code: "OFFLINE" });
+  runtime.close();
+});
+
+if (process.env.LOOM_BROWSER_TEST)
+  test("embedded HTTP resume recovers interrupted IndexedDB writes and reconnects SSE after a frozen lease", async (t) => {
+    const { chromium, webkit } = await import("playwright");
+    const browser = process.env.WEBKIT_EXECUTABLE
+      ? await webkit.launch({ executablePath: process.env.WEBKIT_EXECUTABLE })
+      : await chromium.launch({
+          channel: process.env.CHROME_CHANNEL || undefined,
+          args: ["--enable-unsafe-swiftshader"],
+        });
+    t.after(() => browser.close());
+    const node = await fakeNode(t, "", null);
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.addInitScript(() => {
+      // LAN HTTP lacks Web Locks. Use real IDB, including the null-error abort
+      // a suspended page can observe before or after visibility is restored.
+      Object.defineProperty(navigator, "locks", { value: undefined });
+      window.hide = (hidden) => {
+        Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+      window.writes = [];
+      window.dbs = new Map();
+      const open = IDBFactory.prototype.open;
+      IDBFactory.prototype.open = function (...args) {
+        const req = open.apply(this, args);
+        req.addEventListener("success", () => dbs.set(args[0], req.result));
+        return req;
+      };
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (window.full && String(key).startsWith("window:")) {
+          throw new DOMException("Full", "QuotaExceededError");
+        }
+        const request = put.call(this, value, key);
+        if (String(key).startsWith("window:")) {
+          const tx = this.transaction;
+          const draft = value["loom.chatDraft"];
+          tx.addEventListener("complete", () => writes.push(draft));
+          if (document.hidden && !window.interrupted) {
+            tx.addEventListener("abort", () => (window.interrupted = true));
+            queueMicrotask(() => tx.abort());
+          }
+        }
+        return request;
+      };
+    });
+    const stream = () => page.waitForResponse((r) => r.url().startsWith(node.origin + "/api/events"));
+    const connected = stream();
+    await page.goto(node.origin);
+    await page.waitForFunction(() => !!window.__loomUi && window.__loomSync?.isLeader);
+    await connected;
+    await page.evaluate(() => {
+      __loomUi.api.loom_a11y_action("set_composer", "before freeze");
+      hide(true);
+    });
+    await page.waitForFunction(() => window.interrupted);
+    const resumed = stream();
+    await page.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 60000;
+      hide(false);
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    assert.equal(await page.locator("#nodes").isVisible(), false, await page.locator("#nodes").textContent());
+    await page.waitForFunction(() => writes.includes("before freeze"));
+    await resumed;
+    assert.equal(await page.locator("#storage-warning").textContent(), "");
+    // close() itself emits no close event. Detect a stale handle on use too.
+    await page.evaluate(() => {
+      for (const db of dbs.values()) db.close();
+      __loomUi.api.loom_a11y_action("set_composer", "after close");
+      hide(true);
+      hide(false);
+    });
+    await page.waitForFunction(() => writes.includes("after close"));
+    assert.equal(await page.locator("#nodes").isVisible(), false);
+    await page.evaluate(() => __loomUi.api.loom_a11y_action("manage_nodes", ""));
+    await page.locator("#nodes section small").waitFor();
+    assert.equal(await page.locator("#nodes [role=alert]").textContent(), "");
+    await page.locator("#nodes [data-close]").click();
+
+    // Simulate a forced close event and a persistent failure. Distinguish
+    // background durability warnings from the explicit switch guard above.
+    await page.evaluate(() => {
+      for (const db of dbs.values()) {
+        db.close();
+        db.dispatchEvent(new Event("close"));
+      }
+      window.full = true;
+      __loomUi.api.loom_a11y_action("set_composer", "after quota");
+      hide(true);
+      hide(false);
+    });
+    await page.locator("#storage-warning").waitFor();
+    assert.equal(await page.locator("#nodes").isVisible(), false);
+    await page.evaluate(() => {
+      window.full = false;
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    await page.waitForFunction(() => writes.includes("after quota"));
+    await page.locator("#storage-warning").waitFor({ state: "hidden" });
+    assert.deepEqual(errors, []);
+  });
