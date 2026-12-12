@@ -30,7 +30,7 @@ use types.{normalizeSpaceId, routerSessionIdForSpace}
 use util.{compactTextWith}
 use shim.{
     ActiveTurnCtx, ShimCtx, ShimSteerEntry, UnixStream, mapActiveTurn, saveShimCtx, shimCancel,
-    shimWriteStdin, unixClose, unixShutdown,
+    WriteFailure, WriteNotSent, shimStatus, shimWriteStdinChecked, unixClose, unixShutdown, writeFailureText,
 }
 
 /// Request-reply message dispatched over a `Send`-safe channel to a live IM sink (e.g. WeCom WS).
@@ -141,6 +141,8 @@ pub data HandleLifecycle : Eq {
 /// (NEVER held across blocking I/O or other locks).
 pub data PersistentState {
     lifecycle: HandleLifecycle,
+    // Reader EOF and failed writes close the stream before its owner reaps it.
+    disposalClaimed: Bool,
     openToolCalls: Int,
     subagentsLaunchedInTurn: Int,
     activeSubagents: Int,
@@ -269,6 +271,7 @@ pub def newPersistentState(
     pendingSteers: List SteerRecord
 ): PersistentState = PersistentState {
     lifecycle: if (initialBusy) HandleBusy { aborting: false, toolNudged: false } else HandleIdle,
+    disposalClaimed: false,
     openToolCalls: 0,
     subagentsLaunchedInTurn: 0,
     activeSubagents: 0,
@@ -2707,9 +2710,21 @@ pub def isPersistentHandleAborted(h: PersistentHandle): Bool =
 pub def persistentHandleStallKind(h: PersistentHandle): HandleStallKind =
     lifecycleStallKind(mvarRead(h.state).lifecycle)
 
-/// Return `true` iff `h` is still live (not closed/detached/stalled) and reusable.
+/// A live subscription cannot prove the separate per-write control socket is
+/// reachable. Probe outside the hub actor and state lock, then recheck lifecycle.
 pub def isPersistentHandleReusable(h: PersistentHandle): Bool =
-    !lifecycleIsClosed(mvarRead(h.state).lifecycle)
+    persistentHandleLifecycle(h) == HandleIdle && match h.transport {
+        DirectTransport { child, stdinPipe: _ } -> shim.isOsPidAlive(childPid(child)),
+        ShimTransport(info) -> match mvarRead(info.sockStream) {
+            None -> false,
+            Some(_) -> match shimStatus(info.sockPath) {
+                Err(_) -> false,
+                Ok(st) -> st.alive && st.id == info.runnerId
+                    && (info.childPid <= 0 || st.childPid == info.childPid)
+                    && persistentHandleLifecycle(h) == HandleIdle,
+            },
+        },
+    }
 
 /// Mark `h`'s state as stream-closed (called by stdout/shim reader threads on EOF).
 /// Preserves `HandleDetached` and returns `true` iff the handle had already been detached.
@@ -2860,28 +2875,35 @@ pub def markPersistentOffsetPersistedThrottled(h: PersistentHandle, exactOffset:
 pub def markPersistentOffsetPersisted(h: PersistentHandle, exactOffset: Int): Void =
     markPersistentOffsetPersistedThrottled(h, exactOffset, 0)
 
-/// Write one NDJSON line atomically to a persistent CLI subprocess's stdin (pipe or `loom shim` socket).
-pub def persistentWriteLine(h: PersistentHandle, jsonLine: String): Result Void String = {
-    if (isPersistentHandleClosed(h)) {
-        Err("persistent CLI session is closed")
-    } else {
-        let _ = mvarTake(h.stdinLock);
-        let res = if (isPersistentHandleClosed(h)) {
-            Err("persistent CLI session is closed")
-        } else match h.transport {
-            DirectTransport { child: _, stdinPipe } -> pipeWrite(stdinPipe, jsonLine + "\n"),
-            ShimTransport(info) -> shimWriteStdin(info.sockPath, jsonLine + "\n"),
-        };
-        mvarPut(h.stdinLock, ());
-        match res {
+/// Preserve delivery certainty for the initial prompt. A failed pipe write
+/// cannot have completed the newline-terminated CLI frame.
+pub def persistentWriteLineChecked(h: PersistentHandle, jsonLine: String): Result Void WriteFailure = {
+    let _ = mvarTake(h.stdinLock);
+    let res = if (isPersistentHandleClosed(h)) {
+        Err(WriteNotSent("persistent CLI session is closed"))
+    } else match h.transport {
+        DirectTransport { child: _, stdinPipe } -> match pipeWrite(stdinPipe, jsonLine + "\n") {
             Ok(()) -> Ok(()),
-            Err(e) -> {
-                let _ = markPersistentStateStreamClosed(h.state);
-                Err(e)
-            },
-        }
-    }
+            Err(e) -> Err(WriteNotSent(e)),
+        },
+        ShimTransport(info) -> shimWriteStdinChecked(info.sockPath, jsonLine + "\n"),
+    };
+    match res {
+        Err(_) -> {
+            let _ = markPersistentStateStreamClosed(h.state);
+            ()
+        },
+        Ok(()) -> (),
+    };
+    mvarPut(h.stdinLock, ());
+    res
 }
+
+pub def persistentWriteLine(h: PersistentHandle, jsonLine: String): Result Void String =
+    match persistentWriteLineChecked(h, jsonLine) {
+        Ok(()) -> Ok(()),
+        Err(e) -> Err(writeFailureText(e)),
+    }
 
 /// Look up an active persistent CLI session handle by key (`router*` or `task:<id>`).
 pub def getPersistentSession(hub: RuntimeHub, key: String): Option PersistentHandle =
@@ -2958,13 +2980,13 @@ pub def detachPersistentHandle(h: PersistentHandle): Void = match h.transport {
 }
 
 def disposePersistentHandleWithStall(h: PersistentHandle, stallKind: HandleStallKind): Void = {
-    let (wasClosed, wasDetached) = withPersistentState(h, (s: PersistentState) -> {
-        let (nextLc, alreadyClosed, detached) = lifecycleClose(s.lifecycle, stallKind);
-        (PersistentState { ..s, lifecycle: nextLc }, (alreadyClosed, detached))
+    let (alreadyDisposed, wasDetached) = withPersistentState(h, (s: PersistentState) -> {
+        let (nextLc, _, detached) = lifecycleClose(s.lifecycle, stallKind);
+        (PersistentState { ..s, lifecycle: nextLc, disposalClaimed: true }, (s.disposalClaimed, detached))
     });
-    match h.transport {
-        DirectTransport { child, stdinPipe } -> {
-            if (!wasClosed) {
+    if (!alreadyDisposed) {
+        match h.transport {
+            DirectTransport { child, stdinPipe } -> {
                 let _ = mvarTake(h.stdinLock);
                 pipeClose(stdinPipe);
                 mvarPut(h.stdinLock, ());
@@ -2977,34 +2999,26 @@ def disposePersistentHandleWithStall(h: PersistentHandle, stallKind: HandleStall
                         ()
                     },
                 }
-            };
-            if (strTrim(h.logFilePath) != "") {
-                let _ = removeFile(h.logFilePath);
-                ()
-            };
-            if (strTrim(h.stateDirPath) != "") {
-                let _ = removeDirAll(h.stateDirPath);
-                ()
-            }
-        },
-        ShimTransport(info) -> if (wasDetached) {
-            closeShimTransportSocket(info)
-        } else {
-            let _ = shimCancel(info.sockPath, true);
-            closeShimTransportSocket(info);
-            if (strTrim(info.ctxPath) != "" && fileExists(info.ctxPath)) {
-                let _ = removeFile(info.ctxPath);
-                ()
-            };
-            if (strTrim(h.logFilePath) != "") {
-                let _ = removeFile(h.logFilePath);
-                ()
-            };
-            if (strTrim(h.stateDirPath) != "") {
-                let _ = removeDirAll(h.stateDirPath);
-                ()
-            }
-        },
+            },
+            ShimTransport(info) -> {
+                if (!wasDetached) {
+                    let _ = shimCancel(info.sockPath, true);
+                    if (strTrim(info.ctxPath) != "") {
+                        let _ = removeFile(info.ctxPath);
+                        ()
+                    }
+                };
+                closeShimTransportSocket(info)
+            },
+        };
+        if (!wasDetached && strTrim(h.logFilePath) != "") {
+            let _ = removeFile(h.logFilePath);
+            ()
+        };
+        if (!wasDetached && strTrim(h.stateDirPath) != "") {
+            let _ = removeDirAll(h.stateDirPath);
+            ()
+        }
     }
 }
 
@@ -3021,6 +3035,25 @@ pub def disposePersistentSession(hub: RuntimeHub, key: String): Bool =
             true
         },
     }
+
+/// A reaper or a concurrent reopen can replace the entry during socket I/O.
+/// Only the owner that removes this particular transport may dispose it.
+pub def evictPersistentHandle(hub: RuntimeHub, h: PersistentHandle): Bool = {
+    let removed = actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.persistentSessions, h.key) {
+        None -> false,
+        Some(cur) -> {
+            let same = match (cur.transport, h.transport) {
+                (ShimTransport(a), ShimTransport(b)) -> a.runnerId == b.runnerId && a.childPid == b.childPid,
+                (DirectTransport { child: a, stdinPipe: _ }, DirectTransport { child: b, stdinPipe: _ }) ->
+                    childPid(a) == childPid(b),
+                _ -> false,
+            };
+            if (same) mapRemove(st.persistentSessions, h.key) else false
+        },
+    });
+    if (removed) { disposePersistentHandle(h) };
+    removed
+}
 
 /// Gracefully dispose all live persistent CLI sessions (called on shutdown / hot-reload).
 pub def closeAllPersistentSessions(hub: RuntimeHub): Void = {
@@ -3298,11 +3331,10 @@ pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
                         },
                 };
                 if (!sent) {
-                    let _ = disposePersistentSession(hub, key);
-                    true
-                } else {
-                    true
-                }
+                    let _ = evictPersistentHandle(hub, h);
+                    ()
+                };
+                true
             }
         },
     }
