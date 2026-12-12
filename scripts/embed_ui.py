@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Generate `src/ui_assets.sdr` by embedding `ui/build/web/*` and PWA assets."""
+from __future__ import annotations
+
+import argparse
 import base64
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,9 +47,52 @@ def emit_str_fn(name: str, text: str, chunk_size: int = 2048) -> str:
     return "\n".join(lines)
 
 
-def read_web_asset(name: str) -> Path:
-    built = BUILD_DIR / name
-    return built if built.exists() else (WEB_DIR / name)
+def publish_shell(build: bool) -> tuple[str, str]:
+    """Publish complete files, with the manifest last as the commit point."""
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BUILD_DIR.parent) as tmp:
+        stage = Path(tmp)
+        if build:
+            subprocess.run([
+                os.environ.get("SIDRA_BIN") or "sidra", "build", "--target", "wasm-gc",
+                "-o", str(stage / "loom_ui.wasm"),
+            ], cwd=WEB_DIR.parent, check=True)
+        else:
+            for name in ("loom_ui.mjs", "loom_ui.wasm"):
+                shutil.copyfile(BUILD_DIR / name, stage / name)
+        with (stage / "loom_ui.wasm").open("rb") as wasm:
+            if wasm.read(4) != b"\x00asm":
+                raise SystemExit("Invalid WebAssembly magic header in loom_ui.wasm")
+
+        host = Path(os.environ.get("CARAFE_JS") or ROOT.parent / "carafe/host/web/carafe.js")
+        if not build:
+            host = BUILD_DIR / "host.js"
+        shutil.copyfile(host, stage / "host.js")
+        files = ["index.html", "p2p.js", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
+        for name in files:
+            shutil.copyfile(WEB_DIR / name, stage / name)
+
+        # Hash the unstamped template to avoid a self-referential version.
+        digest = hashlib.sha256()
+        files.append("host.js")
+        for name in files:
+            digest.update(hashlib.sha256((stage / name).read_bytes()).digest())
+        shell = digest.hexdigest()[:24]
+        for name in ("loom_ui.mjs", "loom_ui.wasm"):
+            digest.update(hashlib.sha256((stage / name).read_bytes()).digest())
+            files.append(name)
+        version = digest.hexdigest()[:24]
+        manifest = json.dumps({"version": version, "shell": shell}, separators=(",", ":"))
+        index = stage / "index.html"
+        template = index.read_text(encoding="utf-8")
+        marker = """<meta name="loom-ui" content='{}' />"""
+        if template.count(marker) != 1:
+            raise SystemExit("Expected exactly one empty loom-ui meta tag in ui/web/index.html")
+        index.write_text(template.replace(marker, marker.replace("{}", manifest)), encoding="utf-8")
+        (stage / "ui-version.json").write_text(manifest, encoding="utf-8")
+        for name in [*files[1:], "index.html", "ui-version.json"]:
+            (stage / name).replace(BUILD_DIR / name)
+        return version, manifest
 
 
 def find_node_bin() -> str | None:
@@ -98,17 +146,23 @@ def compress_brotli_map(items: dict[str, bytes]) -> tuple[dict[str, bytes], str]
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--build", action="store_true", help="compile WasmGC and sync Carafe host")
+    parser.add_argument("--shell-only", action="store_true", help="skip Sidra embedding for dev/CF")
+    args = parser.parse_args()
+    version, manifest = publish_shell(args.build)
+    print(f"Published WebUI {version} in {BUILD_DIR}")
+    if args.shell_only:
+        return
     html = (BUILD_DIR / "index.html").read_text(encoding="utf-8")
     host_js = (BUILD_DIR / "host.js").read_text(encoding="utf-8")
-    p2p_js = read_web_asset("p2p.js").read_text(encoding="utf-8")
+    p2p_js = (BUILD_DIR / "p2p.js").read_text(encoding="utf-8")
     glue_mjs = (BUILD_DIR / "loom_ui.mjs").read_text(encoding="utf-8")
-    manifest_json = read_web_asset("manifest.json").read_text(encoding="utf-8")
-    apple_icon_b64 = base64.b64encode(read_web_asset("apple-touch-icon.png").read_bytes()).decode("ascii")
-    icon_192_b64 = base64.b64encode(read_web_asset("icon-192.png").read_bytes()).decode("ascii")
-    icon_512_b64 = base64.b64encode(read_web_asset("icon-512.png").read_bytes()).decode("ascii")
+    manifest_json = (BUILD_DIR / "manifest.json").read_text(encoding="utf-8")
+    apple_icon_b64 = base64.b64encode((BUILD_DIR / "apple-touch-icon.png").read_bytes()).decode("ascii")
+    icon_192_b64 = base64.b64encode((BUILD_DIR / "icon-192.png").read_bytes()).decode("ascii")
+    icon_512_b64 = base64.b64encode((BUILD_DIR / "icon-512.png").read_bytes()).decode("ascii")
     wasm_bytes = (BUILD_DIR / "loom_ui.wasm").read_bytes()
-    if wasm_bytes[:4] != b"\x00asm":
-        raise SystemExit("Invalid WebAssembly magic header in loom_ui.wasm")
     wasm_b64 = base64.b64encode(wasm_bytes).decode("ascii")
     html_gz = gzip.compress(html.encode("utf-8"), compresslevel=9, mtime=0)
     host_js_gz = gzip.compress(host_js.encode("utf-8"), compresslevel=9, mtime=0)
@@ -132,13 +186,7 @@ def main() -> None:
     p2p_js_br_b64 = base64.b64encode(br_map["p2p_js"]).decode("ascii")
     glue_mjs_br_b64 = base64.b64encode(br_map["glue_mjs"]).decode("ascii")
     wasm_br_b64 = base64.b64encode(br_map["wasm"]).decode("ascii")
-    etag_hash = hashlib.sha256()
-    etag_hash.update(html.encode("utf-8"))
-    etag_hash.update(host_js.encode("utf-8"))
-    etag_hash.update(p2p_js.encode("utf-8"))
-    etag_hash.update(glue_mjs.encode("utf-8"))
-    etag_hash.update(wasm_bytes)
-    assets_etag = f'"{etag_hash.hexdigest()[:16]}"'
+    assets_etag = f'"{version}"'
 
     parts = [
         "// AUTO-GENERATED by scripts/embed_ui.py from ui/build/web/*.",
@@ -147,6 +195,8 @@ def main() -> None:
         "use std.bytes.{bytesNew, bytesPushStr, bytesToString}",
         "",
         f'pub def uiAssetsEtag(): String = "{escape_sidra_str(assets_etag)}"',
+        "",
+        emit_str_fn("uiVersionJson", manifest),
         "",
         emit_str_fn("uiIndexHtml", html, chunk_size=1024),
         "",

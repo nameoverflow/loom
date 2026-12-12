@@ -64,7 +64,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
 # Start built-in WebUI + background Trigger/Watchdog daemon
 ./build/loom serve --host 127.0.0.1 --port 7420
 
-# Start persistent full-stack live-reload supervisor (UI HMR ~70ms + backend auto-build, drain-before-swap & auto-rollback)
+# Start persistent full-stack live-reload supervisor (UI HMR + backend auto-build, drain-before-swap & auto-rollback)
 ./build/loom dev --source ~/code/loom --host 127.0.0.1 --port 7420
 
 # Install / check / remove macOS LaunchAgent (~/Library/LaunchAgents/com.loom.agent.plist)
@@ -73,7 +73,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -O -target arm64-apple-macosx14.0 \
 ./build/loom service status
 ./build/loom service uninstall
 
-# Start pure-Sidra WebUI HMR dev mode only (watches ui/src + ui/web, stateful hot-swap via /__hmr)
+# Start WebUI HMR only (requires Python 3 and Sidra, watches ui/src + ui/web)
 ./build/loom serve --host 127.0.0.1 --port 7420 --hmr --ui-dir ui
 
 # CLI commands
@@ -176,3 +176,9 @@ args = []
 # 1. Telegram / 2. Slack Socket Mode / 3. WeCom AI Bot WS / 4. Feishu Webhook / 5. Generic Webhook
 #    Configured via [[im_channels]] entries (supports optional `default_space = "<space_id>"`).
 ```
+
+## WebUI updates
+
+Run `MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build` before building the native binary after a UI edit. The same builder stamps the HTML and `/ui-version.json` for `serve --hmr` and `./scripts/deploy_cf_shell.sh`. Deploy the Cloudflare shell separately from the tunnel backend.
+
+Open tabs check the static origin on resume, SSE reconnect, supervisor generation change and every 30 seconds while visible. Only dev HTML subscribes to `/__hmr`, where Wasm-only builds swap in place. Other updates restore the route and Carafe view state after navigation. Compare the page’s `meta[name=loom-ui]` with the same origin’s manifest to diagnose a stale deployment. The backend health ETag can legitimately differ.

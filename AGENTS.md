@@ -5,7 +5,7 @@
 ## Architecture & Visual Identity
 
 1. **Single Binary + Embedded Carafe WasmGC UI**:
-   - Backend (`src/*.sdr`) serves HTTP/SSE (`web.sdr`), manages Router/Spaces/Tasks/Triggers/Jobs/IM, and embeds the compiled WebUI in `src/ui_assets.sdr` and starter skills in `src/builtin_skill_assets.sdr`.
+   - Backend (`src/*.sdr`) serves HTTP/SSE (`webui.sdr`, `webui/`), manages Router/Spaces/Tasks/Triggers/Jobs/IM, and embeds the compiled WebUI in `src/ui_assets.sdr` and starter skills in `src/builtin_skill_assets.sdr`.
    - Frontend (`ui/src/*.sdr`, `ui/web/*`) builds to WasmGC (`ui/build/web/loom_ui.wasm`) using Carafe (`~/code/carafe`).
 2. **Flat Plain-File Persistence (`~/.loom`)**:
    - No database or external daemon required: `loom.toml`, `WORKSPACE_MEMORY.md`, `spaces.json`, `spaces/<id>/MEMORY.md`, `sessions/*.jsonl`, `tasks/*.json`, `skills/<id>/SKILL.md`, `artifacts/`, `workspaces/`, `worktrees/`, and `jobs/`.
@@ -54,11 +54,10 @@ env -u LOOM_TASK_ID -u LOOM_WORKSPACE -u LOOM_API_URL -u LOOM_API_TOKEN \
 (cd ui && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test)
 
 # Rebuild & embed WebUI (after ui/ or carafe.js changes)
-(cd ui && mkdir -p build/web \
-  && cp web/index.html web/manifest.json web/apple-touch-icon.png web/icon-192.png web/icon-512.png build/web/ \
-  && cp ~/code/carafe/host/web/carafe.js build/web/host.js \
-  && MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target wasm-gc -o build/web/loom_ui.wasm)
-python3 scripts/embed_ui.py
+MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build
+
+# The dev watcher and CF deployment use --build --shell-only. Do not copy the
+# unstamped index.html over build/web or mix static files from separate builds.
 
 # Re-embed starter skills (after skills/ changes)
 python3 scripts/embed_skills.py
