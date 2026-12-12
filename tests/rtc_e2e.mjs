@@ -156,7 +156,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
         return r.json();
       };
       const size = 524288,
-        create = { filename: "random.bin", total_bytes: total, chunk_size: size, client_upload_id: "test1" };
+        create = { filename: "random.bin", total_bytes: total, chunk_size: size };
       const tooLarge = await req("/api/uploads/sessions", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -165,6 +165,9 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
       check(tooLarge.status === 400, "size check");
       const u = await json("/api/uploads/sessions", create);
       const url = "/api/uploads/sessions/" + u.uploadId;
+      const again = await json("/api/uploads/sessions", create);
+      check(again.uploadId !== u.uploadId && !again.completed, "new upload after re-pick");
+      await req("/api/uploads/sessions/" + again.uploadId, { method: "DELETE" });
       const bytes = new Uint8Array(total);
       for (let i = 0; i < total; i += 65536) crypto.getRandomValues(bytes.subarray(i, i + 65536));
       const put = (index, body) =>
