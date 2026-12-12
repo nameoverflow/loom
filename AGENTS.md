@@ -10,8 +10,9 @@
 2. **Flat Plain-File Persistence (`~/.loom`)**:
    - No database or external daemon required: `loom.toml`, `WORKSPACE_MEMORY.md`, `spaces.json`, `spaces/<id>/MEMORY.md`, `sessions/*.jsonl`, `tasks/*.json`, `skills/<id>/SKILL.md`, `artifacts/`, `workspaces/`, `worktrees/`, and `jobs/`.
    - CLI Workers do **not** use dedicated Memory/Skill MCP tools — they read and edit plain Markdown files directly when needed.
-3. **Pure Flat UI & Clean Typography**:
-   - Solid fills and crisp `1px` borders only — **zero gradients and zero drop shadows**.
+3. **Flat Content, Floating Surfaces & Clean Typography**:
+   - **Flat content** must stay frameless and shadow-free. Structure lists, metrics, charts and settings with whitespace, typography and subtle separators. Use solid fills and no gradients anywhere.
+   - **Floating surfaces** (popovers, dropdowns, tooltips and modals) use restrained, soft diffuse shadows and a faint translucent hairline. Reuse Carafe’s `floatingSurface` or `drawFloatingSurface` for consistent light and dark themes.
    - Use clean sans-serif typography for non-code UI (status rows, tool execution history, metadata); avoid overusing bold monospace outside code/IDs.
 4. **Sidra Conventions**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Foo { ... }`).
