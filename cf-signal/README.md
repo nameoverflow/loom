@@ -1,0 +1,56 @@
+# Loom signaling
+
+Deploy this Worker to its own host. Leave the static shell and every existing
+Tunnel route alone. A compatible self-hosted WSS implementation can replace it.
+
+## Local validation and optional deployment
+
+Use Node 22 or later in this directory.
+
+~~~sh
+npm ci
+npm test
+npx wrangler@4 deploy --dry-run
+~~~
+
+For a new deployment choose a unique Worker name and rate-limit namespace in
+wrangler.toml. To restrict browser origins, add the following table with the
+exact shell origins, separated by commas without spaces.
+
+~~~toml
+[vars]
+ORIGINS = "https://app.example.org"
+~~~
+
+Run **npx wrangler@4 deploy** only in the target account. Set the node's
+remote.signal_url to wss://YOUR-WORKER/v1/ws. A reverse proxy can strip a
+custom path prefix before forwarding upgrades. Disable access logs for queries,
+frame bodies and request traces. No KV, D1, R2, account, TURN or origin binding
+is needed. The DO class uses the free-tier compatible SQLite class declaration
+but never writes to storage.
+
+## Wire contract
+
+GET /v1/info returns the version, frame size and attempt TTL. Upgrade
+GET /v1/ws?room=... with a full node ID or i_ followed by the invite ID.
+The challenge expires in 10 seconds. The node signs a bind covering the
+socket nonce, room and public key. Bind uses the domain loom/signal/1/bind,
+a zero byte and canonical UTF-8 JSON excluding sig. The node sends ping every
+30 seconds for a 90 second lease. The client echoes its challenge in join,
+waits for joined, then sends a single encrypted offer. The node sends one
+encrypted answer. Invitation rooms additionally require pair.init followed by
+pair.accept before the offer. Candidates travel inside signed encrypted SDP.
+Only canonical JSON text is accepted. See room.js and the local tests for
+exact keys, lengths and direction checks.
+
+The room forgets the route after the answer, either disconnect or 60 seconds.
+There is no hibernation recovery, history, arbitrary send or offline queue.
+Eviction requires a fresh connection and handshake. Rate limits are 30 upgrades
+per IP per minute at the edge, 12 joins per room per minute and eight pending
+routes. Each attempt allows up to 72 KiB, with 32 KiB per frame and 2 KiB per
+pairing message. Five failed invitation attempts require a new ticket.
+
+The host sees IP addresses, room identifiers, timing and sizes. It cannot
+inspect HPKE ciphertext. Official clients send only handshake data here. Once
+connected they send requests, events and attachments over the authenticated
+DataChannel. Removing the Worker interrupts new connections only.

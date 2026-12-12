@@ -70,7 +70,7 @@ def publish_shell(build: bool) -> tuple[str, str]:
         if "opts?.fetchImpl" not in host.read_text(encoding="utf-8"):
             raise SystemExit("Update Carafe first: mount IO hooks required")
         shutil.copyfile(host, stage / "host.js")
-        files = ["index.html", "nodes.mjs", "p2p.js", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
+        files = ["index.html", "nodes.mjs", "pair.mjs", "p2p.js", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
         for name in files:
             shutil.copyfile(WEB_DIR / name, stage / name)
 
@@ -216,6 +216,7 @@ def main() -> None:
         "",
         emit_str_fn("uiHostJsBrotliBase64", host_js_br_b64, chunk_size=2048),
         "",
+        emit_str_fn("uiPairMjs", (BUILD_DIR / "pair.mjs").read_text(encoding="utf-8")),
         emit_str_fn("uiNodesMjs", nodes),
         "",
         emit_str_fn("uiP2pJs", p2p_js, chunk_size=2048),

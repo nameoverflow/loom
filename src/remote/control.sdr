@@ -1,0 +1,146 @@
+use remote.https.{originOf, startHttps}
+/// Only the local process holding the data directory lock can publish a root,
+/// open invitations, or commit the ACL. The socket is never an HTTP endpoint.
+use std.codec.*
+use std.conc.*
+use std.path.pathJoin
+use std.str.{strStartsWith}
+use sys.fs.{fileExists, chmod, removeFile}
+use sys.io.eprintLn
+use sys.proc.exit
+use private_store.withExclusive
+use shim.{UnixStream, unixListen, unixConnect, unixAccept, unixPollAccept, unixCloseListener, unixClose, unixSetReadTimeout, unixSetWriteTimeout, unixWrite, unixReadLine}
+use types.RemoteConfig
+use store.loadConfig
+use webui.static.WebState
+use remote.identity.*
+use remote.pair.*
+use remote.devices.*
+use remote.session.*
+use remote.signal.{startSignal, validate}
+use remote.qr.terminalQr
+use json_sdr.{parse, stringify}
+
+def readLineFrom(s: UnixStream): Result String String = match unixReadLine(s, cell "")? {
+    Some(line) -> Ok(line), None -> Err("control socket closed"),
+}
+def socketPath(dir: String): String = pathJoin(dir, "runtime/pair.sock")
+def report(raw: String): Result Void String = {
+    let v = parse(raw)?;
+    if (field(v, "error") != "") Err(field(v, "error"))
+    else if (field(v, "uri") != "") {
+        let qr = terminalQr(field(v, "uri"))?;
+        printLn("Loom " + field(v, "node_id") + " · " + field(v, "role"));
+        printLn("配对后可启动本机 Worker。仅分享给可信设备，5 分钟内单次有效。");
+        printLn(qr);
+        printLn(field(v, "code"));
+        Ok(())
+    } else { printLn(raw); Ok(()) }
+}
+def request(dir: String, cmd: String): Result Void String = match unixConnect(socketPath(dir)) {
+    Err(_) -> Err("start loom serve with this --data directory first"),
+    Ok(s) -> {
+        let _ = unixSetReadTimeout(s, 15000);
+        let result = match unixWrite(s, cmd + "\n") {
+            Ok(()) -> readLineFrom(s), Err(e) -> Err(e),
+        };
+        unixClose(s);
+        report(result?)
+    },
+}
+pub def cli(dir: String, cmd: String, args: List String): Void = {
+    let op = match (cmd, args) {
+        ("pair", Nil) -> "operator", ("pair", Cons("--owner", Nil)) -> "owner",
+        ("pair", Cons("cancel", Nil)) -> "cancel",
+        ("devices", Nil) -> "list", ("devices", Cons("list", Nil)) -> "list",
+        ("devices", Cons("revoke", Cons(id, Nil))) if (strLen(id) == 56 && strStartsWith(id, "ld1_")) -> "revoke " + id,
+        _ -> "",
+    };
+    match (if (op == "") Err("loom pair [--owner|cancel] | devices [list|revoke <full device_id>]") else request(dir, op)) {
+        Ok(()) -> (), Err(e) -> { eprintLn(e); exit(1) },
+    }
+}
+def launch(st: WebState, cfg: RemoteConfig, a: Access, create: Bool): Result Context String = {
+    require(cfg.enabled && cfg.maxPeers >= 1 && cfg.maxPeers <= 32, "enable [remote] in loom.toml first")?;
+    let url = if (cfg.signalUrl != "") { validate(cfg)?; cfg.signalUrl }
+        else match cfg.tls { Some(tls) -> originOf(tls)? + "/v1/handshake", None -> Err("configure remote.signal_url or direct_urls")? };
+    let root = openIdentity(st.dataDir, create)?;
+    let ctx = Context { root: root, access: a, boot: nonce()?, url: url, tickets: mvarNew(Nil), stopped: atomicNew(0) };
+    match cfg.tls { Some(tls) -> startHttps(ctx, tls, st, cfg.maxPeers)?, None -> () };
+    if (cfg.signalUrl != "") {
+        match startSignal(ctx, cfg, st) {
+            Err(e) -> { atomicStore(ctx.stopped, 1); Err(e)? }, Ok(()) -> (),
+        }
+    };
+    Ok(ctx)
+}
+def command(st: WebState, cfg: RemoteConfig, a: Access, current: Cell (Option Context), op: String): Result String String = {
+    if (op == "list") Ok(listDevices(a))
+    else if (strStartsWith(op, "revoke ")) { revoke(a, strSlice(op, 7, strLen(op)), true)?; Ok("{}") }
+    else if (op == "cancel") {
+        match @current {
+            Some(ctx) -> for t in mvarRead(ctx.tickets) {
+                let pending = mvarTake(t.pending);
+                retire(t);
+                mvarPut(t.pending, pending)
+            },
+            None -> (),
+        };
+        Ok("{}")
+    } else {
+        require(op == "operator" || op == "owner", "invalid command")?;
+        let ctx = match @current {
+            Some(r) -> r,
+            None -> { let r = launch(st, cfg, a, true)?; current <- Some(r); r },
+        };
+        issue(ctx, op)
+    }
+}
+def serve(st: WebState): Result Void String = {
+    let path = socketPath(st.dataDir);
+    let a = loadAccess(st.dataDir)?;
+    let server = unixListen(path)?;
+    chmod(path, 0o600)?;
+    let current: Cell (Option Context) = cell None;
+    let previous: Cell (Option RemoteConfig) = cell None;
+    while (atomicLoad(st.shutdownFlag) == 0) {
+        let cfg = loadConfig(st.dataDir).remote;
+        if (@previous != Some(cfg)) {
+            match @current { Some(ctx) -> atomicStore(ctx.stopped, 1), _ -> () };
+            previous <- Some(cfg);
+            current <- None;
+            if (cfg.enabled && fileExists(st.dataDir + "/identity/node.key")) {
+                match launch(st, cfg, a, false) {
+                    Ok(ctx) -> current <- Some(ctx),
+                    Err(e) -> eprintLn("Loom remote disabled: " + e),
+                }
+            }
+        };
+        match unixPollAccept(server, 500) {
+            Ok(true) -> match unixAccept(server) {
+                Ok(s) -> {
+                    let _ = unixSetReadTimeout(s, 2000);
+                    let _ = unixSetWriteTimeout(s, 2000);
+                    let reply = match readLineFrom(s) { Ok(op) -> command(st, cfg, a, current, op), Err(e) -> Err(e) };
+                    let raw = match reply { Ok(v) -> v, Err(e) -> stringify(VObj([("error", VStr(e))])) };
+                    let _ = unixWrite(s, raw + "\n");
+                    unixClose(s)
+                },
+                _ -> (),
+            },
+            Err(_) -> break, _ -> (),
+        }
+    };
+    match @current { Some(ctx) -> atomicStore(ctx.stopped, 1), _ -> () };
+    unixCloseListener(server);
+    let _ = removeFile(path);
+    Ok(())
+}
+pub def startControl(st: WebState): Void = {
+    let dir = pathJoin(st.dataDir, "runtime");
+    let _ = spawn(() -> {
+        let result = withExclusive(dir, () -> { chmod(dir, 0o700)?; serve(st) });
+        match result { Err(e) -> eprintLn("Loom pairing unavailable: " + e), _ -> () }
+    });
+    ()
+}

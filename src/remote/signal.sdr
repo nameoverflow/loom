@@ -1,0 +1,143 @@
+/// This module accepts only handshake values. It never owns a business stream.
+use std.codec.*
+use std.conc.*
+use std.list.{listFilter, listLen}
+use std.str.{strStartsWith, strContains, strIndexOfByte, isAlphaNumByte}
+use std.vec.{vecNew, vecPush}
+use sys.time.{monotonicMs, sleepMs}
+use net_sdr.tls.{TlsStream, tlsConnectWithTimeout, tlsPollRead}
+use net_sdr.ws.{WsConn, WsText, WsPing, WsPong, wsClose, wsUpgradeWithKey, wsClientFrame, wsRecvBounded}
+use net_sdr.webrtc.{WebRtcConfig, WebRtcServer, webrtcServerClose, webrtcServerNew}
+use net_sdr.http.parseUrl
+use crypto_box.randomBytes
+use crypto_sdr.base64Encode
+use loom_wire.node_protocol.canonical
+use types.RemoteConfig
+use remote.identity.*
+use remote.pair.*
+use remote.session.*
+use webui.static.WebState
+use p2p.acceptOffer
+
+data Service { ctx: Context, cfg: RemoteConfig, server: WebRtcServer, web: WebState }
+def running(s: Service, t: Option Ticket): Bool = atomicLoad(s.ctx.stopped) == 0 &&
+    atomicLoad(s.web.shutdownFlag) == 0 && match t { None -> true, Some(ticket) -> active(ticket) }
+pub def validate(cfg: RemoteConfig): Result Void String = {
+    let url = cfg.signalUrl;
+    require(cfg.enabled && strStartsWith(url, "wss://") && strLen(url) <= 140 && cfg.maxPeers >= 1 && cfg.maxPeers <= 32,
+        "set [remote] enabled = true and signal_url = \"wss://your-host/v1/ws\" in loom.toml")?;
+    let parsed = parseUrl("https" + strSlice(url, 3, strLen(url)))?;
+    require(parsed.path != "/" && strIndexOfByte(url, 47, 6) != None, "missing WSS path")?;
+    require(!strContains(url, "..") && listLen(cfg.stunUrls) <= 4, "invalid remote configuration")?;
+    for stun in cfg.stunUrls { require(strStartsWith(stun, "stun:") && strLen(stun) > 5, "only STUN is allowed")? };
+    for item in Cons(url, cfg.stunUrls) {
+        require(item == url || (strStartsWith(item, "stun:") && !strContains(item, "/")), "only STUN is allowed")?;
+        let i = cell 0;
+        while (@i < strLen(item)) {
+            let c = strByteAt(item, @i);
+            require(isAlphaNumByte(c) || c == 45 || c == 46 || c == 58 || c == 47 || c == 95, "invalid remote address")?;
+            i <- @i + 1
+        }
+    };
+    Ok(())
+}
+def handle(s: Service, t: Option Ticket, m: Value): Result Value String = {
+    if (field(m, "t") == "pair.init") match t {
+        Some(ticket) -> acceptInit(s.ctx.root, ticket, m), None -> Err("wrong room"),
+    } else {
+        let stuns = vecNew();
+        for url in s.cfg.stunUrls { vecPush(stuns, url) };
+        let config = WebRtcConfig { stunServers: stuns, iceGatherTimeoutMs: 1000, idleTimeoutMs: 30000, maxPeers: s.cfg.maxPeers };
+        acceptOffer(s.ctx, t, s.server, config, s.web, m)
+    }
+}
+def write(ws: WsConn TlsStream, m: Value): Result Void String = {
+    let raw = canonical(m)?;
+    require(strLen(raw) <= 32768, "frame too large")?;
+    wsClientFrame(ws, raw, false, randomBytes(4)?)
+}
+def read(ws: WsConn TlsStream): Result Value String = match wsRecvBounded(ws, 32768)? {
+    WsText(raw) -> record(raw), _ -> Err("not a text frame"),
+}
+def exchange(s: Service, t: Option Ticket, room: String, ws: WsConn TlsStream): Result Void String = {
+    let WsConn(stream) = ws;
+    let root = s.ctx.root;
+    let challenge = read(ws)?;
+    require(field(challenge, "t") == "challenge" && number(challenge, "v") == 1, "upgrade required")?;
+    let m = VObj([("t", VStr("bind")), ("role", VStr("node")), ("v", VInt(1)), ("room", VStr(room)), ("ed", VStr(root.ed)),
+        ("nonce", VStr(field(challenge, "nonce"))), ("ws", VStr(field(challenge, "ws")))]);
+    write(ws, sign(root, "loom/signal/1/bind", m)?)?;
+    require(field(read(ws)?, "t") == "bound", "bind rejected")?;
+    match t { Some(ticket) -> atomicStore(ticket.bound, 1), _ -> () };
+    let last = cell monotonicMs();
+    let pong = cell monotonicMs();
+    while (running(s, t)) {
+        let now = monotonicMs();
+        require(now - @pong < 85000, "signal timeout")?;
+        if (now - @last >= 30000) {
+            write(ws, VObj([("t", VStr("ping"))]))?;
+            last <- now
+        };
+        if (tlsPollRead(stream, 500)?) {
+            match wsRecvBounded(ws, 32768)? {
+                WsPing(p) -> wsClientFrame(ws, p, true, randomBytes(4)?)?,
+                WsPong(_) -> (),
+                WsText(raw) -> {
+                    let frame = record(raw)?;
+                    if (field(frame, "t") == "pong") pong <- monotonicMs()
+                    else if (field(frame, "t") == "offer" || (strLen(raw) <= 2048 && field(frame, "t") == "pair.init"))
+                        match handle(s, t, frame) { Ok(result) -> write(ws, result)?, Err(_) -> () }
+                },
+                _ -> Err("signal closed")?,
+            }
+        }
+    };
+    Ok(())
+}
+def connect(s: Service, t: Option Ticket): Result Void String = {
+    let url = s.cfg.signalUrl;
+    let u = parseUrl("https" + strSlice(url, 3, strLen(url)))?;
+    let end = match strIndexOfByte(url, 47, 6) { Some(i) -> i, None -> strLen(url) };
+    let room = match t { Some(ticket) -> "i_" + ticket.rid, None -> s.ctx.root.id };
+    let key = base64Encode(randomBytes(16)?);
+    let stream = tlsConnectWithTimeout(u.host, u.port, 8000)?;
+    let ws = wsUpgradeWithKey(stream, strSlice(url, 6, end), u.path + "?room=" + room, "", key)?;
+    let result = exchange(s, t, room, ws);
+    wsClose(ws);
+    result
+}
+def maintain(s: Service, t: Option Ticket): Void = {
+    let wait = cell 1000;
+    while (running(s, t)) {
+        let then = monotonicMs();
+        let _ = connect(s, t);
+        if (monotonicMs() - then > 60000) wait <- 1000;
+        let end = monotonicMs() + @wait;
+        while (running(s, t) && monotonicMs() < end) { sleepMs(200) };
+        if (@wait < 30000) wait <- @wait * 2
+    }
+}
+pub def startSignal(ctx: Context, cfg: RemoteConfig, web: WebState): Result Void String = {
+    validate(cfg)?;
+    let srv = webrtcServerNew()?;
+    let s = Service { ctx: ctx, cfg: cfg, web: web, server: srv };
+    let _ = spawn(() -> maintain(s, None));
+    let _ = spawn(() -> {
+        while (running(s, None)) {
+            let old = mvarTake(ctx.tickets);
+            let liveTickets = listFilter(old, active);
+            for expired in old { if (!active(expired)) retire(expired) };
+            mvarPut(ctx.tickets, liveTickets);
+            for ticket in liveTickets {
+                if (atomicCas(ticket.bound, 0, -1)) {
+                    let _ = spawn(() -> maintain(s, Some(ticket)));
+                    ()
+                }
+            };
+            sleepMs(100)
+        };
+        for ticket in mvarRead(ctx.tickets) { retire(ticket) };
+        webrtcServerClose(srv)
+    });
+    Ok(())
+}

@@ -1,0 +1,225 @@
+/// Explicit, node-terminated HTTPS. This listener has no local, legacy,
+/// supervisor or worker routes. Sessions cannot outlive the process or ACL.
+use std.codec.*
+use std.conc.*
+use std.list.{listAny, listFilter, listLen}
+use std.control.findMap
+use std.str.{intToStr, parseInt, strStartsWith, strEndsWith}
+use sys.time.{sleepMs, monotonicMs}
+use sys.fs.{withMmap, mmapSliceToString, mmapLen}
+use crypto_sdr.{base64Encode, base64Decode}
+use crypto_box.edVerify
+use net_sdr.http.parseUrl
+use net_sdr.tls.{tlsListen, tlsHandshake, tlsClose, tlsListenerClose, tlsAccept, tlsDiscard}
+use web_sdr.core.{Service, Request, Get, Post, Options, Response, BodyStream, BodyFile, methodToString, headersGet, headersGetAll, immBytesToString, responseEmpty, responseJsonRaw, responseSetHeader}
+use web_sdr.server.{serveStreamWithHooks, serverConfig, ServerConfig}
+use webui.static.WebState
+use types.DirectTls
+use loom_wire.node_protocol.{canonical, directOriginValid}
+use remote.identity.*
+use remote.pair.*
+use remote.session.*
+use remote.devices.*
+use remote.dispatch.{businessRequest, dispatchAuthorized}
+
+data Lease { session: Session, nonces: MVar (List (String, Int)) }
+data Endpoint { web: WebState, ctx: Context, origin: String, origins: List String, leases: MVar (List Lease), limit: Int }
+
+pub def originOf(tls: DirectTls): Result String String = {
+    let origin = match tls.urls { Cons(o, Nil) -> Ok(o), _ -> Err("configure one TLS origin") }?;
+    require(strStartsWith(origin, "https://") && directOriginValid(origin) && tls.key != "" && tls.cert != "", "invalid direct TLS configuration")?;
+    Ok(origin)
+}
+def ticketFor(ep: Endpoint, rid: String): Result Ticket String =
+    match findMap(mvarRead(ep.ctx.tickets), (t: Ticket) -> if (t.rid == rid && active(t) && t.url == ep.origin + "/v1/handshake") Some(t) else None) {
+        Some(t) -> Ok(t), None -> Err("invitation unavailable"),
+    }
+def challenge(ep: Endpoint, m: Value): Result String String = {
+    let ctx = ep.ctx;
+    let sid = field(m, "sid");
+    let rid = field(m, "rid");
+    let id = field(m, "device");
+    let c = field(m, "c");
+    let _ = decode(sid, 16)?;
+    let _ = decode(c, 16)?;
+    require(field(m, "origin") == ep.origin && field(m, "t") == "hello" && number(m, "exp") > seconds()
+        && number(m, "exp") <= seconds() + 60, "challenge expired")?;
+    let ticket = if (rid == "") None else Some(ticketFor(ep, rid)?);
+    let (device, prev, s) = match ticket {
+        Some(t) -> {
+            let p = claim(t, sid)?;
+            require(p.device.id == id && p.c == c, "wrong device")?;
+            (p.device, p.prev, p.s)
+        },
+        None -> (lookupDevice(ctx.access, id)?, "", ""),
+    };
+    require(device.revoked == 0, "revoked")?;
+    let a = Attempt { principal: Principal { node: ctx.root.id, device: device, sid: sid }, transport: ep.origin,
+        ticket: ticket, prev: prev, c: c, s: s, sdp: "", expires: monotonicMs() + 60000 };
+    let session = newSession(ctx, a);
+    let _ = mvarTake(session.control);
+    mvarPut(session.control, AwaitHello(prev));
+    let reply = control(session, m)?;
+    once(ctx.access, sid)?;
+    let leases = listFilter(mvarTake(ep.leases), (l: Lease) -> live(l.session));
+    let allowed = listLen(leases) < ep.limit * 4;
+    let lease = Lease { session: session, nonces: mvarNew(Nil) };
+    mvarPut(ep.leases, if (allowed) Cons(lease, leases) else leases);
+    require(allowed, "busy")?;
+    Ok(reply)
+}
+def findLease(ep: Endpoint, sid: String): Result Lease String =
+    match findMap(mvarRead(ep.leases), (l: Lease) -> if (l.session.attempt.principal.sid == sid && live(l.session)) Some(l) else None) {
+        Some(l) -> Ok(l), None -> Err("expired session"),
+    }
+def handshake(ep: Endpoint, path: String, raw: String): Result String String = {
+    require(strLen(raw) <= 4096, "control frame too large")?;
+    let m = record(raw)?;
+    if (path == "/v1/handshake") canonical(acceptInit(ep.ctx.root, ticketFor(ep, field(m, "rid"))?, m)?)
+    else if (path == "/api/session/challenge") challenge(ep, m)
+    else {
+        require(field(m, "t") == "finish" || field(m, "t") == "PAIR_FINISH", "unexpected control")?;
+        let l = findLease(ep, field(m, "sid"))?;
+        control(l.session, m)
+    }
+}
+def header(req: Request, key: String): Result String String = match headersGetAll(req.parts.headers, key) {
+    Cons(value, Nil) -> Ok(value), _ -> Err("expected one header"),
+}
+def target(req: Request): String =
+    req.parts.path + (if (req.parts.rawQuery == "") "" else "?" + req.parts.rawQuery)
+def body(req: Request): String = match req.bodyBytes { Some(raw) -> immBytesToString(raw), None -> req.body }
+def markNonce(l: Lease, n: String): Result Void String = {
+    let mono = monotonicMs();
+    let used = listFilter(mvarTake(l.nonces), ((_, until)) -> until > mono);
+    let ok = listLen(used) < 4096 && !listAny(used, ((x, _)) -> x == n);
+    mvarPut(l.nonces, if (ok) Cons((n, mono + 120000), used) else used);
+    require(ok, "replay")
+}
+/// Fixed RFC 9421 profile. Match the entire serialized signature input before
+/// verifying. A duplicated field cannot change the interpretation of the base.
+def authenticated(ep: Endpoint, req: Request): Result Session String = {
+    let sid = header(req, "loom-session")?;
+    let lease = findLease(ep, sid)?;
+    let s = lease.session;
+    require(ready(s), "unauthorized")?;
+    let created = header(req, "loom-created")?;
+    let nonce = header(req, "loom-nonce")?;
+    let _ = decode(nonce, 16)?;
+    let ts = parseInt(created)?;
+    require(ts >= seconds() - 60 && ts <= seconds() + 30 && created == intToStr(ts), "stale request")?;
+    let params = "(\"@method\" \"@target-uri\" \"content-digest\" \"loom-session\");created=" + created + ";nonce=\"" + nonce + "\";alg=\"ed25519\"";
+    let content = "sha-256=:" + base64Encode(hashBytes(body(req))) + ":";
+    require(header(req, "signature-input")? == "loom=" + params && header(req, "content-digest")? == content, "signature input")?;
+    let msg = "\"@method\": " + methodToString(req.parts.method) + "\n\"@target-uri\": " + ep.origin + target(req)
+        + "\n\"content-digest\": " + content + "\n\"loom-session\": " + sid + "\n\"@signature-params\": " + params;
+    let signature = header(req, "signature")?;
+    require(strLen(signature) == 95 && strStartsWith(signature, "loom=:") && strEndsWith(signature, ":"), "signature format")?;
+    let sig = base64Decode(strSlice(signature, 6, 94))?;
+    require(edVerify(decode(s.attempt.principal.device.ed, 32)?, msg, sig), "bad signature")?;
+    markNonce(lease, nonce)?;
+    Ok(s)
+}
+def scoped(s: Session, r: Response): Response = match r.body {
+    BodyStream { nextChunk } -> Response { ..r, body: BodyStream { nextChunk: () -> {
+        if (!ready(s)) None else {
+            let v = nextChunk();
+            if (ready(s)) v else None
+        }
+    } } },
+    BodyFile { path, offset, length } -> {
+        let pos = cell 0;
+        Response { ..r, body: BodyStream { nextChunk: () -> {
+            let left = length - @pos;
+            if (!ready(s) || left <= 0) None
+            else {
+                let n = if (left > 65536) 65536 else left;
+                let start = offset + @pos;
+                pos <- @pos + n;
+                match withMmap(path, map -> if (start + n <= mmapLen(map)) Some(mmapSliceToString(map, start, n)) else None) {
+                    Ok(v) -> v, _ -> None,
+                }
+            }
+        } } }
+    },
+    _ -> r,
+}
+def process(ep: Endpoint, r: Request): Result Response String = {
+    let path = r.parts.path;
+    let method = r.parts.method;
+    require(header(r, "host")? == strSlice(ep.origin, 8, strLen(ep.origin)) &&
+        headersGet(r.parts.headers, "cookie") == None && headersGet(r.parts.headers, "authorization") == None, "invalid authority")?;
+    if (method == Options) Ok(responseEmpty(204))
+    else if (method == Get && path == "/api/capabilities" && headersGet(r.parts.headers, "loom-session") == None)
+        Ok(responseJsonRaw(200, "{\"api\":[1],\"rpc\":[1]}"))
+    else if (method == Post && (path == "/api/session/open" || path == "/api/session/challenge" || path == "/v1/handshake"))
+        Ok(responseJsonRaw(200, handshake(ep, path, r.body)?))
+    else {
+        let s = authenticated(ep, r)?;
+        let p = s.attempt.principal;
+        let hs = cell Nil;
+        for k in ["accept", "content-type", "if-none-match", "range", "if-range", "last-event-id"] {
+            match headersGet(r.parts.headers, k) { Some(v) -> hs <- Cons((k, VStr(v)), @hs), None -> () }
+        };
+        let meta = VObj([("path", VStr(target(r))), ("method", VStr(methodToString(method))), ("headers", VObj(@hs))]);
+        let req = businessRequest(p, meta, body(r))?;
+        Ok(scoped(s, dispatchAuthorized(ep.web, s, p, req)))
+    }
+}
+instance Service Endpoint Request Response {
+    def call(ep: Endpoint, r: Request): Response = {
+        let origin = headersGet(r.parts.headers, "origin");
+        let ok = match origin { None -> true, Some(o) -> listAny(ep.origins, x -> x == o) };
+        if (!ok) responseEmpty(403)
+        else {
+            let response = match process(ep, r) { Ok(v) -> v, Err(_) -> responseEmpty(401) };
+            let v = responseSetHeader(responseSetHeader(response, "vary", "Origin"), "cache-control", "no-store");
+            match origin {
+                None -> v,
+                Some(o) -> {
+                    let c = responseSetHeader(v, "access-control-allow-origin", o);
+                    let m = responseSetHeader(c, "access-control-allow-methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS");
+                    let h = responseSetHeader(m, "access-control-allow-headers",
+                        "Content-Type, If-None-Match, Range, If-Range, Last-Event-ID, Content-Digest, Signature, Signature-Input, Loom-Session, Loom-Created, Loom-Nonce");
+                    responseSetHeader(h, "access-control-expose-headers", "ETag, Content-Range")
+                },
+            }
+        }
+    }
+}
+
+pub def startHttps(ctx: Context, tls: DirectTls, web: WebState, maxPeers: Int): Result Void String = {
+    let origin = originOf(tls)?;
+    let u = parseUrl(origin + "/")?;
+    let l = tlsListen(tls.bind, u.port, tls.cert, tls.key)?;
+    let ep = Endpoint { ctx: ctx, web: web, origin: origin, origins: tls.origins, leases: mvarNew(Nil), limit: maxPeers };
+    let stopped = () -> atomicLoad(web.shutdownFlag) != 0 || atomicLoad(ctx.stopped) != 0;
+    let active = atomicNew(0);
+    let _ = spawn(() -> {
+        while (!stopped()) {
+            match tlsAccept(l, 250) {
+                Ok(None) -> (),
+                Err(_) -> sleepMs(200),
+                Ok(Some(p)) -> if (atomicLoad(active) >= maxPeers * 4) tlsDiscard(p)
+                    else {
+                        let _ = atomicAdd(active, 1);
+                        let _ = spawn(() -> {
+                            match tlsHandshake(p, 8000) {
+                                Err(_) -> (),
+                                Ok(stream) -> {
+                                    let cfg = ServerConfig { ..serverConfig(tls.bind, u.port), maxBodyBytes: 2097152, maxRequestsPerConn: 16 };
+                                    serveStreamWithHooks(stream, ep, cfg, stopped, _ -> ());
+                                    tlsClose(stream)
+                                },
+                            };
+                            let _ = atomicAdd(active, -1);
+                            ()
+                        });
+                        ()
+                    },
+            }
+        };
+        tlsListenerClose(l)
+    });
+    Ok(())
+}

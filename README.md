@@ -191,7 +191,73 @@ args = []
 
 ## Direct nodes and the static WebUI
 
-Open the node's own WebUI for a same-origin session. The standalone site opens its node picker without probing its host. Select **添加并连接** with a name, an exact HTTP(S) origin such as `https://node.example.org`, and the node's access token. Use HTTPS outside a trusted development network. The browser can block insecure requests from an HTTPS page.
+### Pair a trusted browser
+
+Keep Loom bound to 127.0.0.1. Pairing is opt-in. Choose a [self-hosted
+signaling endpoint](cf-signal/README.md) and add this table to loom.toml.
+This build ships without a public signaling endpoint.
+
+~~~toml
+[remote]
+enabled = true
+signal_url = "wss://signal.example.org/v1/ws"
+stun_urls = []
+max_peers = 8
+~~~
+
+Run **loom serve**, then **loom pair --owner** in a second terminal using the
+same data directory. Open the trusted WebUI, scan the terminal QR or paste
+the complete L1 code including the server suffix. Treat the code like a
+temporary password. It expires after five minutes and can be redeemed once.
+Use **loom pair** for an operator. Both roles can start Workers with the
+node's OS permissions. Only owners can manage devices and node settings.
+
+- **loom pair cancel** cancels all pending invitations.
+- **loom devices** lists public identities and revocation history.
+- **loom devices revoke FULL_DEVICE_ID** revokes a device. The local CLI can
+  also revoke the last owner. Removing a browser profile only erases local data.
+- Back up identity/ and devices.json together. Never run two nodes with the
+  same private keys. Do not restore an old grant table over newer revocations.
+- The browser needs a secure context and non-exportable Ed25519 and X25519
+  keys that survive IndexedDB round trips. If the storage probe fails, use
+  Chrome or another supported browser. An incompatible browser cannot enroll.
+- Without STUN, LAN hosts and usable IPv6 interfaces still work. For NAT traversal
+  configure a STUN binding server on the node and in the browser's advanced
+  settings. TURN is rejected. An offline indication means direct connectivity
+  failed. Drafts stay local. Check the node, local network permission and UDP.
+  There is no automatic HTTP or relay fallback.
+- Disable remote access by setting enabled to false. The node keeps its identity
+  and grant table. iOS continues using explicitly configured direct nodes.
+
+### Optional signed HTTPS
+
+For a direct TLS endpoint without signaling, use the following **alternative**
+table with an origin you control, a matching certificate chain and an
+unencrypted private key readable only by the node owner. This opens a separate
+TLS 1.3 listener on the specified numeric interface and origin port. The
+browser must trust the certificate. The configured address must reach the node
+directly. Do not put a CDN or Tunnel in front of it.
+
+~~~toml
+[remote]
+enabled = true
+direct_urls = ["https://node.example.org:8443"]
+bind = "127.0.0.1"
+tls_cert = "/absolute/path/fullchain.pem"
+tls_key = "/absolute/path/key.pem"
+allowed_web_origins = ["https://app.example.org"]
+~~~
+
+Set bind to the intended network interface when remote access is required.
+This version accepts one direct origin. With signal_url also configured, new
+invitations select WebRTC. A signed challenge, proof of key possession and
+per-request HTTP signatures protect the dedicated TLS entry point. Legacy
+cookies and API tokens grant no access here.
+
+### Legacy bookmarks
+
+
+Open the node's own WebUI for a same-origin session. The standalone site opens its node picker without probing its host. In **高级设置**, select **使用旧版直达地址**, then **添加并连接** with a name, an exact HTTP(S) origin such as `https://node.example.org`, and the node's access token. Use HTTPS outside a trusted development network. The browser can block insecure requests from an HTTPS page.
 
 For a cross-origin WebUI, set both top-level keys in the **node's** `loom.toml` before any tables.
 
@@ -206,7 +272,23 @@ Each window selects its own node. Switch from the sidebar or mobile header. Edit
 
 To migrate an existing deployment, first verify direct access to each node. Deploy the static site on an independent origin with `scripts/deploy_cf_shell.sh`, then retire the previous Worker route and Tunnel mapping in the hosting account. Only static assets are served. No automatic WebRTC or QUIC upgrade is enabled.
 
-Run `node --test tests/shell_direct_spec.mjs` with Node 22+. For the two-tab Wasm test, install Playwright and Chromium and set `LOOM_BROWSER_TEST=1` (optionally `CHROME_CHANNEL=chrome`).
+For local transport verification run the following after building the binary and UI.
+Use Node 22+, Chrome, OpenSSL 3 and Playwright. Install test dependencies
+with npm ci in cf-signal/ and tests/.
+
+~~~sh
+node tests/p2p_spec.mjs
+node --test tests/signal_spec.mjs cf-signal/tests/room.test.mjs
+LOOM_BROWSER_TEST=1 CHROME_CHANNEL=chrome node --test tests/shell_direct_spec.mjs
+LOOM_BYTES=75497472 LOOM_NUMERIC_HOSTS=1 node --test tests/rtc_e2e.mjs
+LOOM_SOAK=1 node --test --test-force-exit tests/rtc_e2e.mjs
+~~~
+
+The numeric-host run uses Chrome's synthetic media device. The soak run
+disconnects both local services and verifies the DataChannel past renewal.
+Set OPENSSL to the OpenSSL 3 executable if the system binary lacks -addext.
+Run node tests/safari_store.mjs on a Mac to check the installed Safari
+enrollment guard. REQUIRE_SAFARI_PAIRING=1 requires actual key recovery.
 
 ## WebUI updates
 

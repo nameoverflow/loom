@@ -1,13 +1,13 @@
 // Data plane only. The owner must supply its own channel. No discovery,
 // reconnect or HTTP capability is available to this transport.
-function createDataChannelTransport(channel) {
+export function createDataChannelTransport(channel) {
   "use strict";
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
-  const CHUNK_SIZE = 32768;
-  const BUFFER_LOW_WATER = 262144;
-  const BUFFER_HIGH_WATER = 1048576;
+  const CHUNK_SIZE = 12288;
+  const BUFFER_LOW_WATER = 65536;
+  const BUFFER_HIGH_WATER = 262144;
   const BUFFER_WAIT_TIMEOUT_MS = 10000;
   const LARGE_BODY_THRESHOLD = 65536;
   const TTFB_TIMEOUT_SMALL_MS = 4500;
@@ -20,6 +20,7 @@ function createDataChannelTransport(channel) {
   function encodeFrame(meta, payloadBytes) {
     const metaBytes = encoder.encode(JSON.stringify(meta));
     const plen = payloadBytes ? payloadBytes.byteLength : 0;
+    if (metaBytes.length > 4096 || 4 + metaBytes.length + plen > 16384) throw Error("oversize RPC frame");
     const out = new Uint8Array(4 + metaBytes.byteLength + plen);
     const dv = new DataView(out.buffer);
     dv.setUint32(0, metaBytes.byteLength, false);
@@ -32,7 +33,7 @@ function createDataChannelTransport(channel) {
     const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
     if (u8.byteLength < 4) return null;
     const mlen = new DataView(u8.buffer, u8.byteOffset, 4).getUint32(0, false);
-    if (mlen <= 0 || 4 + mlen > u8.byteLength) return null;
+    if (u8.length > 16384 || mlen > 4096 || mlen <= 0 || 4 + mlen > u8.byteLength) return null;
     const meta = JSON.parse(decoder.decode(u8.subarray(4, 4 + mlen)));
     const payload = u8.subarray(4 + mlen);
     return { meta, payload };
@@ -40,6 +41,32 @@ function createDataChannelTransport(channel) {
 
   let dc = channel;
   let nextReqId = 1;
+  let totalCredit = 262144;
+  let nextHeader = Promise.resolve();
+  const wake = new Set();
+  function release(id, credit) {
+    if (!dc || dc.readyState !== "open" || !credit) return;
+    dc.send(encodeFrame({ t: "window", id, credit }));
+    dc.send(encodeFrame({ t: "window", id: 0, credit }));
+  }
+  async function reserve(entry, n) {
+    const end = Date.now() + 15000;
+    while (totalCredit < n || entry.credit < n) {
+      if (!dc || entry.aborted || Date.now() >= end) throw Error("send window closed");
+      await new Promise((resolve) => {
+        const resume = () => {
+          clearTimeout(timer);
+          wake.delete(resume);
+          resolve();
+        };
+        const timer = setTimeout(resume, 250);
+        wake.add(resume);
+      });
+    }
+    entry.credit -= n;
+    totalCredit -= n;
+    entry.reserved = n;
+  }
   let pingTimer = null;
   let lastPongAt = 0;
   let consecutiveTtfbTimeouts = 0;
@@ -54,7 +81,9 @@ function createDataChannelTransport(channel) {
 
   function failAllPending(reason) {
     for (const abortWaiter of Array.from(pendingSendWaiters)) {
-      try { abortWaiter(new Error(reason)); } catch (_) {}
+      try {
+        abortWaiter(new Error(reason));
+      } catch (_) {}
     }
     pendingSendWaiters.clear();
     for (const [id, entry] of pendingReqs.entries()) {
@@ -65,7 +94,9 @@ function createDataChannelTransport(channel) {
       if (!entry.headersResolved) {
         entry.rejectHeaders(new Error(reason));
       } else if (entry.controller) {
-        try { entry.controller.error(new Error(reason)); } catch (_) {}
+        try {
+          entry.controller.error(new Error(reason));
+        } catch (_) {}
       }
     }
   }
@@ -82,20 +113,32 @@ function createDataChannelTransport(channel) {
   function notifyStatus(force) {
     const channel = mappedChannel();
     const rttMs = typeof state.rttMs === "number" && isFinite(state.rttMs) ? Math.round(state.rttMs) : -1;
-    if (!force && channel === lastNotifiedChannel && (rttMs === lastNotifiedRtt || Math.abs(rttMs - lastNotifiedRtt) < 5)) {
+    if (
+      !force &&
+      channel === lastNotifiedChannel &&
+      (rttMs === lastNotifiedRtt || Math.abs(rttMs - lastNotifiedRtt) < 5)
+    ) {
       return;
     }
     lastNotifiedChannel = channel;
     lastNotifiedRtt = rttMs;
     for (const fn of statusListeners) {
-      try { fn(channel, rttMs); } catch (_) {}
+      try {
+        fn(channel, rttMs);
+      } catch (_) {}
     }
   }
 
   function teardown(reason) {
-    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
     if (dc) {
-      try { dc.onopen = dc.onclose = dc.onerror = dc.onmessage = null; dc.close(); } catch (_) {}
+      try {
+        dc.onopen = dc.onclose = dc.onerror = dc.onmessage = null;
+        dc.close();
+      } catch (_) {}
       dc = null;
     }
     consecutiveTtfbTimeouts = 0;
@@ -120,21 +163,7 @@ function createDataChannelTransport(channel) {
     try {
       const chunks = entry.bufferedChunks || [];
       const totalBytes = entry.bufferedBytes || 0;
-      let bodyBytes;
-      if (entry.bufferedGunzip && totalBytes > 0 && typeof DecompressionStream === "function") {
-        const src = new ReadableStream({
-          start(controller) {
-            for (let i = 0; i < chunks.length; i++) {
-              if (chunks[i].byteLength > 0) controller.enqueue(chunks[i]);
-            }
-            controller.close();
-          },
-        });
-        const buf = await new Response(src.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-        bodyBytes = new Uint8Array(buf);
-      } else {
-        bodyBytes = concatUint8Arrays(chunks, totalBytes);
-      }
+      const bodyBytes = concatUint8Arrays(chunks, totalBytes);
       if (!entry.aborted) {
         entry.headersResolved = true;
         entry.resolveHeaders(new Response(bodyBytes, { status: entry.status, headers: entry.headers }));
@@ -151,7 +180,6 @@ function createDataChannelTransport(channel) {
     const prevChunks = entry.bufferedChunks || [];
     entry.bufferedChunks = null;
     entry.bufferedBytes = 0;
-    const canGunzip = !!entry.bufferedGunzip;
     const stream = new ReadableStream({
       start(controller) {
         entry.controller = controller;
@@ -159,16 +187,24 @@ function createDataChannelTransport(channel) {
           if (prevChunks[i].byteLength > 0) controller.enqueue(prevChunks[i]);
         }
       },
+      pull() {
+        release(reqId, entry.held);
+        entry.held = 0;
+      },
       cancel() {
+        release(reqId, entry.held);
+        entry.held = 0;
         pendingReqs.delete(reqId);
         if (entry.clearBodyTimers) entry.clearBodyTimers();
         if (entry.cleanupAbort) entry.cleanupAbort();
         if (dc && dc.readyState === "open") {
-          try { dc.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+          try {
+            dc.send(encodeFrame({ t: "abort", id: reqId }));
+          } catch (_) {}
         }
       },
     });
-    const resBody = canGunzip ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
+    const resBody = stream;
     entry.headersResolved = true;
     entry.resolveHeaders(new Response(resBody, { status: entry.status, headers: entry.headers }));
   }
@@ -178,10 +214,23 @@ function createDataChannelTransport(channel) {
     try {
       parsed = decodeFrame(ev.data);
     } catch (_) {
+      return teardown("malformed frame");
+    }
+    if (!parsed || !parsed.meta) return teardown("invalid frame");
+    const { meta, payload } = parsed;
+    if (meta.t === "window") {
+      if (!Number.isInteger(meta.credit) || meta.credit <= 0 || meta.credit > 65536)
+        return teardown("invalid window");
+      if (meta.id === 0) totalCredit += meta.credit;
+      else {
+        const stream = pendingReqs.get(meta.id);
+        if (stream) stream.credit += meta.credit;
+        if (stream?.credit > 65536) return teardown("invalid stream credit");
+      }
+      if (totalCredit > 262144) return teardown("invalid session credit");
+      for (const resume of [...wake]) resume();
       return;
     }
-    if (!parsed || !parsed.meta) return;
-    const { meta, payload } = parsed;
     if (meta.t === "pong") {
       lastPongAt = Date.now();
       consecutiveTtfbTimeouts = 0;
@@ -190,8 +239,28 @@ function createDataChannelTransport(channel) {
       return;
     }
     const entry = pendingReqs.get(meta.id);
-    if (!entry) return;
+    if (!entry) {
+      if (meta.t === "res_c" || meta.t === "blob") release(meta.id, payload.length);
+      return;
+    }
+    if (
+      (meta.t === "res_c" || meta.t === "blob" || meta.t === "res_e") &&
+      (!entry.headersReceived || meta.off !== entry.received)
+    )
+      return teardown("invalid response offset");
+    if (meta.t === "res" && entry.headersReceived) return teardown("duplicate response");
+    if (
+      meta.t === "blob" &&
+      (!entry.blob || meta.n !== payload.length || entry.received + payload.length > entry.length)
+    )
+      return teardown("invalid blob frame");
+    if (entry.blob && (meta.t === "res_c" || (meta.t === "res_e" && entry.length !== entry.received)))
+      return teardown("invalid blob length");
     if (meta.t === "res") {
+      entry.blob = meta.body === "blob";
+      entry.length = meta.len;
+      if (entry.blob && (!Number.isSafeInteger(entry.length) || entry.length < 0))
+        return teardown("invalid blob declaration");
       if (entry.clearTtfb) entry.clearTtfb();
       consecutiveTtfbTimeouts = 0;
       entry.headersReceived = true;
@@ -199,18 +268,16 @@ function createDataChannelTransport(channel) {
       if (meta.headers && typeof meta.headers === "object") {
         for (const [k, v] of Object.entries(meta.headers)) {
           if (typeof v === "string") {
-            try { hdrs.set(k, v); } catch (_) {}
+            try {
+              hdrs.set(k, v);
+            } catch (_) {}
           }
         }
       }
       const status = meta.status || 200;
       const isNullBody = status === 101 || status === 204 || status === 205 || status === 304;
       const enc = (hdrs.get("content-encoding") || "").toLowerCase();
-      const canGunzip = !isNullBody && enc.includes("gzip") && typeof DecompressionStream === "function";
-      if (canGunzip) {
-        hdrs.delete("content-encoding");
-        hdrs.delete("content-length");
-      }
+      if (enc && enc !== "identity") return teardown("unnegotiated content encoding");
       hdrs.set("X-Loom-Transport", "p2p");
       entry.status = status;
       entry.headers = hdrs;
@@ -222,7 +289,6 @@ function createDataChannelTransport(channel) {
         entry.resolveHeaders(new Response(null, { status, headers: hdrs }));
       } else if (entry.bufferResponse) {
         entry.buffering = true;
-        entry.bufferedGunzip = canGunzip;
         entry.bufferedChunks = [];
         entry.bufferedBytes = 0;
         if (entry.armBodyTimers) entry.armBodyTimers();
@@ -231,24 +297,34 @@ function createDataChannelTransport(channel) {
           start(controller) {
             entry.controller = controller;
           },
+          pull() {
+            release(meta.id, entry.held);
+            entry.held = 0;
+          },
           cancel() {
+            release(meta.id, entry.held);
+            entry.held = 0;
             pendingReqs.delete(meta.id);
             if (entry.clearBodyTimers) entry.clearBodyTimers();
             if (entry.cleanupAbort) entry.cleanupAbort();
             if (dc && dc.readyState === "open") {
-              try { dc.send(encodeFrame({ t: "abort", id: meta.id })); } catch (_) {}
+              try {
+                dc.send(encodeFrame({ t: "abort", id: meta.id }));
+              } catch (_) {}
             }
           },
         });
-        const resBody = canGunzip ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
+        const resBody = stream;
         if (entry.armBodyTimers) entry.armBodyTimers();
         entry.headersResolved = true;
         entry.resolveHeaders(new Response(resBody, { status, headers: hdrs }));
       }
-    } else if (meta.t === "res_c") {
+    } else if (meta.t === "res_c" || meta.t === "blob") {
       if (entry.touchBodyActivity) entry.touchBodyActivity();
       if (payload && payload.byteLength > 0) {
+        entry.received += payload.length;
         const copy = new Uint8Array(payload);
+        if (entry.buffering) release(meta.id, payload.length);
         if (entry.buffering) {
           entry.bufferedChunks.push(copy);
           entry.bufferedBytes += copy.byteLength;
@@ -256,10 +332,19 @@ function createDataChannelTransport(channel) {
             promoteBufferedToStream(entry, meta.id);
           }
         } else if (entry.controller) {
-          try { entry.controller.enqueue(copy); } catch (_) {}
+          try {
+            entry.held += copy.length;
+            entry.controller.enqueue(copy);
+            if (entry.controller.desiredSize > 0) {
+              release(meta.id, entry.held);
+              entry.held = 0;
+            }
+          } catch (_) {}
         }
       }
     } else if (meta.t === "res_e") {
+      release(meta.id, entry.held);
+      entry.held = 0;
       pendingReqs.delete(meta.id);
       if (entry.clearBodyTimers) entry.clearBodyTimers();
       if (entry.cleanupAbort) entry.cleanupAbort();
@@ -267,9 +352,13 @@ function createDataChannelTransport(channel) {
         entry.buffering = false;
         finalizeBufferedResponse(entry);
       } else if (entry.controller) {
-        try { entry.controller.close(); } catch (_) {}
+        try {
+          entry.controller.close();
+        } catch (_) {}
       }
     } else if (meta.t === "err") {
+      release(meta.id, entry.held);
+      entry.held = 0;
       pendingReqs.delete(meta.id);
       if (entry.clearTtfb) entry.clearTtfb();
       if (entry.clearBodyTimers) entry.clearBodyTimers();
@@ -277,7 +366,9 @@ function createDataChannelTransport(channel) {
       const err = new Error(meta.message || "p2p upstream error");
       if (!entry.headersResolved) entry.rejectHeaders(err);
       else if (entry.controller) {
-        try { entry.controller.error(err); } catch (_) {}
+        try {
+          entry.controller.error(err);
+        } catch (_) {}
       }
     }
   }
@@ -294,8 +385,11 @@ function createDataChannelTransport(channel) {
       notifyStatus();
       const ping = () => {
         if (Date.now() - lastPongAt > 35000) return teardown("p2p ping timeout");
-        try { dc.send(encodeFrame({ t: "ping", ts: Date.now() })); }
-        catch (_) { teardown("ping failed"); }
+        try {
+          dc.send(encodeFrame({ t: "ping", id: 0, ts: Date.now() }));
+        } catch (_) {
+          teardown("ping failed");
+        }
       };
       pingTimer = setInterval(ping, 12000);
       ping();
@@ -338,11 +432,18 @@ function createDataChannelTransport(channel) {
       let done = false;
       let timer = null;
       let poll = null;
-      const useListeners = typeof chan.addEventListener === "function" && typeof chan.removeEventListener === "function";
+      const useListeners =
+        typeof chan.addEventListener === "function" && typeof chan.removeEventListener === "function";
       const prevOnLow = !useListeners ? chan.onbufferedamountlow : null;
       const cleanup = () => {
-        if (timer) { clearTimeout(timer); timer = null; }
-        if (poll) { clearInterval(poll); poll = null; }
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (poll) {
+          clearInterval(poll);
+          poll = null;
+        }
         pendingSendWaiters.delete(onTeardown);
         if (signal && typeof signal.removeEventListener === "function") {
           signal.removeEventListener("abort", onAbort);
@@ -369,7 +470,9 @@ function createDataChannelTransport(channel) {
       };
       const onLow = () => {
         if (!useListeners && typeof prevOnLow === "function") {
-          try { prevOnLow.call(chan); } catch (_) {}
+          try {
+            prevOnLow.call(chan);
+          } catch (_) {}
         }
         if (chan !== dc || chan.readyState !== "open") {
           finishErr(new Error("p2p closed during backpressure"));
@@ -399,31 +502,40 @@ function createDataChannelTransport(channel) {
           finishOk();
         }
       }, 250);
-      timer = setTimeout(() => {
-        if (chan === dc && chan.readyState === "open" && typeof chan.bufferedAmount === "number" && chan.bufferedAmount < BUFFER_HIGH_WATER) {
-          finishOk();
-        } else {
-          finishErr(new Error("p2p send buffer timeout"));
-        }
-      }, Math.max(500, timeoutMs || BUFFER_WAIT_TIMEOUT_MS));
+      timer = setTimeout(
+        () => {
+          if (
+            chan === dc &&
+            chan.readyState === "open" &&
+            typeof chan.bufferedAmount === "number" &&
+            chan.bufferedAmount < BUFFER_HIGH_WATER
+          ) {
+            finishOk();
+          } else {
+            finishErr(new Error("p2p send buffer timeout"));
+          }
+        },
+        Math.max(500, timeoutMs || BUFFER_WAIT_TIMEOUT_MS),
+      );
     });
   }
 
   async function p2pFetch(path, init) {
     const method = ((init && init.method) || "GET").toUpperCase();
+    if (!/^\/api\//.test(path) || /[\r\n\\#]/.test(path)) throw Error("invalid API path");
     const hdrObj = {};
     if (init && init.headers) {
       const h = new Headers(init.headers);
-      h.forEach((v, k) => { hdrObj[k] = v; });
+      h.forEach((v, k) => {
+        if (["accept", "content-type", "if-none-match", "range", "if-range", "last-event-id"].includes(k))
+          hdrObj[k] = v;
+      });
     }
     const acceptHdr = String(hdrObj["accept"] || "").toLowerCase();
     const rawPath = String(path || "");
     const qIdx = rawPath.indexOf("?");
     const pathname = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath;
     const isSse = acceptHdr.includes("text/event-stream") || pathname === "/api/events";
-    if (typeof DecompressionStream === "function" && !hdrObj["accept-encoding"] && !isSse) {
-      hdrObj["accept-encoding"] = "gzip";
-    }
     let bodyBytes = null;
     if (init && init.body != null && method !== "GET" && method !== "HEAD") {
       if (typeof init.body === "string") {
@@ -443,22 +555,30 @@ function createDataChannelTransport(channel) {
     if (!chan || chan.readyState !== "open") {
       throw new Error("p2p not open");
     }
-    try { chan.bufferedAmountLowThreshold = BUFFER_LOW_WATER; } catch (_) {}
+    try {
+      chan.bufferedAmountLowThreshold = BUFFER_LOW_WATER;
+    } catch (_) {}
 
+    if (bodyBytes?.length > 2097152) throw Error("use chunked uploads");
+    const sha256 = bodyBytes?.length
+      ? btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", bodyBytes))))
+          .replaceAll("+", "-")
+          .replaceAll("/", "_")
+          .replace(/=+$/, "")
+      : "";
+    if (nextReqId > 2147483647 || pendingReqs.size >= 16) throw Error("request limit");
     const reqId = nextReqId++;
     const signal = init && init.signal;
     if (signal && signal.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }
 
+    const binary = hdrObj["content-type"] === "application/octet-stream";
     const totalLen = bodyBytes ? bodyBytes.byteLength : 0;
     const ttfbMs = totalLen > LARGE_BODY_THRESHOLD ? TTFB_TIMEOUT_LARGE_MS : TTFB_TIMEOUT_SMALL_MS;
     const idempotent = isIdempotentP2pRequest(method, path, bodyBytes);
-    const bufferResponse = idempotent
-      && !isSse
-      && method === "GET"
-      && !pathname.startsWith("/api/artifacts/")
-      && !hdrObj["range"];
+    const bufferResponse =
+      idempotent && !isSse && method === "GET" && !pathname.startsWith("/api/artifacts/") && !hdrObj["range"];
 
     return new Promise((resolveHeaders, rejectHeaders) => {
       let settled = false;
@@ -484,18 +604,24 @@ function createDataChannelTransport(channel) {
         }
       };
       const failBodyTimeout = (reason) => {
+        release(reqId, entry.held);
+        entry.held = 0;
         clearBodyTimers();
         pendingReqs.delete(reqId);
         if (entry.cleanupAbort) entry.cleanupAbort();
         if (chan === dc && chan.readyState === "open") {
-          try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+          try {
+            chan.send(encodeFrame({ t: "abort", id: reqId }));
+          } catch (_) {}
         }
         consecutiveTtfbTimeouts++;
         const err = new Error(reason);
         if (!entry.headersResolved && !settled) {
           entry.rejectHeaders(err);
         } else if (entry.controller) {
-          try { entry.controller.error(err); } catch (_) {}
+          try {
+            entry.controller.error(err);
+          } catch (_) {}
         }
         if (consecutiveTtfbTimeouts >= MAX_CONSECUTIVE_TTFB_TIMEOUTS) {
           consecutiveTtfbTimeouts = 0;
@@ -521,12 +647,15 @@ function createDataChannelTransport(channel) {
         }
       };
       const entry = {
+        credit: 65536,
+        received: 0,
+        held: 0,
+        reserved: 0,
         headersReceived: false,
         headersResolved: false,
         aborted: false,
         bufferResponse,
         buffering: false,
-        bufferedGunzip: false,
         bufferedChunks: null,
         bufferedBytes: 0,
         status: 200,
@@ -555,22 +684,31 @@ function createDataChannelTransport(channel) {
       pendingReqs.set(reqId, entry);
 
       const onAbort = () => {
+        release(reqId, entry.held);
+        entry.held = 0;
         entry.aborted = true;
         pendingReqs.delete(reqId);
         clearTtfb();
         clearBodyTimers();
         if (chan === dc && chan.readyState === "open") {
-          try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+          try {
+            chan.send(encodeFrame({ t: "abort", id: reqId }));
+          } catch (_) {}
         }
-        if (!entry.headersResolved && !settled) entry.rejectHeaders(new DOMException("Aborted", "AbortError"));
+        if (!entry.headersResolved && !settled)
+          entry.rejectHeaders(new DOMException("Aborted", "AbortError"));
         else if (entry.controller) {
-          try { entry.controller.error(new DOMException("Aborted", "AbortError")); } catch (_) {}
+          try {
+            entry.controller.error(new DOMException("Aborted", "AbortError"));
+          } catch (_) {}
         }
       };
       if (signal && typeof signal.addEventListener === "function") {
         signal.addEventListener("abort", onAbort, { once: true });
         entry.cleanupAbort = () => {
-          try { signal.removeEventListener("abort", onAbort); } catch (_) {}
+          try {
+            signal.removeEventListener("abort", onAbort);
+          } catch (_) {}
         };
       }
 
@@ -582,7 +720,9 @@ function createDataChannelTransport(channel) {
           pendingReqs.delete(reqId);
           if (entry.cleanupAbort) entry.cleanupAbort();
           if (chan === dc && chan.readyState === "open") {
-            try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+            try {
+              chan.send(encodeFrame({ t: "abort", id: reqId }));
+            } catch (_) {}
           }
           consecutiveTtfbTimeouts++;
           entry.rejectHeaders(new Error("p2p ttfb timeout"));
@@ -593,15 +733,42 @@ function createDataChannelTransport(channel) {
         }, ttfbMs);
       };
 
+      // Keep initial request headers in id order even if a large stream
+      // temporarily consumes the entire connection window.
+      const before = nextHeader;
+      let unblock;
+      nextHeader = new Promise((resolve) => {
+        unblock = resolve;
+      });
       (async () => {
         try {
+          await before;
+          if (entry.aborted || !dc) throw Error("cancelled");
+          await reserve(entry, Math.min(totalLen, CHUNK_SIZE));
           if (totalLen <= CHUNK_SIZE) {
             await waitForBufferLow(chan, signal, BUFFER_WAIT_TIMEOUT_MS);
             if (settled || chan !== dc || chan.readyState !== "open") {
               throw new Error("p2p closed before send");
             }
-            chan.send(encodeFrame({ t: "req", id: reqId, method, path, headers: hdrObj, end: true }, bodyBytes));
+            chan.send(
+              encodeFrame(
+                {
+                  t: "req",
+                  id: reqId,
+                  method,
+                  path,
+                  headers: hdrObj,
+                  body: binary ? "blob" : "bytes",
+                  len: totalLen,
+                  sha256,
+                  end: true,
+                },
+                bodyBytes,
+              ),
+            );
             sentHeader = true;
+            entry.reserved = 0;
+            unblock();
             sentFull = true;
             armTtfbTimer();
           } else {
@@ -609,26 +776,47 @@ function createDataChannelTransport(channel) {
             if (settled || chan !== dc || chan.readyState !== "open") {
               throw new Error("p2p closed before send");
             }
-            chan.send(encodeFrame(
-              { t: "req", id: reqId, method, path, headers: hdrObj, end: false },
-              bodyBytes.subarray(0, CHUNK_SIZE)
-            ));
+            chan.send(
+              encodeFrame(
+                {
+                  t: "req",
+                  id: reqId,
+                  method,
+                  path,
+                  headers: hdrObj,
+                  body: binary ? "blob" : "bytes",
+                  len: totalLen,
+                  sha256,
+                  end: false,
+                },
+                bodyBytes.subarray(0, CHUNK_SIZE),
+              ),
+            );
             sentHeader = true;
+            entry.reserved = 0;
+            unblock();
             let off = CHUNK_SIZE;
             while (off < totalLen) {
+              await reserve(entry, Math.min(totalLen - off, CHUNK_SIZE));
               await waitForBufferLow(chan, signal, BUFFER_WAIT_TIMEOUT_MS);
               if (settled || chan !== dc || chan.readyState !== "open") {
                 throw new Error("p2p closed while sending chunks");
               }
               const end = Math.min(totalLen, off + CHUNK_SIZE);
-              chan.send(encodeFrame({ t: "req_c", id: reqId }, bodyBytes.subarray(off, end)));
+              chan.send(
+                encodeFrame(
+                  { t: binary ? "blob" : "req_c", n: end - off, off, id: reqId },
+                  bodyBytes.subarray(off, end),
+                ),
+              );
+              entry.reserved = 0;
               off = end;
             }
             await waitForBufferLow(chan, signal, BUFFER_WAIT_TIMEOUT_MS);
             if (settled || chan !== dc || chan.readyState !== "open") {
               throw new Error("p2p closed before req_e");
             }
-            chan.send(encodeFrame({ t: "req_e", id: reqId }));
+            chan.send(encodeFrame({ t: "req_e", off, id: reqId }));
             sentFull = true;
             armTtfbTimer();
           }
@@ -637,8 +825,12 @@ function createDataChannelTransport(channel) {
           clearTtfb();
           clearBodyTimers();
           if (entry.cleanupAbort) entry.cleanupAbort();
+          totalCredit += entry.reserved;
+          unblock();
           if (sentHeader && chan === dc && chan.readyState === "open") {
-            try { chan.send(encodeFrame({ t: "abort", id: reqId })); } catch (_) {}
+            try {
+              chan.send(encodeFrame({ t: "abort", id: reqId }));
+            } catch (_) {}
           }
           if (!settled && !entry.headersResolved) {
             entry.rejectHeaders(err);
@@ -649,7 +841,9 @@ function createDataChannelTransport(channel) {
   }
 
   return {
-    state, request: p2pFetch, close: () => teardown("closed"),
+    state,
+    request: p2pFetch,
+    close: () => teardown("closed"),
     isReady: () => !!(dc && dc.readyState === "open"),
     getStatus: () => ({
       channel: mappedChannel(),

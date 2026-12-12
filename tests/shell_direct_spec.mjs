@@ -243,7 +243,9 @@ if (process.env.LOOM_BROWSER_TEST)
       assert.equal(await page.evaluate(() => window.fetch === window.originalFetch), true);
     };
     const add = async (page, node, name) => {
-      if (!(await page.locator("#nodes form").isVisible())) await page.getByText("＋ 添加节点").click();
+      if (!(await page.locator("#nodes [data-add]").isVisible())) await page.getByText("＋ 添加节点").click();
+      if (!(await page.locator("#nodes [data-legacy]").isVisible())) await page.locator("#nodes summary").click();
+      await page.locator("#nodes [data-legacy]").click();
       await page.locator("#nodes [name=alias]").fill(name);
       await page.locator("#nodes [name=address]").fill(node.origin);
       await page.locator("#nodes [name=token]").fill(name);

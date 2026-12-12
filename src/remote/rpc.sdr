@@ -1,0 +1,173 @@
+/// Binary, reliable ordered loom-rpc/1. All calls are in-process.
+use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
+use std.codec.*
+use std.conc.*
+use std.list.{listFilter, listAny, listRev}
+use std.control.findMap
+use sys.time.{monotonicMs, sleepMs}
+use sys.fs.{withMmap, mmapLen, mmapSliceToString}
+use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
+use web_sdr.core.{Response, BodyStream, BodyBytes, BodyEmpty, BodyText, BodyFile, headersToList}
+use net_sdr.webrtc.{DataChannel, dcSendRaw}
+use remote.session.*
+use remote.devices.*
+use remote.identity.*
+use remote.dispatch.{businessRequest, dispatchAuthorized}
+
+pub def encodeWireFrame(metaJson: String, payload: String): String = {
+    let mlen = strLen(metaJson);
+    let b = bytesNew();
+    bytesPushByte(b, (mlen >> 24) & 255);
+    bytesPushByte(b, (mlen >> 16) & 255);
+    bytesPushByte(b, (mlen >> 8) & 255);
+    bytesPushByte(b, mlen & 255);
+    bytesPushStr(b, metaJson);
+    if (strLen(payload) > 0) bytesPushStr(b, payload);
+    bytesToString(b)
+}
+
+pub def decodeWireFrame(raw: String): Option (String, String) = {
+    let total = strLen(raw);
+    if (total < 4 || total > 16384) {
+        None
+    } else {
+        let mlen = ((strByteAt(raw, 0) & 255) << 24)
+            | ((strByteAt(raw, 1) & 255) << 16)
+            | ((strByteAt(raw, 2) & 255) << 8)
+            | (strByteAt(raw, 3) & 255);
+        if (mlen <= 0 || mlen > 4096 || 4 + mlen > total) None
+        else Some((strSlice(raw, 4, 4 + mlen), strSlice(raw, 4 + mlen, total)))
+    }
+}
+
+def isRetryableSendErr(err: String): Bool =
+    err == "datachannel send queue full" || err == "datachannel send buffer full"
+
+def sendRawWithRetries(dc: DataChannel, aborted: AtomicInt, frame: String, maxRetries: Int): Bool = {
+    let sent = cell false;
+    let failed = cell false;
+    let retries = cell 0;
+    while (!@sent && !@failed && atomicLoad(aborted) == 0) {
+        match dcSendRaw(dc, frame) {
+            Ok(()) -> sent <- true,
+            Err(e) ->
+                if (isRetryableSendErr(e) && @retries < maxRetries) {
+                    retries <- @retries + 1;
+                    sleepMs(4)
+                } else {
+                    failed <- true
+                },
+        }
+    };
+    @sent
+}
+
+pub def sendRawChecked(dc: DataChannel, aborted: AtomicInt, frame: String): Bool =
+    sendRawWithRetries(dc, aborted, frame, 3750)
+
+use webui.static.WebState
+pub data Stream {
+    id: Int, meta: String, blob: Bool, length: Int, offset: Int, chunks: List String,
+    cancel: AtomicInt, credit: AtomicInt, updated: AtomicInt, running: Bool, large: Bool, events: Bool,
+}
+pub data Peer {
+    auth: Session, web: WebState, dcId: AtomicInt, last: AtomicInt, streams: MVar (List Stream), credit: AtomicInt,
+}
+pub def forget(b: Peer, id: Int): Void = {
+    let xs = mvarTake(b.streams);
+    mvarPut(b.streams, listFilter(xs, (x: Stream) -> x.id != id))
+}
+pub def send(dc: DataChannel, stop: AtomicInt, m: Value, content: String): Result Void String = {
+    let meta = jsonStringify(m);
+    let raw = encodeWireFrame(meta, content);
+    require(strLen(meta) <= 4096 && strLen(raw) <= 16384 && sendRawChecked(dc, stop, raw), "channel send failed")
+}
+pub def frame(x: Stream, t: String, fields: List (String, Value)): Value =
+    VObj(Cons(("id", VInt(x.id)), Cons(("t", VStr(t)), fields)))
+def alive(b: Peer, x: Stream): Bool = live(b.auth) && atomicLoad(x.cancel) == 0
+def emit(b: Peer, dc: DataChannel, x: Stream, off: AtomicInt, blob: Bool, content: String): Result Void String = {
+    let pos = cell 0;
+    while (@pos < strLen(content)) {
+        let size = if (strLen(content) - @pos > 12288) 12288 else strLen(content) - @pos;
+        let until = monotonicMs() + 15000;
+        while (alive(b, x) && (atomicLoad(x.credit) < size || atomicLoad(b.credit) < size) && monotonicMs() < until) { sleepMs(3) };
+        require(alive(b, x) && monotonicMs() < until, "consumer stalled")?;
+        let budget = atomicLoad(b.credit);
+        if (budget >= size && atomicCas(b.credit, budget, budget - size)) {
+            let _ = atomicAdd(x.credit, -size);
+            let meta = if (blob) frame(x, "blob", [("off", VInt(atomicLoad(off))), ("n", VInt(size))])
+                else frame(x, "res_c", [("off", VInt(atomicLoad(off)))]);
+            send(dc, x.cancel, meta, strSlice(content, @pos, @pos + size))?;
+            pos <- @pos + size;
+            atomicStore(off, atomicLoad(off) + size)
+        }
+    };
+    Ok(())
+}
+def respond(b: Peer, dc: DataChannel, x: Stream, r: Response): Result Void String = {
+    let hs = cell Nil;
+    for (k, v) in headersToList(r.headers) {
+        if (listAny(["content-type", "content-length", "etag", "cache-control", "content-range", "accept-ranges"], h -> h == k))
+            hs <- Cons((k, VStr(v)), @hs)
+    };
+    require(alive(b, x), "cancelled")?;
+    let fields = [("status", VInt(r.status)), ("headers", VObj(@hs))];
+    let meta = match r.body {
+        BodyFile { path: _, offset: _, length } -> frame(x, "res", Cons(("body", VStr("blob")), Cons(("len", VInt(length)), fields))),
+        _ -> frame(x, "res", fields),
+    };
+    send(dc, x.cancel, meta, "")?;
+    let off = atomicNew(0);
+    match r.body {
+        BodyEmpty -> (),
+        BodyText(s) -> emit(b, dc, x, off, false, s)?,
+        BodyBytes(raw) -> {
+            let part = bytesNew();
+            for v in raw { bytesPushByte(part, v) };
+            emit(b, dc, x, off, false, bytesToString(part))?
+        },
+        BodyFile { path, offset, length } -> {
+            let result = withMmap(path, map -> {
+                let pos = cell 0;
+                let ok = cell (offset >= 0 && length >= 0 && offset + length <= mmapLen(map));
+                while (@ok && @pos < length) {
+                    let size = if (length - @pos > 12288) 12288 else length - @pos;
+                    match emit(b, dc, x, off, true, mmapSliceToString(map, offset + @pos, size)) {
+                        Ok(()) -> pos <- @pos + size, Err(_) -> ok <- false,
+                    }
+                };
+                @ok
+            })?;
+            require(result, "file read failed")?
+        },
+        BodyStream { nextChunk } -> {
+            while (alive(b, x)) {
+                match nextChunk() { None -> break, Some(part) -> emit(b, dc, x, off, false, part)? }
+            }
+        },
+        _ -> Err("unsupported response")?,
+    };
+    send(dc, x.cancel, frame(x, "res_e", [("off", VInt(atomicLoad(off)))]), "")
+}
+def execute(b: Peer, dc: DataChannel, x: Stream): Result Void String = {
+    let buf = bytesNew();
+    for part in listRev(x.chunks) { bytesPushStr(buf, part) };
+    let body = bytesToString(buf);
+    let message = parseWithMaxDepth(8, x.meta)?;
+    if (x.length > 0) require(b64(hashBytes(body)) == field(message, "sha256"), "body digest mismatch")?;
+    let p = b.auth.attempt.principal;
+    let req = businessRequest(p, message, body)?;
+    require(alive(b, x) && authorized(b.auth.ctx.access, p.device), "revoked")?;
+    respond(b, dc, x, dispatchAuthorized(b.web, b.auth, p, req))
+}
+pub data Job { peer: Peer, channel: DataChannel, stream: Stream }
+pub def runStream(Job { peer: b, channel: dc, stream: x }: Job): Void = {
+    match execute(b, dc, x) {
+        Ok(()) -> (),
+        Err(e) -> if (alive(b, x)) {
+            let _ = send(dc, x.cancel, frame(x, "err", [("message", VStr(e))]), "");
+            ()
+        },
+    };
+    forget(b, x.id)
+}

@@ -1,0 +1,174 @@
+/// Authentication precedes peer allocation. The channel state belongs to one
+/// signed SDP transcript, never to a browser cookie or a mutable current device.
+use std.codec.*
+use std.conc.*
+use std.list.{listLen, listFilter}
+use std.str.{strSplitChar, strTrim, strStartsWith, strContains}
+use sys.time.monotonicMs
+use loom_wire.{valField, valBool, valStrList}
+use loom_wire.node_protocol.canonical
+use crypto_box.{seal, unseal, octet}
+use net_sdr.ice.normalizeSha256Fingerprint
+use remote.identity.*
+use remote.devices.*
+use remote.pair.*
+
+pub data Context {
+    root: Identity, access: Access, boot: String, stopped: AtomicInt,
+    url: String, tickets: MVar (List Ticket),
+}
+pub data Attempt {
+    transport: String, principal: Principal, ticket: Option Ticket, prev: String, c: String, s: String, sdp: String, expires: Int,
+}
+pub def fingerprint(sdp: String): Result String String = {
+    require(strLen(sdp) <= 20480, "SDP limit")?;
+    let fp = cell "";
+    let count = cell 0;
+    let media = cell 0;
+    for raw in strSplitChar(sdp, '\n') {
+        let line = strTrim(raw);
+        require(!strContains(line, octet(0)) && !strContains(line, "\r"), "invalid SDP bytes")?;
+        if (strStartsWith(line, "a=fingerprint:")) {
+            require(@fp == "" && strStartsWith(line, "a=fingerprint:sha-256 "), "ambiguous fingerprint")?;
+            let h = strSlice(line, 22, strLen(line));
+            match normalizeSha256Fingerprint(h) {
+                Some(_) -> fp <- "sha-256 " + h, None -> Err("bad fingerprint")?,
+            }
+        };
+        if (strStartsWith(line, "m=")) {
+            require(strStartsWith(line, "m=application "), "unexpected media")?;
+            media <- @media + 1
+        };
+        if (strStartsWith(line, "a=candidate:")) {
+            count <- @count + 1;
+            require(!strContains(line, "relay") && (strContains(line, " typ host") ||
+                strContains(line, " typ srflx") || strContains(line, " typ prflx")), "direct candidates only")?
+        }
+    };
+    require(@count <= 16 && @media == 1 && @fp != "", "invalid SDP")?;
+    Ok(@fp)
+}
+pub def authenticate(ctx: Context, ticket: Option Ticket, m: Value): Result Attempt String = {
+    let sid = field(m, "sid");
+    let from = field(m, "from");
+    let _ = decode(sid, 16)?;
+    require(listLen(pairs(m)) == 10 && field(m, "t") == "offer" && field(m, "to") == ctx.root.id && number(m, "v") == 1
+        && number(m, "exp") > seconds() && number(m, "exp") <= seconds() + 60, "stale or malformed offer")?;
+    let reserved = match ticket { Some(t) -> Some(claim(t, sid)?), None -> None };
+    let d = match reserved {
+        Some(p) -> { require(p.prev == field(m, "prev") && p.device.id == from, "wrong invitation")?; p.device },
+        None -> { require(field(m, "prev") == "", "wrong role")?; lookupDevice(ctx.access, from)? },
+    };
+    let domain = "loom/signal/1/offer";
+    verify(d.ed, domain, m)?;
+    once(ctx.access, sid)?;
+    let aad = canonical(without(without(without(m, "sig"), "ct"), "enc"))?;
+    let inner = record(unseal(ctx.root.decrypt, decode(field(m, "enc"), 32)?, domain, aad, decode(field(m, "ct"), -1)?)?)?;
+    let c = field(inner, "c");
+    let _ = decode(c, 16)?;
+    let s = match reserved { Some(p) -> { require(p.c == c, "challenge mismatch")?; p.s }, None -> nonce()? };
+    require(listLen(pairs(inner)) == 7 && field(inner, "path") == "dc" && valBool(inner, "end", false) && number(inner, "grant_epoch") == (if (d.revoked == 0) d.epoch else d.epoch - 1)
+        && match valField(inner, "versions") { Some(VArr(Cons(VInt(1), Nil))) -> true, _ -> false }, "upgrade required")?;
+    let sdp = field(inner, "sdp");
+    require(fingerprint(sdp)? == field(inner, "fp"), "fingerprint mismatch")?;
+    Ok(Attempt { transport: "dc", principal: Principal { node: ctx.root.id, device: d, sid: sid }, ticket: ticket, prev: digest(m)?, c: c, s: s, sdp: sdp, expires: monotonicMs() + 60000 })
+}
+pub def answer(ctx: Context, a: Attempt, sdp: String): Result Value String = {
+    let p = a.principal;
+    let outer = VObj([("t", VStr("answer")), ("v", VInt(1)), ("sid", VStr(p.sid)), ("from", VStr(p.node)),
+        ("to", VStr(p.device.id)), ("exp", VInt(seconds() + 60)), ("prev", VStr(a.prev))]);
+    let inner = if (p.device.revoked != 0) VObj([("error", VStr("REVOKED")), ("c", VStr(a.c))])
+        else VObj([("path", VStr("dc")), ("c", VStr(a.c)), ("s", VStr(a.s)), ("version", VInt(1)),
+            ("sdp", VStr(sdp)), ("fp", VStr(fingerprint(sdp)?)), ("end", VBool(true))]);
+    let domain = "loom/signal/1/answer";
+    let (enc, ct) = seal(decode(p.device.box, 32)?, domain, canonical(outer)?, canonical(inner)?)?;
+    sign(ctx.root, domain, plus(outer, [("enc", VStr(b64(enc))), ("ct", VStr(b64(ct)))]))
+}
+pub data Control { AwaitHello(String), AwaitFinish(String, String, Bool), Granted(String), Closed }
+pub data Session {
+    ctx: Context, attempt: Attempt, control: MVar Control, until: AtomicInt, stopped: AtomicInt,
+}
+pub def live(s: Session): Bool = atomicLoad(s.stopped) == 0 && atomicLoad(s.ctx.stopped) == 0 && monotonicMs() < atomicLoad(s.until)
+pub def ready(s: Session): Bool = live(s) && match mvarRead(s.control) {
+    Granted(_) -> authorized(s.ctx.access, s.attempt.principal.device),
+    AwaitFinish(_, _, false) -> authorized(s.ctx.access, s.attempt.principal.device), _ -> false,
+}
+pub def newSession(ctx: Context, a: Attempt): Session = Session { ctx: ctx, attempt: a, control: mvarNew(Closed),
+    until: atomicNew(a.expires), stopped: atomicNew(0) }
+pub def arm(s: Session, v: Value): Result Void String = {
+    let prev = digest(v)?;
+    let _ = mvarTake(s.control);
+    mvarPut(s.control, AwaitHello(prev));
+    Ok(())
+}
+def advance(s: Session, state: Control, m: Value): Result (Control, Value) String = {
+    let a = s.attempt;
+    let p = a.principal;
+    let d = p.device;
+    let ctx = s.ctx;
+    let tag = field(m, "t");
+    let direct = a.transport != "dc";
+    let path = if (direct) "https" else "dc";
+    let domain = "loom/" + path + "/1/";
+    require((tag == "hello" && listLen(pairs(m)) == (if (direct) 18 else 15)) ||
+        ((tag == "PAIR_FINISH" || tag == "finish") && listLen(pairs(m)) == 10), "unknown control fields")?;
+    require(live(s) && number(m, "id") == 0 && field(m, "sid") == p.sid && field(m, "node") == p.node &&
+        field(m, "device") == d.id && field(m, "path") == path, "invalid binding")?;
+    verify(d.ed, domain + tag, m)?;
+    let base = [("id", VInt(0)), ("node", VStr(p.node)), ("device", VStr(d.id)), ("sid", VStr(p.sid)),
+        ("path", VStr(path)), ("prev", VStr(digest(m)?))];
+    match state {
+        AwaitFinish(prev, challenge, first) -> {
+            let pairing = first && match a.ticket { Some(_) -> true, _ -> false };
+            require(tag == (if (pairing) "PAIR_FINISH" else "finish") && field(m, "prev") == prev &&
+                field(m, "challenge") == challenge && strLen(field(m, "label")) <= 128, "bad proof")?;
+            let grant = sign(ctx.root, domain + "grant", plus(VObj(base), [("t", VStr("grant")),
+                ("role", VStr(d.role)), ("grant_epoch", VInt(d.epoch)), ("lease", VInt(900))]))?;
+            match a.ticket {
+                Some(t) if (pairing) -> consume(t, ctx.access, Device { ..d, label: field(m, "label") }, p.sid)?,
+                _ -> { require(authorized(ctx.access, d), "revoked")?; touch(ctx.access, d)? },
+            };
+            atomicStore(s.until, monotonicMs() + 900000);
+            Ok((Granted(digest(grant)?), grant))
+        },
+        _ -> {
+            let (prev, first) = match state {
+                AwaitHello(v) -> Ok((v, true)), Granted(v) -> Ok((v, false)), _ -> Err("out of order"),
+            }?;
+            require(tag == "hello" && field(m, "prev") == prev && field(m, "c") == a.c && field(m, "s") == a.s
+                && number(m, "max_frame") >= 16384 && valStrList(m, "require") == ["device_auth"]
+                && match (valField(m, "api"), valField(m, "rpc")) {
+                    (Some(VArr(Cons(VInt(1), Nil))), Some(VArr(Cons(VInt(1), Nil)))) -> true, _ -> false,
+                }, "UPGRADE_REQUIRED")?;
+            let challenge = nonce()?;
+            let binding = if (direct) plus(VObj(base), [("origin", VStr(a.transport)), ("exp", VInt(seconds() + 60))]) else VObj(base);
+            let welcome = sign(ctx.root, domain + "welcome", plus(binding, [("t", VStr("welcome")),
+                ("challenge", VStr(challenge)), ("rpc", VInt(1)), ("api", VInt(1)), ("boot_id", VStr(ctx.boot)),
+                ("max_frame", VInt(16384)), ("max_chunk", VInt(524288)), ("replay", VInt(128)),
+                ("caps", VArr([VStr("device_auth"), VStr("events.resume"), VStr("chunks"), VStr("range")]))]))?;
+            Ok((AwaitFinish(digest(welcome)?, challenge, first), welcome))
+        },
+    }
+}
+pub def control(s: Session, m: Value): Result String String = {
+    let old = mvarTake(s.control);
+    match advance(s, old, m) {
+        Err(e) -> { mvarPut(s.control, Closed); Err(e) },
+        Ok((state, msg)) -> { mvarPut(s.control, state); canonical(msg) },
+    }
+}
+
+use sys.time.sleepMs
+pub def issue(ctx: Context, role: String): Result String String = {
+    let t = newTicket(ctx.url, role)?;
+    let payload = canonical(invitation(t, ctx.root)?)?;
+    if (strStartsWith(ctx.url, "https://")) atomicStore(t.bound, 1);
+    let old = listFilter(mvarTake(ctx.tickets), active);
+    let free = listLen(old) < 4 && atomicLoad(ctx.stopped) == 0;
+    mvarPut(ctx.tickets, if (free) Cons(t, old) else old);
+    require(free, "too many live invitations")?;
+    let end = monotonicMs() + 10000;
+    while (active(t) && atomicLoad(t.bound) <= 0 && monotonicMs() < end) { sleepMs(25) };
+    if (atomicLoad(t.bound) != 1) { retire(t); Err("cannot bind invitation, check remote.signal_url and TLS trust") }
+    else Ok(payload)
+}

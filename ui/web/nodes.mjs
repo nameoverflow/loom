@@ -1,3 +1,47 @@
+import { connectPeer, storedKeys, invitation, selectedPath } from "./pair.mjs";
+import { createDataChannelTransport } from "./p2p.js";
+const pathLabels = {
+  "paired-https": "HTTPS 直达",
+  "lan-webrtc": "局域网直连",
+  "ipv6-webrtc": "IPv6 直连",
+  "p2p-webrtc": "P2P 直连",
+  direct: "直达 HTTP · 旧版",
+  embedded: "本机",
+};
+const keyRef = (p) => "keys:" + p.node_id + ":" + p.device_id;
+const isPaired = (p) => p?.mode === "paired";
+
+export class P2pTransport {
+  constructor(peer, notify) {
+    this.peer = peer;
+    this.rpc = createDataChannelTransport(peer.dc);
+    const stats = async () => {
+      if (!this.rpc.isReady()) return;
+      try {
+        const path = await selectedPath(peer.pc);
+        if (this.rpc.isReady()) notify(path.type, path.rtt < 0 ? this.rpc.getStatus().rttMs : path.rtt);
+      } catch {
+        this.clear();
+      }
+    };
+    this.timer = setInterval(stats, 5000);
+    this.rpc.onStatus((status) => {
+      if (status === "offline") {
+        clearInterval(this.timer);
+        notify("offline", -1);
+      }
+    });
+  }
+  send(path, init, signal) {
+    return this.rpc.request(path, { ...init, signal });
+  }
+  clear() {
+    clearInterval(this.timer);
+    this.rpc.close();
+    this.peer.close();
+  }
+}
+
 // A legacy profile is a local bookmark, never proof of node identity.
 // Changing origin creates a new partition. No secrets in profiles or URLs.
 function randomId() {
@@ -98,15 +142,25 @@ export class NodeRuntime {
     epoch,
     { shell, embedded = false, fetchImpl = globalThis.fetch.bind(globalThis), valid = () => true },
   ) {
-    if (profile.mode !== "legacy" && !(profile.mode === "embedded" && embedded))
-      throw new DirectError("MODE", "不支持此节点模式");
-    const checked = directOrigin(profile.origin, shell, profile.mode === "embedded");
-    if (
-      checked.origin !== profile.origin ||
-      !/^legacy_[a-f0-9]{32}$/.test(profile.node_id) ||
-      !/^[a-f0-9]{32}$/.test(profile.device_id)
-    )
-      throw Error("无效的节点记录");
+    if (isPaired(profile)) {
+      if (
+        !/^ln1_[a-z2-7]{52}$/.test(profile.node_id) ||
+        !/^ld1_[a-z2-7]{52}$/.test(profile.device_id) ||
+        profile.policy !== "direct_only" ||
+        profile.origin
+      )
+        throw Error("无效的已配对节点");
+    } else {
+      if (profile.mode !== "legacy" && !(profile.mode === "embedded" && embedded))
+        throw new DirectError("MODE", "不支持此节点模式");
+      const checked = directOrigin(profile.origin, shell, profile.mode === "embedded");
+      if (
+        checked.origin !== profile.origin ||
+        !/^legacy_[a-f0-9]{32}$/.test(profile.node_id) ||
+        !/^[a-f0-9]{32}$/.test(profile.device_id)
+      )
+        throw Error("无效的节点记录");
+    }
     this.profile = Object.freeze({ ...profile });
     this.scope = "loom:v2:" + profile.node_id + ":" + profile.device_id + ":";
     this.epoch = epoch;
@@ -126,10 +180,82 @@ export class NodeRuntime {
     this.status = status;
     this.onStatus?.(status, this.rtt);
   }
-  async connect(token = "") {
+  async attach(keys, initial) {
+    this.check();
+    const peer = initial || (await connectPeer({ keys, profile: this.profile, signal: this.signal }));
+    try {
+      this.check();
+    } catch (e) {
+      peer.close();
+      throw e;
+    }
+    const transport = peer.send
+      ? { send: peer.send, clear: peer.close, peer }
+      : new P2pTransport(peer, (status, rtt) => {
+          if (this.signal.aborted || this.#transport !== transport) return;
+          this.rtt = rtt;
+          if (status === "offline") {
+            this.#ready = false;
+            this.#transport = null;
+            this.reason = "连接中断，草稿保留在本机";
+            peer.close();
+            this.reconnect(keys);
+          }
+          this.setStatus(status);
+        });
+    this.#transport = transport;
+    if (!this.watchingNetwork && !peer.send) {
+      this.watchingNetwork = true;
+      const resume = () => {
+        if (!this.signal.aborted && !this.#ready && this.status === "offline") this.reconnect(keys);
+      };
+      window.addEventListener("online", resume, { signal: this.signal });
+      document.addEventListener(
+        "visibilitychange",
+        () => {
+          if (!document.hidden) resume();
+        },
+        { signal: this.signal },
+      );
+    }
+    this.#ready = true;
+    this.reason = "";
+    if (this.caps && this.caps.boot_id !== peer.auth.caps.boot_id) this.resetCursor = true;
+    this.caps = peer.auth.caps;
+    this.role = peer.auth.role;
+    this.rtt = peer.path.rtt;
+    this.setStatus(peer.path.type);
+  }
+  async reconnect(keys) {
+    if (this.retrying || this.signal.aborted) return;
+    this.retrying = true;
+    try {
+      for (const delay of [1, 2, 4, 8, 16, 30]) {
+        await new Promise((resolve) => setTimeout(resolve, delay * 1000 + Math.random() * 250));
+        if (this.signal.aborted || this.#ready) return;
+        try {
+          await this.attach(keys);
+          return;
+        } catch (err) {
+          if (this.signal.aborted) return;
+          this.reason = err.message;
+          if (err.code === "REVOKED" || err.code === "IDENTITY") {
+            if (err.code === "REVOKED") this.onRevoke?.();
+            this.setStatus(err.code === "REVOKED" ? "revoked" : "identity");
+            return;
+          }
+          this.setStatus("offline");
+        }
+      }
+    } finally {
+      this.retrying = false;
+    }
+  }
+  async connect(token = "", initial) {
     this.check();
     if (this.#transport) throw Error("请重新挂载");
     this.setStatus("connecting");
+    if (isPaired(this.profile)) return this.attach(token, initial);
     const probe = new HttpTransport(this.profile.origin, "", this.fetchImpl);
     const signal = AbortSignal.any([this.signal, AbortSignal.timeout(12000)]);
     try {
@@ -191,6 +317,12 @@ export class NodeRuntime {
       this.check();
     } catch (err) {
       if (signal.aborted || err instanceof DirectError) throw err;
+      if (isPaired(this.profile) && err.code === "AUTH") {
+        this.#ready = false;
+        this.#transport?.clear();
+        this.setStatus("auth");
+        throw err;
+      }
       this.setStatus("offline");
       if (!["HEAD", "GET"].includes(init.method || "GET"))
         throw new DirectError("RESULT_UNCONFIRMED", "连接中断，写入结果待确认");
@@ -206,12 +338,27 @@ export class NodeRuntime {
       (response.ok || response.status === 304) &&
       /^\/api\/(state|version)\b/.test(path)
     ) {
-      this.rtt = Math.round(performance.now() - started);
-      this.setStatus("direct");
+      if (isPaired(this.profile)) {
+        if (this.#transport?.peer.send) this.rtt = Math.round(performance.now() - started);
+        if (this.status === "offline" && this.#transport) this.setStatus(this.#transport.peer.path.type);
+      } else {
+        this.rtt = Math.round(performance.now() - started);
+        this.setStatus("direct");
+      }
     }
     return response;
   }
   subscribe(path, init = {}) {
+    if (isPaired(this.profile) && this.resetCursor && this.#ready) {
+      this.resetCursor = false;
+      // A restarted hub has a new event namespace. Force resync even if
+      // the old event number happens to occur in the replacement ring.
+      return Promise.resolve(
+        new Response('event: resync\ndata: {"eventId":0,"reason":"boot_changed"}\n\n', {
+          headers: { "content-type": "text/event-stream" },
+        }),
+      );
+    }
     return this.request(path, { ...init, headers: { Accept: "text/event-stream" } });
   }
   async resource(path) {
@@ -271,7 +418,7 @@ export function hostBridge(runtime, command, report, beforeSend) {
           .then((url) => {
             runtime.check();
             const a = document.createElement("a");
-            a.download = decodeURIComponent(new URL(path, runtime.profile.origin).pathname.split("/").pop());
+            a.download = decodeURIComponent(new URL(path, location.origin).pathname.split("/").pop());
             a.href = url;
             a.click();
             setTimeout(() => runtime.release(url), 30000);
@@ -530,6 +677,7 @@ const element = (tag, text) => {
   return el;
 };
 
+export { LocalStore };
 export async function startNodes(mount) {
   const mode = document.querySelector("meta[name=loom-mode]")?.content;
   const embedded =
@@ -543,6 +691,19 @@ export async function startNodes(mount) {
     alias = form.elements.alias,
     address = form.elements.address;
   const close = dialog.querySelector("[data-close]");
+  const add = dialog.querySelector("[data-add]");
+  const devices = dialog.querySelector("[data-devices]");
+  const code = add.querySelector("[name=invitation]");
+  const name = add.querySelector("[name=pairAlias]");
+  const stuns = add.querySelector("[name=stuns]");
+  const video = add.querySelector("video");
+  const scan = add.querySelector("[data-scan]");
+  const stopScan = () => {
+    video.srcObject?.getTracks().forEach((track) => track.stop());
+    video.srcObject = null;
+    video.hidden = true;
+    scan.textContent = "扫码配对";
+  };
   const boot = document.getElementById("boot-loader");
   const secrets = new Map();
   let current,
@@ -581,6 +742,9 @@ export async function startNodes(mount) {
     return b;
   }
   function edit(p) {
+    stopScan();
+    add.hidden = true;
+    devices.hidden = true;
     editing = p;
     alias.value = p?.alias || "";
     address.value = p?.origin || "";
@@ -589,12 +753,55 @@ export async function startNodes(mount) {
     form.querySelector("button").textContent = p ? "保存并连接" : "添加并连接";
     form.hidden = false;
   }
+  function addNode() {
+    form.hidden = true;
+    devices.hidden = true;
+    add.hidden = false;
+    code.focus();
+  }
+  async function manageDevices() {
+    const { runtime } = current;
+    const response = await runtime.request("/api/devices");
+    if (!response.ok) throw Error("需要所有者权限");
+    devices.replaceChildren(element("h3", "授权设备"));
+    for (const device of await response.json()) {
+      const row = element(
+        "p",
+        (device.label || "Web") +
+          " · " +
+          device.device_id.slice(-8) +
+          " · " +
+          device.role +
+          (device.revoked_at ? " · 已撤销" : ""),
+      );
+      if (!device.revoked_at)
+        button(row, "撤销", async () => {
+          if (!confirm("确认撤销 " + device.device_id + "？")) return;
+          const r = await runtime.request("/api/devices/" + device.device_id, { method: "DELETE" });
+          if (!r.ok) throw Error("无法撤销，请保留至少一名所有者");
+          await manageDevices();
+        });
+      devices.append(row);
+    }
+    button(devices, "邀请新设备", async () => {
+      const r = await runtime.request("/api/pairings", { method: "POST" });
+      if (!r.ok) throw Error("暂时无法生成配对码");
+      const output = element("p", (await r.json()).code);
+      devices.append(output);
+      setTimeout(() => output.remove(), 300000);
+    });
+    devices.hidden = false;
+  }
   async function manage() {
+    stopScan();
+    devices.replaceChildren();
     const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p.node_id);
     close.hidden = !current;
     list.replaceChildren();
     for (const p of rows) {
       const selected = current?.runtime.profile.node_id === p.node_id;
+      const runtime = current?.runtime;
+      const label = pathLabels[runtime?.status];
       const row = element("div", "");
       const connect = button(row, (selected ? "✓ " : "") + p.alias, () => activate(p));
       connect.append(
@@ -603,31 +810,53 @@ export async function startNodes(mount) {
           p.node_id.slice(-8) +
             " · " +
             (selected
-              ? current.runtime.status === "direct"
-                ? "直达 HTTP · " + current.runtime.rtt + " ms"
-                : "离线 · 重试"
+              ? label
+                ? (p.mode === "embedded" ? "本机" : label) +
+                  (runtime.rtt >= 0 ? " · " + runtime.rtt + " ms" : "")
+                : "离线 · " + (runtime.reason || "重试")
               : p.last_ok_at
                 ? "上次连接 " + new Date(p.last_ok_at).toLocaleString()
                 : "尚未连接"),
         ),
       );
-      button(row, "编辑", () => {
-        edit(p);
-        alias.focus();
-      });
+      if (selected && isPaired(p) && runtime.role === "owner") button(row, "管理设备", manageDevices);
+      if (isPaired(p))
+        button(row, "更名", async () => {
+          const alias = prompt("节点名称", p.alias)?.trim().slice(0, 48);
+          if (alias) await profiles.write(p.node_id, { ...p, alias });
+          await manage();
+        });
+      else
+        button(row, "编辑", () => {
+          edit(p);
+          alias.focus();
+        });
+      if (isPaired(p) && p.signal_url.startsWith("wss://"))
+        button(row, "信令", async () => {
+          const url = prompt("自建 WSS 地址（连接时仍会核对原节点公钥）", p.signal_url)?.trim();
+          if (!url) return;
+          if (!url.startsWith("wss://")) throw Error("需要 WSS 地址");
+          const stuns = prompt("STUN 地址，多个用逗号分隔", p.stun_urls.join(","));
+          if (stuns === null) return;
+          await activate({
+            ...p,
+            signal_url: url,
+            stun_urls: stuns
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean),
+          });
+        });
       button(row, "删除", async () => {
         if (!confirm("删除「" + p.alias + "」的本机草稿、发件箱和缓存？")) return;
         await invalidate(p, true);
       });
       list.append(row);
     }
-    edit(null);
-    form.hidden = !!rows.length;
-    if (rows.length)
-      button(list, "＋ 添加节点", () => {
-        edit(null);
-        alias.focus();
-      });
+    form.hidden = true;
+    add.hidden = !!rows.length;
+    devices.hidden = true;
+    if (rows.length) button(list, "＋ 添加节点", addNode);
     if (current) button(list, "退出节点", () => invalidate(current.runtime.profile, false));
     if (sessionStorage.getItem("loom.ui.resume")) {
       button(list, "导出旧版未归属草稿", () => {
@@ -697,6 +926,7 @@ export async function startNodes(mount) {
     if (remove) {
       await profiles.run((s) => {
         s.delete(p.node_id);
+        if (isPaired(p)) s.delete(keyRef(p));
         if (p.mode === "embedded") s.delete("embedded");
       });
       const prefix = "loom:v2:" + p.node_id + ":" + p.device_id + ":";
@@ -712,7 +942,8 @@ export async function startNodes(mount) {
     }
     await manage();
   }
-  async function activate(p, credential = secrets.get(p.node_id) || "") {
+  async function activate(p, credential = secrets.get(p.node_id) || "", initial) {
+    if (isPaired(p)) credential = await profiles.read(keyRef(p));
     const key = invalidateKey(p.node_id),
       stamp = localStorage.getItem(key);
     const runtime = new NodeRuntime(p, ++epoch, {
@@ -721,7 +952,9 @@ export async function startNodes(mount) {
       valid: () => stamp !== "removed" && localStorage.getItem(key) === stamp,
     });
     try {
-      await runtime.connect(credential);
+      if (isPaired(p) && (!credential?.signing || !credential?.decrypt))
+        throw Error("本机设备密钥不可用，请重新配对");
+      await runtime.connect(credential, initial);
       if (current) {
         await persistCurrent();
         detach();
@@ -742,9 +975,14 @@ export async function startNodes(mount) {
       );
       const partition = await openPartition(runtime);
       const profile = { ...p, last_ok_at: Date.now() };
+      if (isPaired(p)) {
+        if (p.boot_id && p.boot_id !== runtime.caps.boot_id) runtime.resetCursor = true;
+        profile.boot_id = runtime.caps.boot_id;
+        runtime.onRevoke = () => profiles.run((s) => s.delete(keyRef(p))).catch(storageStatus);
+      }
       await profiles.write(p.node_id, profile);
       runtime.check();
-      secrets.set(p.node_id, credential);
+      if (!isPaired(p)) secrets.set(p.node_id, credential);
       const mounted = await mount(runtime, partition, {
         storageStatus,
         manage: action(manage),
@@ -763,11 +1001,95 @@ export async function startNodes(mount) {
       runtime.close();
       if (current?.runtime === runtime) detach();
       await manage();
-      edit(p);
-      token.focus();
+      if (!isPaired(p)) {
+        edit(p);
+        token.focus();
+      } else if (err.code === "REVOKED") await profiles.run((s) => s.delete(keyRef(p)));
       throw err;
     }
   }
+  add.querySelector("[data-legacy]").onclick = action(() => {
+    edit(null);
+    alias.focus();
+  });
+  scan.onclick = action(async () => {
+    if (video.srcObject) {
+      stopScan();
+      return;
+    }
+    if (!window.BarcodeDetector || !navigator.mediaDevices) throw Error("浏览器无法扫码，请粘贴配对码");
+    const reader = new BarcodeDetector({ formats: ["qr_code"] });
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } },
+    });
+    if (!dialog.open) {
+      stopScan();
+      return;
+    }
+    video.hidden = false;
+    scan.textContent = "停止扫码";
+    try {
+      await video.play();
+    } catch (err) {
+      stopScan();
+      throw err;
+    }
+    const tick = async () => {
+      if (!video.srcObject) return;
+      try {
+        const hit = (await reader.detect(video))[0];
+        if (!video.srcObject) return;
+        if (hit) {
+          stopScan();
+          await invitation(hit.rawValue);
+          code.value = hit.rawValue;
+          name.focus();
+          return;
+        }
+        setTimeout(tick, 150);
+      } catch (e) {
+        stopScan();
+        showError(e);
+      }
+    };
+    tick();
+  });
+  const pair = action(async () => {
+    stopScan();
+    const invite = await invitation(code.value);
+    if (!confirm("通过 " + new URL(invite.r).host + " 配对？此设备可启动节点上的 Worker。")) return;
+    const keys = await storedKeys();
+    const peer = await connectPeer({
+      keys,
+      invite,
+      alias: name.value,
+      signal: new AbortController().signal,
+      stuns: stuns.value
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean),
+      stage: (text) => (error.textContent = text + "…"),
+      persist: async (p) => {
+        if (await profiles.read(p.node_id)) throw Error("该节点已添加，请先处理原节点的草稿并移除旧记录");
+        await profiles.run((s) => {
+          s.add(keys, keyRef(p));
+          s.add(p, p.node_id);
+        });
+        localStorage.removeItem(invalidateKey(p.node_id));
+      },
+    });
+    code.value = name.value = "";
+    try {
+      await activate(peer.profile, keys, peer);
+    } catch (e) {
+      peer.close();
+      throw e;
+    }
+  });
+  add.querySelector("[data-pair]").onclick = pair;
+  code.onkeydown = (e) => {
+    if (e.key === "Enter") pair(e);
+  };
   form.onsubmit = action(async () => {
     const p = editing
       ? { ...editing, alias: alias.value.trim() || editing.alias }
@@ -790,6 +1112,9 @@ export async function startNodes(mount) {
     if (!busy && current) dialog.close();
   };
   dialog.onclose = () => {
+    stopScan();
+    code.value = "";
+    devices.replaceChildren();
     token.value = "";
     error.textContent = "";
   };

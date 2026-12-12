@@ -3,6 +3,7 @@ const STATIC_CONTENT_TYPES = {
   "/": "text/html; charset=utf-8",
   "/index.html": "text/html; charset=utf-8",
   "/host.js": "text/javascript; charset=utf-8",
+  "/pair.mjs": "text/javascript; charset=utf-8",
   "/nodes.mjs": "text/javascript; charset=utf-8",
   "/p2p.js": "text/javascript; charset=utf-8",
   "/loom_ui.mjs": "text/javascript; charset=utf-8",
@@ -29,7 +30,7 @@ export default {
       headers.set("Referrer-Policy", "no-referrer");
       headers.set(
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http:; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http: wss:; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
       );
       headers.set("X-Loom-Shell", "cf-edge");
       if (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/ui-version.json") {

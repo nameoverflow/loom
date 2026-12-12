@@ -1,0 +1,835 @@
+// Signed transcripts use the same restricted JCS profile as loom_wire.node_protocol.
+const utf = (s) => new TextEncoder().encode(s);
+const string = (b) => new TextDecoder("utf-8", { fatal: true }).decode(b);
+const join = (...parts) =>
+  new Uint8Array(parts.flatMap((p) => Array.from(typeof p === "string" ? utf(p) : p)));
+const now = () => Math.floor(Date.now() / 1000);
+const fail = (why, code = "IDENTITY") => {
+  throw Object.assign(Error(why), { code });
+};
+function check(ok, why = "节点身份验证失败，请核对原机器的密钥") {
+  if (!ok) fail(why);
+}
+export const encode = (b) =>
+  btoa(String.fromCharCode(...new Uint8Array(b)))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+function decode(s, n) {
+  check(typeof s === "string" && s.length <= 32768 && /^[A-Za-z0-9_-]+$/.test(s));
+  const b = Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  check(encode(b) === s && (!n || b.length === n));
+  return b;
+}
+export function canonical(v) {
+  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
+  if (v !== null && typeof v === "object")
+    return (
+      "{" +
+      Object.keys(v)
+        .sort()
+        .map((k) => {
+          check(/^[\x20-\x7e]{1,64}$/.test(k));
+          return JSON.stringify(k) + ":" + canonical(v[k]);
+        })
+        .join(",") +
+      "}"
+    );
+  check(v === null || typeof v === "boolean" || typeof v === "string" || Number.isSafeInteger(v));
+  return JSON.stringify(v);
+}
+function parse(raw) {
+  check(typeof raw === "string" && raw.length <= 32768);
+  const m = JSON.parse(raw);
+  check(canonical(m) === raw);
+  return m;
+}
+const random = () => encode(crypto.getRandomValues(new Uint8Array(16)));
+const hash = async (b) => new Uint8Array(await crypto.subtle.digest("SHA-256", b));
+const digest = async (m) => encode(await hash(utf(canonical(m))));
+const crock = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+function base32(b, abc = crock) {
+  let result = "";
+  for (let i = 0; i < b.length * 8; i += 5)
+    result += abc[(((b[i >> 3] << 8) | (b[(i >> 3) + 1] || 0)) >> (11 - (i % 8))) & 31];
+  return result;
+}
+export async function keyId(prefix, ed) {
+  return prefix + base32(await hash(decode(ed, 32)), "abcdefghijklmnopqrstuvwxyz234567");
+}
+function address(r) {
+  if (typeof r === "string" && r.startsWith("https://")) {
+    const u = new URL(r);
+    check(u.href === u.origin + "/v1/handshake" && u.href === r, "无效的 HTTPS 配对入口");
+    return r;
+  }
+  check(
+    typeof r === "string" &&
+      /^wss:\/\/[a-z0-9.-]+(:\d+)?\/[a-zA-Z0-9_./-]+$/.test(r) &&
+      new URL(r).href === r,
+    "请使用完整的 WSS 信令地址",
+  );
+  return r;
+}
+export async function invitation(input) {
+  const text = input.trim();
+  let qr, k, r;
+  if (text.startsWith("loom://pair/v1#")) {
+    qr = parse(string(decode(text.slice("loom://pair/v1#".length))));
+    check(qr.v === 1 && qr.exp > now() && qr.exp <= now() + 330, "二维码已过期或格式错误");
+    k = decode(qr.k, 16);
+    r = qr.r;
+    check((await keyId("ln1_", qr.ed)) === qr.n);
+    decode(qr.x, 32);
+  } else {
+    const [code, signal, ...rest] = text.split("@");
+    check(!rest.length);
+    r = signal || globalThis.document?.querySelector("meta[name=loom-signal]")?.content;
+    const s = code.replace(/[-\s]/g, "").toUpperCase();
+    check(s.length === 30 && s.startsWith("L1"), "请粘贴完整配对码");
+    k = new Uint8Array(16);
+    for (let i = 0; i < 128; i++)
+      k[i >> 3] |= ((crock.indexOf(s[2 + Math.floor(i / 5)]) >> (4 - (i % 5))) & 1) << (7 - (i % 8));
+    check(s.slice(2) === base32(k) + base32(await hash(k)).slice(0, 2), "配对码校验失败");
+  }
+  const rid = encode((await hash(join("loom/1/invite", k))).slice(0, 16));
+  check(!qr || qr.rid === rid);
+  return { rid, r: address(r), k, qr };
+}
+const publicBytes = async (pair) => new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+export async function deviceKeys() {
+  const ed = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+  const x = await crypto.subtle.generateKey("X25519", false, ["deriveBits"]);
+  return {
+    ed: encode(await publicBytes(ed)),
+    x: encode(await publicBytes(x)),
+    signing: ed.privateKey,
+    decrypt: x.privateKey,
+  };
+}
+const signed = (domain, m) => join(domain, [0], canonical(m));
+export async function sign(keys, domain, m) {
+  return { ...m, sig: encode(await crypto.subtle.sign("Ed25519", keys.signing, signed(domain, m))) };
+}
+export async function verify(ed, domain, { sig, ...m }) {
+  const pk = await crypto.subtle.importKey("raw", decode(ed, 32), "Ed25519", false, ["verify"]);
+  check(await crypto.subtle.verify("Ed25519", pk, decode(sig, 64), signed(domain, m)));
+}
+async function hmac(key, data) {
+  const k = await crypto.subtle.importKey(
+    "raw",
+    key.length ? key : new Uint8Array(32),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, data));
+}
+export async function mac({ rid, k }, domain, m) {
+  const prk = await hmac(decode(rid, 16), k);
+  return encode(await hmac(await hmac(prk, join(domain, [1])), utf(canonical(m))));
+}
+// RFC 9180 Base, X25519/HKDF-SHA256/AES-128-GCM. One message per context.
+async function box(sk, other, enc, x, info, aad, input, op) {
+  const pk = await crypto.subtle.importKey("raw", decode(other, 32), "X25519", false, []);
+  const dh = new Uint8Array(await crypto.subtle.deriveBits({ name: "X25519", public: pk }, sk, 256));
+  const kem = join("HPKE-v1KEM", [0, 32]),
+    suite = join("HPKE-v1HPKE", [0, 32, 0, 1, 0, 1]);
+  const extract = (...p) => hmac([], join(...p));
+  const expand = async (prk, s, label, context, n) =>
+    (await hmac(prk, join([0, n], s, label, context, [1]))).slice(0, n);
+  const shared = await expand(
+    await extract(kem, "eae_prk", dh),
+    kem,
+    "shared_secret",
+    join(decode(enc, 32), decode(x, 32)),
+    32,
+  );
+  const context = join([0], await extract(suite, "psk_id_hash"), await extract(suite, "info_hash", info));
+  const secret = await hmac(shared, join(suite, "secret"));
+  const key = await crypto.subtle.importKey(
+    "raw",
+    await expand(secret, suite, "key", context, 16),
+    "AES-GCM",
+    false,
+    [op],
+  );
+  const iv = await expand(secret, suite, "base_nonce", context, 12);
+  return new Uint8Array(
+    await crypto.subtle[op]({ name: "AES-GCM", iv, additionalData: utf(aad) }, key, input),
+  );
+}
+export async function sealBox(x, info, aad, input) {
+  const pair = await crypto.subtle.generateKey("X25519", false, ["deriveBits"]);
+  const enc = encode(await publicBytes(pair));
+  return { enc, ct: encode(await box(pair.privateKey, x, enc, x, info, aad, input, "encrypt")) };
+}
+export function openBox(keys, info, aad, enc, ct) {
+  return box(keys.decrypt, enc, enc, keys.x, info, aad, decode(ct), "decrypt");
+}
+export function fingerprint(sdp) {
+  check(typeof sdp === "string" && utf(sdp).length <= 20480 && !/[\0]|(?:^|[^\r])\n|\r(?!\n)/.test(sdp));
+  const lines = sdp.split("\r\n"),
+    fps = lines.filter((l) => /^\s*a=fingerprint:/i.test(l));
+  check(fps.length === 1 && /^a=fingerprint:sha-256 ([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$/.test(fps[0]));
+  check(
+    lines.filter((l) => l.startsWith("m=")).length === 1 && lines.some((l) => l.startsWith("m=application ")),
+  );
+  const candidates = lines.filter((l) => /^a=candidate:/i.test(l));
+  check(candidates.length <= 16 && candidates.every((l) => !/\btyp\s+relay\b/i.test(l)));
+  return fps[0].slice(14);
+}
+
+function wait(target, event, signal) {
+  return new Promise((resolve, reject) => {
+    const clean = () => {
+      target.removeEventListener(event, ok);
+      target.removeEventListener("close", bad);
+      target.removeEventListener("error", bad);
+      signal.removeEventListener("abort", bad);
+    };
+    function ok(e) {
+      clean();
+      resolve(e);
+    }
+    function bad() {
+      clean();
+      reject(Object.assign(Error("连接中断"), { code: "OFFLINE" }));
+    }
+    target.addEventListener(event, ok);
+    target.addEventListener("close", bad);
+    target.addEventListener("error", bad);
+    signal.addEventListener("abort", bad);
+    if (signal.aborted) bad();
+  });
+}
+async function mailbox(r, room, sid, signal) {
+  const endpoint = address(r);
+  check(endpoint.startsWith("wss://") && new URL(endpoint).host !== location.host, "请使用独立信令地址");
+  const ws = new WebSocket(endpoint + "?room=" + room);
+  signal.addEventListener("abort", () => ws.close(), { once: true });
+  const read = async () => parse((await wait(ws, "message", signal)).data);
+  const exchange = async (message) => {
+    const raw = canonical(message);
+    check(utf(raw).length <= (message.t.startsWith("pair.") ? 2048 : 32768));
+    ws.send(raw);
+    const reply = await read();
+    if (reply.t === "error") fail("节点暂不可达，请检查节点和邀请有效期", "OFFLINE");
+    check(reply.sid === sid);
+    return reply;
+  };
+  try {
+    const challenge = await read();
+    check(challenge.t === "challenge" && challenge.v === 1);
+    const joined = await exchange({ t: "join", room, sid, v: 1, ws: challenge.ws, nonce: challenge.nonce });
+    check(joined.t === "joined");
+    return { exchange, close: () => ws.close() };
+  } catch (e) {
+    ws.close();
+    throw e;
+  }
+}
+async function introduce(invite, keys, sid, c, signal, alias, stun_urls) {
+  const { rid, r, qr } = invite;
+  const direct = r.startsWith("https:");
+  const ws = direct ? httpsMailbox(r, signal) : await mailbox(r, "i_" + rid, sid, signal);
+  try {
+    const domain = "loom/pair/1/init";
+    const init = await sign(keys, domain, {
+      t: "pair.init",
+      v: 1,
+      sid,
+      c,
+      ed: keys.ed,
+      x: keys.x,
+      rid,
+      r,
+      versions: [1],
+      paths: [direct ? "https" : "dc"],
+    });
+    init.mac = await mac(invite, domain, init);
+    const reply = await ws.exchange(init);
+    const { mac: tag, ...m } = reply;
+    const accept = "loom/pair/1/accept";
+    check(
+      m.t === "pair.accept" &&
+        m.v === 1 &&
+        m.rid === rid &&
+        m.c === c &&
+        m.prev === (await digest(init)) &&
+        m.exp > now() &&
+        m.exp <= now() + 330 &&
+        tag === (await mac(invite, accept, m)),
+    );
+    await verify(m.ed, accept, m);
+    check(
+      m.node === (await keyId("ln1_", m.ed)) &&
+        (!qr || (m.node === qr.n && m.ed === qr.ed && m.x === qr.x && m.exp === qr.exp)),
+    );
+    decode(m.x, 32);
+    decode(m.s, 16);
+    const device_id = await keyId("ld1_", keys.ed);
+    const profile = {
+      schema: 2,
+      mode: "paired",
+      node_id: m.node,
+      device_id,
+      identity: { ed: m.ed, x: m.x, key_epoch: 1 },
+      grant_epoch: 1,
+      alias: alias.trim().slice(0, 48) || m.node.slice(-8),
+      signal_url: r,
+      stun_urls,
+      policy: "direct_only",
+    };
+    return { profile, ws, rid, prev: await digest(reply), s: m.s };
+  } catch (e) {
+    ws.close();
+    throw e;
+  }
+}
+async function gather(pc, signal) {
+  await pc.setLocalDescription(await pc.createOffer());
+  if (pc.iceGatheringState !== "complete") {
+    await new Promise((resolve, reject) => {
+      const onstate = () => {
+        if (pc.iceGatheringState === "complete") done();
+      };
+      const timer = setTimeout(() => done(), 1500);
+      function done() {
+        clearTimeout(timer);
+        pc.removeEventListener("icegatheringstatechange", onstate);
+        resolve();
+      }
+      pc.addEventListener("icegatheringstatechange", onstate);
+    });
+  }
+  signal.throwIfAborted();
+  return pc.localDescription.sdp;
+}
+async function acceptAnswer(m, profile, keys, offer, c, pair) {
+  const { identity, node_id, device_id } = profile;
+  const domain = "loom/signal/1/answer";
+  check(
+    m.t === "answer" &&
+      m.v === 1 &&
+      m.from === node_id &&
+      m.to === device_id &&
+      m.sid === offer.sid &&
+      m.prev === (await digest(offer)) &&
+      m.exp > now() &&
+      m.exp <= now() + 60,
+  );
+  await verify(identity.ed, domain, m);
+  const { enc, ct, sig, ...aad } = m;
+  const data = parse(string(await openBox(keys, domain, canonical(aad), enc, ct)));
+  check(data.c === c);
+  if (data.error === "REVOKED") fail("此设备已被撤销，请重新配对", "REVOKED");
+  check(data.path === "dc" && data.version === 1 && data.end === true && (!pair || pair.s === data.s));
+  decode(data.s, 16);
+  check(fingerprint(data.sdp) === data.fp, "DTLS 证书指纹与签名不一致");
+  return data;
+}
+function controlFrame(m) {
+  const meta = utf(canonical(m));
+  check(meta.length <= 4096);
+  const frame = new Uint8Array(4 + meta.length);
+  new DataView(frame.buffer).setUint32(0, meta.length);
+  frame.set(meta, 4);
+  return frame;
+}
+function readControl(data) {
+  check(data.byteLength <= 4100 && new DataView(data).getUint32(0) === data.byteLength - 4);
+  return parse(string(new Uint8Array(data, 4)));
+}
+async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal) {
+  const base = { id: 0, path: "dc", node: profile.node_id, device: profile.device_id, sid };
+  const exchange = async (tag, extra, expected) => {
+    const m = await sign(keys, "loom/dc/1/" + tag, { ...base, t: tag, ...extra });
+    signal.throwIfAborted();
+    dc.send(controlFrame(m));
+    let result;
+    for (;;) {
+      const ev = await wait(dc, "message", signal);
+      const view = new DataView(ev.data);
+      if (view.getUint32(0) > 4096) fail("控制帧超限");
+      const meta = JSON.parse(string(new Uint8Array(ev.data, 4, view.getUint32(0))));
+      if (meta.id === 0 && meta.t === expected) {
+        result = readControl(ev.data);
+        break;
+      }
+      check(!pairing);
+    }
+    check(result.prev === (await digest(m)) && Object.keys(base).every((k) => base[k] === result[k]));
+    await verify(profile.identity.ed, "loom/dc/1/" + expected, result);
+    return result;
+  };
+  const caps = await exchange(
+    "hello",
+    {
+      prev,
+      c,
+      s,
+      api: [1],
+      rpc: [1],
+      max_frame: 16384,
+      require: ["device_auth"],
+      want: ["events.resume", "chunks", "range"],
+    },
+    "welcome",
+  );
+  check(
+    caps.api === 1 && caps.rpc === 1 && caps.max_frame === 16384 && caps.caps.includes("device_auth"),
+    "需要升级 Loom",
+  );
+  decode(caps.challenge, 16);
+  const grant = await exchange(
+    pairing ? "PAIR_FINISH" : "finish",
+    { prev: await digest(caps), challenge: caps.challenge, label: "Web" },
+    "grant",
+  );
+  check(
+    grant.grant_epoch === profile.grant_epoch &&
+      grant.lease === 900 &&
+      ["owner", "operator"].includes(grant.role),
+  );
+  return { caps, role: grant.role, prev: await digest(grant) };
+}
+const privateHost = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd][\da-f]{2}:)/i.test(ip);
+// One signed answer, no trickle over signaling. Keep the exact bytes for the
+// transcript, locally release only its authenticated candidates to ICE.
+export async function installAnswer(pc, sdp, signal) {
+  const lines = sdp.split("\r\n");
+  const groups = [[], [], []];
+  for (const line of lines.filter((l) => l.startsWith("a=candidate:"))) {
+    const [, component, transport, , ip, , typ, kind] = line.split(/ +/);
+    check(
+      transport.toLowerCase() === "udp" &&
+        component === "1" &&
+        typ === "typ" &&
+        ["host", "srflx", "prflx"].includes(kind),
+    );
+    check(!/^(0\.|127\.|22[4-9]\.|23\d\.|::1$|::$|ff)/i.test(ip));
+    groups[kind === "host" && privateHost(ip) ? 0 : ip.includes(":") ? 1 : 2].push(line.slice(2));
+  }
+  const base = lines.filter((l) => !l.startsWith("a=candidate:") && l !== "a=end-of-candidates").join("\r\n");
+  check(fingerprint(base) === fingerprint(sdp));
+  await pc.setRemoteDescription({ type: "answer", sdp: base });
+  const started = performance.now();
+  const first = groups.findIndex((g) => g.length);
+  check(first >= 0, "未收集到可用的直连候选地址");
+  for (let i = first; i < 3; i++) {
+    if (!groups[i].length) continue;
+    const delay = [0, 250, 600][i] - [0, 250, 600][first] - (performance.now() - started);
+    if (delay > 0)
+      await new Promise((r) => {
+        const done = () => {
+          clearTimeout(timer);
+          pc.removeEventListener("iceconnectionstatechange", changed);
+          r();
+        };
+        const changed = () => {
+          if (["connected", "completed"].includes(pc.iceConnectionState)) done();
+        };
+        const timer = setTimeout(done, delay);
+        pc.addEventListener("iceconnectionstatechange", changed);
+        changed();
+      });
+    signal.throwIfAborted();
+    if (["connected", "completed"].includes(pc.iceConnectionState)) break;
+    for (const candidate of groups[i]) await pc.addIceCandidate({ candidate, sdpMLineIndex: 0 });
+  }
+  await pc.addIceCandidate(null);
+}
+export async function selectedPath(pc) {
+  const stats = await pc.getStats();
+  for (const t of stats.values()) {
+    if (t.type !== "transport" || !t.selectedCandidatePairId) continue;
+    const pair = stats.get(t.selectedCandidatePairId);
+    if (!pair || pair.state !== "succeeded") continue;
+    const local = stats.get(pair.localCandidateId),
+      remote = stats.get(pair.remoteCandidateId);
+    check(local?.candidateType !== "relay" && remote?.candidateType !== "relay", "禁止中继");
+    const host = ["host", "prflx"].includes(local?.candidateType) && remote?.candidateType === "host";
+    const ip = remote?.address || remote?.ip || "";
+    const lan = host && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd][\da-f]{2}:)/i.test(ip);
+    return {
+      type: lan ? "lan-webrtc" : ip.includes(":") ? "ipv6-webrtc" : "p2p-webrtc",
+      rtt: Math.round((pair.currentRoundTripTime ?? -0.001) * 1000),
+      local: local?.candidateType,
+      remote: remote?.candidateType,
+    };
+  }
+  return { type: "p2p-webrtc", rtt: -1 };
+}
+export async function connectPeer({
+  profile,
+  keys,
+  invite,
+  alias = "",
+  stuns = [],
+  persist,
+  signal,
+  stage = () => {},
+}) {
+  const timeout = AbortSignal.timeout(12000);
+  const life = AbortSignal.any([signal, timeout]);
+  const sid = random(),
+    c = random();
+  let ws,
+    pc,
+    pair,
+    phase = "会合";
+  try {
+    if (!(invite?.r || profile?.signal_url)?.startsWith("https:") && !globalThis.RTCPeerConnection)
+      fail("此浏览器不支持 WebRTC", "PLATFORM");
+    stage(phase);
+    if (invite) {
+      pair = await introduce(invite, keys, sid, c, life, alias, stuns);
+      ({ ws, profile } = pair);
+    }
+    const { node_id, device_id, identity, signal_url, stun_urls } = profile;
+    check(
+      (await keyId("ln1_", identity.ed)) === node_id &&
+        (await keyId("ld1_", keys.ed)) === device_id &&
+        profile.policy === "direct_only",
+    );
+    if (signal_url.startsWith("https:"))
+      return await httpsPeer(profile, keys, sid, c, pair, signal, life, persist);
+    if (!ws) ws = await mailbox(signal_url, node_id, sid, life);
+    check(
+      stun_urls.length <= 4 && stun_urls.every((s) => /^stun:[a-zA-Z0-9.-]+(:[0-9]+)?$/.test(s)),
+      "仅支持 STUN",
+    );
+    stage((phase = "收集候选"));
+    pc = new RTCPeerConnection({
+      iceServers: stun_urls.map((urls) => ({ urls })),
+      bundlePolicy: "max-bundle",
+    });
+    const dc = pc.createDataChannel("loom-rpc/1", { ordered: true });
+    dc.binaryType = "arraybuffer";
+    const sdp = await gather(pc, life);
+    const domain = "loom/signal/1/offer";
+    const outer = {
+      t: "offer",
+      v: 1,
+      sid,
+      from: device_id,
+      to: node_id,
+      exp: now() + 60,
+      prev: pair?.prev || "",
+    };
+    const body = {
+      path: "dc",
+      c,
+      versions: [1],
+      sdp,
+      fp: fingerprint(sdp),
+      end: true,
+      grant_epoch: profile.grant_epoch,
+    };
+    const encrypted = await sealBox(identity.x, domain, canonical(outer), utf(canonical(body)));
+    const offer = await sign(keys, domain, { ...outer, ...encrypted });
+    stage((phase = "交换签名"));
+    const reply = await ws.exchange(offer);
+    ws.close();
+    const answer = await acceptAnswer(reply, profile, keys, offer, c, pair);
+    life.throwIfAborted();
+    stage((phase = "检查连通性"));
+    await installAnswer(pc, answer.sdp, life);
+    if (dc.readyState !== "open") await wait(dc, "open", life);
+    const path = await selectedPath(pc);
+    stage((phase = "验证身份"));
+    if (pair) await persist(profile, keys);
+    let auth = await authorize(dc, keys, profile, sid, c, answer.s, await digest(reply), !!pair, life);
+    life.throwIfAborted();
+    const renew = setInterval(async () => {
+      try {
+        auth = await authorize(
+          dc,
+          keys,
+          profile,
+          sid,
+          c,
+          answer.s,
+          auth.prev,
+          false,
+          AbortSignal.any([signal, AbortSignal.timeout(12000)]),
+        );
+      } catch {
+        close();
+      }
+    }, 720000);
+    function close() {
+      clearInterval(renew);
+      dc.close();
+      pc.close();
+    }
+    dc.addEventListener(
+      "close",
+      () => {
+        clearInterval(renew);
+        pc.close();
+      },
+      { once: true },
+    );
+    pc.onconnectionstatechange = () => {
+      if (["failed", "disconnected"].includes(pc.connectionState)) close();
+    };
+    signal.addEventListener("abort", close, { once: true });
+    return { profile, dc, pc, path, auth, close };
+  } catch (err) {
+    ws?.close();
+    pc?.close();
+    if (timeout.aborted || err.code === "OFFLINE" || err.name === "NetworkError")
+      fail(
+        phase === "检查连通性"
+          ? "未能直连，可能是 UDP 或 NAT 受限。草稿保留在本机。"
+          : phase + "失败，请检查信令、节点和配对码有效期。",
+        "OFFLINE",
+      );
+    throw err;
+  }
+}
+
+// Run before sending pair.init. Some WebKit versions accept a CryptoKey in
+// IndexedDB but return null on read. Never issue a grant to an unusable device.
+async function keyProbe(store) {
+  const tmp = "pending:" + random();
+  try {
+    const keys = await deviceKeys();
+    const copy = structuredClone(keys);
+    check(copy?.signing?.type === "private" && copy?.decrypt?.type === "private");
+    await store.write(tmp, keys);
+    const restored = await store.read(tmp);
+    check(
+      restored?.signing?.type === "private" &&
+        restored?.decrypt?.type === "private" &&
+        !restored.signing.extractable &&
+        !restored.decrypt.extractable,
+    );
+    await verify(keys.ed, "loom/probe", await sign(restored, "loom/probe", { v: 1 }));
+    const { enc, ct } = await sealBox(keys.x, "loom/probe", "", utf("probe"));
+    check(string(await openBox(restored, "loom/probe", "", enc, ct)) === "probe");
+    return restored;
+  } catch {
+    fail(
+      "无法安全保存设备密钥。请使用支持 Ed25519、X25519 和 IndexedDB 的浏览器，例如新版 Chrome。",
+      "PLATFORM",
+    );
+  } finally {
+    await store.run((s) => s.delete(tmp));
+  }
+}
+
+// Isolate WebKit implementations that stall while cloning an X25519 key.
+// The probe worker shares no invitation or node state with the page.
+if (typeof DedicatedWorkerGlobalScope !== "undefined" && self instanceof DedicatedWorkerGlobalScope) {
+  self.onmessage = async () => {
+    try {
+      const { LocalStore } = await import("./nodes.mjs");
+      const db = new LocalStore("loom_key_probe_v1");
+      try {
+        self.postMessage(await keyProbe(db));
+      } finally {
+        db.close();
+      }
+    } catch {
+      self.postMessage(null);
+    }
+  };
+}
+export async function storedKeys() {
+  const worker = new Worker(new URL("./pair.mjs", import.meta.url), { type: "module" });
+  try {
+    const keys = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), 6000);
+      const done = (keys) => {
+        clearTimeout(timer);
+        resolve(keys);
+      };
+      worker.onmessage = (e) => done(e.data);
+      worker.onmessageerror = worker.onerror = () => done(null);
+      worker.postMessage("probe");
+    });
+    if (!keys?.signing || !keys?.decrypt || keys.signing.extractable || keys.decrypt.extractable)
+      fail(
+        "无法安全保存设备密钥。请换用支持 Ed25519、X25519 和 IndexedDB 的浏览器，例如新版 Chrome。",
+        "PLATFORM",
+      );
+    return keys;
+  } finally {
+    setTimeout(() => worker.terminate(), 0);
+  }
+}
+
+// This transport is selected only by an HTTPS invitation. It never handles
+// WebRTC failure. All URI construction and credentials are per paired origin.
+function httpsMailbox(r, signal) {
+  const { origin } = new URL(address(r));
+  check(origin !== location.origin, "独立静态壳不能接收配对或业务请求");
+  return {
+    close() {},
+    async exchange(message) {
+      const url =
+        message.t === "pair.init"
+          ? r
+          : origin + (message.t === "hello" ? "/api/session/challenge" : "/api/session/open");
+      const res = await fetch(url, {
+        method: "POST",
+        signal,
+        body: canonical(message),
+        headers: { "Content-Type": "application/json" },
+        redirect: "error",
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        cache: "no-store",
+      });
+      if (res.status === 401) fail("设备未授权，邀请已失效或设备已撤销", "AUTH");
+      if (!res.ok) fail("无法与 HTTPS 节点会合", "OFFLINE");
+      const reply = parse(await res.text());
+      check(reply.sid === message.sid);
+      return reply;
+    },
+  };
+}
+
+async function httpsSession(profile, keys, sid, c, pair, signal, persist) {
+  const { node_id: node, device_id: device, identity, signal_url: r } = profile;
+  const origin = new URL(r).origin;
+  const ws = httpsMailbox(r, signal);
+  const base = { id: 0, path: "https", node, device, sid };
+  const exchange = async (t, extra, expected) => {
+    const m = await sign(keys, "loom/https/1/" + t, { ...base, t, ...extra });
+    const reply = await ws.exchange(m);
+    check(
+      reply.t === expected &&
+        reply.prev === (await digest(m)) &&
+        Object.keys(base).every((k) => reply[k] === base[k]),
+    );
+    await verify(identity.ed, "loom/https/1/" + expected, reply);
+    return reply;
+  };
+  const caps = await exchange(
+    "hello",
+    {
+      prev: pair?.prev || "",
+      c,
+      s: pair?.s || "",
+      api: [1],
+      rpc: [1],
+      max_frame: 16384,
+      require: ["device_auth"],
+      want: ["events.resume", "chunks", "range"],
+      origin,
+      rid: pair?.rid || "",
+      exp: now() + 60,
+    },
+    "welcome",
+  );
+  check(
+    caps.origin === origin &&
+      caps.exp > now() &&
+      caps.exp <= now() + 60 &&
+      caps.rpc === 1 &&
+      caps.api === 1 &&
+      caps.caps.includes("device_auth"),
+  );
+  decode(caps.challenge, 16);
+  if (pair) await persist(profile, keys);
+  const grant = await exchange(
+    pair ? "PAIR_FINISH" : "finish",
+    { prev: await digest(caps), challenge: caps.challenge, label: "Web" },
+    "grant",
+  );
+  check(
+    grant.lease === 900 &&
+      grant.grant_epoch === profile.grant_epoch &&
+      ["owner", "operator"].includes(grant.role),
+  );
+  return { caps, sid, origin, role: grant.role, renewAt: performance.now() + 720000 };
+}
+const std64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
+async function signedRequest(auth, keys, path, init, signal) {
+  const uri = new URL(path, auth.origin);
+  check(
+    uri.origin === auth.origin &&
+      path.startsWith("/api/") &&
+      uri.pathname.startsWith("/api/") &&
+      !uri.hash &&
+      !/^\/api\/(auth|worker|dev|session|p2p|router\/tool)(\/|$)/.test(uri.pathname),
+    "无效的节点路径",
+  );
+  const method = (init.method || "GET").toUpperCase();
+  const request = new Request(uri, { method, body: init.body });
+  const content = "sha-256=:" + std64(await hash(await request.arrayBuffer())) + ":";
+  const created = String(now()),
+    nonce = random();
+  const params =
+    '("@method" "@target-uri" "content-digest" "loom-session");created=' +
+    created +
+    ';nonce="' +
+    nonce +
+    '";alg="ed25519"';
+  const msg =
+    '"@method": ' +
+    method +
+    '\n"@target-uri": ' +
+    uri.href +
+    '\n"content-digest": ' +
+    content +
+    '\n"loom-session": ' +
+    auth.sid +
+    '\n"@signature-params": ' +
+    params;
+  const signature = std64(await crypto.subtle.sign("Ed25519", keys.signing, utf(msg)));
+  const headers = new Headers({
+    "Signature-Input": "loom=" + params,
+    Signature: "loom=:" + signature + ":",
+    "Content-Digest": content,
+    "Loom-Session": auth.sid,
+    "Loom-Nonce": nonce,
+    "Loom-Created": created,
+  });
+  for (const [k, v] of new Headers(init.headers))
+    if (["accept", "content-type", "if-none-match", "range", "if-range", "last-event-id"].includes(k))
+      headers.set(k, v);
+  return fetch(uri, {
+    method,
+    body: init.body,
+    signal,
+    headers,
+    credentials: "omit",
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+    cache: "no-store",
+  });
+}
+async function httpsPeer(profile, keys, sid, c, pair, signal, life, persist) {
+  const start = performance.now();
+  let auth = await httpsSession(profile, keys, sid, c, pair, life, persist);
+  let renewing;
+  const end = new AbortController();
+  return {
+    auth,
+    profile,
+    path: { type: "paired-https", rtt: Math.round(performance.now() - start) },
+    close() {
+      end.abort();
+    },
+    async send(path, init, cancel) {
+      const local = AbortSignal.any([cancel, end.signal, signal]);
+      if (performance.now() >= auth.renewAt) {
+        renewing ??= httpsSession(
+          profile,
+          keys,
+          random(),
+          random(),
+          null,
+          AbortSignal.any([signal, end.signal, AbortSignal.timeout(12000)]),
+        ).finally(() => (renewing = null));
+        auth = await renewing;
+      }
+      return signedRequest(auth, keys, path, init, local);
+    },
+  };
+}

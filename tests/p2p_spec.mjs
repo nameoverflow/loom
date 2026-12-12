@@ -51,7 +51,7 @@ function createHarness() {
     timers.delete(id);
   };
   const flushMicrotasks = async () => {
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 80; i++) {
       await Promise.resolve();
     }
   };
@@ -114,6 +114,11 @@ function createHarness() {
     send(data) {
       if (this.readyState !== "open") throw new Error("dc not open");
       const frame = decodeFrame(data);
+      assert.ok(data.byteLength<=16384)
+      if(frame.payload.length){
+        this.emitServerFrame({t:"window",id:frame.meta.id,credit:frame.payload.length})
+        this.emitServerFrame({t:"window",id:0,credit:frame.payload.length})
+      }
       sentFrames.push({ dc: this, frame, rawLen: data.byteLength });
       if (this.autoQueue && frame.meta.t !== "abort" && frame.meta.t !== "ping") {
         this.bufferedAmount += data.byteLength;
@@ -140,7 +145,7 @@ function createHarness() {
 
   const nativeFetch = url => { nativeCalls.push({ url }); throw Error("unexpected HTTP"); };
   const ctx = {
-    console,
+    console,btoa,crypto:{subtle:{digest:async()=>new Uint8Array(32)}},
     TextEncoder,
     TextDecoder,
     Uint8Array,
@@ -167,10 +172,10 @@ function createHarness() {
     clearInterval: vClearInterval,
     window: { fetch: nativeFetch },
   };
-  vm.runInNewContext(p2pCode, ctx, { filename: "p2p.js" });
+  vm.runInNewContext(p2pCode.replace("export function", "function"), ctx, { filename: "p2p.js" });
 
   assert.equal(ctx.window.fetch, nativeFetch);
-  const dc = new MockDataChannel("loom-http");
+  const dc = new MockDataChannel("loom-rpc/1");
   const transport = ctx.createDataChannelTransport(dc);
   return {
     transport, dc,
@@ -194,13 +199,13 @@ async function testBackpressurePauseAndResume() {
   const h = createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
-  assert.equal(dc.bufferedAmountLowThreshold, 262144);
+  assert.equal(dc.bufferedAmountLowThreshold, 65536);
 
-  // Pre-fill bufferedAmount to exactly 1 MiB high-water mark before sending > 32 KiB body
-  dc.bufferedAmount = 1048576;
+  // Pre-fill bufferedAmount to exactly 256 KiB high-water mark before sending > 32 KiB body
+  dc.bufferedAmount = 262144;
   dc.autoQueue = false;
 
-  const payload = new Uint8Array(96 * 1024); // 96 KiB -> req + 2 req_c + req_e
+  const payload = new Uint8Array(36 * 1024); // 36 KiB -> req + 2 req_c + req_e
   for (let i = 0; i < payload.length; i++) payload[i] = i & 255;
 
   let resolved = false;
@@ -213,12 +218,12 @@ async function testBackpressurePauseAndResume() {
   });
   await h.flushMicrotasks();
 
-  // MUST pause without sending any frame while bufferedAmount >= 1048576!
-  assert.equal(h.sentFrames.length, 0, "must pause before sending when bufferedAmount >= 1 MiB");
+  // MUST pause without sending any frame while bufferedAmount >= 262144!
+  assert.equal(h.sentFrames.length, 0, "must pause before sending when bufferedAmount >= 256 KiB");
   assert.equal(resolved, false);
 
-  // Drain buffer below low threshold (256 KiB) -> chunk 0 goes out, then suppose buffer spikes again mid-upload
-  dc.emitLow(131072);
+  // Drain buffer below low threshold (64 KiB) -> chunk 0 goes out, then suppose buffer spikes again mid-upload
+  dc.emitLow(32768);
   await h.flushMicrotasks();
   assert.equal(h.sentFrames.length, 3 + 1, "all 3 data chunks + req_e sent when buffer stayed low");
   assert.equal(h.sentFrames[0].frame.meta.t, "req");
@@ -236,7 +241,7 @@ async function testBackpressurePauseAndResume() {
   assert.equal(got.length, payload.length);
   assert.ok(got.equals(Buffer.from(payload)));
 
-  // Now test mid-upload backpressure spike (send chunk 0, spike >= 1 MiB, pause chunk 1, drain, finish)
+  // Now test mid-upload backpressure spike (send chunk 0, spike >= 256 KiB, pause chunk 1, drain, finish)
   h.sentFrames.length = 0;
   dc.bufferedAmount = 0;
   let stepCount = 0;
@@ -245,22 +250,22 @@ async function testBackpressurePauseAndResume() {
     origSend(data);
     stepCount++;
     if (stepCount === 1) {
-      dc.bufferedAmount = 1048576; // spike right after first chunk!
+      dc.bufferedAmount = 262144; // spike right after first chunk!
     }
   };
   const p2 = h.transport.request("/api/upload2", { method: "POST", body: payload });
   await h.flushMicrotasks();
-  assert.equal(h.sentFrames.length, 1, "must pause after chunk 0 when bufferedAmount hits 1 MiB");
-  dc.emitLow(200000);
+  assert.equal(h.sentFrames.length, 1, "must pause after chunk 0 when bufferedAmount hits 256 KiB");
+  dc.emitLow(32768);
   await h.flushMicrotasks();
   assert.equal(h.sentFrames.length, 4, "must resume remaining req_c + req_e after bufferedamountlow");
   const reqId2 = h.sentFrames[0].frame.meta.id;
 
   // Complete both requests
   dc.emitServerFrame({ t: "res", id: reqId, status: 200, headers: { "content-type": "application/json" } });
-  dc.emitServerFrame({ t: "res_e", id: reqId });
+  dc.emitServerFrame({ t: "res_e", off:0, id: reqId });
   dc.emitServerFrame({ t: "res", id: reqId2, status: 200, headers: { "content-type": "application/json" } });
-  dc.emitServerFrame({ t: "res_e", id: reqId2 });
+  dc.emitServerFrame({ t: "res_e", off:0, id: reqId2 });
   const [r1, r2] = await Promise.all([p, p2]);
   assert.equal(r1.status, 200);
   assert.equal(r2.status, 200);
@@ -271,7 +276,7 @@ async function testAbortDuringBackpressure() {
   const h = createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
-  dc.bufferedAmount = 1048576;
+  dc.bufferedAmount = 262144;
 
   const ac = new AbortController();
   const p = h.transport.request("/api/aborted-upload", {
@@ -291,7 +296,7 @@ async function testTeardownDuringBackpressure() {
   const h = createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
-  dc.bufferedAmount = 1048576;
+  dc.bufferedAmount = 262144;
 
   const p = h.transport.request("/api/teardown-during-bp", {
     method: "POST",
@@ -338,7 +343,7 @@ async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
   await h.advanceTime(6000);
   assert.equal(h.nativeCalls.filter((c) => c.url === "/api/uploads/sessions/sess-1/chunks/0").length, 0, "large body must not timeout at 6s");
   dc.emitServerFrame({ t: "res", id: largeId, status: 201, headers: { "content-type": "application/json" } });
-  dc.emitServerFrame({ t: "res_e", id: largeId });
+  dc.emitServerFrame({ t: "res_e", off:0, id: largeId });
   const largeRes = await pLarge;
   assert.equal(largeRes.status, 201);
 
@@ -392,7 +397,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   assert.equal(h.sentFrames.filter((f) => f.frame.meta.t === "abort" && f.frame.meta.id === compactId).length, 0);
   assert.equal(h.transport.state.mode, "p2p");
   dc.emitServerFrame({ t: "res", id: compactId, status: 200, headers: { "content-type": "application/json" } });
-  dc.emitServerFrame({ t: "res_e", id: compactId });
+  dc.emitServerFrame({ t: "res_e", off:0, id: compactId });
   const compactRes = await pCompact;
   assert.equal(compactRes.status, 200);
 
@@ -420,11 +425,11 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   await h.advanceTime(6000);
   assert.equal(h.nativeCalls.filter((c) => c.url === "/api/chat").length, 0, "chat without client_msg_id must NOT fast-fallback");
   dc.emitServerFrame({ t: "res", id: unsafeId, status: 200, headers: {} });
-  dc.emitServerFrame({ t: "res_e", id: unsafeId });
+  dc.emitServerFrame({ t: "res_e", off:0, id: unsafeId });
   assert.equal((await pChatUnsafe).status, 200);
 
   // 3. Non-idempotent POST failing in waitForBufferLow BEFORE send is rejected
-  dc.bufferedAmount = 1048576;
+  dc.bufferedAmount = 262144;
   h.sentFrames.length = 0;
   h.nativeCalls.length = 0;
   const pTaskPreFail = h.transport.request("/api/tasks", {
@@ -441,13 +446,13 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   const h2 = createHarness();
   await h2.connectAndOpen();
   const dc2 = h2.dc;
-  dc2.bufferedAmount = 1048576;
+  dc2.bufferedAmount = 262144;
   const body1 = new Uint8Array(70 * 1024);
   const body2 = new Uint8Array(70 * 1024);
   const pUp1 = h2.transport.request("/api/uploads/sessions/s1/chunks/0", { method: "PUT", body: body1 });
   const pUp2 = h2.transport.request("/api/uploads/sessions/s1/chunks/1", { method: "PUT", body: body2 });
   await h2.flushMicrotasks();
-  assert.equal(h2.sentFrames.length, 0, "both concurrent uploads must wait while bufferedAmount >= 1 MiB");
+  assert.equal(h2.sentFrames.length, 0, "both concurrent uploads must wait while bufferedAmount >= 256 KiB");
 
   dc2.emitLow(0);
   await h2.flushMicrotasks();
@@ -455,7 +460,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   assert.equal(endFrames.length, 2, "both concurrent paused uploads must complete sending on bufferedamountlow");
   for (const ef of endFrames) {
     dc2.emitServerFrame({ t: "res", id: ef.frame.meta.id, status: 200, headers: {} });
-    dc2.emitServerFrame({ t: "res_e", id: ef.frame.meta.id });
+    dc2.emitServerFrame({ t: "res_e", off:0, id: ef.frame.meta.id });
   }
   const [resUp1, resUp2] = await Promise.all([pUp1, pUp2]);
   assert.equal(resUp1.status, 200);
