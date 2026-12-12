@@ -14,9 +14,9 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Si
    - Sending a follow-up message (`task_send` or direct Task chat) to `Running`, `NeedsInput`, `Done`, or `Failed` cleanly resumes the Worker (`--resume` on its CLI session); only `Cancelled` rejects follow-ups.
    - On restart, orphaned `Running` Job tasks recover safely to `NeedsInput` rather than silently hanging or blindly re-executing side effects.
 3. **Pure External CLI Workers + Native MCP Passthrough (`src/cli_worker.sdr`, `src/mcp.sdr`, `src/runtime.sdr`)**:
-   - Delegates execution directly to `cli:agy`, `cli:claude`, `cli:codex` (or custom commands via `$LOOM_TASK_PROMPT`) over piped `sys.proc.spawn` streaming with a Stall Watchdog (silent model/protocol hang detection when no tool call is open) and a configurable sliding inactivity timeout `cli_worker_timeout_ms` (default 30 min without output; `0` disables while keeping the Stall Watchdog).
+   - Delegates execution directly to `cli:agy`, `cli:claude`, `cli:pi`, `cli:codex` (or custom commands via `$LOOM_TASK_PROMPT`) over piped `sys.proc.spawn` streaming with a Stall Watchdog (silent model/protocol hang detection when no tool call is open) and a configurable sliding inactivity timeout `cli_worker_timeout_ms` (default 30 min without output; `0` disables while keeping the Stall Watchdog).
    - Persists `cliSessionId` (`conversation_id` / `session_id` / `thread_id`) for true `--resume`, streams live progress over SSE, serializes concurrent follow-ups via per-task `MVar` locks, and terminates child process groups (`SigTerm` -> `SigKill`) on `cancel`.
-   - Passes `[[mcp_servers]]` straight into each CLI's native MCP runtime: `agy --settings`, `claude --mcp-config`, and `codex -c mcp_servers.*` (including `@playwright/mcp` browser automation and the included zero-dependency macOS Computer Use MCP server in `tools/macos-computer-use/`).
+   - Passes `[[mcp_servers]]` straight into each CLI's native MCP runtime: `agy --settings`, `claude --mcp-config`, Pi MCP registration, and `codex -c mcp_servers.*` (including `@playwright/mcp` browser automation and the included zero-dependency macOS Computer Use MCP server in `tools/macos-computer-use/`).
    - Optional `isolate_branch: true` on `task_create` spins up an isolated `git worktree` under `<dataDir>/worktrees/<tid>` on branch `loom/<tid>`, previewable in WebUI via `GET /api/tasks/:tid/diff`.
 4. **Unified Trigger Primitive (`TriggerTask`, `src/schedule.sdr`, `src/daemon.sdr`)**:
    - One `Trigger` model covers one-shot reminders (`at` / `in_minutes`), recurring schedules (`cron` with 5-field expressions, `@hourly`/`@daily`/`@weekly`/`@monthly`, and timezone offsets), and periodic watchers (`every` / `interval_ms`).
@@ -25,7 +25,7 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Si
    - **Zero-LLM Context Handover** triggers only on real context pressure (`context_soft_cap`), model switch, or manual handover (no 5-minute cold-cache amnesia), paired with unified `search` across Router history and all Task transcripts plus 4 KB replaceable `WORKSPACE_MEMORY.md` and optional read-only `[[external_memories]]` mounts (e.g. still.fail & Hermes `§`-delimited memories with `exclude_contains` filtering).
    - **Flat `skills/` Directory + Read-Only `[[external_skills]]` Mounts**: Plain `<dataDir>/skills/<id>/SKILL.md` files (with starter `office-docs` auto-seeded if absent) plus optional read-only external skill directories (`max_depth`, hidden-dir skip, glob `exclude`, priority dedup `local > external`), hot-reloaded on every turn into both Router and fresh CLI Worker sessions as a `(name, path, description)` index; local Loom skills are projected via safe symlinks into `agy`, `codex`, and `claude`.
 6. **Multi-Account Quota Pool & 6-Platform IM Gateway (`src/accounts.sdr`, `src/im.sdr`, `src/im_send.sdr`)**:
-   - `still.fail`-compatible multi-account urgency-weighted load balancing, quota inspection, sticky sessions, and automatic 429/auth failover across `agy`, `claude`, `codex`, `openai`, and `anthropic`.
+   - `still.fail`-compatible multi-account urgency-weighted load balancing, quota inspection, sticky sessions, and automatic 429/auth failover across `agy`, `claude`, `pi`, `codex`, `openai`, and `anthropic`.
    - Built-in IM adapters for WeChat Personal iLink Bot (QR scan, zero public IP), Telegram long polling, Slack Socket Mode, WeCom AI Bot WebSocket, Feishu Event Webhook, and generic signed Webhook — with per-channel allowlists, direct chat/thread-to-Task binding (`/bind <task_id>`, `/unbind`), and zero-token slash commands (`/status`, `/tasks`, `/cancel`, `/handover`, `/accounts`).
 7. **Focused 5-View Pure-Flat Carafe WasmGC WebUI (`ui/`, `src/webui.sdr`)**:
    - Five focused views: **Router** (main chat + Handover + Needs Input cards), **Task** (isolated transcript + Git Diff + follow-up composer), **Accounts**, **IM**, and **Settings** (with Workspace Memory & Trigger tick built in).
@@ -39,10 +39,10 @@ A lightweight, **sessionless, task-centric personal agent** written in pure **Si
 - `runtime.sdr` — `Send`-safe `RuntimeHub` (interruptible Router actor state, per-task `MVar` locks, live worker & active `Child` process-group registry, SSE progress, outbound IM sinks)
 - `accounts.sdr` — Multi-account CLI home isolation, quota parsing, urgency-weighted scheduling, and sticky/failover pool
 - `im_send.sdr` / `im.sdr` — Outbound & inbound IM adapters (WeChat iLink, Telegram, Slack, WeCom, Feishu, Webhook), durable receipts, thread bindings, and zero-token slash commands
-- `cli_worker.sdr` / `mcp.sdr` — Streaming external CLI Worker engine (`agy`, `claude`, `codex`, custom) with `--resume` and native MCP config passthrough
+- `cli_worker.sdr` / `mcp.sdr` — Streaming external CLI Worker engine (`agy`, `claude`, `pi`, `codex`, custom) with `--resume` and native MCP config passthrough
 - `dev_tools.sdr` — Git worktree isolation/diff, thin `http_request`, and webhook notifier
 - `store.sdr` — `loom.toml`, append-only JSONL transcripts, atomic Task JSON, monotonic ID allocation, memory & notifications
-- `provider.sdr` — OpenAI/Anthropic HTTP/HTTPS (with multimodal image blocks), CLI providers (`agy`/`codex`/`claude`), and `mock`
+- `provider.sdr` — OpenAI/Anthropic HTTP/HTTPS (with multimodal image blocks), CLI providers (`agy`/`pi`/`codex`/`claude`), and `mock`
 - `worker.sdr` / `router.sdr` / `daemon.sdr` / `handover.sdr` / `skills.sdr` / `webui.sdr` / `main.sdr`
 
 ## Quick Start
@@ -116,14 +116,40 @@ fallback = true
 priority = 1
 ```
 
+### Google AI Ultra via Pi
+
+Install the official Pi CLI (tested with 1.10.0). Add an isolated account and run
+`loom account-login pi-ultra`. Pi stores and renews its OAuth credentials in
+`~/.loom/homes/pi-ultra/pi/`. Sign in again when Google requires it.
+
+```toml
+[[accounts]]
+id = "pi-ultra"
+provider = "pi"
+home = "homes/pi-ultra"
+max_concurrent_sessions = 8
+# Optional per-account exclusions
+disabled_models = ["gemini-4-carbon", "gemini-3.5-flash-lite"]
+```
+
+The Router and Workers can select Pi for Gemini 4 Hydrogen, Neon and Carbon
+and Gemini 3.5 Flash-Lite. The example enables Hydrogen and Neon.
+Pi uses `google-ai-ultra/<model>` and a separate `--thinking` option.
+All four models share the [Google partner allowance](https://ai.dev/connect),
+independent of Antigravity. Scheduled checks use `pi auth check`.
+`loom accounts --probe-pi` sends one small request per enabled Pi account,
+consuming allowance. For isolated profiles, a successful request is reported
+as `quota=ok` for one hour. Otherwise Pi reports no balance (`unsupported`).
+No remaining percentage or reset time is inferred.
+
 ## Configuration (`~/.loom/loom.toml`)
 
 ```toml
 # Official CLI providers (zero extra API key needed, reuses your local logged-in CLI):
-provider = "agy"                  # "agy" | "codex" | "claude" | "openai" | "anthropic" | "mock"
+provider = "agy"                  # "agy" | "codex" | "claude" | "pi" | "openai" | "anthropic" | "mock"
 model = ""                        # optional model override; empty uses CLI default
 search_cli = "auto"               # "auto" | "agy" | "codex" | "claude" (used by `web_search` tool)
-default_worker_backend = "cli:agy" # "cli:agy" | "cli:claude" | "cli:codex"
+default_worker_backend = "cli:agy" # "cli:agy" | "cli:claude" | "cli:pi" | "cli:codex"
 cli_worker_timeout_ms = 1800000   # 30 min sliding inactivity timeout without output (0 = disabled)
 notify_macos = false              # optional osascript fallback for headless CLI use (WebUI uses native browser notifications)
 notify_webhook = ""               # optional Feishu bot or generic JSON webhook URL
@@ -131,7 +157,7 @@ auth_token = ""                   # optional WebUI/API bearer/cookie token (or s
 context_soft_cap = 120000
 max_tool_output_bytes = 12288
 
-# MCP servers passed directly into `agy --settings`, `claude --mcp-config`, and `codex -c`:
+# MCP servers passed directly into `agy --settings`, `claude --mcp-config`, Pi MCP registration, and `codex -c`:
 [[mcp_servers]]
 name = "browser"
 command = "npx"

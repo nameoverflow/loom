@@ -17,7 +17,7 @@ Loom 是纯 Sidra 编写的单二进制、无会话（sessionless）、以 Task 
 
 ## 常用配置（`~/.loom/loom.toml`）
 
-- 顶层常用键：`provider`（`agy`/`claude`/`codex`/`openai`/`anthropic`/`mock`）、`model`、`thinking_level`（`low`|`medium`|`high`|`xhigh`|`max`）、`default_worker_backend`、`search_cli`、`cli_worker_timeout_ms`（滑动无活动超时，默认 30m，`0` 禁用）、`context_soft_cap` / `cache_ttl_ms` / `cold_cache_token_threshold`（`0` 按 Provider 自动，`< 0` 禁用冷缓存触发）、`ui_lang`、`auth_token`（或环境变量 `LOOM_AUTH_TOKEN`）。
+- 顶层常用键：`provider`（`agy`/`claude`/`codex`/`pi`/`openai`/`anthropic`/`mock`）、`model`、`thinking_level`（`low`|`medium`|`high`|`xhigh`|`max`）、`default_worker_backend`、`search_cli`、`cli_worker_timeout_ms`（滑动无活动超时，默认 30m，`0` 禁用）、`context_soft_cap` / `cache_ttl_ms` / `cold_cache_token_threshold`（`0` 按 Provider 自动，`< 0` 禁用冷缓存触发）、`ui_lang`、`auth_token`（或环境变量 `LOOM_AUTH_TOKEN`）。
 - 数组配置段：`[[accounts]]`（多账号配额池）、`[[im_channels]]`（Telegram/Slack/WeCom/Feishu/Webhook；个人微信凭证存于 `wechat_<name>.json`）、`[[mcp_servers]]`、`[[external_memories]]`、`[[external_skills]]`。
 
 ## 常用 CLI 与 IM 命令
@@ -27,7 +27,7 @@ loom serve [--host 127.0.0.1] [--port 7420] [--auth-token <tok>] [--hmr --ui-dir
 loom dev --source ~/code/loom [--host 127.0.0.1] [--port 7420] [--test-gate]
 loom service install [--dev --source ~/code/loom --test-gate] | status | uninstall
 loom chat [message...] | tasks | search <q> | show <tid> | send <tid> <msg>
-loom accounts [--refresh] | account-login <id> | wechat-login [name] [--space <space_id>]
+loom accounts [--refresh | --probe-pi] | account-login <id> | wechat-login [name] [--space <space_id>]
 loom jobs | job notify "<msg>" | job log <jid> | job stop <jid>
 loom handover [note] | skills | memory | trigger-tick
 ```
@@ -36,6 +36,7 @@ loom handover [note] | skills | memory | trigger-tick
 
 ## 运维与排障速查
 
+- **Pi / Google AI Ultra**：`loom account-login <id>` 登录或续登，独立凭证位于 `<home>/pi/`。`loom accounts --probe-pi` 对每个启用的 Pi 账号发一次小请求，消耗少量额度；Pi 不返回剩余百分比。
 - **服务状态与日志**：`loom service status`、`curl -s http://127.0.0.1:7420/api/health`、`~/.loom/logs/loom.stderr.log`、`~/.loom/dev_reload.json`（LaunchAgent plist：`~/Library/LaunchAgents/com.loom.agent.plist`）。
 - **`loom dev` 热重载**：检测到后端改动后会先编 Staging，等待活跃任务排空（`pending_reload`）再切换并探活回滚；如需立即切换可调用 `POST /api/dev/reload`。
 - **重启后任务变 `NeedsInput`**：崩溃保护机制，避免盲目重放副作用；直接向该任务续发消息即可通过 `cliSessionId` 无缝恢复。
