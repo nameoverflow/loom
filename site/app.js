@@ -97,9 +97,13 @@
   function resizeCanvas() {
     if (!stageEl || !canvas) return;
     var rect = canvas.getBoundingClientRect();
+    // A transient zero-width viewport would destroy fork positions on restore.
+    var width = Math.round(rect.width);
+    var height = Math.round(rect.height);
+    if (!width || !height) return;
     var previousWidth = sim.w;
-    sim.w = Math.round(rect.width);
-    sim.h = Math.round(rect.height);
+    sim.w = width;
+    sim.h = height;
     var scale = sim.w / previousWidth;
     sim.forks.forEach(function (f) {
       f.startX *= scale;
