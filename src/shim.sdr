@@ -6,7 +6,7 @@
 /// - `loom shim` owns the real CLI child's `stdin`/`stdout`/`stderr`, persists every line
 ///   with a strictly increasing `offset` to `<dataDir>/runners/<id>.log` (JSONL),
 ///   maintains `<dataDir>/runners/<id>.meta.json`, and serves an `AF_UNIX` control socket
-///   at `<dataDir>/runners/<id>.sock`.
+///   at `runnerSockPath(dataDir, id)`.
 /// - Control plane (`loom serve`) can disconnect cleanly during hot-reload/restart and
 ///   re-attach (`attach(from_offset)`) to replay any missed events gap-free and resume
 ///   live streaming, in-flight `write_stdin` steering, and process-group `cancel`.
@@ -31,15 +31,16 @@ use sys.ffi.{
     withStack, writeI32Le, writeI64Le, writeU16Le,
 }
 use sys.fs.{
-    chmod, fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, readDir, readFile,
-    readFileBytes, removeFile, renameFile, writeFile, writeFileAtomic, writeFileBytes,
+    chmod, fileExists, fileMtimeMs, isDir, mkdirAll, readDir, readFile,
+    readFileBytes, removeFile, writeFileAtomic, writeFileAtomicMode,
 }
 use sys.proc.{
-    Child, Command, EnvMode, Exited, InheritEnv, Null, OverrideEnv, Pipe, Piped, ReplaceEnv,
+    Child, Command, EnvMode, Exited, ExitStatus, InheritEnv, Null, OverrideEnv, Pipe, Piped, ReplaceEnv,
     SigKill, SigTerm, Signaled, childPid, childSignal, childStderr, childStdin, childStdout,
-    childWait, cmdCwd, cmdEnv, cmdEnvMode, cmdOwnGroup, cmdStdio, command,
-    pipeClose, pipeReadBytes, pipeWrite, spawn as procSpawn,
+    childTryWait, childWait, childWaitTimeout, exit as procExit, cmdCwd, cmdEnv, cmdEnvMode, cmdOwnGroup, cmdStdio, command,
+    pipeClose, pipeRead, pipeReadBytes, pipeWrite, spawn as procSpawn,
 }
+use sys.io.{eprintLn}
 use sys.time.{monotonicMs, nowMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use codec.{LenientFromVal, ToVal, fromVal, toVal}
@@ -1631,8 +1632,28 @@ def drainPipeToShimLog(st: ShimServerState, pipeOpt: Option Pipe, evType: String
     ()
 }
 
+/// This entry point runs before configuration loading. Only the shim itself
+/// writes to this diagnostic pipe; CLI stdout/stderr go to the event log.
+pub def runShimCommand(args: List String): Void = match parseShimArgs(args) {
+    Err(e) -> {
+        eprintLn("shim error: " + e);
+        procExit(2)
+    },
+    Ok(opts) -> match runShimServerWithProgress(opts, (stage: String) -> eprintLn("shim: " + stage)) {
+        Ok(()) -> (),
+        Err(e) -> {
+            eprintLn("shim server error: " + e);
+            procExit(1)
+        },
+    },
+}
+
 /// Run the persistent `loom shim` server hosting one CLI child process in its own process group.
-pub def runShimServer(opts: ShimServerOpts): Result Void String = {
+pub def runShimServer(opts: ShimServerOpts): Result Void String =
+    runShimServerWithProgress(opts, (_) -> ())
+
+def runShimServerWithProgress(opts: ShimServerOpts, stage: (String) -> Void): Result Void String = {
+    stage("preparing runner files");
     let logDir = pathDirname(opts.logPath);
     if (logDir != "" && logDir != ".") {
         let _ = mkdirAll(logDir)?;
@@ -1689,6 +1710,7 @@ pub def runShimServer(opts: ShimServerOpts): Result Void String = {
 
     let baseCmd = cmdStdio(cmdOwnGroup(command(opts.program, opts.args), true), Piped, Piped, Piped);
     let childCmd0 = if (opts.cwd != "") cmdCwd(baseCmd, opts.cwd) else baseCmd;
+    stage("spawning CLI");
     let spawnRes = if (opts.program == "") {
         Err("cannot spawn empty program name")
     } else if (strContains(opts.program, "/") && !fileExists(opts.program)) {
@@ -1710,9 +1732,10 @@ pub def runShimServer(opts: ShimServerOpts): Result Void String = {
     mvarSetLocal(st.childBox, Some(child));
     atomicStore(st.childPidAtom, cPid);
     mvarSetLocal(st.stdinBox, childStdin(child));
+    stage("syncing start event");
     let _ = emitShimEvent(st, "started", [("pid", VInt(cPid)), ("shim_pid", VInt(st.shimPid))], true);
-    let initMeta = snapshotMetaLocked(st);
-    persistMetaSnapshot(opts.metaPath, initMeta);
+    stage("writing initial metadata");
+    let initMeta = writeFileAtomic(opts.metaPath, encodeShimMeta(snapshotMetaLocked(st)));
 
     let outDone: MVar Void = mvarNew(());
     let errDone: MVar Void = mvarNew(());
@@ -1742,7 +1765,16 @@ pub def runShimServer(opts: ShimServerOpts): Result Void String = {
         mvarPut(st.exitDoneBox, ())
     });
 
-    let listener = match unixListen(opts.sockPath) {
+    // Publish only after the child, replay stream and recovery metadata exist.
+    // An init failure uses the same single childWait owner as normal shutdown.
+    let listen = match initMeta {
+        Err(e) -> Err(e),
+        Ok(()) -> {
+            stage("binding control socket");
+            unixListen(opts.sockPath)
+        },
+    };
+    let listener = match listen {
         Ok(l) -> l,
         Err(listenErr) -> {
             let _ = cancelShimChild(st);
@@ -1779,7 +1811,16 @@ pub def runShimServer(opts: ShimServerOpts): Result Void String = {
                         if (nowMono - @lastMetaSyncMono >= 15000) {
                             lastMetaSyncMono <- nowMono;
                             let meta = snapshotMetaLocked(st);
-                            if (meta.alive) {
+                            if (meta.alive && !fileExists(opts.sockPath)) {
+                                // A detached server keeps its listener. Only a lost pathname
+                                // makes future control/reattachment impossible. Let any live
+                                // turn finish while its owner still holds the context.
+                                let ctxPath = runnerCtxPath(pathDirname(pathDirname(opts.metaPath)), opts.id);
+                                if (!fileExists(ctxPath)) {
+                                    let _ = cancelShimChild(st);
+                                    looping <- false
+                                }
+                            } else if (meta.alive) {
                                 persistMetaSnapshot(opts.metaPath, meta)
                             }
                         }
@@ -1905,8 +1946,11 @@ pub def shimAckDone(sockPath: String, force: Bool): Result Void String = {
     Ok(())
 }
 
-pub def shimStatus(sockPath: String): Result ShimStatus String = {
-    let v = shimRpcRequest(sockPath, VObj([("cmd", VStr("status"))]), 3000)?;
+pub def shimStatus(sockPath: String): Result ShimStatus String =
+    shimStatusTimed(sockPath, 3000)
+
+def shimStatusTimed(sockPath: String, timeoutMs: Int): Result ShimStatus String = {
+    let v = shimRpcRequest(sockPath, VObj([("cmd", VStr("status"))]), timeoutMs)?;
     Ok(ShimStatus {
         id: valStr(v, "id", ""),
         shimPid: valInt(v, "shim_pid", 0),
@@ -2062,67 +2106,121 @@ pub def cleanupStaleRunnersExcluding(dataDir: String, skipIds: List String): Int
 pub def cleanupStaleRunners(dataDir: String): Int =
     cleanupStaleRunnersExcluding(dataDir, Nil)
 
-/// Ensure `<dataDir>/dev-bin/loom-shim` exists as an isolated binary copy so `loom dev` binary swaps
-/// never disrupt running shim processes.
+/// Use a private, exclusively-created inode and set its executable mode before
+/// rename. This also preserves the exact signed image across concurrent copies.
+pub def copyExecutableAtomic(srcPath: String, dstPath: String): Result Void String = {
+    let raw = readFileBytes(srcPath)?;
+    writeFileAtomicMode(dstPath, bytesToString(raw), 0o755)
+}
+
+/// A dev supervisor supplies an already published copy. Standalone serve
+/// publishes once per boot, never trusting size/mtime to identify an image.
 pub def ensureShimBinary(dataDir: String): String = {
-    let envBin = match getEnv("LOOM_SHIM_BIN") {
-        Some(p) if (strTrim(p) != "" && fileExists(strTrim(p))) -> strTrim(p),
-        _ -> "",
-    };
-    if (envBin != "") {
-        envBin
-    } else if (strTrim(dataDir) == "") {
-        match exePath() {
-            Some(p) if (fileExists(p)) -> p,
-            _ -> "",
-        }
-    } else {
-        let devBinDir = pathJoin(dataDir, "dev-bin");
-        let shimBin = pathJoin(devBinDir, "loom-shim");
-        match exePath() {
-            Some(curExe) if (fileExists(curExe)) -> {
-                let needCopy = if (!fileExists(shimBin)) {
-                    true
-                } else {
-                    let sizeOk = match (fileSize(curExe), fileSize(shimBin)) {
-                        (Some(a), Some(b)) -> a == b,
-                        _ -> false,
-                    };
-                    let mtimeOk = match (fileMtimeMs(curExe), fileMtimeMs(shimBin)) {
-                        (Ok(mtExe), Ok(mtShim)) -> mtShim >= mtExe,
-                        _ -> false,
-                    };
-                    !sizeOk || !mtimeOk
+    let configured = match getEnv("LOOM_SHIM_BIN") { Some(p) -> strTrim(p), None -> "" };
+    let dir = pathJoin(dataDir, "dev-bin");
+    let dest = pathJoin(dir, "loom-shim");
+    if (configured != "" && fileExists(configured)) configured
+    else match exePath() {
+        Some(src) if (fileExists(src)) -> {
+            if (strTrim(dataDir) == "" || src == dest) src
+            else {
+                let published = match mkdirAll(dir) {
+                    Err(e) -> Err(e),
+                    Ok(()) -> copyExecutableAtomic(src, dest),
                 };
-                if (needCopy) {
-                    let _ = mkdirAll(devBinDir);
-                    match readFileBytes(curExe) {
-                        Ok(raw) -> {
-                            let tmp = shimBin + ".tmp." + intToStr(currentPid()) + "." + intToStr(monotonicMs());
-                            match writeFileBytes(tmp, raw) {
-                                Ok(()) -> {
-                                    let _ = chmod(tmp, 493);
-                                    match renameFile(tmp, shimBin) {
-                                        Ok(()) -> (),
-                                        Err(_) -> {
-                                            let _ = removeFile(tmp);
-                                            ()
-                                        },
-                                    }
-                                },
-                                Err(_) -> {
-                                    let _ = removeFile(tmp);
-                                    ()
-                                },
-                            }
-                        },
-                        Err(_) -> (),
+                match published {
+                    Ok(()) -> dest,
+                    Err(e) -> {
+                        eprintLn("cannot publish " + dest + " (" + e + "), using " + src);
+                        src
+                    },
+                }
+            }
+        },
+        _ -> if (fileExists(dest)) dest else "",
+    }
+}
+
+/// Drain concurrently so a verbose loader cannot fill stderr and block exec.
+/// Keep a bounded tail even when a descendant inherits the descriptor.
+def drainShimDiagnostics(child: Child, tail: MVar String, done: AtomicInt): Void = {
+    match childStderr(child) {
+        None -> (),
+        Some(pipe) -> {
+            let reading = cell true;
+            while (@reading) {
+                match pipeRead(pipe, 4096) {
+                    Ok(chunk) if (chunk != "") -> {
+                        let text = mvarTake(tail) + chunk;
+                        let n = strLen(text);
+                        mvarPut(tail, if (n <= 4096) text else strSlice(text, n - 4096, n))
+                    },
+                    _ -> reading <- false,
+                }
+            };
+            pipeClose(pipe)
+        },
+    };
+    atomicStore(done, 1)
+}
+
+def shimExitLabel(status: ExitStatus): String = match status {
+    Exited(code) -> "exit code " + intToStr(code),
+    Signaled(sig) -> "signal " + intToStr(sig),
+}
+
+/// Own waitpid during startup. Transfer ownership to a background waiter only
+/// after the expected process has answered a real control-plane request.
+def awaitShimStartup(child: Child, id: String, sock: String): Result Void String = {
+    let started = monotonicMs();
+    let deadline = started + 15000;
+    let pid = childPid(child);
+    let tail = mvarNew("");
+    let drained = atomicNew(0);
+    let _ = spawn(() -> drainShimDiagnostics(child, tail, drained));
+    let ready = cell false;
+    let failure = cell "";
+    let lastProbe = cell "no socket";
+    while (!@ready && @failure == "" && monotonicMs() < deadline) {
+        match childTryWait(child) {
+            Err(e) -> failure <- "waitpid failed: " + e,
+            Ok(Some(status)) -> failure <- "exited before ready (" + shimExitLabel(status) + ")",
+            Ok(None) -> {
+                if (fileExists(sock)) {
+                    match shimStatusTimed(sock, 300) {
+                        Ok(st) if (st.id == id && st.shimPid == pid) -> ready <- true,
+                        Ok(st) -> lastProbe <- "unexpected responder pid=" + intToStr(st.shimPid),
+                        Err(e) -> lastProbe <- e,
                     }
                 };
-                if (fileExists(shimBin)) shimBin else curExe
+                if (!@ready) { sleepMs(15) }
             },
-            _ -> if (fileExists(shimBin)) shimBin else "",
         }
+    };
+    if (@ready) {
+        let _ = spawn(() -> { let _ = childWait(child); () });
+        Ok(())
+    } else {
+        if (@failure == "") {
+            failure <- "startup timed out (" + @lastProbe + ", socket=" + sock + ")";
+            let _ = childSignal(child, SigKill);
+            match childWaitTimeout(child, 1000) {
+                Ok(Some(status)) -> failure <- @failure + ", " + shimExitLabel(status),
+                Ok(None) -> {
+                    let _ = spawn(() -> { let _ = childWait(child); () });
+                    ()
+                },
+                Err(e) -> failure <- @failure + ", waitpid failed: " + e,
+            }
+        };
+        // Most exits have already closed stderr. Bound the drain if a
+        // descendant kept the write end open.
+        let until = monotonicMs() + 200;
+        while (atomicLoad(drained) == 0 && monotonicMs() < until) { sleepMs(2) };
+        let detail = strTrim(mvarReadLocal(tail));
+        Err("shim " + id + " pid=" + intToStr(pid) + " " + @failure
+            + " after " + intToStr(monotonicMs() - started) + "ms"
+            + (if (detail == "") "" else " — " + detail))
     }
 }
 
@@ -2141,7 +2239,9 @@ pub def spawnShimWrappedCommand(
     let _ = ensureSockParentDir(dataDir, sockP)?;
     let logP = runnerLogPath(dataDir, safeId);
     let metaP = runnerMetaPath(dataDir, safeId);
-    let _ = removeFile(sockP);
+    if (fileExists(sockP)) {
+        Err("runner socket already exists: " + sockP)?
+    };
     let cwdArgs = match childCmd.cwd {
         Some(d) if (strTrim(d) != "") -> ["--cwd", strTrim(d)],
         _ -> Nil,
@@ -2155,39 +2255,12 @@ pub def spawnShimWrappedCommand(
         cmdOwnGroup(cmdEnvMode(command(shimBin, fullArgs), childCmd.env), true),
         Null,
         Null,
-        Null
+        Piped
     ));
-    let shimChild = procSpawn(baseShim)?;
-    // Reap shimChild in background only if it exits while this `loom serve` instance is still alive;
-    // when `loom serve` drains and exits, `loom shim` keeps running and gets reparented to PID 1.
-    let _ = spawn(() -> {
-        let _ = childWait(shimChild);
-        ()
-    });
-    // Wait up to 5s for the shim Unix socket to become connectable.
-    let deadline = monotonicMs() + 5000;
-    let ready = cell false;
-    let lastErr = cell "shim socket did not become ready";
-    while (!@ready && monotonicMs() < deadline) {
-        if (fileExists(sockP)) {
-            match unixConnect(sockP) {
-                Ok(probe) -> {
-                    unixClose(probe);
-                    ready <- true
-                },
-                Err(e) -> {
-                    lastErr <- e;
-                    sleepMs(15)
-                },
-            }
-        } else {
-            sleepMs(15)
-        }
+    let shimChild = match procSpawn(baseShim) {
+        Ok(child) -> child,
+        Err(e) -> Err("cannot launch shim " + shimBin + ": " + e)?,
     };
-    if (@ready) {
-        Ok((shimChild, sockP, logP, metaP))
-    } else {
-        let _ = childSignal(shimChild, SigKill);
-        Err(@lastErr)
-    }
+    let _ = awaitShimStartup(shimChild, safeId, sockP)?;
+    Ok((shimChild, sockP, logP, metaP))
 }
