@@ -1,4 +1,3 @@
-// Ordinary (non-hibernating) sockets. On eviction both endpoints must rebind.
 const bytes = (s) => new TextEncoder().encode(s);
 const b64 = (b) =>
   btoa(String.fromCharCode(...new Uint8Array(b)))
@@ -76,112 +75,171 @@ export function validFrame(m, expected, room) {
     Number.isSafeInteger(m.exp)
   );
 }
+
+// Only socket metadata survives hibernation. Never attach frames or write room data to SQLite.
 export class Room {
-  constructor() {
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.sockets = new Map();
     this.routes = new Map();
-    this.joins = [];
-    this.failures = 0;
-    this.open = 0;
+    for (const ws of ctx.getWebSockets()) {
+      const state = ws.deserializeAttachment();
+      if (!state || state.phase === "closed") continue;
+      this.sockets.set(ws, state);
+      if (state.phase === "node") {
+        this.host = ws;
+        this.policy = state.policy;
+      } else if (state.policy && !this.host) this.policy = state.policy;
+      if (state.phase === "device") this.routes.set(state.sid, ws);
+    }
   }
-  fetch(req) {
-    if (this.open >= 20) return new Response(null, { status: 429 });
+
+  save(ws, state) {
+    ws.serializeAttachment(state);
+    this.sockets.set(ws, state);
+  }
+
+  close(ws, code = 1008) {
+    const state = this.sockets.get(ws);
+    if (!state) return;
+    this.sockets.delete(ws);
+    ws.serializeAttachment({ phase: "closed" });
+    if (this.host === ws) {
+      this.host = null;
+      for (const device of this.routes.values()) this.close(device);
+      // Keep the key pin and join limits across a rebind while challenges are pending.
+      for (const [pending, challenge] of this.sockets) {
+        challenge.policy = this.policy;
+        this.save(pending, challenge);
+      }
+    } else if (state.phase === "device") {
+      this.routes.delete(state.sid);
+      if (this.host && state.room.startsWith("i_") && code !== 1000) {
+        const host = this.sockets.get(this.host);
+        host.policy.failures++;
+        this.save(this.host, host);
+      }
+    }
+    try {
+      ws.close(code);
+    } catch {}
+  }
+
+  webSocketClose(ws) {
+    this.close(ws);
+  }
+  webSocketError(ws) {
+    this.close(ws);
+  }
+
+  expire() {
+    const now = Date.now();
+    for (const [ws, state] of this.sockets) {
+      if (now >= state.deadline) this.close(ws);
+    }
+  }
+
+  // A single alarm replaces per-socket timers, which would pin the object in memory.
+  // Bind, join and ping only extend deadlines, so an early alarm can simply recheck.
+  async alarm() {
+    this.expire();
+    if (this.sockets.size) {
+      await this.ctx.storage.setAlarm(Math.min(...Array.from(this.sockets.values(), (s) => s.deadline)));
+    }
+  }
+
+  async fetch(req) {
+    this.expire();
+    if (this.sockets.size >= 20) return new Response(null, { status: 429 });
     const room = new URL(req.url).searchParams.get("room");
     const [client, ws] = Object.values(new WebSocketPair());
-    ws.accept();
-    this.open++;
-    const send = (m) => ws.send(text(m));
     const nonce = random(),
-      id = random();
-    let phase = "challenge",
-      sid,
-      timer,
-      deadline;
-    const close = (code = 1008) => {
-      if (phase === "closed") return;
-      phase = "closed";
-      this.open--;
-      clearTimeout(timer);
-      if (this.host === ws) {
-        this.host = null;
-        for (const route of this.routes.values()) route.close();
-      }
-      if (sid && this.routes.get(sid)?.ws === ws) {
-        if (room.startsWith("i_") && code !== 1000) this.failures++;
-        this.routes.delete(sid);
-      }
-      try {
-        ws.close(code);
-      } catch {}
-    };
-    const lease = (ms) => {
-      deadline = Date.now() + ms;
-      clearTimeout(timer);
-      timer = setTimeout(() => close(), ms);
-    };
-    lease(10000);
-    send({ t: "challenge", v: 1, ws: id, nonce, ttl: 10 });
-    ws.addEventListener("close", () => close());
-    ws.addEventListener("error", () => close());
-    ws.addEventListener("message", async ({ data }) => {
-      try {
-        if (Date.now() >= deadline || typeof data !== "string") return close();
-        const n = bytes(data).length;
-        if (n > 32768) return close(1009);
-        const m = JSON.parse(data);
-        if (text(m) !== data) return close();
-        if (phase === "challenge") {
-          if (m.v !== 1 || m.nonce !== nonce || m.ws !== id || m.room !== room) return close();
-          if (m.t === "bind") {
-            phase = "binding";
-            if (!(await verifyBind(m)) || phase !== "binding" || this.host || (this.ed && this.ed !== m.ed))
-              return close();
-            this.host = ws;
-            this.ed = m.ed;
-            phase = "node";
-            lease(90000);
-            return send({ t: "bound", lease: 90, heartbeat: 30 });
-          }
-          if (m.t !== "join" || !exact(m, "nonce room sid t v ws") || !token(m.sid, 22)) return close();
-          this.joins = this.joins.filter((x) => x > Date.now() - 60000);
-          if (
-            !this.host ||
-            this.joins.length >= 12 ||
-            this.routes.size >= 8 ||
-            this.routes.has(m.sid) ||
-            this.failures >= 5
-          ) {
-            send({ t: "error", code: "UNAVAILABLE", retry_after: 5 });
-            return close();
-          }
-          this.joins.push(Date.now());
-          phase = "device";
-          sid = m.sid;
-          lease(60000);
-          this.routes.set(sid, { ws, close, deadline, step: node(room) ? 2 : 0, total: 0 });
-          return send({ t: "joined", sid });
-        }
-        if (phase === "node" && data === '{"t":"ping"}') {
-          lease(90000);
-          return send({ t: "pong" });
-        }
-        if (phase !== "node" && phase !== "device") return close();
-        const route = this.routes.get(m.sid);
-        if (!route && phase === "node" && (m.t === "answer" || m.t === "pair.accept")) return; // reply raced a disconnect
-        if (
-          !route ||
-          Date.now() >= route.deadline ||
-          (phase === "device" && sid !== m.sid) ||
-          (route.step % 2 === 1) !== (phase === "node")
-        )
-          return close();
-        if ((route.step < 2 && n > 2048) || (route.total += n) > 73728) return close(1009);
-        if (!validFrame(m, ["pair.init", "pair.accept", "offer", "answer"][route.step], room)) return close();
-        (phase === "node" ? route.ws : this.host).send(data);
-        if (++route.step === 4) route.close(1000);
-      } catch {
-        close();
-      }
+      id = random(),
+      deadline = Date.now() + 10000;
+    this.ctx.acceptWebSocket(ws);
+    this.save(ws, {
+      phase: "challenge",
+      room,
+      nonce,
+      id,
+      deadline,
+      policy: this.host ? undefined : this.policy,
     });
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > deadline) await this.ctx.storage.setAlarm(deadline);
+    ws.send(text({ t: "challenge", v: 1, ws: id, nonce, ttl: 10 }));
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws, data) {
+    this.expire();
+    const state = this.sockets.get(ws);
+    if (!state) return;
+    const { phase, room } = state;
+    const close = (code) => this.close(ws, code);
+    const send = (m) => ws.send(text(m));
+    try {
+      if (typeof data !== "string") return close();
+      const n = bytes(data).length;
+      if (n > 32768) return close(1009);
+      const m = JSON.parse(data);
+      if (text(m) !== data) return close();
+      if (phase === "challenge") {
+        if (m.v !== 1 || m.nonce !== state.nonce || m.ws !== state.id || m.room !== room) return close();
+        if (m.t === "bind") {
+          state.phase = "binding";
+          if (!(await verifyBind(m)) || !this.sockets.has(ws) || Date.now() >= state.deadline || this.host)
+            return close();
+          if (this.policy && this.policy.ed !== m.ed) return close();
+          this.policy ??= { ed: m.ed, joins: [], failures: 0 };
+          this.host = ws;
+          this.save(ws, { phase: "node", room, deadline: Date.now() + 90000, policy: this.policy });
+          return send({ t: "bound", lease: 90, heartbeat: 30 });
+        }
+        if (m.t !== "join" || !exact(m, "nonce room sid t v ws") || !token(m.sid, 22)) return close();
+        const host = this.sockets.get(this.host);
+        if (host) host.policy.joins = host.policy.joins.filter((x) => x > Date.now() - 60000);
+        if (
+          !host ||
+          host.policy.joins.length >= 12 ||
+          this.routes.size >= 8 ||
+          this.routes.has(m.sid) ||
+          host.policy.failures >= 5
+        ) {
+          send({ t: "error", code: "UNAVAILABLE", retry_after: 5 });
+          return close();
+        }
+        host.policy.joins.push(Date.now());
+        this.save(this.host, host);
+        this.save(ws, {
+          phase: "device",
+          room,
+          sid: m.sid,
+          deadline: Date.now() + 60000,
+          step: node(room) ? 2 : 0,
+          total: 0,
+        });
+        this.routes.set(m.sid, ws);
+        return send({ t: "joined", sid: m.sid });
+      }
+      if (phase === "node" && data === '{"t":"ping"}') {
+        state.deadline = Date.now() + 90000;
+        this.save(ws, state);
+        return send({ t: "pong" });
+      }
+      if (phase !== "node" && phase !== "device") return close();
+      const device = this.routes.get(m.sid);
+      if (!device && phase === "node" && (m.t === "answer" || m.t === "pair.accept")) return;
+      const route = this.sockets.get(device);
+      if (!route || (phase === "device" && ws !== device) || (route.step % 2 === 1) !== (phase === "node"))
+        return close();
+      if ((route.step < 2 && n > 2048) || (route.total += n) > 73728) return close(1009);
+      if (!validFrame(m, ["pair.init", "pair.accept", "offer", "answer"][route.step], room)) return close();
+      (phase === "node" ? device : this.host).send(data);
+      if (++route.step === 4) this.close(device, 1000);
+      else this.save(device, route);
+    } catch {
+      close();
+    }
   }
 }

@@ -4,7 +4,7 @@ export default {
     const u = new URL(req.url);
     const deny = (status = 404) => new Response(null, { status });
     if (req.method !== "GET") return deny(405);
-    if (u.pathname === "/v1/info" && !u.search)
+    if ((u.pathname === "/" || u.pathname === "/v1/info") && !u.search && !req.headers.has("Upgrade"))
       return Response.json({ versions: [1], max_frame: 32768, attempt_ttl_s: 60 });
     const room = u.searchParams.get("room");
     if (

@@ -13,9 +13,11 @@ npm test
 npx wrangler@4 deploy --dry-run
 ~~~
 
-For a new deployment choose a unique Worker name and rate-limit namespace in
-wrangler.toml. To restrict browser origins, add the following table with the
-exact shell origins, separated by commas without spaces.
+The checked-in Worker serves `wss://signal.loomd.dev/v1/ws` and accepts browser
+connections from `https://app.loomd.dev`. Native nodes can omit Origin.
+For a new deployment change the Worker name, custom domain and rate-limit
+namespace in wrangler.toml. Set ORIGINS to the exact shell origins, separated
+by commas without spaces.
 
 ~~~toml
 [vars]
@@ -26,12 +28,13 @@ Run **npx wrangler@4 deploy** only in the target account. Set the node's
 remote.signal_url to wss://YOUR-WORKER/v1/ws. A reverse proxy can strip a
 custom path prefix before forwarding upgrades. Disable access logs for queries,
 frame bodies and request traces. No KV, D1, R2, account, TURN or origin binding
-is needed. The DO class uses the free-tier compatible SQLite class declaration
-but never writes to storage.
+is needed. The SQLite-backed Durable Object uses a single alarm for deadlines.
+WebSocket attachments hold only live handshake state and rate counters.
+No frame payloads or room records are written to SQLite.
 
 ## Wire contract
 
-GET /v1/info returns the version, frame size and attempt TTL. Upgrade
+GET / or /v1/info returns the version, frame size and attempt TTL. Upgrade
 GET /v1/ws?room=... with a full node ID or i_ followed by the invite ID.
 The challenge expires in 10 seconds. The node signs a bind covering the
 socket nonce, room and public key. Bind uses the domain loom/signal/1/bind,
@@ -44,8 +47,9 @@ Only canonical JSON text is accepted. See room.js and the local tests for
 exact keys, lengths and direction checks.
 
 The room forgets the route after the answer, either disconnect or 60 seconds.
-There is no hibernation recovery, history, arbitrary send or offline queue.
-Eviction requires a fresh connection and handshake. Rate limits are 30 upgrades
+The WebSocket Hibernation API restores active routes from socket attachments
+on wake. A disconnected socket requires a fresh handshake. There is no history,
+arbitrary send or offline queue. Rate limits are 30 upgrades
 per IP per minute at the edge, 12 joins per room per minute and eight pending
 routes. Each attempt allows up to 72 KiB, with 32 KiB per frame and 2 KiB per
 pairing message. Five failed invitation attempts require a new ticket.

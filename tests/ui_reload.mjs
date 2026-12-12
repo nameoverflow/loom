@@ -46,7 +46,7 @@ try {
       else checks++;
       const body = isIndex ? index.replace(JSON.stringify(initial), JSON.stringify(html)) : JSON.stringify(edge);
       const res = await shell(path, body);
-      assert.equal(res.headers.get("Cache-Control"), "no-store");
+      assert.equal(res.headers.get("Cache-Control"), isIndex ? "no-store, no-transform" : "no-store");
       assert.equal(res.headers.get("X-Loom-Shell"), "cf-edge");
       await route.fulfill({ body: await res.text(), headers: Object.fromEntries(res.headers) });
     });

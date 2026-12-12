@@ -1,0 +1,24 @@
+// Simulate eviction between every event. Only the runtime's sockets and alarm survive.
+import { Room as Implementation } from "../room.js";
+export { default } from "../worker.js";
+
+export class Room {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+  fetch(req) {
+    return new Implementation(this.ctx).fetch(req);
+  }
+  webSocketMessage(ws, message) {
+    return new Implementation(this.ctx).webSocketMessage(ws, message);
+  }
+  webSocketClose(ws, code, reason, clean) {
+    return new Implementation(this.ctx).webSocketClose(ws, code, reason, clean);
+  }
+  webSocketError(ws, error) {
+    return new Implementation(this.ctx).webSocketError(ws, error);
+  }
+  alarm() {
+    return new Implementation(this.ctx).alarm();
+  }
+}

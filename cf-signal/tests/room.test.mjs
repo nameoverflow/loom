@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Room, validFrame } from "../room.js";
+import { validFrame } from "../room.js";
 import { Miniflare } from "miniflare";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
@@ -15,15 +15,15 @@ test("reject extra fields, business, wrong stage and oversize", () => {
   ])
     assert.equal(validFrame(f, "pair.init", room), false);
 });
-test("local Worker and DO bind/join", { timeout: 8000 }, async (t) => {
+test("hibernating Room restores bind, join and frame order across wakeups", { timeout: 8000 }, async (t) => {
   const mf = new Miniflare({
     workers: [
       {
         name: "signal",
         modules: true,
         modulesRules: [{ type: "ESModule", include: ["**/*.js"] }],
-        scriptPath: fileURLToPath(new URL("../worker.js", import.meta.url)),
-        durableObjects: { ROOM: "Room" },
+        scriptPath: fileURLToPath(new URL("./wake.js", import.meta.url)),
+        durableObjects: { ROOM: { className: "Room", useSQLite: true } },
         compatibilityDate: "2025-06-01",
       },
     ],
@@ -31,6 +31,7 @@ test("local Worker and DO bind/join", { timeout: 8000 }, async (t) => {
   t.after(() => mf.dispose());
   const api = (p) => mf.dispatchFetch("https://signal.test" + p);
   assert.equal((await api("/api/state")).status, 404);
+  assert.deepEqual(await (await api("/")).json(), await (await api("/v1/info")).json());
   assert.equal((await api("/v1/info")).status, 200);
   async function open() {
     const { webSocket: ws } = await mf.dispatchFetch("https://signal.test/v1/ws?room=" + room, {
@@ -54,6 +55,8 @@ test("local Worker and DO bind/join", { timeout: 8000 }, async (t) => {
   }
   const n = await bind();
   assert.equal((await n.recv()).t, "bound");
+  n.ws.send(j({ t: "ping" }));
+  assert.equal((await n.recv()).t, "pong");
   const dup = await bind();
   assert.equal((await once(dup.ws, "close"))[0].code, 1008);
   const c = await open();
@@ -105,24 +108,25 @@ test("edge rate limit, origin and query allowlist before allocation", async () =
   assert.equal(r.headers.get("Retry-After"), "60");
   assert.equal(rooms, 0);
 });
-test("unbound socket expires and oversized or binary frames close", { timeout: 16000 }, async (t) => {
+test("unbound socket expires and oversized or binary frames close", { timeout: 30000 }, async (t) => {
   const mf = new Miniflare({
     modules: true,
     modulesRules: [{ type: "ESModule", include: ["**/*.js"] }],
     scriptPath: fileURLToPath(new URL("../worker.js", import.meta.url)),
-    durableObjects: { ROOM: "Room" },
+    durableObjects: { ROOM: { className: "Room", useSQLite: true } },
     compatibilityDate: "2025-06-01",
   });
   t.after(() => mf.dispose());
+  // Exercise the wire close frame directly, without the dispatchFetch socket proxy.
+  const url = new URL("/v1/ws?room=" + room, await mf.ready);
+  url.protocol = "ws:";
   const open = async () => {
-    const { webSocket: ws } = await mf.dispatchFetch("https://signal.test/v1/ws?room=" + room, {
-      headers: { Upgrade: "websocket" },
-    });
-    ws.accept();
+    const ws = new WebSocket(url);
     await once(ws, "message");
     return ws;
   };
   const pending = await open();
+  const start = Date.now();
   const expired = once(pending, "close");
   for (const [body, code] of [
     ["A".repeat(32769), 1009],
@@ -134,5 +138,11 @@ test("unbound socket expires and oversized or binary frames close", { timeout: 1
     ws.send(body);
     assert.equal((await close)[0].code, code);
   }
+  // The close frame changes readyState at 10s. Local workerd may keep the TCP
+  // connection around for another 10s before Node dispatches the close event.
+  while (pending.readyState === WebSocket.OPEN && Date.now() - start < 15000)
+    await new Promise(resolve => setTimeout(resolve, 100));
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed >= 9000 && elapsed < 15000, "challenge closed after " + elapsed + "ms");
   assert.equal((await expired)[0].code, 1008);
 });

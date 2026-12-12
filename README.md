@@ -193,14 +193,15 @@ args = []
 
 ### Pair a trusted browser
 
-Keep Loom bound to 127.0.0.1. Pairing is opt-in. Choose a [self-hosted
-signaling endpoint](cf-signal/README.md) and add this table to loom.toml.
-This build ships without a public signaling endpoint.
+Keep Loom bound to 127.0.0.1. Pairing is opt-in. To use the
+[standalone WebUI](https://app.loomd.dev/) with Loom's public signaling
+service, add this table to loom.toml. For [self-hosted signaling](cf-signal/README.md),
+replace the URL with your own endpoint.
 
 ~~~toml
 [remote]
 enabled = true
-signal_url = "wss://signal.example.org/v1/ws"
+signal_url = "wss://signal.loomd.dev/v1/ws"
 stun_urls = []
 max_peers = 8
 ~~~
@@ -270,7 +271,22 @@ Use the actual static site's origin including any non-default port and no traili
 
 Each window selects its own node. Switch from the sidebar or mobile header. Edit the name and token from the picker. A different origin requires a new bookmark to keep the old drafts and queue isolated. Sign-out closes the node in other tabs. Deleting it also removes its local data. Unattributed pre-upgrade data is never replayed. A file interrupted by a switch must be selected again. iOS starts in the same direct-only mode and ignores the old gateway configuration.
 
-To migrate an existing deployment, first verify direct access to each node. Deploy the static site on an independent origin with `scripts/deploy_cf_shell.sh`, then retire the previous Worker route and Tunnel mapping in the hosting account. Only static assets are served. No automatic WebRTC or QUIC upgrade is enabled.
+### Cloudflare deployment
+
+Each Worker has its own custom domain. Run the relevant command from the
+repository root after checking the target account with `npx wrangler@4 whoami`.
+For a fork, change the Worker names, domains and signaling origins first.
+
+| Service | Worker | Deploy |
+| --- | --- | --- |
+| [Homepage](https://loomd.dev/) and www redirect | loomd-site | `(cd cf-site && npx wrangler@4 deploy)` |
+| [Static WebUI](https://app.loomd.dev/) | loomd-app | `scripts/deploy_cf_shell.sh` |
+| [Signaling](https://signal.loomd.dev/v1/info) | loomd-signal | `(cd cf-signal && npx wrangler@4 deploy)` |
+
+Keep existing Worker routes and Tunnels separate. The static WebUI has only
+an assets binding. Pairing and legacy bookmarks are explicit choices.
+
+### Local transport tests
 
 For local transport verification run the following after building the binary and UI.
 Use Node 22+, Chrome, OpenSSL 3 and Playwright. Install test dependencies

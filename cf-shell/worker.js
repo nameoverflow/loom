@@ -19,6 +19,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.headers.has("Upgrade")) return new Response(null, { status: 404 });
+    if (url.pathname === "/favicon.ico" && (request.method === "GET" || request.method === "HEAD")) {
+      return Response.redirect(new URL("/icon-192.png", url), 302);
+    }
     const contentType = Object.prototype.hasOwnProperty.call(STATIC_CONTENT_TYPES, url.pathname)
       ? STATIC_CONTENT_TYPES[url.pathname]
       : null;
@@ -33,7 +36,10 @@ export default {
         "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http: wss:; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
       );
       headers.set("X-Loom-Shell", "cf-edge");
-      if (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/ui-version.json") {
+      if (url.pathname === "/" || url.pathname === "/index.html") {
+        // Keep the stamped shell byte-identical and prevent analytics script injection.
+        headers.set("Cache-Control", "no-store, no-transform");
+      } else if (url.pathname === "/ui-version.json") {
         headers.set("Cache-Control", "no-store");
       } else if (
         url.pathname.endsWith(".js") ||
