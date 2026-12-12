@@ -1,0 +1,637 @@
+/// Comprehensive Cloudflare Access Auth & Failover Test Suite for `loom_ios`:
+/// 1. Pure CF Access 302 redirect & 200 HTML detection (zero JSON false positives)
+/// 2. Single-flight coalescing across concurrent requests + cookie attachment + replay
+/// 3. Cancelled/backgrounded auth -> clean HTTP 511 JSON (never HTML), anti-loop suppression & retry
+/// 4. LAN Wi-Fi -> 5G Cellular `NWPathMonitor` failover immediately triggering CF Access auth
+/// 5. Real live `NSURLSession` (`willPerformHTTPRedirection` + `LoomNativeSseStream` + binary GET)
+///    end-to-end against a real local TCP HTTP server!
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarNew, mvarRead, mvarTake, mvarPut, spawn}
+use std.list.{listLen}
+use std.str.{intToStr, strContains}
+use sys.fs.{removeDirAll, removeFile}
+use sys.net.{tcpAccept, tcpClose, tcpCloseListener, tcpListen, tcpLocalPort, tcpRead, tcpWrite}
+use sys.time.{monotonicMs, sleepMs}
+use net.quic.{
+    QuicServer, QuicStream,
+    quicConnAcceptStream, quicConnClose, quicServerAcceptConn, quicServerBind,
+    quicServerClose, quicServerFingerprint, quicServerLocalPort,
+    quicStreamClose, quicStreamConclude, quicStreamRead, quicStreamWrite
+}
+use carafe.{
+    AsyncHost, HostBridge, Runtime,
+    col, emptyBox, headlessHost, httpRequest, onImageRequest,
+    runtimeCreate, runtimeOnImageRequest, runtimeStepFrame, sseClose, sseSubscribe
+}
+use transport.{
+    CfAuthCancelled, CfAuthOk, CfAuthTriggerAuto, CfAuthTriggerInteractive,
+    LoomIosConfig, LoomTransport, NetworkPathSnapshot,
+    base64EncodeStr, cfAuthFailedHttpStatus, cfAuthFailedJsonBody, cfChallengeSentinelStatus,
+    classifyCfAuthTrigger, isCfAccessChallengeResponse, isCfAccessHtmlBody, isCfAccessLoginUrl,
+    newLoomTransport, transportActiveBase, transportApplyNetworkPath, transportCfAuthCookie,
+    transportCloseQuic, transportCompleteCfAuth, transportDrainMainThread,
+    transportEnableNativeHttpSse, transportHandleHostHttpResponse, transportHandleImageRequest,
+    transportIsCfAuthInFlight, transportIsQuicConnected, transportOnCfAuthRequest,
+    transportScheduleUpgrade, transportSetArtifactCache, transportSetCfAuthCookieForTest,
+    transportSetCfAuthDebounceForTest, transportSetForeground, transportStatus, transportWrapHost
+}
+
+def bytesFromIntListStr(xs: List Int): String = {
+    let b = bytesNew();
+    for v in xs { bytesPushByte(b, v) };
+    bytesToString(b)
+}
+
+def samplePngBytes(): String =
+    bytesFromIntListStr([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82])
+
+def sampleCfAccessHtml(): String =
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>Sign in ・ Cloudflare Access</title></head><body><form action=\"https://spring-glitter-1ad3.cloudflareaccess.com/cdn-cgi/access/verify-code/loom.hcyue.me\"></form></body></html>"
+
+def makeCfg(apiBase: String, cachePath: String): LoomIosConfig = LoomIosConfig {
+    apiBase: apiBase,
+    cfClientId: "",
+    cfClientSecret: "",
+    apiToken: "tok-cf-test",
+    alpn: "loom-quic/1",
+    localHost: "",
+    localHttpPort: 0,
+    probeLocalhost: false,
+    peerCachePath: cachePath,
+    stunServers: Nil,
+}
+
+def drainUntil(tr: LoomTransport, rt: Runtime, pred: () -> Bool, maxMs: Int): Bool = {
+    let deadline = monotonicMs() + maxMs;
+    while (!pred() && monotonicMs() < deadline) {
+        let _ = transportDrainMainThread(tr, rt);
+        let _ = runtimeStepFrame(rt, 390.0, 844.0);
+        if (!pred()) { sleepMs(10) }
+    };
+    let _ = transportDrainMainThread(tr, rt);
+    pred()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure CF Access Challenge Detection & Trigger Classification
+// ---------------------------------------------------------------------------
+
+def testCfAccessChallengeDetection(): Void = {
+    // URL detection
+    assert(isCfAccessLoginUrl("https://spring-glitter-1ad3.cloudflareaccess.com/cdn-cgi/access/login/loom.hcyue.me?kid=abc"));
+    assert(isCfAccessLoginUrl("https://loom.hcyue.me/cdn-cgi/access/login"));
+    assert(isCfAccessLoginUrl("https://loom.hcyue.me/cdn-cgi/access/verify-code/loom.hcyue.me"));
+    assert(isCfAccessLoginUrl("https://loom.hcyue.me/cdn-cgi/access/session-expired"));
+    assert(!isCfAccessLoginUrl("https://loom.hcyue.me/api/execution?target=router"));
+    assert(!isCfAccessLoginUrl("http://192.168.1.10:7420/api/state"));
+
+    // HTML body detection (Unicode middle dots, BOM + leading whitespace)
+    assert(isCfAccessHtmlBody(sampleCfAccessHtml()));
+    assert(isCfAccessHtmlBody("   \n<!DOCTYPE html><html><head><title>Sign in · Cloudflare Access</title></head></html>"));
+    let bomHtml = bytesFromIntListStr([239, 187, 191]) + sampleCfAccessHtml();
+    assert(isCfAccessHtmlBody(bomHtml));
+
+    // Challenge response classification
+    assert(isCfAccessChallengeResponse(cfChallengeSentinelStatus(), "https://team.cloudflareaccess.com/cdn-cgi/access/login/loom.hcyue.me"));
+    assert(isCfAccessChallengeResponse(302, "https://spring-glitter-1ad3.cloudflareaccess.com/cdn-cgi/access/login/loom.hcyue.me"));
+    assert(isCfAccessChallengeResponse(200, sampleCfAccessHtml()));
+    assert(isCfAccessChallengeResponse(403, "<html><a href=\"/cdn-cgi/access/session-expired\">expired</a></html>"));
+
+    // CRITICAL: Zero false positives on JSON payloads mentioning Cloudflare Access, generic HTML, or binary!
+    assert(!isCfAccessHtmlBody("{\"message\":\"Sign in · Cloudflare Access https://team.cloudflareaccess.com/cdn-cgi/access/login\"}"));
+    assert(!isCfAccessChallengeResponse(200, "{\"entries\":[{\"content\":\"debug Sign in · Cloudflare Access /cdn-cgi/access/login\"}]}"));
+    assert(!isCfAccessChallengeResponse(200, "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"));
+    assert(!isCfAccessChallengeResponse(401, "{\"error\":\"unauthorized\"}"));
+    assert(!isCfAccessChallengeResponse(200, samplePngBytes()));
+
+    // Trigger classification
+    assert(classifyCfAuthTrigger("POST", "/api/p2p/quic-signal") == CfAuthTriggerAuto);
+    assert(classifyCfAuthTrigger("GET", "/api/version") == CfAuthTriggerAuto);
+    assert(classifyCfAuthTrigger("GET", "/api/events") == CfAuthTriggerAuto);
+    assert(classifyCfAuthTrigger("GET", "/api/artifacts/foo.png") == CfAuthTriggerAuto);
+    assert(classifyCfAuthTrigger("GET", "/api/execution?target=router") == CfAuthTriggerInteractive);
+    assert(classifyCfAuthTrigger("GET", "/api/state?space=main") == CfAuthTriggerInteractive);
+    assert(classifyCfAuthTrigger("POST", "/api/chat") == CfAuthTriggerInteractive);
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Single-Flight Coalescing, Cookie Injection & Automatic Replay
+// ---------------------------------------------------------------------------
+
+def testSingleFlightCoalescingAndReplay(): Void = {
+    let sentReqs: Cell (List (Int, String, String)) = cell Nil;
+    let base = headlessHost();
+    let mockHost = HostBridge {
+        ..base,
+        asyncHost: AsyncHost {
+            ..base.asyncHost,
+            httpSend: (reqId, _method, url, hdrs, _body) -> {
+                sentReqs <- Cons((reqId, url, hdrs), @sentReqs)
+            },
+            sseOpen: (_, _) -> (),
+            sseClose: _ -> (),
+        },
+    };
+    let tr = newLoomTransport(makeCfg("https://loom.example.test", ""), mockHost);
+    let authCalls = cell 0;
+    let lastAuthEpoch = cell 0;
+    let lastAuthBase = cell "";
+    transportOnCfAuthRequest(tr, (epoch, apiBase, _loginUrl) -> {
+        authCalls <- @authCalls + 1;
+        lastAuthEpoch <- epoch;
+        lastAuthBase <- apiBase
+    });
+
+    let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> {
+        let _ = col(() -> { let _ = emptyBox(); () });
+        ()
+    });
+
+    let execStatus = cell (-1);
+    let execBody = cell "";
+    let stateStatus = cell (-1);
+    let stateBody = cell "";
+    let tasksStatus = cell (-1);
+    let tasksBody = cell "";
+
+    // Fire 2 concurrent requests BEFORE CF auth gate opens
+    let id1 = httpRequest("GET", "/api/execution?target=router", "{}", "", (st, b) -> { execStatus <- st; execBody <- b });
+    let id2 = httpRequest("GET", "/api/state?space=main", "{}", "", (st, b) -> { stateStatus <- st; stateBody <- b });
+    assert(id1 > 0 && id2 > 0);
+
+    // Both initially hit CF Access login HTML (200 OK + HTML)
+    transportHandleHostHttpResponse(tr, rt, id1, 200, sampleCfAccessHtml());
+    transportHandleHostHttpResponse(tr, rt, id2, 200, sampleCfAccessHtml());
+    let _ = transportDrainMainThread(tr, rt);
+
+    // Must NOT deliver raw HTML to UI, and MUST trigger EXACTLY ONE auth presentation!
+    assert(@execStatus == -1 && @stateStatus == -1);
+    assert(transportIsCfAuthInFlight(tr));
+    assert(@authCalls == 1);
+    assert(@lastAuthEpoch > 0);
+    assert(@lastAuthBase == "https://loom.example.test");
+
+    // A 3rd request arriving while CF auth is already in flight is queued immediately (0 extra sends!)
+    let sendsBefore3 = listLen(@sentReqs);
+    let id3 = httpRequest("GET", "/api/tasks?space=main", "{}", "", (st, b) -> { tasksStatus <- st; tasksBody <- b });
+    assert(id3 > 0);
+    assert(listLen(@sentReqs) == sendsBefore3);
+    assert(@authCalls == 1);
+
+    // Clear recorded sends and resolve single-flight auth with fresh CF_Authorization cookie
+    sentReqs <- Nil;
+    transportCompleteCfAuth(tr, @lastAuthEpoch, CfAuthOk("cf-jwt-fresh-1"));
+    let _ = transportDrainMainThread(tr, rt);
+
+    assert(!transportIsCfAuthInFlight(tr));
+    assert(transportCfAuthCookie(tr) == "cf-jwt-fresh-1");
+
+    // All 3 queued requests must replay with Cookie: CF_Authorization=cf-jwt-fresh-1 attached!
+    let saw1 = cell false;
+    let saw2 = cell false;
+    let saw3 = cell false;
+    for (rid, url, hdrs) in @sentReqs {
+        if (rid == id1) {
+            assert(strContains(url, "/api/execution"));
+            assert(strContains(hdrs, "CF_Authorization=cf-jwt-fresh-1"));
+            assert(strContains(hdrs, "Bearer tok-cf-test"));
+            saw1 <- true
+        } else if (rid == id2) {
+            assert(strContains(url, "/api/state"));
+            assert(strContains(hdrs, "CF_Authorization=cf-jwt-fresh-1"));
+            saw2 <- true
+        } else if (rid == id3) {
+            assert(strContains(url, "/api/tasks"));
+            assert(strContains(hdrs, "CF_Authorization=cf-jwt-fresh-1"));
+            saw3 <- true
+        }
+    };
+    assert(@saw1 && @saw2 && @saw3);
+
+    // Deliver normal 200 JSON responses for the replayed requests
+    transportHandleHostHttpResponse(tr, rt, id1, 200, "{\"target\":\"router\",\"entries\":[]}");
+    transportHandleHostHttpResponse(tr, rt, id2, 200, "{\"version\":10}");
+    transportHandleHostHttpResponse(tr, rt, id3, 200, "{\"tasks\":[]}");
+    assert(@execStatus == 200 && strContains(@execBody, "\"target\":\"router\""));
+    assert(@stateStatus == 200 && strContains(@stateBody, "\"version\":10"));
+    assert(@tasksStatus == 200 && strContains(@tasksBody, "\"tasks\":[]"));
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Cancelled Auth -> Clean HTTP 511 JSON (Never HTML), Anti-Loop & Recovery
+// ---------------------------------------------------------------------------
+
+def testCancelledAuthAndAntiLoop(): Void = {
+    let base = headlessHost();
+    let mockHost = HostBridge {
+        ..base,
+        asyncHost: AsyncHost {
+            ..base.asyncHost,
+            httpSend: (_, _, _, _, _) -> (),
+            sseOpen: (_, _) -> (),
+            sseClose: _ -> (),
+        },
+    };
+    let tr = newLoomTransport(makeCfg("https://loom.example.test", ""), mockHost);
+    transportSetCfAuthDebounceForTest(tr, 200);
+    let authCalls = cell 0;
+    let lastEpoch = cell 0;
+    transportOnCfAuthRequest(tr, (epoch, _, _) -> {
+        authCalls <- @authCalls + 1;
+        lastEpoch <- epoch
+    });
+    let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> {
+        let _ = col(() -> { let _ = emptyBox(); () });
+        ()
+    });
+
+    // 1. User taps Execution History -> CF challenge -> user cancels modal
+    let st1 = cell (-1);
+    let body1 = cell "";
+    let id1 = httpRequest("GET", "/api/execution?target=router", "{}", "", (st, b) -> { st1 <- st; body1 <- b });
+    transportHandleHostHttpResponse(tr, rt, id1, 200, sampleCfAccessHtml());
+    let _ = transportDrainMainThread(tr, rt);
+    assert(@authCalls == 1);
+
+    transportCompleteCfAuth(tr, @lastEpoch, CfAuthCancelled);
+    let _ = transportDrainMainThread(tr, rt);
+    assert(@st1 == cfAuthFailedHttpStatus());
+    assert(@body1 == cfAuthFailedJsonBody());
+    assert(!strContains(@body1, "<!DOCTYPE"));
+
+    // 2. Background auto poll (/api/version) hitting CF challenge while suppressed MUST NOT re-open modal!
+    let stAuto = cell (-1);
+    let bodyAuto = cell "";
+    let idAuto = httpRequest("GET", "/api/version", "{}", "", (st, b) -> { stAuto <- st; bodyAuto <- b });
+    transportHandleHostHttpResponse(tr, rt, idAuto, 200, sampleCfAccessHtml());
+    let _ = transportDrainMainThread(tr, rt);
+    assert(@authCalls == 1);
+    assert(@stAuto == cfAuthFailedHttpStatus());
+    assert(@bodyAuto == cfAuthFailedJsonBody());
+
+    // 3. Backgrounded app must NEVER present login modal
+    transportSetForeground(tr, false);
+    let stBg = cell (-1);
+    let idBg = httpRequest("GET", "/api/execution?target=router", "{}", "", (st, _) -> { stBg <- st });
+    transportHandleHostHttpResponse(tr, rt, idBg, 200, sampleCfAccessHtml());
+    let _ = transportDrainMainThread(tr, rt);
+    assert(@authCalls == 1);
+    assert(@stBg == cfAuthFailedHttpStatus());
+
+    // 4. Returning to foreground clears suppression -> tapping Retry cleanly prompts again!
+    transportSetForeground(tr, true);
+    let stRetry = cell (-1);
+    let bodyRetry = cell "";
+    let idRetry = httpRequest("GET", "/api/execution?target=router", "{}", "", (st, b) -> { stRetry <- st; bodyRetry <- b });
+    transportHandleHostHttpResponse(tr, rt, idRetry, 200, sampleCfAccessHtml());
+    let _ = transportDrainMainThread(tr, rt);
+    assert(@authCalls == 2);
+
+    // 5. Hard loop guard: if even AFTER fresh auth replay the server STILL returns CF HTML
+    //    (e.g. account not in Access policy), fail cleanly with HTTP 511 instead of looping!
+    transportCompleteCfAuth(tr, @lastEpoch, CfAuthOk("cf-jwt-unauthorized-acct"));
+    let _ = transportDrainMainThread(tr, rt);
+    assert(@authCalls == 2);
+    transportHandleHostHttpResponse(tr, rt, idRetry, 200, sampleCfAccessHtml());
+    let _ = transportDrainMainThread(tr, rt);
+    assert(@authCalls == 2);
+    assert(@stRetry == cfAuthFailedHttpStatus());
+    assert(@bodyRetry == cfAuthFailedJsonBody());
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// 4. LAN Wi-Fi -> 5G Cellular Failover Immediately Triggers CF Access Auth
+// ---------------------------------------------------------------------------
+
+def startLanQuicServer(): (QuicServer, MVar Bool) = {
+    let srv = match quicServerBind("127.0.0.1", 0, "loom-quic/1") {
+        Ok(s) -> s,
+        Err(e) -> panic("quicServerBind failed: " + e),
+    };
+    let stopBox = mvarNew(false);
+    let _ = spawn(() -> {
+        while (!mvarRead(stopBox)) {
+            match quicServerAcceptConn(srv, 80) {
+                Ok(Some(conn)) -> {
+                    let _ = spawn(() -> {
+                        let done = cell false;
+                        while (!@done && !mvarRead(stopBox)) {
+                            match quicConnAcceptStream(conn, 80) {
+                                Ok(Some(st)) -> {
+                                    let _ = quicStreamRead(st, 4096);
+                                    let _ = quicStreamWrite(st, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                                    let _ = quicStreamConclude(st);
+                                    quicStreamClose(st)
+                                },
+                                Ok(None) -> (),
+                                Err(_) -> done <- true,
+                            }
+                        };
+                        quicConnClose(conn)
+                    });
+                    ()
+                },
+                _ -> (),
+            }
+        }
+    });
+    (srv, stopBox)
+}
+
+def testLanToCellularFailoverTriggersCfAuth(): Void = {
+    let (qSrv, stopQuic) = startLanQuicServer();
+    let qPort = quicServerLocalPort(qSrv);
+    let qFp = quicServerFingerprint(qSrv);
+    let peerPath = "/tmp/loom_cf_auth_failover_peer.json";
+    let _ = removeFile(peerPath);
+
+    let signalCount = cell 0;
+    let signalWithCookieCount = cell 0;
+    let trCell: Cell (Option LoomTransport) = cell None;
+    let rtCell: Cell (Option Runtime) = cell None;
+    let base = headlessHost();
+    let mockHost = HostBridge {
+        ..base,
+        asyncHost: AsyncHost {
+            ..base.asyncHost,
+            httpSend: (reqId, _method, url, hdrs, _body) -> {
+                if (strContains(url, "/api/p2p/quic-status")) {
+                    // LAN discovery succeeds on Wi-Fi (must NEVER leak CF cookie!)
+                    assert(!strContains(hdrs, "CF_Authorization"));
+                    let resp = "{\"available\":true,\"port\":" + intToStr(qPort)
+                        + ",\"httpPort\":7420,\"host\":\"127.0.0.1\",\"fingerprint\":\"" + qFp
+                        + "\",\"alpn\":\"loom-quic/1\"}";
+                    match (@trCell, @rtCell) {
+                        (Some(t), Some(r)) -> transportHandleHostHttpResponse(t, r, reqId, 200, resp),
+                        _ -> (),
+                    }
+                } else if (strContains(url, "/api/p2p/quic-signal")) {
+                    signalCount <- @signalCount + 1;
+                    if (strContains(hdrs, "CF_Authorization=cf-5g-jwt")) {
+                        signalWithCookieCount <- @signalWithCookieCount + 1;
+                        match (@trCell, @rtCell) {
+                            (Some(t), Some(r)) -> transportHandleHostHttpResponse(t, r, reqId, 200, "{\"available\":false}"),
+                            _ -> (),
+                        }
+                    } else {
+                        // Public CF Tunnel returns Cloudflare Access login HTML!
+                        match (@trCell, @rtCell) {
+                            (Some(t), Some(r)) -> transportHandleHostHttpResponse(t, r, reqId, 200, sampleCfAccessHtml()),
+                            _ -> (),
+                        }
+                    }
+                }
+            },
+            sseOpen: (_, _) -> (),
+            sseClose: _ -> (),
+        },
+    };
+    let cfg = LoomIosConfig {
+        ..makeCfg("https://loom.example.test", peerPath),
+        localHost: "mac-studio.local",
+        localHttpPort: 7420,
+        probeLocalhost: false,
+    };
+    let tr = newLoomTransport(cfg, mockHost);
+    trCell <- Some(tr);
+    let authCalls = cell 0;
+    let lastEpoch = cell 0;
+    transportOnCfAuthRequest(tr, (epoch, _, _) -> {
+        authCalls <- @authCalls + 1;
+        lastEpoch <- epoch
+    });
+    let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> {
+        let _ = col(() -> { let _ = emptyBox(); () });
+        ()
+    });
+    rtCell <- Some(rt);
+
+    // 1. Start on Wi-Fi -> connects over local/LAN QUIC with 0 CF auth prompts
+    transportApplyNetworkPath(tr, NetworkPathSnapshot {
+        generation: 1, satisfied: true, interfaceKind: "wifi", isExpensive: false, isConstrained: false,
+    });
+    transportScheduleUpgrade(tr);
+    assert(drainUntil(tr, rt, () -> transportIsQuicConnected(tr), 4000));
+    assert(@authCalls == 0);
+    assert(transportActiveBase(tr) == "http://127.0.0.1:7420");
+
+    // 2. Switch from Wi-Fi -> 5G Cellular!
+    //    Simulate real iPhone cached peer on private LAN IP (192.168.1.42) so cellular skips
+    //    dead LAN probes immediately, hits apiBase, and triggers CF Access auth right away!
+    let _ = removeFile(peerPath);
+    transportApplyNetworkPath(tr, NetworkPathSnapshot {
+        generation: 2, satisfied: true, interfaceKind: "cellular", isExpensive: true, isConstrained: false,
+    });
+    assert(!transportIsQuicConnected(tr));
+    assert(transportActiveBase(tr) == "https://loom.example.test");
+    let (chNow, _) = transportStatus(tr);
+    assert(chNow == "relay");
+
+    assert(drainUntil(tr, rt, () -> @authCalls == 1 && transportIsCfAuthInFlight(tr), 4000));
+    assert(@signalCount >= 1);
+    assert(@signalWithCookieCount == 0);
+
+    // 3. Complete CF Access sign-in -> transport automatically re-probes gateway WITH CF_Authorization cookie!
+    transportCompleteCfAuth(tr, @lastEpoch, CfAuthOk("cf-5g-jwt"));
+    assert(drainUntil(tr, rt, () -> @signalWithCookieCount >= 1, 4000));
+    assert(!transportIsCfAuthInFlight(tr));
+    assert(transportCfAuthCookie(tr) == "cf-5g-jwt");
+
+    transportCloseQuic(tr);
+    let _ = mvarTake(stopQuic);
+    mvarPut(stopQuic, true);
+    sleepMs(100);
+    quicServerClose(qSrv);
+    let _ = removeFile(peerPath);
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Real Live NSURLSession (`willPerformHTTPRedirection` + SSE + Binary GET)
+// ---------------------------------------------------------------------------
+
+def testLiveNSURLSessionCfInterceptionAllChannels(): Void = {
+    let listener = match tcpListen("127.0.0.1", 0) {
+        Ok(l) -> l,
+        Err(e) -> panic("tcpListen failed: " + e),
+    };
+    let port = tcpLocalPort(listener);
+    let stopSrv = mvarNew(false);
+    let pngBytes = samplePngBytes();
+    let cfHtml = sampleCfAccessHtml();
+    let cfLoc = "https://spring-glitter-1ad3.cloudflareaccess.com/cdn-cgi/access/login/loom.hcyue.me?redirect_url=%2Fapi";
+    let sawRedirectHits: AtomicInt = atomicNew(0);
+    let sawAuthedHits: AtomicInt = atomicNew(0);
+
+    let _ = spawn(() -> {
+        while (!mvarRead(stopSrv)) {
+            match tcpAccept(listener) {
+                Ok(conn) -> {
+                    let _ = spawn(() -> {
+                        match tcpRead(conn, 8192) {
+                            Ok(req) -> {
+                                let hasCookie = strContains(req, "CF_Authorization=live-cf-jwt");
+                                if (strContains(req, "GET /api/execution")) {
+                                    if (!hasCookie) {
+                                        let _ = atomicAdd(sawRedirectHits, 1);
+                                        let r = "HTTP/1.1 302 Found\r\nLocation: " + cfLoc + "\r\nWWW-Authenticate: Cloudflare-Access\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                        let _ = tcpWrite(conn, r);
+                                        ()
+                                    } else {
+                                        let _ = atomicAdd(sawAuthedHits, 1);
+                                        let b = "{\"ok\":true,\"endpoint\":\"execution\"}";
+                                        let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + intToStr(strLen(b)) + "\r\nConnection: close\r\n\r\n" + b;
+                                        let _ = tcpWrite(conn, r);
+                                        ()
+                                    }
+                                } else if (strContains(req, "GET /api/state")) {
+                                    if (!hasCookie) {
+                                        // Defense-in-depth: 200 OK with Cloudflare Access HTML directly
+                                        let r = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + intToStr(strLen(cfHtml)) + "\r\nConnection: close\r\n\r\n" + cfHtml;
+                                        let _ = tcpWrite(conn, r);
+                                        ()
+                                    } else {
+                                        let _ = atomicAdd(sawAuthedHits, 1);
+                                        let b = "{\"ok\":true,\"endpoint\":\"state\"}";
+                                        let r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + intToStr(strLen(b)) + "\r\nConnection: close\r\n\r\n" + b;
+                                        let _ = tcpWrite(conn, r);
+                                        ()
+                                    }
+                                } else if (strContains(req, "GET /api/events")) {
+                                    if (!hasCookie) {
+                                        let _ = atomicAdd(sawRedirectHits, 1);
+                                        let r = "HTTP/1.1 302 Found\r\nLocation: " + cfLoc + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                        let _ = tcpWrite(conn, r);
+                                        ()
+                                    } else {
+                                        let _ = atomicAdd(sawAuthedHits, 1);
+                                        let _ = tcpWrite(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+                                        let _ = tcpWrite(conn, "event: state\ndata: {\"version\":77}\n\n");
+                                        sleepMs(120);
+                                        ()
+                                    }
+                                } else if (strContains(req, "GET /api/artifacts/dot.png")) {
+                                    if (!hasCookie) {
+                                        let _ = atomicAdd(sawRedirectHits, 1);
+                                        let r = "HTTP/1.1 302 Found\r\nLocation: " + cfLoc + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                        let _ = tcpWrite(conn, r);
+                                        ()
+                                    } else {
+                                        let _ = atomicAdd(sawAuthedHits, 1);
+                                        let r = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " + intToStr(strLen(pngBytes)) + "\r\nConnection: close\r\n\r\n" + pngBytes;
+                                        let _ = tcpWrite(conn, r);
+                                        ()
+                                    }
+                                } else {
+                                    let _ = tcpWrite(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    ()
+                                }
+                            },
+                            Err(_) -> (),
+                        };
+                        tcpClose(conn)
+                    });
+                    ()
+                },
+                Err(_) -> (),
+            }
+        }
+    });
+
+    let cacheDir = "/tmp/loom_cf_live_img_cache";
+    let _ = removeDirAll(cacheDir);
+    let uploadedB64 = cell "";
+    let base = headlessHost();
+    let imgHost = HostBridge {
+        ..base,
+        asyncHost: AsyncHost {
+            ..base.asyncHost,
+            uploadImage: (_u, b64) -> { uploadedB64 <- b64 },
+        },
+    };
+
+    let apiBase = "http://127.0.0.1:" + intToStr(port);
+    let tr = newLoomTransport(makeCfg(apiBase, ""), imgHost);
+    transportEnableNativeHttpSse(tr, true);
+    transportSetArtifactCache(tr, cacheDir, 1048576);
+
+    let authCalls = cell 0;
+    let authEpochCell = cell 0;
+    let authLoginUrl = cell "";
+    transportOnCfAuthRequest(tr, (epoch, _base, loginUrl) -> {
+        authCalls <- @authCalls + 1;
+        authEpochCell <- epoch;
+        authLoginUrl <- loginUrl
+    });
+
+    let rt = runtimeCreate(390.0, 844.0, transportWrapHost(tr), () -> {
+        let _ = col(() -> { let _ = emptyBox(); () });
+        onImageRequest(url -> transportHandleImageRequest(tr, url))
+    });
+
+    let execSt = cell (-1);
+    let execBody = cell "";
+    let stateSt = cell (-1);
+    let stateBody = cell "";
+    let sseEvType = cell "";
+    let ssePayload = cell "";
+    let sseErr = cell "";
+
+    // Launch ALL 4 channels concurrently:
+    // - HTTP GET /api/execution (302 -> cloudflareaccess.com, intercepted by willPerformHTTPRedirection!)
+    // - HTTP GET /api/state (200 HTML defense-in-depth!)
+    // - SSE GET /api/events (302 -> cloudflareaccess.com, intercepted by LoomNativeSseStream!)
+    // - Binary Image GET /api/artifacts/dot.png (302 -> cloudflareaccess.com, intercepted by loom_ios_http_get_binary!)
+    let _ = httpRequest("GET", "/api/execution?target=router", "{}", "", (st, b) -> { execSt <- st; execBody <- b });
+    let _ = httpRequest("GET", "/api/state?space=main", "{}", "", (st, b) -> { stateSt <- st; stateBody <- b });
+    let subId = sseSubscribe("/api/events", (ev, pl) -> { sseEvType <- ev; ssePayload <- pl }, e -> { sseErr <- e });
+    assert(runtimeOnImageRequest(rt, "/api/artifacts/dot.png"));
+
+    // Wait for single-flight CF auth gate to trigger
+    assert(drainUntil(tr, rt, () -> @authCalls == 1 && transportIsCfAuthInFlight(tr), 4000));
+    sleepMs(80);
+    let _ = transportDrainMainThread(tr, rt);
+
+    // Must trigger EXACTLY ONE auth flow, and ZERO HTML leaked to UI!
+    assert(@authCalls == 1);
+    assert(@execSt == -1 && @stateSt == -1);
+    assert(strLen(@uploadedB64) == 0);
+    assert(strLen(@sseErr) == 0);
+
+    // Complete CF Access login -> ALL 4 channels transparently replay with Cookie: CF_Authorization=live-cf-jwt!
+    transportCompleteCfAuth(tr, @authEpochCell, CfAuthOk("live-cf-jwt"));
+    assert(drainUntil(tr, rt, () ->
+        @execSt == 200
+        && @stateSt == 200
+        && @sseEvType == "state"
+        && strLen(@uploadedB64) > 0,
+        5000
+    ));
+    assert(strContains(@execBody, "\"endpoint\":\"execution\""));
+    assert(strContains(@stateBody, "\"endpoint\":\"state\""));
+    assert(strContains(@ssePayload, "\"version\":77"));
+    assert(@uploadedB64 == base64EncodeStr(pngBytes));
+    assert(atomicLoad(sawAuthedHits) >= 4);
+
+    sseClose(subId);
+    let _ = mvarTake(stopSrv);
+    mvarPut(stopSrv, true);
+    tcpCloseListener(listener);
+    let _ = removeDirAll(cacheDir);
+    ()
+}
+
+pub def main(): Void = {
+    testCfAccessChallengeDetection();
+    testSingleFlightCoalescingAndReplay();
+    testCancelledAuthAndAntiLoop();
+    testLanToCellularFailoverTriggersCfAuth();
+    testLiveNSURLSessionCfInterceptionAllChannels();
+    printLn("PASS: loom_ios Cloudflare Access 302/HTML interception, single-flight auth, LAN->5G failover, and live NSURLSession HTTP/SSE/Image replay")
+}

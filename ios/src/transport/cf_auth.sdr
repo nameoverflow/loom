@@ -1,0 +1,350 @@
+/// Cloudflare Access challenge detection, trigger classification, and native Apple
+/// redirect-safe HTTP/SSE/Cookie/WKWebView FFI wrappers for `loom_ios`.
+
+use std.option.{Option, Some, None}
+use std.bytes.{bytesNew, bytesPushStr, bytesWithPtr}
+use std.conc.{AtomicInt}
+use std.str.{strContains, strStartsWith, strTrim}
+use sys.ffi.{offset, withStack}
+use carafe.{SseParser, sseParserFeed, sseParserNew}
+pub use transport.state.{
+    CfAuthBackend, CfAuthOutcome, CfAuthTrigger,
+    CfAuthBackendCallback, CfAuthBackendNative, CfAuthBackendNoop,
+    CfAuthCancelled, CfAuthFailed, CfAuthOk, CfAuthUnavailable,
+    CfAuthTriggerAuto, CfAuthTriggerInteractive
+}
+use transport.state.{
+    HttpPayload, MainThreadEvent, MtSseError, MtSseEvent,
+    PayloadBytesStr, PayloadFileSlice, PayloadText, TransportCore,
+    asciiLowerStr, cancelSseEntry, enqueueMainEvent, sseCancelled
+}
+use transport.wire.{readOwnedCBuffer}
+
+// ---------------------------------------------------------------------------
+// External C / Objective-C Primitives (`ios/native/loom_ios_helper.m`)
+// ---------------------------------------------------------------------------
+
+extern "loom_ios_http_request" def c_loom_ios_http_request(
+    reqId: Int32,
+    method: String,
+    url: String,
+    headersJson: String,
+    bodyBuf: ScopedPtr,
+    bodyLen: Int32,
+    filePath: String,
+    fileOffset: Int,
+    fileLen: Int32,
+    timeoutMs: Int32,
+    outBufOut: ScopedPtr,
+    outLenOut: ScopedPtr,
+): Int32
+
+extern "loom_ios_http_abort" def c_loom_ios_http_abort(reqId: Int32): Void
+
+extern "loom_ios_sse_open" def c_loom_ios_sse_open(
+    url: String,
+    headersJson: String,
+): Int
+
+extern "loom_ios_sse_read" def c_loom_ios_sse_read(
+    handle: Int,
+    timeoutMs: Int32,
+    outBufOut: ScopedPtr,
+    outLenOut: ScopedPtr,
+): Int32
+
+extern "loom_ios_sse_close" def c_loom_ios_sse_close(handle: Int): Void
+
+extern "loom_ios_cf_auth_present" def c_loom_ios_cf_auth_present(
+    apiBase: String,
+    loginUrl: String,
+    outBufOut: ScopedPtr,
+    outLenOut: ScopedPtr,
+): Int32
+
+extern "loom_ios_cf_cookie_load" def c_loom_ios_cf_cookie_load(
+    apiBase: String,
+    outBufOut: ScopedPtr,
+    outLenOut: ScopedPtr,
+): Int32
+
+extern "loom_ios_cf_cookie_save" def c_loom_ios_cf_cookie_save(
+    apiBase: String,
+    cookieValue: String,
+): Int32
+
+extern "loom_ios_cf_cookie_clear" def c_loom_ios_cf_cookie_clear(apiBase: String): Void
+
+// ---------------------------------------------------------------------------
+// Closed Domain ADTs & Constants
+// ---------------------------------------------------------------------------
+
+/// Internal sentinel returned by native redirect-safe HTTP/SSE when Cloudflare Access intercepts.
+pub def cfChallengeSentinelStatus(): Int = -401
+
+/// Internal sentinel returned by native HTTP when a request was explicitly aborted.
+pub def cfAbortedSentinelStatus(): Int = -2
+
+/// Clean RFC 6585 HTTP status delivered to UI when Cloudflare Access sign-in was cancelled/unavailable.
+pub def cfAuthFailedHttpStatus(): Int = 511
+
+/// Structured JSON body delivered with HTTP 511 (never raw Cloudflare HTML).
+pub def cfAuthFailedJsonBody(): String = "{\"code\":\"cf_access_auth_required\"}"
+
+// ---------------------------------------------------------------------------
+// Pure Cloudflare Access Detection & Classification
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `url` points to a Cloudflare Access login/challenge endpoint.
+pub def isCfAccessLoginUrl(url: String): Bool = {
+    let low = asciiLowerStr(strTrim(url));
+    strContains(low, ".cloudflareaccess.com")
+        || strContains(low, "//cloudflareaccess.com")
+        || strContains(low, "/cdn-cgi/access/login")
+        || strContains(low, "/cdn-cgi/access/verify-code")
+        || strContains(low, "/cdn-cgi/access/session-expired")
+}
+
+/// Defense-in-depth detector for Cloudflare Access login HTML pages.
+/// Strictly requires an HTML leading `<` (after optional UTF-8 BOM + whitespace) so JSON
+/// payloads mentioning Cloudflare Access text can NEVER false-positive.
+pub def isCfAccessHtmlBody(body: String): Bool = {
+    let n = strLen(body);
+    if (n < 16) {
+        false
+    } else {
+        let cap = if (n < 4096) n else 4096;
+        let start = cell (
+            if (cap >= 3
+                && (strByteAt(body, 0) & 255) == 239
+                && (strByteAt(body, 1) & 255) == 187
+                && (strByteAt(body, 2) & 255) == 191) 3 else 0
+        );
+        while (@start < cap && {
+            let b = strByteAt(body, @start) & 255;
+            b == 32 || b == 9 || b == 10 || b == 13
+        }) {
+            start <- @start + 1
+        };
+        if (@start >= cap || (strByteAt(body, @start) & 255) != 60) {
+            false
+        } else {
+            let low = asciiLowerStr(strSlice(body, @start, cap));
+            strContains(low, "cloudflare access")
+                || strContains(low, ".cloudflareaccess.com")
+                || strContains(low, "/cdn-cgi/access/login")
+                || strContains(low, "/cdn-cgi/access/verify-code")
+                || strContains(low, "/cdn-cgi/access/session-expired")
+        }
+    }
+}
+
+/// Returns `true` if an HTTP response `(status, body)` represents a Cloudflare Access challenge
+/// (either via native `willPerformHTTPRedirection` sentinel `-401`, an unfollowed `302/303/307`
+/// redirect, or a `200/401/403` Cloudflare Access HTML login page).
+pub def isCfAccessChallengeResponse(status: Int, body: String): Bool =
+    if (status == cfChallengeSentinelStatus()) {
+        true
+    } else if (status == 302 || status == 303 || status == 307) {
+        isCfAccessLoginUrl(body) || isCfAccessHtmlBody(body)
+    } else if (status == 200 || status == 401 || status == 403) {
+        isCfAccessHtmlBody(body)
+    } else {
+        false
+    }
+
+/// Extract a fallback login URL hint for a CF Access challenge.
+pub def extractCfChallengeLoginUrl(apiBase: String, status: Int, body: String): String =
+    if (status == cfChallengeSentinelStatus() && strLen(strTrim(body)) > 0) {
+        strTrim(body)
+    } else {
+        apiBase + "/api/version"
+    }
+
+/// Classify whether a request path/method is a background/auto probe (`CfAuthTriggerAuto`)
+/// or a user-visible/interactive action (`CfAuthTriggerInteractive`).
+pub def classifyCfAuthTrigger(method: String, path: String): CfAuthTrigger = {
+    let m = asciiLowerStr(strTrim(method));
+    let p = asciiLowerStr(strTrim(path));
+    if (strStartsWith(p, "/api/p2p/")
+        || strStartsWith(p, "/api/version")
+        || strStartsWith(p, "/api/events")
+        || strStartsWith(p, "/api/artifacts/")) {
+        CfAuthTriggerAuto
+    } else if (m == "post" || m == "put" || m == "delete" || m == "patch") {
+        CfAuthTriggerInteractive
+    } else {
+        CfAuthTriggerInteractive
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Apple CF Access & Redirect-Safe HTTP / SSE Wrappers
+// ---------------------------------------------------------------------------
+
+pub def nativeCfAuthPresent(apiBase: String, loginUrl: String): CfAuthOutcome =
+    withStack(16, (outBox: ScopedPtr) -> {
+        let outLenPtr = offset(outBox, 8);
+        let rc = i32ToInt(c_loom_ios_cf_auth_present(apiBase, loginUrl, outBox, outLenPtr));
+        let val = readOwnedCBuffer(outBox);
+        if (rc == 0 && strLen(strTrim(val)) > 0) CfAuthOk(strTrim(val))
+        else if (rc == 1) CfAuthCancelled
+        else if (rc == 2) CfAuthUnavailable
+        else CfAuthFailed(if (strLen(val) > 0) val else "Cloudflare Access sign-in failed")
+    })
+
+pub def nativeCfCookieLoad(apiBase: String): String =
+    withStack(16, (outBox: ScopedPtr) -> {
+        let outLenPtr = offset(outBox, 8);
+        let rc = i32ToInt(c_loom_ios_cf_cookie_load(apiBase, outBox, outLenPtr));
+        let val = readOwnedCBuffer(outBox);
+        if (rc == 1) strTrim(val) else ""
+    })
+
+pub def nativeCfCookieSave(apiBase: String, cookie: String): Void = {
+    let _ = c_loom_ios_cf_cookie_save(apiBase, cookie);
+    ()
+}
+
+pub def nativeCfCookieClear(apiBase: String): Void =
+    c_loom_ios_cf_cookie_clear(apiBase)
+
+pub def nativeHttpAbort(reqId: Int): Void =
+    c_loom_ios_http_abort(intToI32(reqId))
+
+pub def nativeHttpRequest(
+    reqId: Int,
+    method: String,
+    url: String,
+    headersJson: String,
+    payload: HttpPayload,
+    timeoutMs: Int
+): (Int, String) =
+    withStack(16, (outBox: ScopedPtr) -> {
+        let outLenPtr = offset(outBox, 8);
+        let rc = match payload {
+            PayloadFileSlice { fileHandleId: _, filePathStr, offset: fileOff, len: fileLen } ->
+                withStack(1, (dummyPtr: ScopedPtr) ->
+                    c_loom_ios_http_request(
+                        intToI32(reqId), method, url, headersJson,
+                        dummyPtr, 0i32, filePathStr, fileOff, intToI32(fileLen),
+                        intToI32(timeoutMs), outBox, outLenPtr
+                    )
+                ),
+            PayloadText(bodyStr) ->
+                if (strLen(bodyStr) == 0) {
+                    withStack(1, (dummyPtr: ScopedPtr) ->
+                        c_loom_ios_http_request(
+                            intToI32(reqId), method, url, headersJson,
+                            dummyPtr, 0i32, "", 0, 0i32,
+                            intToI32(timeoutMs), outBox, outLenPtr
+                        )
+                    )
+                } else {
+                    let b = bytesNew();
+                    bytesPushStr(b, bodyStr);
+                    bytesWithPtr(b, (ptr: ScopedPtr, n: Int) ->
+                        c_loom_ios_http_request(
+                            intToI32(reqId), method, url, headersJson,
+                            ptr, intToI32(n), "", 0, 0i32,
+                            intToI32(timeoutMs), outBox, outLenPtr
+                        )
+                    )
+                },
+            PayloadBytesStr(bodyStr) ->
+                if (strLen(bodyStr) == 0) {
+                    withStack(1, (dummyPtr: ScopedPtr) ->
+                        c_loom_ios_http_request(
+                            intToI32(reqId), method, url, headersJson,
+                            dummyPtr, 0i32, "", 0, 0i32,
+                            intToI32(timeoutMs), outBox, outLenPtr
+                        )
+                    )
+                } else {
+                    let b = bytesNew();
+                    bytesPushStr(b, bodyStr);
+                    bytesWithPtr(b, (ptr: ScopedPtr, n: Int) ->
+                        c_loom_ios_http_request(
+                            intToI32(reqId), method, url, headersJson,
+                            ptr, intToI32(n), "", 0, 0i32,
+                            intToI32(timeoutMs), outBox, outLenPtr
+                        )
+                    )
+                },
+        };
+        let respBody = readOwnedCBuffer(outBox);
+        (i32ToInt(rc), respBody)
+    })
+
+pub def nativeSseOpen(url: String, headersJson: String): Int =
+    c_loom_ios_sse_open(url, headersJson)
+
+pub def nativeSseRead(handle: Int, timeoutMs: Int): (Int, String) =
+    withStack(16, (outBox: ScopedPtr) -> {
+        let outLenPtr = offset(outBox, 8);
+        let rc = c_loom_ios_sse_read(handle, intToI32(timeoutMs), outBox, outLenPtr);
+        let chunk = readOwnedCBuffer(outBox);
+        (i32ToInt(rc), chunk)
+    })
+
+pub def nativeSseClose(handle: Int): Void =
+    c_loom_ios_sse_close(handle)
+
+/// Stream SSE via redirect-safe native `NSURLSession` (`LoomNativeSseStream`).
+/// Intercepts Cloudflare Access redirects/HTML via `onCfChallenge` instead of leaking HTML.
+pub def runNativeSseLoop(
+    core: TransportCore,
+    subId: Int,
+    url: String,
+    headersJson: String,
+    cancelFlag: AtomicInt,
+    onCfChallenge: (String) -> Void
+): Void = {
+    let handle = nativeSseOpen(url, headersJson);
+    if (handle <= 0) {
+        let _ = cancelSseEntry(core, subId);
+        if (!sseCancelled(cancelFlag)) {
+            enqueueMainEvent(core, MtSseError { subId: subId, err: "invalid SSE url" })
+        }
+    } else {
+        let sseParser: SseParser = sseParserNew();
+        let onSseEv = (ev: String, pl: String) -> enqueueMainEvent(core, MtSseEvent {
+            subId: subId,
+            evType: ev,
+            payload: pl,
+        });
+        let loopDone = cell false;
+        let hitCf = cell false;
+        let cfUrl = cell "";
+        let lastErr = cell "sse closed";
+
+        while (!@loopDone && !sseCancelled(cancelFlag)) {
+            let (rc, chunk) = nativeSseRead(handle, 250);
+            if (rc == 1) {
+                if (strLen(chunk) > 0) {
+                    sseParserFeed(sseParser, chunk, onSseEv)
+                }
+            } else if (rc == 0) {
+                ()
+            } else if (rc == cfChallengeSentinelStatus()) {
+                hitCf <- true;
+                cfUrl <- chunk;
+                loopDone <- true
+            } else {
+                if (strLen(chunk) > 0) { lastErr <- chunk };
+                loopDone <- true
+            }
+        };
+
+        let wasCancelled = sseCancelled(cancelFlag);
+        nativeSseClose(handle);
+        let _ = cancelSseEntry(core, subId);
+        if (!wasCancelled) {
+            if (@hitCf) {
+                onCfChallenge(@cfUrl)
+            } else {
+                enqueueMainEvent(core, MtSseError { subId: subId, err: @lastErr })
+            }
+        }
+    }
+}
