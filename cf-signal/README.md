@@ -39,7 +39,9 @@ GET /v1/ws?room=... with a full node ID or i_ followed by the invite ID.
 The challenge expires in 10 seconds. The node signs a bind covering the
 socket nonce, room and public key. Bind uses the domain loom/signal/1/bind,
 a zero byte and canonical UTF-8 JSON excluding sig. The node sends ping every
-30 seconds for a 90 second lease. The client echoes its challenge in join,
+30 seconds for a 90 second lease. The runtime auto-replies without waking
+the room. Only pending handshakes schedule alarms. On the next real event,
+the room checks the runtime's last auto-response timestamp before routing. The client echoes its challenge in join,
 waits for joined, then sends a single encrypted offer. The node sends one
 encrypted answer. Invitation rooms additionally require pair.init followed by
 pair.accept before the offer. The invitation contains exactly one transport

@@ -172,7 +172,7 @@ test("A → B → A binds streams, blobs, uploads and credentials to a single mo
     if (name === "A") {
       a.stop();
       await assert.rejects(runtime.request("/api/chat", { method: "POST", body: "private" }));
-      assert.equal(runtime.status, "offline");
+      assert.equal(runtime.status, "connecting");
     }
     runtime.close();
   }
@@ -390,7 +390,7 @@ test("interrupted embedded requests recover without logout, a real 401 still loc
     throw new TypeError("network interrupted");
   };
   await assert.rejects(runtime.subscribe("/api/events"), TypeError);
-  assert.equal(runtime.status, "offline");
+  assert.equal(runtime.status, "connecting");
   reply = () => Response.error();
   assert.equal((await runtime.request("/api/state")).status, 0);
   reply = () => Response.json({ version: 2 });

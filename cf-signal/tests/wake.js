@@ -10,6 +10,7 @@ export class Room {
     return new Implementation(this.ctx).fetch(req);
   }
   webSocketMessage(ws, message) {
+    if (message === '{"t":"ping"}') throw Error("ping woke the DO");
     return new Implementation(this.ctx).webSocketMessage(ws, message);
   }
   webSocketClose(ws, code, reason, clean) {

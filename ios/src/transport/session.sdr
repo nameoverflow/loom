@@ -3,7 +3,15 @@
 use std.conc.*
 use std.rand.{fromEntropy, nextInt}
 use sys.time.{sleepMs, monotonicMs}
-use loom_apple.session.{Link, usable, close, connect, renew}
+use loom_apple.session.{Link, usable, close, connect, renew, resumeDirect}
+use loom_apple.candidates.candidate
+use loom_apple.identity.{record, field, number, seconds, require}
+use loom_wire.node_protocol.canonical
+use net.ice.normalizeSha256Fingerprint
+use std.codec.{VObj, VInt, VStr}
+use sys.fs.{readFile, writeFileAtomicMode}
+use transport.paths.profileDir
+use transport.wire.quicExchange
 use loom_apple.signal.Resume
 use transport.pair.loadDevice
 use transport.signal.appleWss
@@ -13,6 +21,7 @@ use loom_wire.node_protocol.NodeProfile
 pub data Status : Eq { generation: Int, path: String, boot: String, rtt: Int, error: String }
 pub data Paired {
     profile: NodeProfile, link: MVar (Option Link), epoch: AtomicInt, online: AtomicInt, revoked: AtomicInt,
+    foreground: AtomicInt, probe: AtomicInt, wake: AtomicInt,
     alive: AtomicInt, core: TransportCore, status: MVar Status,
 }
 pub def snapshot(p: Paired): Status = mvarRead(p.status)
@@ -30,45 +39,117 @@ pub def invalidate(p: Paired, g: Int, online: Bool): Void = {
     let old = mvarTake(p.link);
     if (atomicLoad(p.revoked) == 0 && atomicCas(p.epoch, g, g + 1)) {
         atomicStore(p.online, if (online) 1 else 0);
+        publish(p, g + 1, "connecting", "", -1, "");
         mvarPut(p.link, None);
-        publish(p, g + 1, if (online) "connecting" else "offline", "", -1, "");
+        let _ = spawn(() -> {
+            sleepMs(15000);
+            let link = mvarTake(p.link);
+            if (atomicLoad(p.epoch) == g + 1 && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0 &&
+                match link { None -> true, _ -> false }) publish(p, g + 1, "offline", "", -1, "");
+            mvarPut(p.link, link)
+        });
         match old { Some(link) -> close(link), _ -> () }
     } else mvarPut(p.link, old)
 }
 pub def changed(p: Paired, online: Bool): Void = invalidate(p, atomicLoad(p.epoch), online)
-pub def redial(profile: NodeProfile): Result Link String = {
+// Only the winning address and certificate pin are hints. The keychain
+// identity and a fresh signed, exporter-bound grant remain mandatory.
+def remember(profile: NodeProfile, l: Link): Void = {
+    let c = l.endpoint;
+    let raw = canonical(VObj([("ip", VStr(c.ip)), ("port", VInt(c.port)), ("kind", VStr(c.kind)),
+        ("fp", VStr(l.negotiated.fp)), ("ts", VInt(seconds()))]));
+    match raw {
+        Ok(s) -> { let _ = writeFileAtomicMode(profileDir(profile) + "/endpoint.json", s, 0o600); () },
+        _ -> (),
+    }
+}
+use loom_apple.pair.Profile
+def cached(profile: NodeProfile, keys: Profile): Result Link String = {
+    let m = record(readFile(profileDir(profile) + "/endpoint.json")?)?;
+    let age = seconds() - number(m, "ts");
+    require(age >= 0 && age < 86400, "stale endpoint")?;
+    let c = candidate(field(m, "kind"), field(m, "ip"), number(m, "port"))?;
+    let fp = match normalizeSha256Fingerprint(field(m, "fp")) { Some(v) -> Ok(v), _ -> Err("invalid pin") }?;
+    resumeDirect(keys, c, fp)
+}
+pub def redialWhen(profile: NodeProfile, allowed: () -> Bool): Result Link String = {
     let keys = loadDevice(profile.nodeId, profile.deviceId)?;
-    connect(appleWss, Resume(keys), _ -> Err("禁止自动重新配对"))
+    match cached(profile, keys) {
+        Ok(l) -> Ok(l),
+        Err(e) if (e == "REVOKED") -> Err(e),
+        _ -> {
+            require(allowed(), "paused")?;
+            connect(appleWss, Resume(keys), _ -> Err("禁止自动重新配对"))
+        },
+    }
+}
+pub def redial(profile: NodeProfile): Result Link String = redialWhen(profile, () -> true)
+
+pub def suspect(p: Paired, g: Int): Void = {
+    if (atomicLoad(p.epoch) == g) atomicStore(p.probe, 1)
+}
+pub def foreground(p: Paired, visible: Bool): Void = {
+    atomicStore(p.foreground, if (visible) 1 else 0);
+    if (visible) { atomicStore(p.probe, 1); let _ = atomicAdd(p.wake, 1); () }
+}
+pub def pathUpdate(p: Paired, online: Bool): Void = {
+    let g = atomicLoad(p.epoch);
+    atomicStore(p.online, if (online) 1 else 0);
+    let _ = atomicAdd(p.wake, 1);
+    if (online) suspect(p, g)
+    else {
+        let _ = spawn(() -> {
+            sleepMs(3000);
+            if (atomicLoad(p.online) == 0 && atomicLoad(p.alive) == 1)
+                invalidate(p, g, false)
+        });
+        ()
+    }
 }
 def active(p: Paired, g: Int): Bool = atomicLoad(p.alive) == 1 && atomicLoad(p.online) == 1 &&
-    atomicLoad(p.revoked) == 0 && atomicLoad(p.epoch) == g
+    atomicLoad(p.foreground) == 1 && atomicLoad(p.revoked) == 0 && atomicLoad(p.epoch) == g
 def install(p: Paired, g: Int, l: Link): Void = {
     let old = mvarTake(p.link);
     if (!active(p, g)) { mvarPut(p.link, old); close(l) }
     else {
         mvarPut(p.link, Some(l));
-        publish(p, g, l.path, l.boot, l.rtt, "")
+        publish(p, g, l.path, l.boot, l.rtt, "");
+        remember(p.profile, l)
+    }
+}
+// One failed request (including an SSE stream reset) is stream-local.
+// Use independent, bounded reads before abandoning a seemingly live QUIC link.
+def responsive(p: Paired, g: Int, l: Link): Bool = {
+    let end = monotonicMs() + 4500;
+    match quicExchange(l.conn, "GET", "loom.local", "/api/version", Nil, "",
+        () -> !active(p, g) || monotonicMs() >= end) {
+        Ok(_) -> true, Err(_) -> false,
     }
 }
 def supervise(p: Paired, dial: NodeProfile -> Result Link String): Void = {
     let gen = cell -1;
+    let wake = cell -1;
     let failures = cell 0;
     while (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
         let g = atomicLoad(p.epoch);
-        if (@gen != g) { gen <- g; failures <- 0 };
-        if (!active(p, g) || @failures >= 6) { sleepMs(200); continue };
+        let w = atomicLoad(p.wake);
+        if (@gen != g || @wake != w) { gen <- g; wake <- w; failures <- 0 };
+        if (!active(p, g) || @failures >= 6) { sleepMs(if (atomicLoad(p.foreground) == 1) 250 else 1000); continue };
         match mvarRead(p.link) {
             Some(l) -> {
                 if (!usable(l)) invalidate(p, g, true)
-                else if (monotonicMs() - atomicLoad(l.renewed) >= 720000) {
+                else if (atomicCas(p.probe, 1, 0)) {
+                    if (!responsive(p, g, l) && active(p, g) && !responsive(p, g, l) && active(p, g))
+                        invalidate(p, g, true)
+                } else if (monotonicMs() - atomicLoad(l.renewed) >= 660000) {
                     let _ = spawn(() -> {
-                        let until = monotonicMs() + 10000;
-                        while (active(p, g) && monotonicMs() < until && monotonicMs() - atomicLoad(l.renewed) >= 720000) { sleepMs(100) };
-                        if (monotonicMs() - atomicLoad(l.renewed) >= 720000) invalidate(p, g, true)
+                        let until = monotonicMs() + 30000;
+                        while (atomicLoad(p.epoch) == g && monotonicMs() < until && monotonicMs() - atomicLoad(l.renewed) >= 660000) { sleepMs(100) };
+                        if (monotonicMs() - atomicLoad(l.renewed) >= 660000) invalidate(p, g, atomicLoad(p.online) == 1)
                     });
-                    match renew(l) { Err(_) -> invalidate(p, g, true), _ -> () }
+                    match renew(l) { Err(_) -> invalidate(p, g, atomicLoad(p.online) == 1), _ -> () }
                 };
-                sleepMs(150)
+                sleepMs(350)
             },
             None -> match dial(p.profile) {
                 Ok(link) -> install(p, g, link),
@@ -82,7 +163,7 @@ def supervise(p: Paired, dial: NodeProfile -> Result Link String): Void = {
                         else {
                             let (jitter, _) = nextInt(fromEntropy(), 21);
                             let until = monotonicMs() + computeQuicBackoffMsWithJitter(@failures - 1, 1000, 30000, jitter);
-                            while (active(p, g) && monotonicMs() < until) { sleepMs(100) }
+                            while (active(p, g) && atomicLoad(p.wake) == w && monotonicMs() < until) { sleepMs(200) }
                         }
                     }
                 },
@@ -92,8 +173,9 @@ def supervise(p: Paired, dial: NodeProfile -> Result Link String): Void = {
 }
 pub def startPaired(profile: NodeProfile, initial: Link, core: TransportCore, alive: AtomicInt, dial: NodeProfile -> Result Link String): Paired = {
     let p = Paired { profile: profile, core: core, alive: alive, online: atomicNew(1), revoked: atomicNew(0),
+        foreground: atomicNew(1), probe: atomicNew(0), wake: atomicNew(0),
         epoch: atomicNew(1), link: mvarNew(Some(initial)), status: mvarNew(Status {
             generation: 1, path: initial.path, rtt: initial.rtt, boot: initial.boot, error: "" }) };
-    let _ = spawn(() -> supervise(p, dial));
+    let _ = spawn(() -> { remember(profile, initial); supervise(p, dial) });
     p
 }

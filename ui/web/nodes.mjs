@@ -1,6 +1,7 @@
 import { connectPeer, storedKeys, invitation, selectedPath } from "./pair.mjs";
 import { createDataChannelTransport } from "./p2p.js";
 const pathLabels = {
+  connecting: "正在重连",
   "paired-https": "HTTPS 直达",
   "lan-webrtc": "局域网直连",
   "ipv6-webrtc": "IPv6 直连",
@@ -16,15 +17,15 @@ export class P2pTransport {
     this.peer = peer;
     this.rpc = createDataChannelTransport(peer.dc);
     const stats = async () => {
-      if (!this.rpc.isReady()) return;
+      if (!this.rpc.isReady() || document.hidden) return;
       try {
         const path = await selectedPath(peer.pc);
         if (this.rpc.isReady()) notify(path.type, path.rtt < 0 ? this.rpc.getStatus().rttMs : path.rtt);
-      } catch {
-        this.clear();
+      } catch (err) {
+        if (err.code === "IDENTITY") this.clear();
       }
     };
-    this.timer = setInterval(stats, 5000);
+    this.timer = setInterval(stats, 20000);
     this.rpc.onStatus((status) => {
       if (status === "offline") {
         clearInterval(this.timer);
@@ -32,8 +33,19 @@ export class P2pTransport {
       }
     });
   }
-  send(path, init, signal) {
-    return this.rpc.request(path, { ...init, signal });
+  async send(path, init, signal) {
+    try {
+      return await this.rpc.request(path, { ...init, signal });
+    } catch (error) {
+      // The outbox owns write retries. Never replay writes or subscriptions here.
+      if (!["GET", "HEAD"].includes(init.method || "GET") || path.startsWith("/api/events") ||
+          !["busy", "p2p ttfb timeout"].includes(error.message) || !this.rpc.isReady() ||
+          document.hidden || navigator.onLine === false || signal.aborted) throw error;
+      await new Promise(resolve => setTimeout(resolve, 300 + Math.random() * 400));
+      signal.throwIfAborted();
+      if (document.hidden || navigator.onLine === false) throw error;
+      return this.rpc.request(path, { ...init, signal });
+    }
   }
   clear() {
     clearInterval(this.timer);
@@ -136,6 +148,14 @@ export class NodeRuntime {
   #life = new AbortController();
   #transport;
   #blobs = new Set();
+  #downloads = new Map();
+  #media = new Map();
+  #mediaBytes = 0;
+  #grace;
+  #retry;
+  #attempt = 0;
+  #dialing = false;
+  #terminal = false;
   #ready = false;
   constructor(
     profile,
@@ -182,7 +202,8 @@ export class NodeRuntime {
   }
   async attach(keys, initial) {
     this.check();
-    const peer = initial || (await connectPeer({ keys, profile: this.profile, signal: this.signal }));
+    const profile = this.caps ? { ...this.profile, direct_url: this.caps.direct_url } : this.profile;
+    const peer = initial || (await connectPeer({ keys, profile, signal: this.signal }));
     try {
       this.check();
     } catch (e) {
@@ -197,28 +218,35 @@ export class NodeRuntime {
           if (status === "offline") {
             this.#ready = false;
             this.#transport = null;
-            this.reason = "连接中断，草稿保留在本机";
             peer.close();
-            this.reconnect(keys);
+            this.recovering();
+            return this.reconnect(keys);
           }
           this.setStatus(status);
         });
     this.#transport = transport;
     if (!this.watchingNetwork && !peer.send) {
       this.watchingNetwork = true;
+      const options = { signal: this.signal };
       const resume = () => {
-        if (!this.signal.aborted && !this.#ready && this.status === "offline") this.reconnect(keys);
+        if (document.hidden || this.#terminal || this.signal.aborted) return;
+        clearTimeout(this.#retry);
+        this.#attempt = 0;
+        if (!this.#ready) return this.reconnect(keys, true);
+        this.#transport?.peer.refresh?.();
+        this.#transport?.rpc.resume();
       };
-      window.addEventListener("online", resume, { signal: this.signal });
-      document.addEventListener(
-        "visibilitychange",
-        () => {
-          if (!document.hidden) resume();
-        },
-        { signal: this.signal },
-      );
+      const park = () => clearTimeout(this.#retry);
+      window.addEventListener("online", resume, options);
+      window.addEventListener("offline", park, options);
+      window.addEventListener("pageshow", resume, options);
+      document.addEventListener("visibilitychange", () => document.hidden ? park() : resume(), options);
+      this.signal.addEventListener("abort", park, { once: true });
     }
     this.#ready = true;
+    this.#attempt = 0;
+    clearTimeout(this.#grace);
+    this.#grace = null;
     this.reason = "";
     if (this.caps && this.caps.boot_id !== peer.auth.caps.boot_id) this.resetCursor = true;
     this.caps = peer.auth.caps;
@@ -226,30 +254,44 @@ export class NodeRuntime {
     this.rtt = peer.path.rtt;
     this.setStatus(peer.path.type);
   }
-  async reconnect(keys) {
-    if (this.retrying || this.signal.aborted) return;
-    this.retrying = true;
-    try {
-      for (const delay of [1, 2, 4, 8, 16, 30]) {
-        await new Promise((resolve) => setTimeout(resolve, delay * 1000 + Math.random() * 250));
-        if (this.signal.aborted || this.#ready) return;
-        try {
-          await this.attach(keys);
-          return;
-        } catch (err) {
-          if (this.signal.aborted) return;
+  recovering() {
+    if (this.#grace || this.status === "offline" || this.signal.aborted) return;
+    this.rtt = -1;
+    this.setStatus("connecting");
+    this.#grace = setTimeout(() => {
+      this.#grace = null;
+      if (this.signal.aborted || this.status !== "connecting") return;
+      this.reason = "连接中断，草稿保留在本机";
+      this.setStatus("offline");
+    }, 15000);
+  }
+  reconnect(keys, immediate = false) {
+    const parked = () => this.signal.aborted || this.#terminal || this.#ready ||
+      document.hidden || navigator.onLine === false;
+    if (this.#dialing || parked() || this.#attempt >= 6) return;
+    clearTimeout(this.#retry);
+    const base = Math.min(30000, 1000 * 2 ** this.#attempt);
+    this.#retry = setTimeout(async () => {
+      if (parked() || this.#dialing) return;
+      this.#dialing = true;
+      this.#attempt++;
+      try {
+        await this.attach(keys);
+      } catch (err) {
+        if (this.signal.aborted) return;
+        if (err.code === "REVOKED" || err.code === "IDENTITY") {
+          this.#terminal = true;
+          this.#media.clear();
+          this.#mediaBytes = 0;
           this.reason = err.message;
-          if (err.code === "REVOKED" || err.code === "IDENTITY") {
-            if (err.code === "REVOKED") this.onRevoke?.();
-            this.setStatus(err.code === "REVOKED" ? "revoked" : "identity");
-            return;
-          }
-          this.setStatus("offline");
+          if (err.code === "REVOKED") this.onRevoke?.();
+          this.setStatus(err.code === "REVOKED" ? "revoked" : "identity");
         }
+      } finally {
+        this.#dialing = false;
+        if (!parked()) this.reconnect(keys, this.#attempt === 0);
       }
-    } finally {
-      this.retrying = false;
-    }
+    }, immediate ? 0 : base * (0.75 + Math.random() * 0.5));
   }
   async connect(token = "", initial) {
     this.check();
@@ -312,18 +354,23 @@ export class NodeRuntime {
     const signal = AbortSignal.any(signals);
     const started = performance.now();
     let response;
+    const transport = this.#transport;
     try {
-      response = await this.#transport.send(path, init, signal);
+      response = await transport.send(path, init, signal);
       this.check();
+      if (transport !== this.#transport) throw new DirectError("STALE", "连接已切换");
     } catch (err) {
-      if (signal.aborted || err instanceof DirectError) throw err;
+      if (signal.aborted || err instanceof DirectError || transport !== this.#transport) throw err;
       if (isPaired(this.profile) && err.code === "AUTH") {
         this.#ready = false;
         this.#transport?.clear();
         this.setStatus("auth");
         throw err;
       }
-      this.setStatus("offline");
+      // RPC pressure and individual timeouts are local to a stream.
+      // Only the transport watchdog can retire the peer.
+      if (transport.rpc) transport.rpc.probe();
+      else if (!isPaired(this.profile)) this.recovering();
       if (!["HEAD", "GET"].includes(init.method || "GET"))
         throw new DirectError("RESULT_UNCONFIRMED", "连接中断，写入结果待确认");
       throw err;
@@ -342,6 +389,8 @@ export class NodeRuntime {
         if (this.#transport?.peer.send) this.rtt = Math.round(performance.now() - started);
         if (this.status === "offline" && this.#transport) this.setStatus(this.#transport.peer.path.type);
       } else {
+        clearTimeout(this.#grace);
+        this.#grace = null;
         this.rtt = Math.round(performance.now() - started);
         this.setStatus("direct");
       }
@@ -359,14 +408,50 @@ export class NodeRuntime {
         }),
       );
     }
-    return this.request(path, { ...init, headers: { Accept: "text/event-stream" } });
+    const headers = new Headers(init.headers);
+    headers.set("Accept", "text/event-stream");
+    return this.request(path, { ...init, headers });
   }
   async resource(path) {
-    const res = await this.request(path);
-    if (!res.ok) throw Error("HTTP " + res.status);
-    const blob = await res.blob();
     this.check();
-    return blob;
+    if (this.#terminal || this.status === "auth") throw new DirectError("AUTH", "请重新连接节点");
+    const shared = path.startsWith("/api/artifacts/") && !/[?&]_r=/.test(path);
+    if (shared && this.#downloads.has(path)) return this.#downloads.get(path);
+    const cached = shared && this.#media.get(path);
+    if (cached) {
+      this.#media.delete(path);
+      this.#media.set(path, cached);
+      if (cached.immutable) return cached.blob;
+    }
+    const load = async () => {
+      const headers = cached?.etag ? { "If-None-Match": cached.etag } : {};
+      const res = await this.request(path, { headers });
+      if (res.status === 304 && cached) return cached.blob;
+      if (!res.ok) throw Error("HTTP " + res.status);
+      const blob = await res.blob();
+      this.check();
+      const policy = res.headers.get("cache-control") || "";
+      const immutable = /\bimmutable\b/i.test(policy);
+      const etag = res.headers.get("etag");
+      const limit = 80 * 1024 * 1024;
+      if (shared && cached) {
+        if (this.#media.delete(path)) this.#mediaBytes -= cached.blob.size;
+      }
+      if (shared && blob.size <= limit && (immutable || etag) && !/no-store/i.test(policy)) {
+        this.#media.set(path, { blob, immutable, etag });
+        this.#mediaBytes += blob.size;
+        while (this.#mediaBytes > limit || this.#media.size > 128) {
+          const [key, old] = this.#media.entries().next().value;
+          this.#media.delete(key);
+          this.#mediaBytes -= old.blob.size;
+        }
+      }
+      return blob;
+    };
+    if (!shared) return load();
+    const pending = load().finally(() => this.#downloads.delete(path));
+    this.#downloads.set(path, pending);
+    return pending;
   }
   async objectUrl(path) {
     const blob = await this.resource(path);
@@ -381,6 +466,10 @@ export class NodeRuntime {
   close() {
     this.#ready = false;
     this.#life.abort();
+    clearTimeout(this.#grace);
+    this.#downloads.clear();
+    this.#media.clear();
+    this.#mediaBytes = 0;
     this.#transport?.clear();
     for (const url of this.#blobs) this.release(url);
     this.setStatus("closed");
@@ -978,6 +1067,7 @@ export async function startNodes(mount) {
       if (isPaired(p)) {
         if (p.boot_id && p.boot_id !== runtime.caps.boot_id) runtime.resetCursor = true;
         profile.boot_id = runtime.caps.boot_id;
+        profile.direct_url = runtime.caps.direct_url || "";
         runtime.onRevoke = () => profiles.run((s) => s.delete(keyRef(p))).catch(storageStatus);
       }
       await profiles.write(p.node_id, profile);
@@ -1129,9 +1219,6 @@ export async function startNodes(mount) {
         if (key.startsWith(scope)) sessionStorage.removeItem(key);
       manage().catch(showError);
     } else if (dialog.open) manage().catch(showError);
-  });
-  window.addEventListener("pageshow", (e) => {
-    if (e.persisted) location.reload();
   });
   window.addEventListener(
     "keydown",

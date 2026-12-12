@@ -149,3 +149,25 @@ test("unbound socket expires and oversized or binary frames close", { timeout: 3
   assert.ok(elapsed >= 9000 && elapsed < 15000, "challenge closed after " + elapsed + "ms");
   assert.equal((await expired)[0].code, 1008);
 });
+
+test("sleeping node has no repeating alarm and expires from runtime pong time", async t => {
+  const { Room } = await import("../room.js");
+  t.mock.timers.enable({apis: ["Date"], now: 100000});
+  const saved = { phase: "node", room, policy: {}, deadline: 90000 };
+  let closed = false, alarms = 0;
+  const ws = { deserializeAttachment: () => saved, serializeAttachment() {}, close() { closed = true; } };
+  const ctx = {
+    storage: { async setAlarm() { alarms++; } },
+    getWebSockets: () => [ws],
+    getWebSocketAutoResponseTimestamp: () => new Date(95000),
+    setWebSocketAutoResponse(pair) { assert.deepEqual([...pair], ['{"t":"ping"}', '{"t":"pong"}']); },
+  };
+  globalThis.WebSocketRequestResponsePair = Array;
+  t.after(() => delete globalThis.WebSocketRequestResponsePair);
+  await new Room(ctx).alarm();
+  assert.equal(alarms, 0);
+  assert.equal(closed, false);
+  t.mock.timers.tick(85000);
+  new Room(ctx).expire();
+  assert.equal(closed, true);
+});

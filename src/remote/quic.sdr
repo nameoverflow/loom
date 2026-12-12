@@ -2,6 +2,7 @@
 /// service via the Session authenticated on its own connection.
 use std.conc.*
 use std.codec.*
+use loom_wire.node_protocol.canonical
 use std.control.findMap
 use std.list.{listFilter, listLen}
 use std.vec.{vecNew, vecPush}
@@ -9,7 +10,7 @@ use std.str.{strContains, strStartsWith}
 use sys.time.{monotonicMs, sleepMs}
 use net_sdr.udp.{UdpSocket, udpBindDualStack, udpBind, udpClose}
 use net_sdr.quic.*
-use web_sdr.core.{Service, Request, Response, headersGet, responseEmpty}
+use web_sdr.core.{Service, Request, Response, BodyStream, headersGet, responseEmpty}
 use web_sdr.server.{ServerConfig, serverConfig, serveStreamWithHooks}
 use loom_apple.channel.*
 use loom_apple.candidates.localCandidates
@@ -24,7 +25,7 @@ pub opaque data Listener {
     srv: QuicServer, socket: UdpSocket, ctx: Context, web: WebState, cfg: RemoteConfig,
     pending: MVar(List Reservation), count: AtomicInt,
 }
-data Business { web: WebState, session: Session, events: AtomicInt, large: AtomicInt, slot: AtomicInt }
+data Business { web: WebState, session: Session, events: AtomicInt, large: AtomicInt, slot: AtomicInt, activity: AtomicInt }
 instance Service Business Request Response {
     def call(b: Business, req: Request): Response = {
         let hs = req.parts.headers;
@@ -37,7 +38,17 @@ instance Service Business Request Response {
         else if (large && atomicAdd(b.large, 1) >= 2) { let _ = atomicAdd(b.large, -1); responseEmpty(429) }
         else {
             atomicStore(b.slot, if (events) 1 else if (large) 2 else 0);
-            match serveBusiness(b.web, b.session, req) { Ok(resp) -> resp, Err(_) -> responseEmpty(403) }
+            match serveBusiness(b.web, b.session, req) {
+                Ok(resp) if (large) -> match resp.body {
+                    BodyStream { nextChunk } -> Response { ..resp, body: BodyStream { nextChunk: () -> {
+                        atomicStore(b.activity, monotonicMs());
+                        nextChunk()
+                    } } },
+                    _ -> resp,
+                },
+                Ok(resp) -> resp,
+                Err(_) -> responseEmpty(403),
+            }
         }
     }
 }
@@ -50,10 +61,7 @@ pub def offer(l: Listener, a: Attempt): Result Value String = {
     let servers = vecNew();
     for u in l.cfg.stunUrls { vecPush(servers, u) };
     let mapped = if (l.cfg.stunUrls == Nil) None else quicServerGatherSrflx(l.srv, servers, 900);
-    let inner = VObj([("path", VStr("quic")), ("version", VInt(1)), ("alpn", VStr(alpn())), ("end", VBool(true)),
-        ("c", VStr(a.c)), ("s", VStr(a.s)), ("fp", VStr("sha-256 " + quicServerFingerprint(l.srv))),
-        ("candidates", localCandidates(l.socket, mapped, l.cfg.ipv6))]);
-    let msg = encryptedAnswer(l.ctx, a, inner)?;
+    let msg = endpointAnswer(l, a, mapped)?;
     let entry = Reservation { attempt: a, hash: digest(msg)? };
     let old = prune(l, "");
     let space = listLen(old) < l.cfg.maxPeers * 2;
@@ -64,13 +72,33 @@ pub def offer(l: Listener, a: Attempt): Result Value String = {
     };
     Ok(msg)
 }
+def endpointAnswer(l: Listener, a: Attempt, mapped: Option (String, Int)): Result Value String = {
+    let inner = VObj([("path", VStr("quic")), ("version", VInt(1)), ("alpn", VStr(alpn())), ("end", VBool(true)),
+        ("c", VStr(a.c)), ("s", VStr(a.s)), ("fp", VStr("sha-256 " + quicServerFingerprint(l.srv))),
+        ("candidates", localCandidates(l.socket, mapped, l.cfg.ipv6))]);
+    encryptedAnswer(l.ctx, a, inner)
+}
+// A known pin and endpoint let us exchange the same encrypted, signed
+// envelopes on the new control stream. No invitation, STUN or stored SID.
+def localOffer(l: Listener, stream: QuicStream, msg: Value): Result Reservation String = {
+    let a = authenticate(l.ctx, None, msg)?;
+    require(a.transport == "quic" && a.candidates == Nil, "invalid direct offer")?;
+    let revoked = a.principal.device.revoked != 0;
+    let reply = if (revoked) answer(l.ctx, a, "")? else endpointAnswer(l, a, None)?;
+    sendControl(stream, canonical(reply)?)?;
+    require(!revoked, "revoked")?;
+    Ok(Reservation { attempt: a, hash: digest(reply)? })
+}
 def handshake(l: Listener, conn: QuicConn, stream: QuicStream): Result Session String = {
-    let hello = receiveControl(stream)?;
-    let sid = field(hello, "sid");
-    let r = match findMap(mvarRead(l.pending), (x: Reservation) ->
-        if (x.attempt.principal.sid == sid) Some(x) else None) {
-        Some(v) -> Ok(v), None -> Err("no reservation"),
-    }?;
+    let first = receiveControl(stream)?;
+    let sid = field(first, "sid");
+    let direct = field(first, "t") == "offer";
+    let r = if (direct) localOffer(l, stream, first)?
+        else match findMap(mvarRead(l.pending), (x: Reservation) ->
+            if (x.attempt.principal.sid == sid) Some(x) else None) {
+            Some(v) -> Ok(v), None -> Err("no reservation"),
+        }?;
+    let hello = if (direct) receiveControl(stream)? else first;
     let s = newSession(l.ctx, r.attempt);
     let prev = binding(conn, r.hash)?;
     let _ = mvarTake(s.control);
@@ -86,8 +114,10 @@ def runBusiness(b: Business, stream: QuicStream, count: AtomicInt): Void = {
     let cfg = ServerConfig { ..serverConfig("", 0), maxBodyBytes: 2097152, maxRequestsPerConn: 1, maxHeaderBytes: 16384 };
     let done = atomicNew(0);
     let _ = spawn(() -> {
-        let end = monotonicMs() + 30000;
-        while (atomicLoad(done) == 0 && monotonicMs() < end) { sleepMs(250) };
+        // Streaming files can run for minutes on cellular. Limit stalls,
+        // not total transfer time, and leave SSE to its heartbeat.
+        while (atomicLoad(done) == 0 && atomicLoad(b.slot) != 1 &&
+            monotonicMs() - atomicLoad(b.activity) < 45000) { sleepMs(500) };
         if (atomicLoad(done) == 0 && atomicLoad(b.slot) != 1) quicStreamClose(stream)
     });
     serveStreamWithHooks(stream, b, cfg, () -> !ready(b.session), _ -> ());
@@ -117,14 +147,14 @@ def serve(l: Listener, conn: QuicConn, stream: QuicStream, established: AtomicIn
         atomicStore(s.stopped, 1)
     });
     let count = atomicNew(0);
-    let service = Business { web: l.web, session: s, events: atomicNew(0), large: atomicNew(0), slot: atomicNew(0) };
+    let service = Business { web: l.web, session: s, events: atomicNew(0), large: atomicNew(0), slot: atomicNew(0), activity: atomicNew(monotonicMs()) };
     while (ready(s)) {
         match quicConnAcceptStream(conn, 100) {
             Err(_) -> break, Ok(None) -> (),
             Ok(Some(st)) -> if (atomicLoad(count) >= 16) quicStreamClose(st)
                 else {
                     let _ = atomicAdd(count, 1);
-                    let _ = spawn(() -> runBusiness(Business { ..service, slot: atomicNew(0) }, st, count));
+                    let _ = spawn(() -> runBusiness(Business { ..service, slot: atomicNew(0), activity: atomicNew(monotonicMs()) }, st, count));
                     ()
                 },
         }

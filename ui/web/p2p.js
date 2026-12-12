@@ -10,12 +10,11 @@ export function createDataChannelTransport(channel) {
   const BUFFER_HIGH_WATER = 262144;
   const BUFFER_WAIT_TIMEOUT_MS = 10000;
   const LARGE_BODY_THRESHOLD = 65536;
-  const TTFB_TIMEOUT_SMALL_MS = 4500;
+  const TTFB_TIMEOUT_SMALL_MS = 10000;
   const TTFB_TIMEOUT_LARGE_MS = 15000;
-  const BODY_IDLE_TIMEOUT_MS = 12000;
-  const BUFFERED_BODY_TIMEOUT_MS = 20000;
+  const BODY_IDLE_TIMEOUT_MS = 30000;
+  const BUFFERED_BODY_TIMEOUT_MS = 90000;
   const BUFFERED_API_MAX_BYTES = 16777216;
-  const MAX_CONSECUTIVE_TTFB_TIMEOUTS = 2;
 
   function encodeFrame(meta, payloadBytes) {
     const metaBytes = encoder.encode(JSON.stringify(meta));
@@ -50,7 +49,7 @@ export function createDataChannelTransport(channel) {
     dc.send(encodeFrame({ t: "window", id: 0, credit }));
   }
   async function reserve(entry, n) {
-    const end = Date.now() + 15000;
+    const end = Date.now() + 30000;
     while (totalCredit < n || entry.credit < n) {
       if (!dc || entry.aborted || Date.now() >= end) throw Error("send window closed");
       await new Promise((resolve) => {
@@ -68,8 +67,48 @@ export function createDataChannelTransport(channel) {
     entry.reserved = n;
   }
   let pingTimer = null;
-  let lastPongAt = 0;
-  let consecutiveTtfbTimeouts = 0;
+  // Only probes actually sent while scheduled count as misses. Background
+  // throttling and sleep can put the first callback minutes behind schedule.
+  let lastRx = 0;
+  let receivedFrames = 0;
+  let lastTick = 0;
+  let probeTimer = null;
+  function resume() {
+    if (probeTimer || !dc) return;
+    misses = 0;
+    let attempts = 0;
+    const verify = () => {
+      probeTimer = null;
+      if (!dc || globalThis.document?.hidden) return;
+      const started = performance.now();
+      const before = receivedFrames;
+      probe();
+      probeTimer = setTimeout(() => {
+        probeTimer = null;
+        if (!dc || globalThis.document?.hidden || receivedFrames !== before) return;
+        // Another sleep while probing must not count against this channel.
+        if (performance.now() - started > 9000) return resume();
+        if (++attempts >= 3) teardown("resume probe timeout");
+        else verify();
+      }, 4500);
+    };
+    verify();
+  }
+  let misses = 0;
+  function probe(force = true) {
+    if (!dc || dc.readyState !== "open") return;
+    const now = performance.now();
+    if (now - lastTick > 30000) misses = 0;
+    lastTick = now;
+    if (!force && (globalThis.document?.hidden || now - lastRx < 15000)) return;
+    if (!force && misses >= 3) return teardown("p2p ping timeout");
+    if (!force) misses++;
+    try {
+      dc.send(encodeFrame({ t: "ping", id: 0, ts: Date.now() }));
+    } catch {
+      teardown("ping failed");
+    }
+  }
 
   const pendingReqs = new Map();
   const pendingSendWaiters = new Set();
@@ -130,6 +169,7 @@ export function createDataChannelTransport(channel) {
   }
 
   function teardown(reason) {
+    clearTimeout(probeTimer);
     if (pingTimer) {
       clearInterval(pingTimer);
       pingTimer = null;
@@ -141,7 +181,6 @@ export function createDataChannelTransport(channel) {
       } catch (_) {}
       dc = null;
     }
-    consecutiveTtfbTimeouts = 0;
     state.mode = "offline";
     state.rttMs = null;
     if (reason) state.lastError = reason;
@@ -164,9 +203,12 @@ export function createDataChannelTransport(channel) {
       const chunks = entry.bufferedChunks || [];
       const totalBytes = entry.bufferedBytes || 0;
       const bodyBytes = concatUint8Arrays(chunks, totalBytes);
+      const body = entry.compressed
+        ? new Response(bodyBytes).body.pipeThrough(new DecompressionStream("gzip"))
+        : bodyBytes;
       if (!entry.aborted) {
         entry.headersResolved = true;
-        entry.resolveHeaders(new Response(bodyBytes, { status: entry.status, headers: entry.headers }));
+        entry.resolveHeaders(new Response(body, { status: entry.status, headers: entry.headers }));
       }
     } catch (err) {
       if (!entry.aborted && !entry.headersResolved) {
@@ -204,7 +246,7 @@ export function createDataChannelTransport(channel) {
         }
       },
     });
-    const resBody = stream;
+    const resBody = entry.compressed ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
     entry.headersResolved = true;
     entry.resolveHeaders(new Response(resBody, { status: entry.status, headers: entry.headers }));
   }
@@ -217,6 +259,9 @@ export function createDataChannelTransport(channel) {
       return teardown("malformed frame");
     }
     if (!parsed || !parsed.meta) return teardown("invalid frame");
+    lastRx = performance.now();
+    receivedFrames++;
+    misses = 0;
     const { meta, payload } = parsed;
     if (meta.t === "window") {
       if (!Number.isInteger(meta.credit) || meta.credit <= 0 || meta.credit > 65536)
@@ -232,8 +277,7 @@ export function createDataChannelTransport(channel) {
       return;
     }
     if (meta.t === "pong") {
-      lastPongAt = Date.now();
-      consecutiveTtfbTimeouts = 0;
+      const lastPongAt = Date.now();
       if (typeof meta.ts === "number") state.rttMs = Math.max(0, lastPongAt - meta.ts);
       notifyStatus(false);
       return;
@@ -262,7 +306,6 @@ export function createDataChannelTransport(channel) {
       if (entry.blob && (!Number.isSafeInteger(entry.length) || entry.length < 0))
         return teardown("invalid blob declaration");
       if (entry.clearTtfb) entry.clearTtfb();
-      consecutiveTtfbTimeouts = 0;
       entry.headersReceived = true;
       const hdrs = new Headers();
       if (meta.headers && typeof meta.headers === "object") {
@@ -277,7 +320,11 @@ export function createDataChannelTransport(channel) {
       const status = meta.status || 200;
       const isNullBody = status === 101 || status === 204 || status === 205 || status === 304;
       const enc = (hdrs.get("content-encoding") || "").toLowerCase();
-      if (enc && enc !== "identity") return teardown("unnegotiated content encoding");
+      if (enc === "gzip" && entry.gzip) {
+        entry.compressed = true;
+        hdrs.delete("content-length");
+        hdrs.delete("content-encoding");
+      } else if (enc && enc !== "identity") return teardown("unnegotiated content encoding");
       hdrs.set("X-Loom-Transport", "p2p");
       entry.status = status;
       entry.headers = hdrs;
@@ -314,7 +361,7 @@ export function createDataChannelTransport(channel) {
             }
           },
         });
-        const resBody = stream;
+        const resBody = entry.compressed ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
         if (entry.armBodyTimers) entry.armBodyTimers();
         entry.headersResolved = true;
         entry.resolveHeaders(new Response(resBody, { status, headers: hdrs }));
@@ -381,18 +428,10 @@ export function createDataChannelTransport(channel) {
     dc.onopen = () => {
       dc.bufferedAmountLowThreshold = BUFFER_LOW_WATER;
       state.mode = "p2p";
-      lastPongAt = Date.now();
+      lastRx = performance.now();
       notifyStatus();
-      const ping = () => {
-        if (Date.now() - lastPongAt > 35000) return teardown("p2p ping timeout");
-        try {
-          dc.send(encodeFrame({ t: "ping", id: 0, ts: Date.now() }));
-        } catch (_) {
-          teardown("ping failed");
-        }
-      };
-      pingTimer = setInterval(ping, 12000);
-      ping();
+      pingTimer = setInterval(() => probe(false), 20000);
+      probe();
     };
     if (dc.readyState === "open") dc.onopen();
   } else state.mode = "offline";
@@ -614,7 +653,6 @@ export function createDataChannelTransport(channel) {
             chan.send(encodeFrame({ t: "abort", id: reqId }));
           } catch (_) {}
         }
-        consecutiveTtfbTimeouts++;
         const err = new Error(reason);
         if (!entry.headersResolved && !settled) {
           entry.rejectHeaders(err);
@@ -622,10 +660,6 @@ export function createDataChannelTransport(channel) {
           try {
             entry.controller.error(err);
           } catch (_) {}
-        }
-        if (consecutiveTtfbTimeouts >= MAX_CONSECUTIVE_TTFB_TIMEOUTS) {
-          consecutiveTtfbTimeouts = 0;
-          teardown(reason, true);
         }
       };
       const resetBodyIdleTimer = () => {
@@ -647,6 +681,7 @@ export function createDataChannelTransport(channel) {
         }
       };
       const entry = {
+        gzip: bufferResponse && typeof DecompressionStream === "function",
         credit: 65536,
         received: 0,
         held: 0,
@@ -724,12 +759,7 @@ export function createDataChannelTransport(channel) {
               chan.send(encodeFrame({ t: "abort", id: reqId }));
             } catch (_) {}
           }
-          consecutiveTtfbTimeouts++;
           entry.rejectHeaders(new Error("p2p ttfb timeout"));
-          if (consecutiveTtfbTimeouts >= MAX_CONSECUTIVE_TTFB_TIMEOUTS) {
-            consecutiveTtfbTimeouts = 0;
-            teardown("p2p ttfb timeout");
-          }
         }, ttfbMs);
       };
 
@@ -758,6 +788,7 @@ export function createDataChannelTransport(channel) {
                   method,
                   path,
                   headers: hdrObj,
+                  gzip: entry.gzip,
                   body: binary ? "blob" : "bytes",
                   len: totalLen,
                   sha256,
@@ -784,6 +815,7 @@ export function createDataChannelTransport(channel) {
                   method,
                   path,
                   headers: hdrObj,
+                  gzip: entry.gzip,
                   body: binary ? "blob" : "bytes",
                   len: totalLen,
                   sha256,
@@ -843,6 +875,8 @@ export function createDataChannelTransport(channel) {
   return {
     state,
     request: p2pFetch,
+    resume,
+    probe,
     close: () => teardown("closed"),
     isReady: () => !!(dc && dc.readyState === "open"),
     getStatus: () => ({

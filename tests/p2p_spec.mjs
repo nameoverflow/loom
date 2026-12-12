@@ -183,6 +183,10 @@ function createHarness() {
     nativeCalls,
     timers,
     advanceTime,
+    suspend(ms) {
+      now += ms;
+      for (const t of timers.values()) if (t.at < now) t.at = now;
+    },
     flushMicrotasks,
     connectAndOpen: async () => {
       await assert.rejects(transport.request("/api/state"));
@@ -310,27 +314,27 @@ async function testTeardownDuringBackpressure() {
   assert.deepEqual(h.nativeCalls, []);
 }
 
-async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
+async function testTtfbSmallLargeSseAndStreamIsolation() {
   const h = createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
 
-  // 1. Small request times out at 4500ms, sends abort frame, without any HTTP retry.
+  // 1. Small request times out at 10000ms, sends abort frame, without any HTTP retry.
   const pSmall = h.transport.request("/api/state?space=main", { method: "GET" });
   await h.flushMicrotasks();
   assert.equal(h.sentFrames.length, 1);
   const smallId = h.sentFrames[0].frame.meta.id;
 
-  await h.advanceTime(4400);
-  assert.equal(h.nativeCalls.length, 0, "must not timeout before 4500ms");
+  await h.advanceTime(9900);
+  assert.equal(h.nativeCalls.length, 0, "must not timeout before 10000ms");
 
-  await h.advanceTime(150); // total 4550ms -> TTFB timeout!
+  await h.advanceTime(150); // total 10050ms -> TTFB timeout!
   await assert.rejects(pSmall, /timeout/);
   const abortFrames1 = h.sentFrames.filter((f) => f.frame.meta.t === "abort" && f.frame.meta.id === smallId);
   assert.equal(abortFrames1.length, 1, "must send abort frame to peer on TTFB timeout");
   assert.equal(h.transport.state.mode, "p2p", "1st timeout alone must NOT teardown");
 
-  // 2. Receiving a pong (or valid res) resets consecutive TTFB timeout counter!
+  // 2. A pong confirms transport health independently of HTTP timing.
   dc.emitServerFrame({ t: "pong", ts: 1000000 });
   await h.flushMicrotasks();
 
@@ -360,24 +364,23 @@ async function testTtfbSmallLargeSseAndConsecutiveTeardown() {
   // Cancel SSE cleanly
   try { await sseRes.body.cancel(); } catch (_) {}
 
-  // 5. Two consecutive TTFB timeouts trigger teardown("p2p ttfb timeout", true)!
+  dc.emitServerFrame({ t: "pong", ts: 1000000 });
+  // Two slow RPCs do not imply transport failure.
   h.sentFrames.length = 0;
   h.nativeCalls.length = 0;
   const pFail1 = h.transport.request("/api/hang-1");
   await h.flushMicrotasks();
-  await h.advanceTime(4600);
+  await h.advanceTime(10100);
   await assert.rejects(pFail1, /timeout/);
   assert.deepEqual(h.nativeCalls, []);
   assert.equal(h.transport.state.mode, "p2p");
 
   const pFail2 = h.transport.request("/api/hang-2");
   await h.flushMicrotasks();
-  await h.advanceTime(4600);
+  await h.advanceTime(10100);
   await assert.rejects(pFail2, /timeout/);
   assert.deepEqual(h.nativeCalls, []);
-  assert.equal(h.transport.state.mode, "offline", "2 consecutive TTFB timeouts must trigger teardown");
-  assert.equal(h.transport.state.lastError, "p2p ttfb timeout");
-  assert.equal(h.transport.isReady(), false);
+  assert.equal(h.transport.isReady(), true, "two slow requests must not disconnect other streams");
 }
 
 async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
@@ -385,7 +388,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   await h.connectAndOpen();
   const dc = h.dc;
 
-  // 1. Non-idempotent POST (/api/router/compact) already sent -> MUST NOT fast-timeout/replay at 4500ms or count toward teardown
+  // 1. Non-idempotent POST (/api/router/compact) already sent -> MUST NOT fast-timeout/replay at 10000ms or count toward teardown
   const pCompact = h.transport.request("/api/router/compact", {
     method: "POST",
     body: JSON.stringify({ space: "main" }),
@@ -401,7 +404,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   const compactRes = await pCompact;
   assert.equal(compactRes.status, 200);
 
-  // 2. Idempotent POST /api/chat WITH client_msg_id times out after 4500ms;
+  // 2. Idempotent POST /api/chat WITH client_msg_id times out after 10000ms;
   //    POST /api/chat WITHOUT client_msg_id does NOT!
   h.sentFrames.length = 0;
   h.nativeCalls.length = 0;
@@ -410,7 +413,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
     body: JSON.stringify({ content: "hi", client_msg_id: "cmsg-1" }),
   });
   await h.flushMicrotasks();
-  await h.advanceTime(4600);
+  await h.advanceTime(10100);
   await assert.rejects(pChatSafe, /timeout/);
   assert.deepEqual(h.nativeCalls, []);
 
@@ -478,9 +481,35 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   assert.equal(h2.nativeCalls.filter((c) => c.url === "/api/tasks").length, 0, "already-sent non-idempotent POST must not replay on channel close");
 }
 
+// A delayed timer on wake is not evidence of missed probes.
+{
+  const h = createHarness();
+  await h.connectAndOpen();
+  h.suspend(840000);
+  await h.advanceTime(1);
+  assert(h.transport.isReady(), "a suspended tab must probe before teardown");
+  assert(h.sentFrames.some(f => f.frame.meta.t === "ping"));
+  h.dc.emitServerFrame({ t: "pong", ts: 1840000 });
+  await h.advanceTime(36000);
+  assert(h.transport.isReady(), "brief loss must be tolerated");
+  await h.advanceTime(60000);
+  assert(!h.transport.isReady(), "half-open socket must eventually expire");
+}
+{
+  const h = createHarness();
+  await h.connectAndOpen();
+  await h.advanceTime(10);
+  h.transport.resume();
+  h.transport.resume();
+  assert.equal(h.sentFrames.length, 1);
+  await h.advanceTime(9100);
+  assert(h.transport.isReady());
+  await h.advanceTime(4600);
+  assert(!h.transport.isReady());
+}
 await testBackpressurePauseAndResume();
 await testAbortDuringBackpressure();
 await testTeardownDuringBackpressure();
-await testTtfbSmallLargeSseAndConsecutiveTeardown();
+await testTtfbSmallLargeSseAndStreamIsolation();
 await testNonIdempotentPostSafetyAndConcurrentBackpressure();
-console.log("PASS: ui/web/p2p.js backpressure flow control + TTFB with zero fallback + consecutive teardown + non-idempotent guard");
+console.log("PASS: ui/web/p2p.js backpressure flow control + TTFB with zero fallback + stream isolation + non-idempotent guard");

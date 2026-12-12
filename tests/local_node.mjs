@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 const { Miniflare } = createRequire(new URL("../cf-signal/package.json", import.meta.url))("miniflare");
 const exec = promisify(execFile);
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
-export async function startNode(t) {
+export async function startNode(t, webOrigin = "") {
   const dir = await mkdtemp(resolve(process.env.LOOM_WORKSPACE || tmpdir(), "rtc-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const key = dir + "/key.pem",
@@ -59,9 +59,18 @@ export async function startNode(t) {
   for (const k of Object.keys(env)) if (k.startsWith("LOOM_") && k !== "LOOM_DISABLE_SHIM") delete env[k];
   const home = dir + "/a";
   await mkdir(home);
+  let tls = "";
+  if (webOrigin) {
+    const picker = createServer().listen(0, "127.0.0.1");
+    await once(picker, "listening");
+    const origin = "https://localhost:" + picker.address().port;
+    await new Promise(resolve => picker.close(resolve));
+    tls = 'direct_urls = ["' + origin + '"]\nallowed_web_origins = ["' + webOrigin +
+      '"]\ntls_cert = "' + cert + '"\ntls_key = "' + key + '"\n';
+  }
   await writeFile(
     home + "/loom.toml",
-    'provider = "mock"\n[remote]\nenabled = true\nsignal_url = "' + signal + '"\nstun_urls = []\n',
+    'provider = "mock"\n[remote]\nenabled = true\nsignal_url = "' + signal + '"\nstun_urls = []\n' + tls,
   );
   const portPicker = createServer().listen(0, "127.0.0.1");
   await once(portPicker, "listening");

@@ -80,6 +80,7 @@ export function validFrame(m, expected, room) {
 export class Room {
   constructor(ctx) {
     this.ctx = ctx;
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"t":"ping"}', '{"t":"pong"}'));
     this.sockets = new Map();
     this.routes = new Map();
     for (const ws of ctx.getWebSockets()) {
@@ -135,17 +136,18 @@ export class Room {
   expire() {
     const now = Date.now();
     for (const [ws, state] of this.sockets) {
-      if (now >= state.deadline) this.close(ws);
+      // Auto-replies never run JS. Check freshness lazily on actual room traffic.
+      const last = state.phase === "node" && this.ctx.getWebSocketAutoResponseTimestamp(ws);
+      if (now >= Math.max(state.deadline, last ? last.getTime() + 90000 : 0)) this.close(ws);
     }
   }
 
   // A single alarm replaces per-socket timers, which would pin the object in memory.
-  // Bind, join and ping only extend deadlines, so an early alarm can simply recheck.
+  // Only incomplete handshakes require an alarm. An idle node must stay asleep.
   async alarm() {
     this.expire();
-    if (this.sockets.size) {
-      await this.ctx.storage.setAlarm(Math.min(...Array.from(this.sockets.values(), (s) => s.deadline)));
-    }
+    const pending = [...this.sockets.values()].filter(s => s.phase !== "node");
+    if (pending.length) await this.ctx.storage.setAlarm(Math.min(...pending.map(s => s.deadline)));
   }
 
   async fetch(req) {
@@ -194,6 +196,7 @@ export class Room {
           this.policy ??= { ed: m.ed, joins: [], failures: 0 };
           this.host = ws;
           this.save(ws, { phase: "node", room, deadline: Date.now() + 90000, policy: this.policy });
+          if (this.sockets.size === 1) await this.ctx.storage.deleteAlarm();
           return send({ t: "bound", lease: 90, heartbeat: 30 });
         }
         if (m.t !== "join" || !exact(m, "nonce room sid t v ws") || !token(m.sid, 22)) return close();
@@ -221,11 +224,6 @@ export class Room {
         });
         this.routes.set(m.sid, ws);
         return send({ t: "joined", sid: m.sid });
-      }
-      if (phase === "node" && data === '{"t":"ping"}') {
-        state.deadline = Date.now() + 90000;
-        this.save(ws, state);
-        return send({ t: "pong" });
       }
       if (phase !== "node" && phase !== "device") return close();
       const device = this.routes.get(m.sid);

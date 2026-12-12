@@ -13,7 +13,6 @@ import shellWorker from "../cf-shell/worker.js";
 const exec = promisify(execFile);
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, async (t) => {
-  const { cli, dir, code, cert, key, pin, bin, env, mkdir, stopSignal } = await startNode(t);
   const leaks = [];
   const shell = createServer(async (req, res) => {
     const url = new URL(req.url, "http://" + req.headers.host);
@@ -32,6 +31,8 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
   shell.listen(0, "127.0.0.1");
   await once(shell, "listening");
   t.after(() => shell.close());
+  const { cli, dir, code, cert, key, pin, bin, env, mkdir, stopSignal } =
+    await startNode(t, "http://127.0.0.1:" + shell.address().port);
   const browser = await chromium.launch({
     channel: process.env.CHROME_CHANNEL || "chrome",
     args: [
@@ -89,13 +90,34 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
     const { createDataChannelTransport } = await import("/p2p.js");
     window.redial = async () => {
       const peer = await connectPeer({ ...state, signal: new AbortController().signal });
+      window.peer = peer;
       window.rpc = createDataChannelTransport(peer.dc);
+      window.trace = [];
+      for (const event of ["iceconnectionstatechange", "connectionstatechange"])
+        peer.pc.addEventListener(event, () => trace.push([Date.now(),peer.pc.connectionState,peer.pc.iceConnectionState]));
+      peer.dc.addEventListener("message", ({data}) => {
+        const n = new DataView(data).getUint32(0);
+        const {t} = JSON.parse(new TextDecoder().decode(new Uint8Array(data,4,n)));
+        if (t === "grant" || t === "welcome") trace.push([Date.now(), t]);
+      });
       return peer.auth.role;
     };
     rpc.close();
     return redial();
   });
   assert.equal(auth, "owner");
+  const beforeDirect = frames.length;
+  await page.evaluate(async () => {
+    const { NodeRuntime } = await import("/nodes.mjs");
+    const cached = peer.auth.caps.direct_url;
+    if (!cached) throw Error("missing signed local signaling endpoint");
+    const rt = new NodeRuntime({ ...state.profile, direct_url: cached }, 1, {shell: location.origin});
+    await rt.connect(state.keys);
+    if (!(await rt.request("/api/version")).ok) throw Error("direct redial failed");
+    rt.close();
+  });
+  assert.equal(frames.length, beforeDirect, "cached TLS signaling should avoid CF");
+  console.log("direct signed WebRTC redial without WSS passed");
   for (const path of [
     "/api/dev/status",
     "/api/worker/wait",
@@ -338,6 +360,11 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
     window.events = sse.body.getReader();
     const { value } = await events.read();
     if (!new TextDecoder().decode(value).includes("event:")) throw Error("missing event");
+    {
+      const duplicate = await rpc.request("/api/events").catch(e => e.message);
+      if (duplicate !== "busy" || !(await rpc.request("/api/version")).ok)
+        throw Error("concurrent SSE destroyed the connection: " + duplicate);
+    }
   });
   if (process.env.LOOM_SOAK) {
     await stopSignal();
@@ -350,12 +377,13 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
           ...rpc.getStatus(),
           error: rpc.state.lastError,
           ready: rpc.isReady(),
+          trace, ice: peer.pc.iceConnectionState, visibility: document.visibilityState,
         }));
         if (i === 0 || !status.ready) console.log("DC", status);
         assert.ok(status.ready);
       }
       assert.ok(await page.evaluate(async () => rpc.isReady() && (await rpc.request("/api/version")).ok));
-      console.log("minute", i + 1);
+      console.log("minute", i + 1, await page.evaluate(() => trace));
     }
     assert.ok(
       await page.evaluate(async () => {
@@ -372,6 +400,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
         return write.ok && !(await events.read()).done;
       }),
     );
+    assert.ok(await page.evaluate(() => trace.some(([, t]) => t === "grant")));
     assert.deepEqual(leaks, []);
     return;
   }

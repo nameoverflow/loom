@@ -255,8 +255,11 @@ static site alone does not update a deployed signaling service.
    rules. There is no automatic fallback to HTTP, TURN or a Tunnel.
 4. The device-only Keychain record holds the keys, node identity and WSS
    settings. The profile list in Application Support contains only public
-   metadata. Reopen the saved node after an interrupted grant. Network changes
-   trigger fresh signed signaling with the same device. A boot change resets
+   metadata. Reopen the saved node after an interrupted grant. The private
+   profile directory caches the last working QUIC endpoint and certificate pin
+   for up to a day. On path changes the client probes the existing connection
+   first, then tries the pinned address with a fresh signed handshake. Only a
+   failed direct attempt requires signaling. A boot change resets
    replay cursors while keeping drafts and queued messages. After six failed
    attempts, foreground the app or select the node again. A revoked device
    needs a new invitation. Remove its old profile only after saving local drafts.
@@ -312,6 +315,14 @@ This version accepts one direct origin. With signal_url also configured, new
 invitations select WebRTC or native QUIC. A signed challenge, proof of key possession and
 per-request HTTP signatures protect the dedicated TLS entry point. Legacy
 cookies and API tokens grant no access here.
+
+When both endpoints are enabled, the signed WebRTC welcome advertises the
+dedicated HTTPS origin. A returning browser can exchange a fresh encrypted
+offer at `/v1/offer` there before opening a signaling WebSocket. This route
+requires the original device signature and cannot redeem an invitation.
+With WSS alone the browser probes its existing DataChannel on resume. A new
+PeerConnection still needs signaling because ICE credentials, port and signed
+SDP are per attempt. The browser never replays a cached SDP.
 
 ### Legacy bookmarks
 
@@ -378,4 +389,4 @@ enrollment guard. REQUIRE_SAFARI_PAIRING=1 requires actual key recovery.
 
 Run `MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build` before building the native binary after a UI edit. The same builder stamps the HTML and `/ui-version.json` for `serve --hmr` and `./scripts/deploy_cf_shell.sh`.
 
-Open tabs check the static origin on resume, SSE reconnect, supervisor generation change and every 30 seconds while visible. Only dev HTML subscribes to `/__hmr`, where Wasm-only builds swap in place. Other updates restore the route and Carafe view state after navigation. Compare the page’s `meta[name=loom-ui]` with the same origin’s manifest to diagnose a stale deployment. The backend health ETag can legitimately differ.
+Open tabs check the static origin on resume, SSE reconnect, supervisor generation change and every 30 seconds on the visible leader tab. Only dev HTML subscribes to `/__hmr`, where Wasm-only builds swap in place. Other updates restore the route and Carafe view state after navigation. Compare the page’s `meta[name=loom-ui]` with the same origin’s manifest to diagnose a stale deployment. The backend health ETag can legitimately differ.

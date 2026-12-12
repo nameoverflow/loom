@@ -461,7 +461,37 @@ export async function selectedPath(pc) {
   }
   return { type: "p2p-webrtc", rtt: -1 };
 }
-export async function connectPeer({
+// A cached ICE address cannot recreate an expired signed SDP. Probe only
+// the node's authenticated HTTPS offer endpoint, with a fresh transcript.
+// The response still goes through the same identity and DTLS checks.
+function directMailbox(origin, signal) {
+  const u = new URL(origin);
+  check(u.protocol === "https:" && u.origin === origin && origin !== location.origin);
+  return {
+    close() {},
+    async exchange(message) {
+      const res = await fetch(origin + "/v1/offer", {
+        method: "POST", body: canonical(message), headers: { "Content-Type": "application/json" },
+        signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
+      });
+      if (!res.ok) fail("直连入口不可用", "OFFLINE");
+      return parse(await res.text());
+    },
+  };
+}
+export async function connectPeer(options) {
+  const { profile, invite, signal } = options;
+  if (!invite && profile?.signal_url?.startsWith("wss:") && profile.direct_url) {
+    try {
+      return await attemptPeer(options, profile.direct_url);
+    } catch (err) {
+      signal.throwIfAborted();
+      if (err.code === "REVOKED" || err.code === "IDENTITY") throw err;
+    }
+  }
+  return attemptPeer(options);
+}
+async function attemptPeer({
   profile,
   keys,
   invite,
@@ -470,8 +500,8 @@ export async function connectPeer({
   persist,
   signal,
   stage = () => {},
-}) {
-  const timeout = AbortSignal.timeout(12000);
+}, direct) {
+  const timeout = AbortSignal.timeout(direct ? 3500 : 18000);
   const life = AbortSignal.any([signal, timeout]);
   const sid = random(),
     c = random();
@@ -495,14 +525,14 @@ export async function connectPeer({
     );
     if (signal_url.startsWith("https:"))
       return await httpsPeer(profile, keys, sid, c, pair, signal, life, persist);
-    if (!ws) ws = await mailbox(signal_url, node_id, sid, life);
+    if (!ws) ws = direct ? directMailbox(direct, life) : await mailbox(signal_url, node_id, sid, life);
     check(
       stun_urls.length <= 4 && stun_urls.every((s) => /^stun:(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(:[0-9]+)?$/.test(s)),
       "仅支持 STUN",
     );
     stage((phase = "收集候选"));
     pc = new RTCPeerConnection({
-      iceServers: stun_urls.map((urls) => ({ urls })),
+      iceServers: direct ? [] : stun_urls.map((urls) => ({ urls })),
       bundlePolicy: "max-bundle",
     });
     const dc = pc.createDataChannel("loom-rpc/1", { ordered: true });
@@ -542,7 +572,12 @@ export async function connectPeer({
     if (pair) await persist(profile, keys);
     let auth = await authorize(dc, keys, profile, sid, c, answer.s, await digest(reply), !!pair, life);
     life.throwIfAborted();
-    const renew = setInterval(async () => {
+    let closed = false;
+    let renewedAt = Date.now();
+    let renewing = false;
+    const refresh = async () => {
+      if (closed || renewing || Date.now() - renewedAt < 660000) return;
+      renewing = true;
       try {
         auth = await authorize(
           dc,
@@ -553,30 +588,33 @@ export async function connectPeer({
           answer.s,
           auth.prev,
           false,
-          AbortSignal.any([signal, AbortSignal.timeout(12000)]),
+          AbortSignal.any([signal, AbortSignal.timeout(30000)]),
         );
+        renewedAt = Date.now();
       } catch {
         close();
+      } finally {
+        renewing = false;
       }
-    }, 720000);
+    };
+    const renew = setInterval(refresh, 60000);
     function close() {
+      if (closed) return;
+      closed = true;
       clearInterval(renew);
+      signal.removeEventListener("abort", close);
+      pc.onconnectionstatechange = null;
       dc.close();
       pc.close();
     }
-    dc.addEventListener(
-      "close",
-      () => {
-        clearInterval(renew);
-        pc.close();
-      },
-      { once: true },
-    );
+    dc.addEventListener("close", close, { once: true });
+    // ICE can recover a disconnected pair. Failed or a silent data plane
+    // are authoritative, a transient network change is not.
     pc.onconnectionstatechange = () => {
-      if (["failed", "disconnected"].includes(pc.connectionState)) close();
+      if (pc.connectionState === "failed") close();
     };
     signal.addEventListener("abort", close, { once: true });
-    return { profile, dc, pc, path, auth, close };
+    return { profile, dc, pc, path, auth, close, refresh };
   } catch (err) {
     ws?.close();
     pc?.close();
