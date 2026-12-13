@@ -118,12 +118,27 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
   });
   assert.equal(frames.length, beforeDirect, "cached TLS signaling should avoid CF");
   console.log("direct signed WebRTC redial without WSS passed");
+  for (const [path, key] of [
+    ["/api/health", "ok"],
+    ["/api/accounts", "accounts"],
+    ["/api/im", "channels"],
+    ["/api/usage", "range"],
+  ]) {
+    const data = await page.evaluate(async (p) => {
+      const r = await rpc.request(p);
+      if (!r.ok) throw Error(p + " -> " + r.status + " " + (await r.text()));
+      return r.json();
+    }, path);
+    assert.ok(Object.prototype.hasOwnProperty.call(data, key), "missing " + key + " in " + path);
+  }
   for (const path of [
     "/api/dev/status",
     "/api/worker/wait",
     "/api/router/tool",
     "/api/auth/status",
     "/api/p2p/signal",
+    "/api/im/webhook/test",
+    "/api/im/feishu/test",
   ]) {
     const status = await page.evaluate(
       async (path) =>
