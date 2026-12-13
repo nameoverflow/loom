@@ -387,12 +387,8 @@ async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal) {
     { prev: await digest(caps), challenge: caps.challenge, label: "Web" },
     "grant",
   );
-  check(
-    grant.grant_epoch === profile.grant_epoch &&
-      grant.lease === 900 &&
-      ["owner", "operator"].includes(grant.role),
-  );
-  return { caps, role: grant.role, prev: await digest(grant) };
+  check(grant.grant_epoch === profile.grant_epoch && grant.lease === 900);
+  return { caps, prev: await digest(grant) };
 }
 const privateHost = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd][\da-f]{2}:)/i.test(ip);
 // One signed answer, no trickle over signaling. Keep the exact bytes for the
@@ -779,12 +775,8 @@ async function httpsSession(profile, keys, sid, c, pair, signal, persist) {
     { prev: await digest(caps), challenge: caps.challenge, label: "Web" },
     "grant",
   );
-  check(
-    grant.lease === 900 &&
-      grant.grant_epoch === profile.grant_epoch &&
-      ["owner", "operator"].includes(grant.role),
-  );
-  return { caps, sid, origin, role: grant.role, renewAt: performance.now() + 720000 };
+  check(grant.grant_epoch === profile.grant_epoch && grant.lease === 900);
+  return { caps, sid, origin, renewAt: performance.now() + 720000 };
 }
 const std64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
 async function signedRequest(auth, keys, path, init, signal) {

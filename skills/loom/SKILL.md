@@ -15,7 +15,7 @@ description: 当用户询问 Loom 的使用、配置（loom.toml）、部署、C
 
 ```sh
 loom serve [--host 127.0.0.1] [--port 7420] [--auth-token <tok>] [--hmr --ui-dir ui]
-loom pair [--owner|cancel]  # 先启动服务，仅给可信设备扫码，单次有效 5 分钟
+loom pair [cancel]  # 先启动服务。配对设备均可启动 Worker、修改设置和管理设备。仅给可信设备扫码，单次有效 5 分钟
 loom devices [list|revoke <完整设备 ID>]
 loom dev --source ~/code/loom [--host 127.0.0.1] [--port 7420] [--test-gate]
 loom service install [--dev --source ~/code/loom --test-gate] | status | uninstall

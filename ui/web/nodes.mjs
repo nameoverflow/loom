@@ -250,7 +250,6 @@ export class NodeRuntime {
     this.reason = "";
     if (this.caps && this.caps.boot_id !== peer.auth.caps.boot_id) this.resetCursor = true;
     this.caps = peer.auth.caps;
-    this.role = peer.auth.role;
     this.rtt = peer.path.rtt;
     this.setStatus(peer.path.type);
   }
@@ -851,7 +850,7 @@ export async function startNodes(mount) {
   async function manageDevices() {
     const { runtime } = current;
     const response = await runtime.request("/api/devices");
-    if (!response.ok) throw Error("需要所有者权限");
+    if (!response.ok) throw Error("无法读取授权设备列表");
     devices.replaceChildren(element("h3", "授权设备"));
     for (const device of await response.json()) {
       const row = element(
@@ -859,15 +858,13 @@ export async function startNodes(mount) {
         (device.label || "Web") +
           " · " +
           device.device_id.slice(-8) +
-          " · " +
-          device.role +
           (device.revoked_at ? " · 已撤销" : ""),
       );
       if (!device.revoked_at)
         button(row, "撤销", async () => {
           if (!confirm("确认撤销 " + device.device_id + "？")) return;
           const r = await runtime.request("/api/devices/" + device.device_id, { method: "DELETE" });
-          if (!r.ok) throw Error("无法撤销，请保留至少一名所有者");
+          if (!r.ok) throw Error("无法撤销设备，请刷新列表后重试");
           await manageDevices();
         });
       devices.append(row);
@@ -875,7 +872,8 @@ export async function startNodes(mount) {
     button(devices, "邀请新设备", async () => {
       const r = await runtime.request("/api/pairings", { method: "POST" });
       if (!r.ok) throw Error("暂时无法生成配对码");
-      const output = element("p", (await r.json()).code);
+      const output = element("p", "新设备将获得完整权限。请仅向可信设备分享此配对码。");
+      output.append(element("br", ""), element("code", (await r.json()).code));
       devices.append(output);
       setTimeout(() => output.remove(), 300000);
     });
@@ -908,7 +906,7 @@ export async function startNodes(mount) {
                 : "尚未连接"),
         ),
       );
-      if (selected && isPaired(p) && runtime.role === "owner") button(row, "管理设备", manageDevices);
+      if (selected && isPaired(p)) button(row, "管理设备", manageDevices);
       if (isPaired(p))
         button(row, "更名", async () => {
           const alias = prompt("节点名称", p.alias)?.trim().slice(0, 48);
@@ -1147,7 +1145,7 @@ export async function startNodes(mount) {
   const pair = action(async () => {
     stopScan();
     const invite = await invitation(code.value);
-    if (!confirm("通过 " + new URL(invite.r).host + " 配对？此设备可启动节点上的 Worker。")) return;
+    if (!confirm("通过 " + new URL(invite.r).host + " 配对？此设备可启动 Worker、修改设置和管理其他设备。")) return;
     const keys = await storedKeys();
     const peer = await connectPeer({
       keys,

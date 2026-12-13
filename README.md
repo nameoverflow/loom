@@ -208,17 +208,20 @@ quic = true
 ipv6 = true
 ~~~
 
-Run **loom serve**, then **loom pair --owner** in a second terminal using the
+Run **loom serve**, then **loom pair** in a second terminal using the
 same data directory. Open the trusted WebUI, scan the terminal QR or paste
 the complete L1 code including the server suffix. Treat the code like a
 temporary password. It expires after five minutes and can be redeemed once.
-Use **loom pair** for an operator. Both roles can start Workers with the
-node's OS permissions. Only owners can manage devices and node settings.
+Every paired device, including previously paired devices, can start Workers
+with the node's OS permissions, change settings, and invite or revoke devices.
+Only pair devices you fully trust. The legacy **--owner** flag is optional and
+has no effect.
 
 - **loom pair cancel** cancels all pending invitations.
 - **loom devices** lists public identities and revocation history.
-- **loom devices revoke FULL_DEVICE_ID** revokes a device. The local CLI can
-  also revoke the last owner. Removing a browser profile only erases local data.
+- **loom devices revoke FULL_DEVICE_ID** revokes a device. If you revoke all
+  devices, run **loom pair** locally to reconnect. Removing a browser profile
+  only erases local data.
 - Back up identity/ and devices.json together. Never run two nodes with the
   same private keys. Do not restore an old grant table over newer revocations.
 - The browser needs a secure context and non-exportable Ed25519 and X25519

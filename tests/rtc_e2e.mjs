@@ -85,7 +85,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
   assert.ok(Array.isArray(result.tasks));
   assert.equal(JSON.parse(await cli("devices")).length, 1);
   const device = JSON.parse(await cli("devices"))[0].device_id;
-  const auth = await page.evaluate(async () => {
+  const devices = await page.evaluate(async () => {
     const { connectPeer } = await import("/pair.mjs");
     const { createDataChannelTransport } = await import("/p2p.js");
     window.redial = async () => {
@@ -100,12 +100,12 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
         const {t} = JSON.parse(new TextDecoder().decode(new Uint8Array(data,4,n)));
         if (t === "grant" || t === "welcome") trace.push([Date.now(), t]);
       });
-      return peer.auth.role;
     };
     rpc.close();
-    return redial();
+    await redial();
+    return (await rpc.request("/api/devices")).json();
   });
-  assert.equal(auth, "owner");
+  assert.equal(devices[0].device_id, device);
   const beforeDirect = frames.length;
   await page.evaluate(async () => {
     const { NodeRuntime } = await import("/nodes.mjs");
@@ -295,7 +295,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
       window.tlsConn = conn;
       return [pair.path.type, res.status, replay.status, bare.status, d.status, draft.status];
     }, ticket);
-    assert.deepEqual(out, ["paired-https", 200, 401, 401, 404, 200]);
+    assert.deepEqual(out, ["paired-https", 200, 401, 401, 200, 200]);
     await ctl("devices", "revoke", JSON.parse(await ctl("devices"))[0].device_id);
     assert.equal(
       await page.evaluate(
@@ -303,7 +303,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
       ),
       401,
     );
-    console.log("isolated direct TLS node, request signatures, replay, role and revocation passed");
+    console.log("isolated direct TLS node, request signatures, replay, device management and revocation passed");
   }
   const invitation2 = await cli("pair");
   const { code2, rgba, side } = decodeTerminalQR(invitation2);
@@ -357,7 +357,14 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
     throw e;
   }
   assert.equal(JSON.parse(await cli("devices")).length, 2);
-  console.log("Wasm pairing and non-exportable key reload passed");
+  await other.evaluate(() => window.__loomUi.api.loom_a11y_action("manage_nodes", ""));
+  await other.getByRole("button", { name: "管理设备" }).click();
+  const panel = other.locator("#nodes [data-devices]");
+  await panel.getByRole("button", { name: "邀请新设备" }).waitFor();
+  assert.equal(await panel.getByRole("button", { name: "撤销" }).count(), 2);
+  assert.doesNotMatch(await panel.innerText(), /owner|operator/i);
+  await other.keyboard.press("Escape");
+  console.log("Wasm pairing, key reload and device management passed");
   await page.evaluate(async () => {
     const sse = await rpc.request("/api/events");
     window.events = sse.body.getReader();

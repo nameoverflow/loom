@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { open, writeFile, stat } from "node:fs/promises";
+import { open, readFile, writeFile, stat } from "node:fs/promises";
 import { startNode, decodeTerminalQR } from "./local_node.mjs";
 
 test("Apple QUIC against local WSS and real node", { timeout: 180000 }, async (t) => {
@@ -32,7 +32,9 @@ test("Apple QUIC against local WSS and real node", { timeout: 180000 }, async (t
   await wait("ready");
   const devices = JSON.parse(await cli("devices"));
   assert.equal(devices.length, 2);
-  await cli("devices", "revoke", devices.find(d => d.role === "owner").device_id);
+  const first = await readFile(dir + "/ready", "utf8");
+  assert.ok(devices.some(d => d.device_id === first));
+  await cli("devices", "revoke", first);
   await wait("revoked");
   await stopSignal();
   await writeFile(dir + "/offline", "1");
