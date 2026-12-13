@@ -292,13 +292,54 @@ export class NodeRuntime {
       }
     }, immediate ? 0 : base * (0.75 + Math.random() * 0.5));
   }
-  async connect(token = "", initial) {
+  connectOffline(keys = "") {
+    this.check();
+    this.#ready = false;
+    this.reason = "离线查看缓存";
+    this.setStatus("offline");
+    if (isPaired(this.profile) && keys?.signing && keys?.decrypt) {
+      if (!this.watchingNetwork && typeof window !== "undefined" && typeof document !== "undefined") {
+        this.watchingNetwork = true;
+        const options = { signal: this.signal };
+        const resume = () => {
+          if (document.hidden || this.#terminal || this.signal.aborted) return;
+          clearTimeout(this.#retry);
+          this.#attempt = 0;
+          if (!this.#ready) return this.reconnect(keys, true);
+          this.#transport?.peer.refresh?.();
+          this.#transport?.rpc.resume();
+        };
+        const park = () => clearTimeout(this.#retry);
+        window.addEventListener("online", resume, options);
+        window.addEventListener("offline", park, options);
+        window.addEventListener("pageshow", resume, options);
+        document.addEventListener("visibilitychange", () => (document.hidden ? park() : resume()), options);
+        this.signal.addEventListener("abort", park, { once: true });
+      }
+      if (typeof document !== "undefined") this.reconnect(keys);
+    }
+  }
+  async connect(token = "", initial, connectSignal) {
     this.check();
     if (this.#transport) throw Error("请重新挂载");
     this.setStatus("connecting");
-    if (isPaired(this.profile)) return this.attach(token, initial);
+    if (isPaired(this.profile)) {
+      if (connectSignal) {
+        if (connectSignal.aborted) throw connectSignal.reason || new DirectError("CANCELLED", "");
+        const onAbort = () => this.#life.abort(connectSignal.reason || new DirectError("CANCELLED", ""));
+        connectSignal.addEventListener("abort", onAbort, { once: true });
+        try {
+          return await this.attach(token, initial);
+        } finally {
+          connectSignal.removeEventListener("abort", onAbort);
+        }
+      }
+      return this.attach(token, initial);
+    }
     const probe = new HttpTransport(this.profile.origin, "", this.fetchImpl);
-    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(12000)]);
+    const signals = [this.signal, AbortSignal.timeout(12000)];
+    if (connectSignal) signals.push(connectSignal);
+    const signal = AbortSignal.any(signals);
     try {
       // Never supply legacy credentials to an unrecognised protocol.
       const caps = await probe.send("/api/capabilities", {}, signal);
@@ -759,11 +800,35 @@ async function openPartition(runtime) {
   }
 }
 
-const element = (tag, text) => {
+const element = (tag, text, className = "") => {
   const el = document.createElement(tag);
+  if (className) el.className = className;
   el.textContent = text;
   return el;
 };
+
+function formatNodeSubtitle(p, selected, runtime) {
+  const suffix = "#" + String(p.node_id || "").slice(-8);
+  if (selected && runtime) {
+    const label = pathLabels[runtime.status];
+    const stateText = label
+      ? (p.mode === "embedded" ? "本机" : label) + (runtime.rtt >= 0 ? " · " + runtime.rtt + " ms" : "")
+      : "离线 · " + (runtime.reason || "等待重连");
+    return stateText + " · " + suffix;
+  }
+  let base;
+  if (isPaired(p)) base = "加密直连配对 · " + suffix;
+  else if (p.mode === "embedded") base = "本机 · " + suffix;
+  else {
+    let host = p.origin || "";
+    try {
+      host = new URL(p.origin).host;
+    } catch {}
+    const proto = String(p.origin || "").startsWith("https://") ? "HTTPS 直达" : "HTTP 直达";
+    base = proto + (host ? " · " + host : " · " + suffix);
+  }
+  return p.last_ok_at ? base + " · 上次连接 " + new Date(p.last_ok_at).toLocaleString() : base;
+}
 
 export { LocalStore };
 export async function startNodes(mount) {
@@ -775,6 +840,11 @@ export async function startNodes(mount) {
   const form = dialog.querySelector("form");
   const list = dialog.querySelector("section");
   const error = dialog.querySelector("[role=alert]");
+  const recovery = dialog.querySelector("[data-recovery]");
+  const connectingBar = dialog.querySelector("[data-connecting]");
+  const connectingLabel = dialog.querySelector("[data-connecting-label]");
+  const cancelBtn = dialog.querySelector("[data-cancel]");
+  const emptyNotice = dialog.querySelector("[data-empty]");
   const token = form.elements.token,
     alias = form.elements.alias,
     address = form.elements.address;
@@ -797,11 +867,49 @@ export async function startNodes(mount) {
   let current,
     editing,
     profiles,
+    pendingAbort = null,
     epoch = 0,
     busy = false;
+  function clearRecovery() {
+    if (recovery) {
+      recovery.replaceChildren();
+      recovery.hidden = true;
+    }
+  }
+  function setConnecting(label) {
+    if (!connectingBar) return;
+    if (label) {
+      if (connectingLabel) connectingLabel.textContent = label;
+      connectingBar.hidden = false;
+    } else {
+      connectingBar.hidden = true;
+    }
+  }
+  function cancelPending() {
+    if (pendingAbort) {
+      pendingAbort.abort(new DirectError("CANCELLED", ""));
+      pendingAbort = null;
+    }
+    setConnecting("");
+  }
+  function showRecovery(p, err) {
+    if (!recovery || !p || err?.code === "VERSION" || err?.code === "CANCELLED") return;
+    recovery.replaceChildren();
+    const offlineBtn = element("button", "离线查看缓存", "btn-primary");
+    offlineBtn.type = "button";
+    offlineBtn.dataset.openOffline = "1";
+    offlineBtn.onclick = action(() => activateOffline(p));
+    const retryBtn = element("button", "重试", "btn-secondary");
+    retryBtn.type = "button";
+    retryBtn.dataset.retry = "1";
+    retryBtn.onclick = action(() => activate(p));
+    recovery.append(offlineBtn, retryBtn);
+    recovery.hidden = false;
+  }
   function showError(err) {
+    if (err?.code === "CANCELLED") return;
     error.textContent =
-      err instanceof TypeError ? "浏览器无法访问此地址，请检查节点、证书和允许的来源。" : err.message;
+      err instanceof TypeError ? "无法连接此节点，请检查网络、地址或证书后重试。" : err.message;
     if (!dialog.open) dialog.showModal();
     boot?.classList.add("done");
   }
@@ -812,12 +920,14 @@ export async function startNodes(mount) {
       busy = true;
       dialog.setAttribute("aria-busy", "true");
       error.textContent = "";
+      clearRecovery();
       try {
         await fn();
       } catch (err) {
         showError(err);
       } finally {
         busy = false;
+        setConnecting("");
         dialog.removeAttribute("aria-busy");
       }
     };
@@ -884,42 +994,44 @@ export async function startNodes(mount) {
     devices.replaceChildren();
     const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p.node_id);
     close.hidden = !current;
+    if (emptyNotice) emptyNotice.hidden = !!rows.length;
     list.replaceChildren();
     for (const p of rows) {
       const selected = current?.runtime.profile.node_id === p.node_id;
       const runtime = current?.runtime;
-      const label = pathLabels[runtime?.status];
       const row = element("div", "");
-      const connect = button(row, (selected ? "✓ " : "") + p.alias, () => activate(p));
-      connect.append(
-        element(
-          "small",
-          p.node_id.slice(-8) +
-            " · " +
-            (selected
-              ? label
-                ? (p.mode === "embedded" ? "本机" : label) +
-                  (runtime.rtt >= 0 ? " · " + runtime.rtt + " ms" : "")
-                : "离线 · " + (runtime.reason || "重试")
-              : p.last_ok_at
-                ? "上次连接 " + new Date(p.last_ok_at).toLocaleString()
-                : "尚未连接"),
-        ),
-      );
-      if (selected && isPaired(p)) button(row, "管理设备", manageDevices);
+      const connect = element("button", "");
+      connect.type = "button";
+      connect.onclick = action(() => activate(p));
+      const titleRow = element("span", "", "node-title");
+      const dotClass = selected
+        ? runtime?.status === "connecting"
+          ? "wait"
+          : pathLabels[runtime?.status]
+            ? "ok"
+            : "err"
+        : "";
+      titleRow.append(element("span", "", "node-dot" + (dotClass ? " " + dotClass : "")));
+      titleRow.append(document.createTextNode(p.alias));
+      if (selected) titleRow.append(element("span", "当前", "node-badge"));
+      connect.append(titleRow, element("small", formatNodeSubtitle(p, selected, runtime)));
+      row.append(connect);
+
+      const actions = element("span", "", "node-actions");
+      if (selected && isPaired(p)) button(actions, "管理设备", manageDevices);
       if (isPaired(p))
-        button(row, "更名", async () => {
+        button(actions, "更名", async () => {
           const alias = prompt("节点名称", p.alias)?.trim().slice(0, 48);
           if (alias) await profiles.write(p.node_id, { ...p, alias });
           await manage();
         });
       else
-        button(row, "编辑", () => {
+        button(actions, "编辑", () => {
           edit(p);
           alias.focus();
         });
       if (isPaired(p) && p.signal_url.startsWith("wss://"))
-        button(row, "信令", async () => {
+        button(actions, "信令", async () => {
           const url = prompt("自建 WSS 地址（连接时仍会核对原节点公钥）", p.signal_url)?.trim();
           if (!url) return;
           if (!url.startsWith("wss://")) throw Error("需要 WSS 地址");
@@ -934,17 +1046,24 @@ export async function startNodes(mount) {
               .filter(Boolean),
           });
         });
-      button(row, "删除", async () => {
+      const delBtn = button(actions, "删除", async () => {
         if (!confirm("删除「" + p.alias + "」的本机草稿、发件箱和缓存？")) return;
         await invalidate(p, true);
       });
+      delBtn.dataset.del = "1";
+      row.append(actions);
       list.append(row);
     }
     form.hidden = true;
     add.hidden = !!rows.length;
     devices.hidden = true;
-    if (rows.length) button(list, "＋ 添加节点", addNode);
-    if (current) button(list, "退出节点", () => invalidate(current.runtime.profile, false));
+    const footer = element("p", "", "node-footer");
+    if (rows.length) button(footer, "＋ 添加节点", addNode);
+    if (current) {
+      const outBtn = button(footer, "退出节点", () => invalidate(current.runtime.profile, false));
+      outBtn.dataset.logout = "1";
+    }
+    if (footer.childNodes.length) list.append(footer);
     if (sessionStorage.getItem("loom.ui.resume")) {
       button(list, "导出旧版未归属草稿", () => {
         const a = element("a", "");
@@ -1029,38 +1148,27 @@ export async function startNodes(mount) {
     }
     await manage();
   }
-  async function activate(p, credential = secrets.get(p.node_id) || "", initial) {
-    if (isPaired(p)) credential = await profiles.read(keyRef(p));
-    const key = invalidateKey(p.node_id),
-      stamp = localStorage.getItem(key);
-    const runtime = new NodeRuntime(p, ++epoch, {
-      shell,
-      embedded,
-      valid: () => stamp !== "removed" && localStorage.getItem(key) === stamp,
-    });
-    try {
-      if (isPaired(p) && (!credential?.signing || !credential?.decrypt))
-        throw Error("本机设备密钥不可用，请重新配对");
-      await runtime.connect(credential, initial);
-      if (current) {
-        await persistCurrent();
-        detach();
-      }
-      runtime.check();
-      const warning = document.getElementById("storage-warning");
-      const storageStatus = (err) => {
-        if (runtime.signal.aborted) return;
-        warning.textContent = err ? "本机保存失败，请保留此页面并检查浏览器存储空间。" : "";
-        if (err) console.warn("Loom local save failed", err);
-      };
-      runtime.signal.addEventListener(
-        "abort",
-        () => {
-          warning.textContent = "";
-        },
-        { once: true },
-      );
-      const partition = await openPartition(runtime);
+  async function mountWithRuntime(p, runtime, credential, online) {
+    if (current) {
+      await persistCurrent();
+      detach();
+    }
+    runtime.check();
+    const warning = document.getElementById("storage-warning");
+    const storageStatus = (err) => {
+      if (runtime.signal.aborted) return;
+      warning.textContent = err ? "本机保存失败，请保留此页面并检查浏览器存储空间。" : "";
+      if (err) console.warn("Loom local save failed", err);
+    };
+    runtime.signal.addEventListener(
+      "abort",
+      () => {
+        warning.textContent = "";
+      },
+      { once: true },
+    );
+    const partition = await openPartition(runtime);
+    if (online) {
       const profile = { ...p, last_ok_at: Date.now() };
       if (isPaired(p)) {
         if (p.boot_id && p.boot_id !== runtime.caps.boot_id) runtime.resetCursor = true;
@@ -1071,28 +1179,76 @@ export async function startNodes(mount) {
       await profiles.write(p.node_id, profile);
       runtime.check();
       if (!isPaired(p)) secrets.set(p.node_id, credential);
-      const mounted = await mount(runtime, partition, {
-        storageStatus,
-        manage: action(manage),
-        logout: action(() => invalidate(p, false)),
-        report: (err) => {
-          if (!runtime.signal.aborted) showError(err);
-        },
-      });
-      current = { runtime, ...mounted };
-      runtime.check();
-      sessionStorage.setItem(activeKey, p.node_id);
-      close.hidden = false;
-      token.value = "";
-      dialog.close();
+    } else if (isPaired(p)) {
+      runtime.onRevoke = () => profiles.run((s) => s.delete(keyRef(p))).catch(storageStatus);
+    }
+    const mounted = await mount(runtime, partition, {
+      storageStatus,
+      manage: action(manage),
+      logout: action(() => invalidate(p, false)),
+      report: (err) => {
+        if (!runtime.signal.aborted) showError(err);
+      },
+    });
+    current = { runtime, ...mounted };
+    runtime.check();
+    sessionStorage.setItem(activeKey, p.node_id);
+    close.hidden = false;
+    token.value = "";
+    clearRecovery();
+    dialog.close();
+  }
+  async function activateOffline(p) {
+    let credential = "";
+    if (isPaired(p)) credential = await profiles.read(keyRef(p));
+    const key = invalidateKey(p.node_id),
+      stamp = localStorage.getItem(key);
+    const runtime = new NodeRuntime(p, ++epoch, {
+      shell,
+      embedded,
+      valid: () => stamp !== "removed" && localStorage.getItem(key) === stamp,
+    });
+    try {
+      runtime.connectOffline(credential);
+      await mountWithRuntime(p, runtime, credential, false);
     } catch (err) {
       runtime.close();
       if (current?.runtime === runtime) detach();
       await manage();
-      if (!isPaired(p)) {
+      throw err;
+    }
+  }
+  async function activate(p, credential = secrets.get(p.node_id) || "", initial) {
+    if (isPaired(p)) credential = await profiles.read(keyRef(p));
+    const key = invalidateKey(p.node_id),
+      stamp = localStorage.getItem(key);
+    const runtime = new NodeRuntime(p, ++epoch, {
+      shell,
+      embedded,
+      valid: () => stamp !== "removed" && localStorage.getItem(key) === stamp,
+    });
+    const controller = new AbortController();
+    pendingAbort = controller;
+    setConnecting("正在连接「" + p.alias + "」…");
+    try {
+      if (isPaired(p) && (!credential?.signing || !credential?.decrypt))
+        throw Error("本机设备密钥不可用，请重新配对");
+      await runtime.connect(credential, initial, controller.signal);
+      if (pendingAbort === controller) pendingAbort = null;
+      await mountWithRuntime(p, runtime, credential, true);
+    } catch (err) {
+      if (pendingAbort === controller) pendingAbort = null;
+      runtime.close();
+      if (current?.runtime === runtime) detach();
+      await manage();
+      if (err?.code === "CANCELLED") return;
+      if (!isPaired(p) && err?.code === "AUTH") {
         edit(p);
         token.focus();
-      } else if (err.code === "REVOKED") await profiles.run((s) => s.delete(keyRef(p)));
+      } else if (err?.code === "REVOKED") {
+        await profiles.run((s) => s.delete(keyRef(p)));
+      }
+      showRecovery(p, err);
       throw err;
     }
   }
@@ -1147,25 +1303,33 @@ export async function startNodes(mount) {
     const invite = await invitation(code.value);
     if (!confirm("通过 " + new URL(invite.r).host + " 配对？此设备可启动 Worker、修改设置和管理其他设备。")) return;
     const keys = await storedKeys();
-    const peer = await connectPeer({
-      keys,
-      invite,
-      alias: name.value,
-      signal: new AbortController().signal,
-      stuns: stuns.value
-        .split(",")
-        .map((x) => x.trim())
-        .filter(Boolean),
-      stage: (text) => (error.textContent = text + "…"),
-      persist: async (p) => {
-        if (await profiles.read(p.node_id)) throw Error("该节点已添加，请先处理原节点的草稿并移除旧记录");
-        await profiles.run((s) => {
-          s.add(keys, keyRef(p));
-          s.add(p, p.node_id);
-        });
-        localStorage.removeItem(invalidateKey(p.node_id));
-      },
-    });
+    const controller = new AbortController();
+    pendingAbort = controller;
+    setConnecting("正在配对节点…");
+    let peer;
+    try {
+      peer = await connectPeer({
+        keys,
+        invite,
+        alias: name.value,
+        signal: controller.signal,
+        stuns: stuns.value
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean),
+        stage: (text) => setConnecting(text + "…"),
+        persist: async (p) => {
+          if (await profiles.read(p.node_id)) throw Error("该节点已添加，请先处理原节点的草稿并移除旧记录");
+          await profiles.run((s) => {
+            s.add(keys, keyRef(p));
+            s.add(p, p.node_id);
+          });
+          localStorage.removeItem(invalidateKey(p.node_id));
+        },
+      });
+    } finally {
+      if (pendingAbort === controller) pendingAbort = null;
+    }
     code.value = name.value = "";
     try {
       await activate(peer.profile, keys, peer);
@@ -1193,18 +1357,30 @@ export async function startNodes(mount) {
       return;
     await activate(p, token.value.trim() || secrets.get(p.node_id) || "");
   });
+  if (cancelBtn) {
+    cancelBtn.onclick = () => cancelPending();
+  }
   dialog.oncancel = (e) => {
-    if (!current || busy) e.preventDefault();
+    if (!current) {
+      e.preventDefault();
+      if (busy) cancelPending();
+      return;
+    }
+    if (busy) cancelPending();
   };
   close.onclick = () => {
-    if (!busy && current) dialog.close();
+    if (!current) return;
+    if (busy) cancelPending();
+    dialog.close();
   };
   dialog.onclose = () => {
+    cancelPending();
     stopScan();
     code.value = "";
     devices.replaceChildren();
     token.value = "";
     error.textContent = "";
+    clearRecovery();
   };
   window.addEventListener("storage", (event) => {
     if (!event.key?.startsWith("loom:closed:")) return;

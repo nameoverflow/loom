@@ -403,6 +403,31 @@ test("interrupted embedded requests recover without logout, a real 401 still loc
   runtime.close();
 });
 
+test("connectOffline enables cache-only offline mount and connectSignal cancels pending dial", async () => {
+  const { NodeRuntime, directProfile } = await import("../ui/web/nodes.mjs");
+  const shell = "https://shell.invalid";
+  const profile = directProfile("https://node.invalid", "Offline Node", shell);
+  const offlineRt = new NodeRuntime(profile, 1, { shell });
+  offlineRt.connectOffline();
+  assert.equal(offlineRt.status, "offline");
+  assert.equal(offlineRt.reason, "离线查看缓存");
+  await assert.rejects(offlineRt.request("/api/chat", { method: "POST" }), { code: "OFFLINE" });
+  offlineRt.close();
+
+  const abortCtrl = new AbortController();
+  const slowRt = new NodeRuntime(profile, 2, {
+    shell,
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+      }),
+  });
+  const pending = slowRt.connect("tok", undefined, abortCtrl.signal);
+  abortCtrl.abort(Object.assign(new Error(""), { code: "CANCELLED" }));
+  await assert.rejects(pending, { code: "CANCELLED" });
+  slowRt.close();
+});
+
 if (process.env.LOOM_BROWSER_TEST)
   test("embedded HTTP resume recovers interrupted IndexedDB writes and reconnects SSE after a frozen lease", async (t) => {
     const { chromium, webkit } = await import("playwright");
