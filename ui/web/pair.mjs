@@ -290,7 +290,7 @@ async function introduce(invite, keys, sid, c, signal, alias, stun_urls) {
 async function gather(pc, signal) {
   await pc.setLocalDescription(await pc.createOffer());
   if (pc.iceGatheringState !== "complete") {
-    await new Promise((resolve, reject) => {
+    await new Promise((resolve) => {
       const onstate = () => {
         if (pc.iceGatheringState === "complete") done();
       };
@@ -298,9 +298,12 @@ async function gather(pc, signal) {
       function done() {
         clearTimeout(timer);
         pc.removeEventListener("icegatheringstatechange", onstate);
+        signal.removeEventListener("abort", done);
         resolve();
       }
       pc.addEventListener("icegatheringstatechange", onstate);
+      signal.addEventListener("abort", done, { once: true });
+      if (signal.aborted) done();
     });
   }
   signal.throwIfAborted();
@@ -415,7 +418,7 @@ export async function installAnswer(pc, sdp, signal) {
   check(first >= 0, "未收集到可用的直连候选地址");
   for (let i = first; i < 3; i++) {
     if (!groups[i].length) continue;
-    const delay = [0, 250, 600][i] - [0, 250, 600][first] - (performance.now() - started);
+    const delay = [0, 150, 350][i] - [0, 150, 350][first] - (performance.now() - started);
     if (delay > 0)
       await new Promise((r) => {
         const done = () => {
@@ -497,7 +500,7 @@ async function attemptPeer({
   signal,
   stage = () => {},
 }, direct) {
-  const timeout = AbortSignal.timeout(direct ? 3500 : 18000);
+  const timeout = AbortSignal.timeout(direct ? 2000 : 18000);
   const life = AbortSignal.any([signal, timeout]);
   const sid = random(),
     c = random();
@@ -521,11 +524,12 @@ async function attemptPeer({
     );
     if (signal_url.startsWith("https:"))
       return await httpsPeer(profile, keys, sid, c, pair, signal, life, persist);
-    if (!ws) ws = direct ? directMailbox(direct, life) : await mailbox(signal_url, node_id, sid, life);
     check(
       stun_urls.length <= 4 && stun_urls.every((s) => /^stun:(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(:[0-9]+)?$/.test(s)),
       "仅支持 STUN",
     );
+    // Start ICE/STUN gathering concurrently with signaling WebSocket open+join
+    // so weak-network STUN RTT overlaps signaling instead of adding a serial stall.
     stage((phase = "收集候选"));
     pc = new RTCPeerConnection({
       iceServers: direct ? [] : stun_urls.map((urls) => ({ urls })),
@@ -533,7 +537,10 @@ async function attemptPeer({
     });
     const dc = pc.createDataChannel("loom-rpc/1", { ordered: true });
     dc.binaryType = "arraybuffer";
-    const sdp = await gather(pc, life);
+    const gatherPromise = gather(pc, life);
+    gatherPromise.catch(() => {});
+    if (!ws) ws = direct ? directMailbox(direct, life) : await mailbox(signal_url, node_id, sid, life);
+    const sdp = await gatherPromise;
     const domain = "loom/signal/1/offer";
     const outer = {
       t: "offer",

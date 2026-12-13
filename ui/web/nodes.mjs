@@ -157,6 +157,7 @@ export class NodeRuntime {
   #dialing = false;
   #terminal = false;
   #ready = false;
+  #retryFn = null;
   constructor(
     profile,
     epoch,
@@ -251,7 +252,22 @@ export class NodeRuntime {
     if (this.caps && this.caps.boot_id !== peer.auth.caps.boot_id) this.resetCursor = true;
     this.caps = peer.auth.caps;
     this.rtt = peer.path.rtt;
+    this.onConnected?.(this.caps);
     this.setStatus(peer.path.type);
+  }
+  #ensureWatchers(resume, park) {
+    if (this.watchingNetwork || typeof window === "undefined" || typeof document === "undefined") return;
+    this.watchingNetwork = true;
+    const options = { signal: this.signal };
+    window.addEventListener("online", resume, options);
+    window.addEventListener("offline", park, options);
+    window.addEventListener("pageshow", resume, options);
+    document.addEventListener("visibilitychange", () => (document.hidden ? park() : resume()), options);
+    this.signal.addEventListener("abort", park, { once: true });
+  }
+  retryNow() {
+    if (this.#terminal || this.signal.aborted) return;
+    this.#retryFn?.();
   }
   recovering() {
     if (this.#grace || this.status === "offline" || this.signal.aborted) return;
@@ -267,9 +283,9 @@ export class NodeRuntime {
   reconnect(keys, immediate = false) {
     const parked = () => this.signal.aborted || this.#terminal || this.#ready ||
       document.hidden || navigator.onLine === false;
-    if (this.#dialing || parked() || this.#attempt >= 6) return;
+    if (this.#dialing || parked()) return;
     clearTimeout(this.#retry);
-    const base = Math.min(30000, 1000 * 2 ** this.#attempt);
+    const base = Math.min(30000, 1000 * 2 ** Math.min(this.#attempt, 5));
     this.#retry = setTimeout(async () => {
       if (parked() || this.#dialing) return;
       this.#dialing = true;
@@ -292,37 +308,122 @@ export class NodeRuntime {
       }
     }, immediate ? 0 : base * (0.75 + Math.random() * 0.5));
   }
+  connectBackground(keys) {
+    this.check();
+    this.#ready = false;
+    this.reason = "";
+    this.setStatus("connecting");
+    this.#grace = setTimeout(() => {
+      this.#grace = null;
+      if (this.signal.aborted || this.status !== "connecting") return;
+      this.reason = "连接超时，草稿保留在本机";
+      this.setStatus("offline");
+    }, 12000);
+    const triggerImmediate = () => {
+      if ((typeof document !== "undefined" && document.hidden) || this.#terminal || this.signal.aborted) return;
+      clearTimeout(this.#retry);
+      this.#attempt = 0;
+      if (!this.#ready) {
+        if (this.status === "offline") this.setStatus("connecting");
+        return this.reconnect(keys, true);
+      }
+      this.#transport?.peer.refresh?.();
+      this.#transport?.rpc.resume();
+    };
+    const park = () => clearTimeout(this.#retry);
+    this.#retryFn = triggerImmediate;
+    if (isPaired(this.profile) && keys?.signing && keys?.decrypt) {
+      this.#ensureWatchers(triggerImmediate, park);
+      if (typeof document !== "undefined") this.reconnect(keys, true);
+    }
+  }
+  connectBackgroundHttp(token = "") {
+    this.check();
+    this.#ready = false;
+    this.reason = "";
+    this.setStatus("connecting");
+    this.#grace = setTimeout(() => {
+      this.#grace = null;
+      if (this.signal.aborted || this.status !== "connecting") return;
+      this.reason = "节点暂不可达，草稿保留在本机";
+      this.setStatus("offline");
+    }, 12000);
+    const parked = () =>
+      this.signal.aborted ||
+      this.#terminal ||
+      this.#ready ||
+      (typeof document !== "undefined" && document.hidden) ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+    const dialHttp = (immediate = false) => {
+      if (this.#dialing || parked()) return;
+      clearTimeout(this.#retry);
+      const base = Math.min(30000, 1000 * 2 ** Math.min(this.#attempt, 5));
+      this.#retry = setTimeout(async () => {
+        if (parked() || this.#dialing) return;
+        this.#dialing = true;
+        this.#attempt++;
+        try {
+          await this.connect(token, undefined, undefined, true);
+          clearTimeout(this.#grace);
+          this.#grace = null;
+          this.reason = "";
+          this.onConnected?.(null);
+        } catch (err) {
+          if (this.signal.aborted) return;
+          if (err?.code === "AUTH" || err?.code === "VERSION") {
+            clearTimeout(this.#grace);
+            this.#grace = null;
+            this.#terminal = true;
+            this.reason = err.message;
+            this.setStatus("auth");
+          } else if (!this.#grace && this.status !== "offline") {
+            this.reason = "节点暂不可达，草稿保留在本机";
+            this.setStatus("offline");
+          }
+        } finally {
+          this.#dialing = false;
+          if (!parked()) dialHttp(false);
+        }
+      }, immediate ? 0 : base * (0.75 + Math.random() * 0.5));
+    };
+    const triggerImmediate = () => {
+      if ((typeof document !== "undefined" && document.hidden) || this.#terminal || this.signal.aborted) return;
+      clearTimeout(this.#retry);
+      this.#attempt = 0;
+      if (!this.#ready) {
+        if (this.status === "offline") this.setStatus("connecting");
+        dialHttp(true);
+      }
+    };
+    const park = () => clearTimeout(this.#retry);
+    this.#retryFn = triggerImmediate;
+    this.#ensureWatchers(triggerImmediate, park);
+    dialHttp(true);
+  }
   connectOffline(keys = "") {
     this.check();
     this.#ready = false;
     this.reason = "离线查看缓存";
     this.setStatus("offline");
     if (isPaired(this.profile) && keys?.signing && keys?.decrypt) {
-      if (!this.watchingNetwork && typeof window !== "undefined" && typeof document !== "undefined") {
-        this.watchingNetwork = true;
-        const options = { signal: this.signal };
-        const resume = () => {
-          if (document.hidden || this.#terminal || this.signal.aborted) return;
-          clearTimeout(this.#retry);
-          this.#attempt = 0;
-          if (!this.#ready) return this.reconnect(keys, true);
-          this.#transport?.peer.refresh?.();
-          this.#transport?.rpc.resume();
-        };
-        const park = () => clearTimeout(this.#retry);
-        window.addEventListener("online", resume, options);
-        window.addEventListener("offline", park, options);
-        window.addEventListener("pageshow", resume, options);
-        document.addEventListener("visibilitychange", () => (document.hidden ? park() : resume()), options);
-        this.signal.addEventListener("abort", park, { once: true });
-      }
+      const resume = () => {
+        if (document.hidden || this.#terminal || this.signal.aborted) return;
+        clearTimeout(this.#retry);
+        this.#attempt = 0;
+        if (!this.#ready) return this.reconnect(keys, true);
+        this.#transport?.peer.refresh?.();
+        this.#transport?.rpc.resume();
+      };
+      const park = () => clearTimeout(this.#retry);
+      this.#retryFn = resume;
+      this.#ensureWatchers(resume, park);
       if (typeof document !== "undefined") this.reconnect(keys);
     }
   }
-  async connect(token = "", initial, connectSignal) {
+  async connect(token = "", initial, connectSignal, background = false) {
     this.check();
     if (this.#transport) throw Error("请重新挂载");
-    this.setStatus("connecting");
+    if (!background) this.setStatus("connecting");
     if (isPaired(this.profile)) {
       if (connectSignal) {
         if (connectSignal.aborted) throw connectSignal.reason || new DirectError("CANCELLED", "");
@@ -371,7 +472,7 @@ export class NodeRuntime {
       this.rtt = Math.round(performance.now() - started);
       this.setStatus("direct");
     } catch (err) {
-      this.setStatus(err.code === "AUTH" ? "auth" : "offline");
+      if (!background) this.setStatus(err.code === "AUTH" ? "auth" : "offline");
       throw err;
     }
   }
@@ -507,6 +608,8 @@ export class NodeRuntime {
     this.#ready = false;
     this.#life.abort();
     clearTimeout(this.#grace);
+    clearTimeout(this.#retry);
+    this.#retryFn = null;
     this.#downloads.clear();
     this.#media.clear();
     this.#mediaBytes = 0;
@@ -663,6 +766,32 @@ class LocalStore {
 }
 const invalidateKey = (id) => "loom:closed:" + id;
 const activeKey = "loom:active:v2";
+const activeProfileKey = "active_node_id";
+
+export function selectColdStartNode({
+  mode,
+  embedded,
+  sessionSelected,
+  durableSelected,
+  rows = [],
+  hasPairedKeys = () => true,
+}) {
+  if (mode !== "standalone" && !embedded) return null;
+  if (sessionSelected === "") return null;
+  const byId = (id) => (id ? rows.find((p) => p && p.node_id === id) || null : null);
+  const canAutoStart = (p) => {
+    if (!p) return false;
+    if (p.mode === "paired") return !!hasPairedKeys(p);
+    if (p.mode === "embedded") return !!embedded;
+    return !p.auth_required;
+  };
+  const fromSession = byId(sessionSelected);
+  if (fromSession && canAutoStart(fromSession)) return fromSession;
+  const fromDurable = byId(durableSelected);
+  if (fromDurable && canAutoStart(fromDurable)) return fromDurable;
+  if (rows.length === 1 && canAutoStart(rows[0])) return rows[0];
+  return null;
+}
 
 // Each window exclusively owns one recovery slot per node. Claim before
 // hydrating so a duplicated tab can never dispatch its opener's outbox.
@@ -1122,12 +1251,28 @@ export async function startNodes(mount) {
       throw Error("无法保存本机草稿，已保留当前节点。请检查存储空间。");
     }
   }
+  async function saveDurableActive(id) {
+    sessionStorage.setItem(activeKey, id || "");
+    try {
+      if (id) localStorage.setItem(activeKey, id);
+      else localStorage.removeItem(activeKey);
+    } catch {}
+    try {
+      await profiles.write(activeProfileKey, id || "");
+    } catch {}
+  }
   async function invalidate(p, remove) {
     if (current?.runtime.profile.node_id === p.node_id) {
       if (!remove) await persistCurrent();
       detach();
     }
     secrets.delete(p.node_id);
+    try {
+      if (localStorage.getItem(activeKey) === p.node_id) localStorage.removeItem(activeKey);
+    } catch {}
+    try {
+      if ((await profiles.read(activeProfileKey)) === p.node_id) await profiles.write(activeProfileKey, "");
+    } catch {}
     localStorage.setItem(invalidateKey(p.node_id), remove ? "removed" : randomId());
     if (remove) {
       await profiles.run((s) => {
@@ -1168,20 +1313,28 @@ export async function startNodes(mount) {
       { once: true },
     );
     const partition = await openPartition(runtime);
-    if (online) {
+    const persistProfileOnline = async (caps) => {
       const profile = { ...p, last_ok_at: Date.now() };
-      if (isPaired(p)) {
-        if (p.boot_id && p.boot_id !== runtime.caps.boot_id) runtime.resetCursor = true;
-        profile.boot_id = runtime.caps.boot_id;
-        profile.direct_url = runtime.caps.direct_url || "";
-        runtime.onRevoke = () => profiles.run((s) => s.delete(keyRef(p))).catch(storageStatus);
+      if (isPaired(p) && caps) {
+        if (p.boot_id && p.boot_id !== caps.boot_id) runtime.resetCursor = true;
+        profile.boot_id = caps.boot_id;
+        profile.direct_url = caps.direct_url || "";
+      } else if (!isPaired(p) && p.mode === "legacy") {
+        profile.auth_required = Boolean(credential);
       }
       await profiles.write(p.node_id, profile);
+    };
+    if (online) {
+      await persistProfileOnline(runtime.caps);
       runtime.check();
       if (!isPaired(p)) secrets.set(p.node_id, credential);
-    } else if (isPaired(p)) {
+    }
+    if (isPaired(p)) {
       runtime.onRevoke = () => profiles.run((s) => s.delete(keyRef(p))).catch(storageStatus);
     }
+    runtime.onConnected = (caps) => {
+      persistProfileOnline(caps).catch(storageStatus);
+    };
     const mounted = await mount(runtime, partition, {
       storageStatus,
       manage: action(manage),
@@ -1192,11 +1345,40 @@ export async function startNodes(mount) {
     });
     current = { runtime, ...mounted };
     runtime.check();
-    sessionStorage.setItem(activeKey, p.node_id);
+    await saveDurableActive(p.node_id);
     close.hidden = false;
     token.value = "";
     clearRecovery();
     dialog.close();
+  }
+  async function activateColdStart(p) {
+    let credential = "";
+    if (isPaired(p)) {
+      credential = await profiles.read(keyRef(p));
+      if (!credential?.signing || !credential?.decrypt) {
+        await manage();
+        return;
+      }
+    } else {
+      credential = secrets.get(p.node_id) || "";
+    }
+    const key = invalidateKey(p.node_id),
+      stamp = localStorage.getItem(key);
+    const runtime = new NodeRuntime(p, ++epoch, {
+      shell,
+      embedded,
+      valid: () => stamp !== "removed" && localStorage.getItem(key) === stamp,
+    });
+    try {
+      if (isPaired(p)) runtime.connectBackground(credential);
+      else runtime.connectBackgroundHttp(credential);
+      await mountWithRuntime(p, runtime, credential, false);
+    } catch (err) {
+      runtime.close();
+      if (current?.runtime === runtime) detach();
+      await manage();
+      throw err;
+    }
   }
   async function activateOffline(p) {
     let credential = "";
@@ -1406,12 +1588,35 @@ export async function startNodes(mount) {
     profiles = new LocalStore("loom_profiles_v2");
     // Never adopt v1 global data into an arbitrary first profile.
     if (!localStorage.getItem("loom:migration:v2")) localStorage.setItem("loom:migration:v2", "quarantined");
-    const selected = sessionStorage.getItem(activeKey);
-    if ((mode === "standalone" || embedded) && selected) {
-      const p = await profiles.read(selected);
-      if (p) return activate(p);
+    const sessionSelected = sessionStorage.getItem(activeKey);
+    const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p && p.node_id);
+    let durableSelected = "";
+    try {
+      durableSelected = localStorage.getItem(activeKey) || "";
+    } catch {}
+    if (!durableSelected) {
+      const storedActive = await profiles.read(activeProfileKey);
+      if (typeof storedActive === "string") durableSelected = storedActive;
     }
-    if (embedded && selected === null) {
+    const keyReady = new Map();
+    for (const p of rows) {
+      if (isPaired(p)) {
+        const k = await profiles.read(keyRef(p));
+        keyReady.set(p.node_id, Boolean(k?.signing && k?.decrypt));
+      }
+    }
+    const coldTarget = selectColdStartNode({
+      mode,
+      embedded,
+      sessionSelected,
+      durableSelected,
+      rows,
+      hasPairedKeys: (p) => keyReady.get(p.node_id) === true,
+    });
+    if (coldTarget) {
+      return activateColdStart(coldTarget);
+    }
+    if (embedded && sessionSelected === null) {
       let local;
       await profiles.run((s) => {
         const r = s.get("embedded");
@@ -1426,7 +1631,7 @@ export async function startNodes(mount) {
         };
       });
       const p = await profiles.read(local);
-      if (p) return activate(p);
+      if (p) return activateColdStart(p);
     }
     await manage();
   })();

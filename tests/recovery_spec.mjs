@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { NodeRuntime } from "../ui/web/nodes.mjs";
+import { NodeRuntime, selectColdStartNode, directProfile } from "../ui/web/nodes.mjs";
 
 const profile = { mode: "paired", node_id: "ln1_" + "a".repeat(52),
   device_id: "ld1_" + "b".repeat(52), policy: "direct_only" };
@@ -74,4 +74,103 @@ test("same-mount immutable media coalesces, explicit reload bypasses and SSE hea
   await rt.resource(key + "?_r=2");
   assert.equal(calls,2);
   await rt.subscribe("/api/events", {headers:{"Last-Event-ID":"123"}});
+});
+
+test("selectColdStartNode skips picker for last active or single node and opens picker when empty or revoked", () => {
+  const p1 = { mode: "paired", node_id: "ln1_" + "a".repeat(52), device_id: "ld1_" + "a".repeat(52), policy: "direct_only" };
+  const p2 = { mode: "paired", node_id: "ln1_" + "b".repeat(52), device_id: "ld1_" + "b".repeat(52), policy: "direct_only" };
+  const legAuth = { ...directProfile("https://lan.example", "LAN", "https://shell.example"), auth_required: true };
+  const legOpen = { ...directProfile("https://open.example", "Open", "https://shell.example"), auth_required: false };
+  const emb = directProfile("https://local.example", "Local", "https://local.example", true);
+
+  // Zero saved nodes -> picker
+  assert.equal(selectColdStartNode({ mode: "standalone", embedded: false, sessionSelected: null, durableSelected: "", rows: [] }), null);
+  // Single paired node on cold start (sessionSelected=null, no durableSelected) -> direct entry
+  assert.equal(selectColdStartNode({ mode: "standalone", embedded: false, sessionSelected: null, durableSelected: "", rows: [p1] }), p1);
+  // Multiple paired nodes with durable last active node -> direct entry to last active
+  assert.equal(selectColdStartNode({ mode: "standalone", embedded: false, sessionSelected: null, durableSelected: p2.node_id, rows: [p1, p2] }), p2);
+  // Multiple paired nodes with no last active -> picker
+  assert.equal(selectColdStartNode({ mode: "standalone", embedded: false, sessionSelected: null, durableSelected: "", rows: [p1, p2] }), null);
+  // Explicit same-tab logout (sessionSelected="") -> picker
+  assert.equal(selectColdStartNode({ mode: "standalone", embedded: false, sessionSelected: "", durableSelected: p1.node_id, rows: [p1] }), null);
+  // Revoked / missing paired keys -> picker
+  assert.equal(selectColdStartNode({ mode: "standalone", embedded: false, sessionSelected: null, durableSelected: p1.node_id, rows: [p1], hasPairedKeys: () => false }), null);
+  // Legacy requiring ephemeral token -> picker; tokenless legacy -> direct entry
+  assert.equal(selectColdStartNode({ mode: "standalone", embedded: false, sessionSelected: null, durableSelected: legAuth.node_id, rows: [legAuth] }), null);
+  assert.equal(selectColdStartNode({ mode: "standalone", embedded: false, sessionSelected: null, durableSelected: "", rows: [legOpen] }), legOpen);
+  // Embedded local node -> direct entry
+  assert.equal(selectColdStartNode({ mode: "embedded", embedded: true, sessionSelected: null, durableSelected: "", rows: [emb] }), emb);
+});
+
+test("connectBackground and connectBackgroundHttp mount immediately, tolerate cold offline, and recover via retryNow", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  globalThis.window = new EventTarget();
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
+  t.after(() => {
+    delete globalThis.window;
+    delete globalThis.document;
+  });
+
+  // 1. Paired background cold start: starts connecting immediately, flips offline after 12s grace, retries >6 times, recovers on retryNow
+  const rt = new NodeRuntime(profile, 1, { shell: "https://shell.example" });
+  const statuses = [];
+  rt.onStatus = (s) => statuses.push(s);
+  let attempts = 0;
+  let shouldSucceed = false;
+  let connectedCaps = null;
+  rt.onConnected = (caps) => { connectedCaps = caps; };
+  const fakeKeys = { signing: { type: "private" }, decrypt: { type: "private" } };
+  const origAttach = rt.attach.bind(rt);
+  rt.attach = async (keys) => {
+    attempts++;
+    if (!shouldSucceed) throw Object.assign(new Error("offline"), { code: "OFFLINE" });
+    const dc = { readyState: "open", send() {}, close() { this.readyState = "closed"; } };
+    const peer = { auth: { caps: { boot_id: "b2", direct_url: "" } }, path: { type: "p2p-webrtc", rtt: 12 }, dc, pc: { getStats: async () => new Map() }, close() { dc.close(); } };
+    return origAttach(keys, peer);
+  };
+  rt.connectBackground(fakeKeys);
+  assert.equal(rt.status, "connecting");
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(attempts, 1);
+  assert.equal(rt.status, "connecting");
+  t.mock.timers.tick(12500);
+  await Promise.resolve();
+  assert.equal(rt.status, "offline");
+  shouldSucceed = true;
+  rt.retryNow();
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(rt.status, "p2p-webrtc");
+  assert.equal(connectedCaps?.boot_id, "b2");
+  rt.close();
+
+  // 2. Embedded/legacy background HTTP cold start: transient error stays connecting/offline without throwing, recovers when node comes back
+  let httpUp = false;
+  const embProfile = directProfile("http://127.0.0.1:7420", "Local", "http://127.0.0.1:7420", true);
+  const httpRt = new NodeRuntime(embProfile, 2, {
+    shell: "http://127.0.0.1:7420",
+    embedded: true,
+    fetchImpl: async (url) => {
+      if (!httpUp) throw new TypeError("connection refused");
+      if (url.endsWith("/capabilities")) return new Response(null, { status: 404 });
+      if (url.endsWith("/auth/status")) return Response.json({ required: false, authenticated: true });
+      return Response.json({ version: 1, tasks: [] });
+    },
+  });
+  httpRt.connectBackgroundHttp("");
+  assert.equal(httpRt.status, "connecting");
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(httpRt.status, "connecting");
+  t.mock.timers.tick(12500);
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.equal(httpRt.status, "offline");
+  httpUp = true;
+  httpRt.retryNow();
+  t.mock.timers.tick(1);
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(httpRt.status, "direct");
+  httpRt.close();
 });
