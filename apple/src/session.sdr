@@ -1,14 +1,15 @@
 use std.codec.*
 use std.conc.*
-use std.list.{listLen, listAny}
+use std.list.{listLen, listAny, listFilter}
 use std.str.strContains
 use sys.time.{monotonicMs, sleepMs}
-use net.udp.{UdpSocket, udpBindDualStack, udpClose}
+use net.udp.{UdpSocket, udpBind, udpBindDualStack, udpClose, udpSendTo, udpRecvTimeout}
+use net.ice.{stunRandomTxId, stunBuildDiscoveryRequest, stunBuildBindingSuccessResponse, stunParsePacket}
 use net.quic.*
 use loom_wire.node_protocol.canonical
 use loom_wire.valStrList
 use identity.*
-use candidates.Candidate
+use candidates.{Candidate, isLanOnlyIp}
 use signal.*
 use pair.{Profile, Intro}
 use channel.*
@@ -134,39 +135,197 @@ def dialOne(n: Negotiated, sock: Option UdpSocket, c: Candidate, won: AtomicInt,
     match r { Err(_) -> quicConnClose(conn), _ -> () };
     r
 }
-/// Race pinned connections, allow only one verified welcome to consume the invitation.
-/// Transfer the actual STUN socket to the reflexive attempt.
-pub def dial(n: Negotiated, sock: UdpSocket, deadline: Int, save: Profile -> Result Void String): Result Link String = {
-    let won = atomicNew(0);
-    let out = chanNew(16);
-    let started = monotonicMs();
-    let reuse = cell true;
-    let mapped = listAny(n.targets, (c: Candidate) -> c.kind == "srflx");
-    for target in n.targets {
-        let owns = @reuse && (!mapped || target.kind == "srflx");
-        if (owns) reuse <- false;
-        let _ = spawn(() -> {
-            while (atomicLoad(won) == 0 && monotonicMs() < started + target.delay && monotonicMs() < deadline) { sleepMs(10) };
-            let result = if (atomicLoad(won) != 0 || monotonicMs() >= deadline) {
-                if (owns) udpClose(sock);
-                Err("skipped")
-            } else dialOne(n, if (owns) Some(sock) else None, target, won, deadline, save);
-            if (!chanSend(out, result)) match result { Ok(link) -> close(link), _ -> () }
-        });
+def closeOptSocket(s: Option UdpSocket): Void = match s {
+    Some(sock) -> udpClose(sock),
+    None -> (),
+}
+
+def findMatchingCandidate(targets: List Candidate, ip: String, port: Int): Option Candidate = match targets {
+    Nil -> None,
+    Cons(c, rest) -> if (c.ip == ip && c.port == port) Some(c) else findMatchingCandidate(rest, ip, port),
+}
+
+/// Send client-side STUN Binding Requests from `sock` to `targets` to open local NAT/firewall pinholes,
+/// answer any arriving server STUN punches, and identify the first responsive target within `waitMs`.
+def punchAndProbe(sock: UdpSocket, targets: List Candidate, won: AtomicInt, waitMs: Int): Option Candidate =
+    match stunRandomTxId() {
+        Err(_) -> None,
+        Ok(txId) -> {
+            let req = stunBuildDiscoveryRequest(txId);
+            for t in targets { let _ = udpSendTo(sock, t.ip, t.port, req); () };
+            let burst2At = monotonicMs() + 25;
+            let sentBurst2 = cell false;
+            let until = monotonicMs() + (if (waitMs < 0) 0 else waitMs);
+            let hit: Cell (Option Candidate) = cell None;
+            while (atomicLoad(won) == 0 && monotonicMs() < until && match @hit { None -> true, Some(_) -> false }) {
+                if (!@sentBurst2 && monotonicMs() >= burst2At) {
+                    sentBurst2 <- true;
+                    for t in targets { let _ = udpSendTo(sock, t.ip, t.port, req); () }
+                };
+                let rem = until - monotonicMs();
+                let slice = if (rem > 20) 20 else if (rem < 1) 1 else rem;
+                match udpRecvTimeout(sock, 1500, slice) {
+                    Ok(Some(dg)) -> match stunParsePacket(dg.payload) {
+                        Some(pkt) if (pkt.msgType == 1) -> {
+                            let resp = stunBuildBindingSuccessResponse(pkt.txId, dg.ip, dg.port, "");
+                            let _ = udpSendTo(sock, dg.ip, dg.port, resp);
+                            match findMatchingCandidate(targets, dg.ip, dg.port) {
+                                Some(c) -> hit <- Some(c),
+                                None -> (),
+                            }
+                        },
+                        Some(pkt) if (pkt.msgType == 257) ->
+                            match findMatchingCandidate(targets, dg.ip, dg.port) {
+                                Some(c) -> hit <- Some(c),
+                                None -> (),
+                            },
+                        _ -> (),
+                    },
+                    _ -> (),
+                }
+            };
+            @hit
+        },
+    }
+
+def launchEphemeral(
+    n: Negotiated,
+    won: AtomicInt,
+    out: Chan (Result Link String),
+    inflight: AtomicInt,
+    started: Int,
+    deadline: Int,
+    save: Profile -> Result Void String,
+    target: Candidate,
+    delayMs: Int
+): Void = {
+    let _ = atomicAdd(inflight, 1);
+    let _ = spawn(() -> {
+        while (atomicLoad(won) == 0 && monotonicMs() < started + delayMs && monotonicMs() < deadline) { sleepMs(10) };
+        let res = if (atomicLoad(won) != 0 || monotonicMs() >= deadline) Err("skipped")
+            else dialOne(n, None, target, won, deadline, save);
+        if (!chanSend(out, res)) match res { Ok(link) -> close(link), _ -> () };
+        let _ = atomicAdd(inflight, -1);
         ()
+    });
+    ()
+}
+
+/// Race pinned connections, allow only one verified welcome to consume the invitation.
+/// Preserves `sock4` for reflexive IPv4 (`srflx`) punching/dialing and `sock6` for global IPv6,
+/// while LAN targets use ephemeral sockets and are skipped on cellular paths.
+pub def dialWithSockets(
+    n: Negotiated,
+    sock4: Option UdpSocket,
+    sock6: Option UdpSocket,
+    cellular: Bool,
+    deadline: Int,
+    save: Profile -> Result Void String
+): Result Link String = {
+    let won = atomicNew(0);
+    let out = chanNew(24);
+    let inflight = atomicNew(0);
+    let started = monotonicMs();
+
+    let lanTargets = listFilter(n.targets, (c: Candidate) -> c.kind == "host" && isLanOnlyIp(c.ip));
+    let pubV4Targets = listFilter(n.targets, (c: Candidate) -> c.kind == "host" && !strContains(c.ip, ":") && !isLanOnlyIp(c.ip));
+    let v6Targets = listFilter(n.targets, (c: Candidate) -> c.kind == "host" && strContains(c.ip, ":") && !isLanOnlyIp(c.ip));
+    let srflxTargets = listFilter(n.targets, (c: Candidate) -> c.kind == "srflx");
+
+    let hasFastLocal = (!cellular && match lanTargets { Cons(_, _) -> true, Nil -> false })
+        || (match pubV4Targets { Cons(_, _) -> true, Nil -> false });
+    let wanDelay = if (hasFastLocal) 150 else 0;
+
+    if (!cellular) {
+        for target in lanTargets { launchEphemeral(n, won, out, inflight, started, deadline, save, target, 0) }
     };
-    if (@reuse) udpClose(sock);
-    let left = cell listLen(n.targets);
+    for target in pubV4Targets { launchEphemeral(n, won, out, inflight, started, deadline, save, target, 0) };
+
+    match v6Targets {
+        Nil -> closeOptSocket(sock6),
+        Cons(firstV6, _) -> match sock6 {
+            None -> for target in v6Targets { launchEphemeral(n, won, out, inflight, started, deadline, save, target, wanDelay) },
+            Some(s6) -> {
+                let _ = atomicAdd(inflight, 1);
+                let _ = spawn(() -> {
+                    while (atomicLoad(won) == 0 && monotonicMs() < started + wanDelay && monotonicMs() < deadline) { sleepMs(10) };
+                    let res = if (atomicLoad(won) != 0 || monotonicMs() >= deadline) {
+                        udpClose(s6);
+                        Err("skipped")
+                    } else {
+                        let probeMs = if (listLen(v6Targets) > 1) 180 else 60;
+                        let chosen = match punchAndProbe(s6, v6Targets, won, probeMs) {
+                            Some(hit) -> hit,
+                            None -> firstV6,
+                        };
+                        if (atomicLoad(won) != 0 || monotonicMs() >= deadline) {
+                            udpClose(s6);
+                            Err("skipped")
+                        } else {
+                            // Also try secondary IPv6 host addresses on ephemeral sockets in parallel.
+                            for other in v6Targets {
+                                if (other.ip != chosen.ip || other.port != chosen.port) {
+                                    launchEphemeral(n, won, out, inflight, started, deadline, save, other, 0)
+                                }
+                            };
+                            dialOne(n, Some(s6), chosen, won, deadline, save)
+                        }
+                    };
+                    if (!chanSend(out, res)) match res { Ok(link) -> close(link), _ -> () };
+                    let _ = atomicAdd(inflight, -1);
+                    ()
+                });
+                ()
+            },
+        },
+    };
+
+    match srflxTargets {
+        Nil -> closeOptSocket(sock4),
+        Cons(firstSrflx, _) -> match sock4 {
+            None -> for target in srflxTargets { launchEphemeral(n, won, out, inflight, started, deadline, save, target, wanDelay) },
+            Some(s4) -> {
+                let _ = atomicAdd(inflight, 1);
+                let _ = spawn(() -> {
+                    while (atomicLoad(won) == 0 && monotonicMs() < started + wanDelay && monotonicMs() < deadline) { sleepMs(10) };
+                    let res = if (atomicLoad(won) != 0 || monotonicMs() >= deadline) {
+                        udpClose(s4);
+                        Err("skipped")
+                    } else {
+                        let chosen = match punchAndProbe(s4, srflxTargets, won, 120) {
+                            Some(hit) -> hit,
+                            None -> firstSrflx,
+                        };
+                        if (atomicLoad(won) != 0 || monotonicMs() >= deadline) {
+                            udpClose(s4);
+                            Err("skipped")
+                        } else {
+                            for other in srflxTargets {
+                                if (other.ip != chosen.ip || other.port != chosen.port) {
+                                    launchEphemeral(n, won, out, inflight, started, deadline, save, other, 0)
+                                }
+                            };
+                            dialOne(n, Some(s4), chosen, won, deadline, save)
+                        }
+                    };
+                    if (!chanSend(out, res)) match res { Ok(link) -> close(link), _ -> () };
+                    let _ = atomicAdd(inflight, -1);
+                    ()
+                });
+                ()
+            },
+        },
+    };
+
     let result = cell Err("无法直连，请检查局域网权限、IPv6 或 UDP 网络");
-    while (@left > 0 && monotonicMs() < deadline) {
+    while (monotonicMs() < deadline) {
         match chanTryRecv(out) {
             Some(Ok(link)) -> { result <- Ok(link); break },
             Some(Err(e)) -> {
-                left <- @left - 1;
                 if (strContains(e, "fingerprint")) result <- Err("节点证书指纹不匹配")
                 else if (e != "skipped" && e != "another path selected" && atomicLoad(won) != 0) result <- Err(e)
             },
-            None -> sleepMs(10),
+            None -> if (atomicLoad(inflight) <= 0) break else sleepMs(10),
         }
     };
     atomicStore(won, 1);
@@ -176,11 +335,29 @@ pub def dial(n: Negotiated, sock: UdpSocket, deadline: Int, save: Profile -> Res
     };
     @result
 }
-pub def connect(open: Open, login: Login, save: Profile -> Result Void String): Result Link String = {
-    let end = monotonicMs() + 12000;
-    let socket = udpBindDualStack(0)?;
-    match rendezvous(open, login, socket) {
-        Err(e) -> { udpClose(socket); Err(e) },
-        Ok(n) -> dial(n, socket, end, save),
+
+/// Race pinned connections, allow only one verified welcome to consume the invitation.
+/// Transfer the actual STUN socket to the reflexive (or global IPv6) attempt.
+pub def dial(n: Negotiated, sock: UdpSocket, deadline: Int, save: Profile -> Result Void String): Result Link String = {
+    let hasSrflx = listAny(n.targets, (c: Candidate) -> c.kind == "srflx");
+    let hasV6 = listAny(n.targets, (c: Candidate) -> c.kind == "host" && strContains(c.ip, ":") && !isLanOnlyIp(c.ip));
+    if (hasSrflx) dialWithSockets(n, Some(sock), None, false, deadline, save)
+    else if (hasV6) dialWithSockets(n, None, Some(sock), false, deadline, save)
+    else {
+        udpClose(sock);
+        dialWithSockets(n, None, None, false, deadline, save)
     }
 }
+
+pub def connectWithPath(open: Open, login: Login, cellular: Bool, save: Profile -> Result Void String): Result Link String = {
+    let end = monotonicMs() + 12000;
+    let sock4 = udpBindDualStack(0)?;
+    let sock6 = match udpBind("::", 0) { Ok(s) -> Some(s), Err(_) -> None };
+    match rendezvousSplit(open, login, sock4, sock6) {
+        Err(e) -> { udpClose(sock4); closeOptSocket(sock6); Err(e) },
+        Ok(n) -> dialWithSockets(n, Some(sock4), sock6, cellular, end, save),
+    }
+}
+
+pub def connect(open: Open, login: Login, save: Profile -> Result Void String): Result Link String =
+    connectWithPath(open, login, false, save)
