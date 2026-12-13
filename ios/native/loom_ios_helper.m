@@ -1486,6 +1486,11 @@ void loom_net_monitor_stop(void) {
     g_net_started = 0;
     g_net_monitor = nil;
     g_net_queue = nil;
+    g_net_generation = 0;
+    g_net_satisfied = 1;
+    snprintf(g_net_kind, sizeof(g_net_kind), "other");
+    g_net_expensive = 0;
+    g_net_constrained = 0;
     pthread_cond_broadcast(&g_net_cond);
     pthread_mutex_unlock(&g_net_mu);
 
