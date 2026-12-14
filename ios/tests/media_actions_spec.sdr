@@ -1,0 +1,266 @@
+/// Tests for `loom_ios` native media staging (Save to Photos / Share Sheet):
+/// URL normalization, RFC 2397 `data:` decoding, extension sniffing, filename sanitization,
+/// authenticated HTTP + disk cache staging, stale temp sweep, and main-thread callback delivery.
+
+use transport.media.{
+    base64DecodeStr, decodeDataUrl, inferMediaExtension, iosSupportsMediaActions,
+    normalizeArtifactOriginalPath, percentDecodeStr, sanitizeMediaFileName,
+    sweepStaleMediaStage, writeBinaryFileAtomic0600
+}
+use transport.direct.{
+    mountedDirect, closeDirect, drainDirect, stageMediaFileForAction,
+    directSaveImageToPhotos, directShareMediaFile
+}
+use transport.cache.{writeArtifactToDiskCache}
+use loom_wire.node_protocol.{NodeProfile}
+use carafe.{emptyBox, headlessHost, runtimeCreate}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.conc.{atomicLoad, atomicStore, spawn}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strEndsWith}
+use sys.fs.{fileExists, mkdirAll, readFileBytes, removeDirAll}
+use sys.net.{tcpAccept, tcpClose, tcpCloseListener, tcpListen, tcpLocalPort, tcpRead, tcpWrite}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+
+def bytesFromIntList(xs: List Int): String = {
+    let b = bytesNew();
+    for v in xs { bytesPushByte(b, v) };
+    bytesToString(b)
+}
+
+def samplePngBytes(): String =
+    bytesFromIntList([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 1, 2, 3])
+
+def samplePdfBytes(): String =
+    "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
+
+def testNormalizeAndDataUrlDecoding(): Void = {
+    assert(normalizeArtifactOriginalPath("/api/artifacts/shot.png") == "/api/artifacts/shot.png");
+    assert(normalizeArtifactOriginalPath("/api/artifacts/shot.png?thumb=1") == "/api/artifacts/shot.png");
+    assert(normalizeArtifactOriginalPath("/api/artifacts/shot.png?_r=3") == "/api/artifacts/shot.png");
+    assert(normalizeArtifactOriginalPath("/api/artifacts/shot.png?thumb=1&_r=2") == "/api/artifacts/shot.png");
+    assert(normalizeArtifactOriginalPath("/api/artifacts/shot.png?dl=1&thumb=1&_r=9&v=2") == "/api/artifacts/shot.png?dl=1&v=2");
+
+    assert(percentDecodeStr("my%20report%2B1.pdf") == "my report+1.pdf");
+    assert(base64DecodeStr("SGVsbG8h") == Some("Hello!"));
+
+    match decodeDataUrl("data:image/svg+xml;charset=utf-8,%3Csvg%20width%3D%2210%22%3E%3C/svg%3E") {
+        Some((mime, raw)) -> {
+            assert(mime == "image/svg+xml");
+            assert(raw == "<svg width=\"10\"></svg>")
+        },
+        None -> panic("expected svg data url decode"),
+    };
+    match decodeDataUrl("data:image/png;base64,iVBORw0KGgo=") {
+        Some((mime, raw)) -> {
+            assert(mime == "image/png");
+            assert(strLen(raw) == 8);
+            assert((strByteAt(raw, 0) & 255) == 137);
+            assert((strByteAt(raw, 1) & 255) == 80)
+        },
+        None -> panic("expected base64 png data url decode"),
+    };
+    assert(match decodeDataUrl("https://example.com/a.png") { None -> true, Some(_) -> false })
+}
+
+def testExtensionAndFilenameSanitization(): Void = {
+    let png = samplePngBytes();
+    let pdf = samplePdfBytes();
+    assert(inferMediaExtension("", png) == ".png");
+    assert(inferMediaExtension("", pdf) == ".pdf");
+    assert(inferMediaExtension("", "<svg viewBox=\"0 0 10 10\"></svg>") == ".svg");
+    assert(inferMediaExtension("image/webp", "") == ".webp");
+
+    assert(sanitizeMediaFileName("IMG_3213.png", "/api/artifacts/upload_1_IMG_3213.png", "", png, "image") == "IMG_3213.png");
+    assert(sanitizeMediaFileName("Chart", "/api/artifacts/upload_1_chart.png", "", png, "image") == "Chart.png");
+    assert(sanitizeMediaFileName("Formula", "", "image/svg+xml", "<svg></svg>", "image") == "Formula.svg");
+    assert(sanitizeMediaFileName("", "/api/artifacts/my%20report.pdf?thumb=1", "", pdf, "attachment") == "my report.pdf");
+
+    // Path traversal / unsafe separators must never escape staging directory
+    let bad1 = sanitizeMediaFileName("../../etc/passwd", "", "", png, "image");
+    assert(!strContains(bad1, "/") && !strContains(bad1, "..") && strEndsWith(bad1, ".png"));
+    let bad2 = sanitizeMediaFileName("a/b:c\\d.txt", "", "", "", "attachment");
+    assert(!strContains(bad2, "/") && !strContains(bad2, "\\") && !strContains(bad2, ":") && strEndsWith(bad2, ".txt"))
+}
+
+def testStageFromDiskCacheAndDataUrl(): Void = {
+    let tmpBase = "/tmp/loom_ios_media_spec_cache";
+    let cachePath = pathJoin(tmpBase, "cache");
+    let stageRoot = pathJoin(tmpBase, "stage");
+    let _ = removeDirAll(tmpBase);
+    let _ = mkdirAll(cachePath);
+
+    let profile = NodeProfile { nodeId: "n1", deviceId: "d1", origin: "http://127.0.0.1:1", alias: "local", fallbackUrl: "" };
+    let rt = mountedDirect(profile, "tok", 1, cachePath);
+    let png = samplePngBytes();
+    writeArtifactToDiskCache(rt.core, "/api/artifacts/upload_9_shot.png", png);
+
+    // Even when offline (alive == 0), disk cache hit stages exact lossless PNG and strips `?thumb=1`
+    atomicStore(rt.alive, 0);
+    match stageMediaFileForAction(rt.core, rt.session, rt.alive, 0, 101, "/api/artifacts/upload_9_shot.png?thumb=1", "shot.png", true, stageRoot) {
+        Ok((stageDir, stageFile)) -> {
+            assert(strEndsWith(stageFile, "/101/shot.png"));
+            match readFileBytes(stageFile) {
+                Ok(bs) -> assert(bytesToString(bs) == png),
+                Err(e) -> panic("read staged cache file failed: " + e),
+            };
+            let _ = removeDirAll(stageDir);
+            assert(!fileExists(stageFile))
+        },
+        Err(e) -> panic("expected disk cache stage hit, got: " + e),
+    };
+
+    // Uncached artifact while offline -> returns Err("offline") and leaves no staged files
+    match stageMediaFileForAction(rt.core, rt.session, rt.alive, 0, 102, "/api/artifacts/missing.png", "missing.png", true, stageRoot) {
+        Err(e) -> assert(e == "offline"),
+        Ok(_) -> panic("expected offline error for uncached file"),
+    };
+    assert(!fileExists(pathJoin(stageRoot, "102")));
+
+    // Data URL SVG stages cleanly with `.svg` extension
+    match stageMediaFileForAction(rt.core, rt.session, rt.alive, 0, 103, "data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E", "Mermaid", false, stageRoot) {
+        Ok((stageDir, stageFile)) -> {
+            assert(strEndsWith(stageFile, "/103/Mermaid.svg"));
+            match readFileBytes(stageFile) {
+                Ok(bs) -> assert(bytesToString(bs) == "<svg></svg>"),
+                Err(e) -> panic("read staged svg failed: " + e),
+            };
+            let _ = removeDirAll(stageDir);
+            ()
+        },
+        Err(e) -> panic("expected data url stage ok, got: " + e),
+    };
+
+    closeDirect(rt);
+    let _ = removeDirAll(tmpBase);
+    ()
+}
+
+def testStageFromAuthenticatedHttpAndDrainCallback(): Void = {
+    let tmpBase = "/tmp/loom_ios_media_spec_http";
+    let cachePath = pathJoin(tmpBase, "cache");
+    let stageRoot = pathJoin(tmpBase, "stage");
+    let _ = removeDirAll(tmpBase);
+    let _ = mkdirAll(cachePath);
+
+    let png = samplePngBytes();
+    let pdf = samplePdfBytes();
+    let listener = match tcpListen("127.0.0.1", 0) {
+        Ok(l) -> l,
+        Err(e) -> panic("tcpListen failed: " + e),
+    };
+    let port = tcpLocalPort(listener);
+    let _ = spawn(() -> {
+        let handled = cell 0;
+        while (@handled < 3) {
+            match tcpAccept(listener) {
+                Ok(sock) -> {
+                    let req = match tcpRead(sock, 4096) { Ok(s) -> s, Err(_) -> "" };
+                    let hasAuth = strContains(req, "Authorization: Bearer secret-tok");
+                    let resp = if (!hasAuth) {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny"
+                    } else if (strContains(req, "GET /api/artifacts/live_img ")) {
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " + intToStr(strLen(png)) + "\r\nConnection: close\r\n\r\n" + png
+                    } else if (strContains(req, "GET /api/artifacts/doc.pdf ")) {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: " + intToStr(strLen(pdf)) + "\r\nConnection: close\r\n\r\n" + pdf
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 18\r\nConnection: close\r\n\r\n<html>error</html>"
+                    };
+                    let _ = tcpWrite(sock, resp);
+                    tcpClose(sock);
+                    handled <- @handled + 1
+                },
+                Err(_) -> { handled <- 3 },
+            }
+        };
+        tcpCloseListener(listener)
+    });
+
+    let origin = "http://127.0.0.1:" + intToStr(port);
+    let profile = NodeProfile { nodeId: "n2", deviceId: "d2", origin: origin, alias: "local", fallbackUrl: "" };
+    let rt = mountedDirect(profile, "secret-tok", 2, cachePath);
+
+    // 1. Extensionless image URL -> authenticated GET succeeds, sniffs `.png`, preserves exact binary bytes (incl. NULs)
+    match stageMediaFileForAction(rt.core, rt.session, rt.alive, 0, 201, "/api/artifacts/live_img?thumb=1", "Photo", true, stageRoot) {
+        Ok((stageDir, stageFile)) -> {
+            assert(strEndsWith(stageFile, "/201/Photo.png"));
+            match readFileBytes(stageFile) {
+                Ok(bs) -> assert(bytesToString(bs) == png),
+                Err(e) -> panic("read staged png failed: " + e),
+            };
+            let _ = removeDirAll(stageDir);
+            ()
+        },
+        Err(e) -> panic("expected authenticated image stage ok, got: " + e),
+    };
+
+    // 2. Non-image PDF attachment -> authenticated GET succeeds and keeps `.pdf` filename
+    match stageMediaFileForAction(rt.core, rt.session, rt.alive, 0, 202, "/api/artifacts/doc.pdf", "Quarterly Report.pdf", false, stageRoot) {
+        Ok((stageDir, stageFile)) -> {
+            assert(strEndsWith(stageFile, "/202/Quarterly Report.pdf"));
+            match readFileBytes(stageFile) {
+                Ok(bs) -> assert(bytesToString(bs) == pdf),
+                Err(e) -> panic("read staged pdf failed: " + e),
+            };
+            let _ = removeDirAll(stageDir);
+            ()
+        },
+        Err(e) -> panic("expected authenticated pdf stage ok, got: " + e),
+    };
+
+    // 3. HTML error body when `isImage = true` -> rejected and staging directory cleaned up
+    match stageMediaFileForAction(rt.core, rt.session, rt.alive, 0, 203, "/api/artifacts/corrupt.png", "corrupt.png", true, stageRoot) {
+        Err(e) -> assert(e == "unavailable"),
+        Ok(_) -> panic("expected corrupt html image rejection"),
+    };
+    assert(!fileExists(pathJoin(stageRoot, "203")));
+
+    // 4. Stale temp sweep deletes old dirs and keeps fresh ones
+    let oldDir = pathJoin(stageRoot, "old_req");
+    let _ = mkdirAll(oldDir);
+    let _ = writeBinaryFileAtomic0600(pathJoin(oldDir, "a.png"), png);
+    sweepStaleMediaStage(stageRoot, nowMs() + 7200000, 3600000);
+    assert(!fileExists(oldDir));
+
+    // 5. Native macOS test host reports `iosSupportsMediaActions() == false` and main-thread callback delivery works
+    assert(!iosSupportsMediaActions());
+    let host = headlessHost();
+    let ui = runtimeCreate(390.0, 844.0, host, () -> { let _ = emptyBox(); () });
+    let gotErr = cell "";
+    directSaveImageToPhotos(rt, "data:image/png;base64,iVBORw0KGgo=", "tiny.png", res -> match res {
+        Ok(()) -> gotErr <- "unexpected_ok",
+        Err(e) -> gotErr <- e,
+    });
+    let deadline = monotonicMs() + 3000;
+    while (@gotErr == "" && monotonicMs() < deadline) {
+        drainDirect(rt, ui, host, () -> (), () -> (), (_, _, _, _, _) -> ());
+        sleepMs(10)
+    };
+    assert(@gotErr == "unavailable");
+
+    let gotShareErr = cell "";
+    directShareMediaFile(rt, "data:image/svg+xml;charset=utf-8,%3Csvg/%3E", "chart.svg", res -> match res {
+        Ok(()) -> gotShareErr <- "unexpected_ok",
+        Err(e) -> gotShareErr <- e,
+    });
+    let deadline2 = monotonicMs() + 3000;
+    while (@gotShareErr == "" && monotonicMs() < deadline2) {
+        drainDirect(rt, ui, host, () -> (), () -> (), (_, _, _, _, _) -> ());
+        sleepMs(10)
+    };
+    assert(@gotShareErr == "unavailable");
+
+    closeDirect(rt);
+    let _ = removeDirAll(tmpBase);
+    ()
+}
+
+pub def main(): Void = {
+    testNormalizeAndDataUrlDecoding();
+    testExtensionAndFilenameSanitization();
+    testStageFromDiskCacheAndDataUrl();
+    testStageFromAuthenticatedHttpAndDrainCallback();
+    printLn("[PASS] iOS media staging, auth fetch, data URL decode, sanitization & main-thread callback delivery")
+}

@@ -16,6 +16,10 @@
 #import <WebKit/WebKit.h>
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <Security/Security.h>
+#import <Photos/Photos.h>
+#import <ImageIO/ImageIO.h>
+#import <LinkPresentation/LinkPresentation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #endif
 #include <pthread.h>
 #include <stdint.h>
@@ -2512,4 +2516,339 @@ int32_t loom_apple_system_lang(uint8_t **out_buf, int32_t *out_len) {
         loom_copy_nsstring_out(lang, out_buf, out_len);
         return 0;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Native iOS Media Actions: Save to Photos (PHPhotoLibrary) & Share Sheet
+// ---------------------------------------------------------------------------
+
+int32_t loom_ios_supports_media_actions(void) {
+#if TARGET_OS_IPHONE
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+#if TARGET_OS_IPHONE
+
+static BOOL loom_file_looks_like_svg(NSURL *fileURL) {
+    if (!fileURL) return NO;
+    NSString *ext = fileURL.pathExtension.lowercaseString ?: @"";
+    if ([ext isEqualToString:@"svg"] || [ext isEqualToString:@"svgz"]) {
+        return YES;
+    }
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingFromURL:fileURL error:nil];
+    if (!fh) return NO;
+    NSData *head = [fh readDataOfLength:4096];
+    [fh closeFile];
+    if (!head || head.length < 4) return NO;
+    const uint8_t *b = (const uint8_t *)head.bytes;
+    size_t n = (size_t)head.length;
+    size_t i = 0;
+    if (n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) i = 3;
+    while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) i++;
+    if (i >= n || b[i] != '<') return NO;
+    NSData *slice = [NSData dataWithBytes:(b + i) length:(n - i)];
+    NSString *s = [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding];
+    if (!s) s = [[NSString alloc] initWithData:slice encoding:NSISOLatin1StringEncoding];
+    if (!s) return NO;
+    NSString *low = s.lowercaseString;
+    return [low hasPrefix:@"<svg"] || [low containsString:@"<svg "] || [low containsString:@"<svg>"] || [low containsString:@"<svg\n"] || [low containsString:@"<svg\t"];
+}
+
+static NSData *loom_transcode_image_file_to_lossless_png(NSURL *fileURL) {
+    if (!fileURL) return nil;
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, NULL);
+    if (!src) return nil;
+    CGImageRef cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
+    if (!cgImg) return nil;
+    NSMutableData *pngData = [NSMutableData data];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)pngData,
+        (__bridge CFStringRef)UTTypePNG.identifier,
+        1,
+        NULL
+    );
+    BOOL ok = NO;
+    if (dst) {
+        CGImageDestinationAddImage(dst, cgImg, NULL);
+        ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+    }
+    CGImageRelease(cgImg);
+    return (ok && pngData.length > 0) ? pngData : nil;
+}
+
+static UIImage *loom_make_share_thumbnail(NSURL *fileURL) {
+    if (!fileURL) return nil;
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, NULL);
+    if (!src) return nil;
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @512,
+    };
+    CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!thumb) return nil;
+    UIImage *img = [UIImage imageWithCGImage:thumb];
+    CGImageRelease(thumb);
+    return img;
+}
+
+@interface LoomShareFileItem : NSObject <UIActivityItemSource>
+@property(nonatomic, strong) NSURL *fileURL;
+@property(nonatomic, copy) NSString *displayTitle;
+- (instancetype)initWithFileURL:(NSURL *)url title:(NSString *)title;
+@end
+
+@implementation LoomShareFileItem
+
+- (instancetype)initWithFileURL:(NSURL *)url title:(NSString *)title {
+    self = [super init];
+    if (!self) return nil;
+    _fileURL = url;
+    _displayTitle = (title.length > 0) ? [title copy] : (url.lastPathComponent ?: @"");
+    return self;
+}
+
+- (id)activityViewControllerPlaceholderItem:(UIActivityViewController *)activityViewController {
+    (void)activityViewController;
+    return self.fileURL;
+}
+
+- (id)activityViewController:(UIActivityViewController *)activityViewController itemForActivityType:(UIActivityType)activityType {
+    (void)activityViewController;
+    (void)activityType;
+    return self.fileURL;
+}
+
+- (NSString *)activityViewController:(UIActivityViewController *)activityViewController subjectForActivityType:(UIActivityType)activityType {
+    (void)activityViewController;
+    (void)activityType;
+    return self.displayTitle;
+}
+
+- (LPLinkMetadata *)activityViewControllerLinkMetadata:(UIActivityViewController *)activityViewController {
+    (void)activityViewController;
+    LPLinkMetadata *meta = [[LPLinkMetadata alloc] init];
+    meta.originalURL = self.fileURL;
+    meta.URL = self.fileURL;
+    meta.title = self.displayTitle;
+    UIImage *thumb = loom_make_share_thumbnail(self.fileURL);
+    if (thumb) {
+        NSItemProvider *provider = [[NSItemProvider alloc] initWithObject:thumb];
+        meta.imageProvider = provider;
+        meta.iconProvider = provider;
+    }
+    return meta;
+}
+
+@end
+
+#endif
+
+int32_t loom_ios_save_image_to_photos(
+    const char *file_path_c,
+    uint8_t **out_err,
+    int32_t *out_err_len
+) {
+    if (out_err) *out_err = NULL;
+    if (out_err_len) *out_err_len = 0;
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        if (NSThread.isMainThread) {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        if (!file_path_c || file_path_c[0] == '\0') {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        NSString *path = [NSString stringWithUTF8String:file_path_c];
+        BOOL isDir = NO;
+        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        NSURL *fileURL = [NSURL fileURLWithPath:path isDirectory:NO];
+        if (loom_file_looks_like_svg(fileURL)) {
+            loom_copy_nsstring_out(@"unsupported_format", out_err, out_err_len);
+            return -3;
+        }
+
+        PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelAddOnly];
+        if (status == PHAuthorizationStatusNotDetermined) {
+            dispatch_semaphore_t authSem = dispatch_semaphore_create(0);
+            __block PHAuthorizationStatus granted = PHAuthorizationStatusDenied;
+            [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus st) {
+                granted = st;
+                dispatch_semaphore_signal(authSem);
+            }];
+            if (dispatch_semaphore_wait(authSem, dispatch_time(DISPATCH_TIME_NOW, 120LL * NSEC_PER_SEC)) != 0) {
+                loom_copy_nsstring_out(@"permission_denied", out_err, out_err_len);
+                return -2;
+            }
+            status = granted;
+        }
+        if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
+            loom_copy_nsstring_out(@"permission_denied", out_err, out_err_len);
+            return -2;
+        }
+
+        PHAssetResourceCreationOptions *opts = [[PHAssetResourceCreationOptions alloc] init];
+        opts.shouldMoveFile = NO;
+        NSString *origName = fileURL.lastPathComponent;
+        if (origName.length > 0) {
+            opts.originalFilename = origName;
+        }
+
+        dispatch_semaphore_t saveSem = dispatch_semaphore_create(0);
+        __block BOOL saved = NO;
+        __block NSError *saveErr = nil;
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
+            [req addResourceWithType:PHAssetResourceTypePhoto fileURL:fileURL options:opts];
+        } completionHandler:^(BOOL success, NSError * _Nullable error) {
+            saved = success;
+            saveErr = error;
+            dispatch_semaphore_signal(saveSem);
+        }];
+        if (dispatch_semaphore_wait(saveSem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        if (saved) {
+            return 0;
+        }
+
+        // Lossless PNG fallback for raster formats Photos rejects directly (e.g. WebP / BMP / ICO).
+        NSData *pngData = loom_transcode_image_file_to_lossless_png(fileURL);
+        if (pngData && pngData.length > 0) {
+            PHAssetResourceCreationOptions *pngOpts = [[PHAssetResourceCreationOptions alloc] init];
+            NSString *base = origName.stringByDeletingPathExtension;
+            pngOpts.originalFilename = (base.length > 0) ? [base stringByAppendingPathExtension:@"png"] : @"image.png";
+            pngOpts.uniformTypeIdentifier = UTTypePNG.identifier;
+            dispatch_semaphore_t retrySem = dispatch_semaphore_create(0);
+            __block BOOL retrySaved = NO;
+            __block NSError *retryErr = nil;
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
+                [req addResourceWithType:PHAssetResourceTypePhoto data:pngData options:pngOpts];
+            } completionHandler:^(BOOL success, NSError * _Nullable error) {
+                retrySaved = success;
+                retryErr = error;
+                dispatch_semaphore_signal(retrySem);
+            }];
+            if (dispatch_semaphore_wait(retrySem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) == 0 && retrySaved) {
+                return 0;
+            }
+            if (retryErr) saveErr = retryErr;
+        }
+
+        NSString *msg = saveErr.localizedDescription;
+        loom_copy_nsstring_out((msg.length > 0) ? msg : @"unavailable", out_err, out_err_len);
+        return -1;
+    }
+#else
+    (void)file_path_c;
+    loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+    return -1;
+#endif
+}
+
+int32_t loom_ios_share_file(
+    const char *file_path_c,
+    const char *title_c,
+    const char *cleanup_dir_c,
+    uint8_t **out_err,
+    int32_t *out_err_len
+) {
+    if (out_err) *out_err = NULL;
+    if (out_err_len) *out_err_len = 0;
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        if (!file_path_c || file_path_c[0] == '\0') {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        NSString *path = [NSString stringWithUTF8String:file_path_c];
+        NSString *title = (title_c && title_c[0] != '\0') ? [NSString stringWithUTF8String:title_c] : @"";
+        NSString *cleanupDir = (cleanup_dir_c && cleanup_dir_c[0] != '\0') ? [NSString stringWithUTF8String:cleanup_dir_c] : @"";
+        BOOL isDir = NO;
+        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+            if (cleanupDir.length > 0) {
+                [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
+            }
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+
+        NSURL *fileURL = [NSURL fileURLWithPath:path isDirectory:NO];
+        LoomShareFileItem *item = [[LoomShareFileItem alloc] initWithFileURL:fileURL title:title];
+
+        __block BOOL presented = NO;
+        void (^presentBlock)(void) = ^{
+            UIViewController *vc = loom_top_presenting_vc();
+            if (!vc) {
+                if (cleanupDir.length > 0) {
+                    [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
+                }
+                return;
+            }
+            UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[item]
+                                                                              applicationActivities:nil];
+            UIPopoverPresentationController *pop = avc.popoverPresentationController;
+            if (pop) {
+                pop.sourceView = vc.view;
+                CGRect b = vc.view.bounds;
+                pop.sourceRect = CGRectMake(CGRectGetMidX(b), CGRectGetMidY(b), 1.0, 1.0);
+                pop.permittedArrowDirections = 0;
+            }
+            NSString *cleanupCopy = (cleanupDir.length > 0) ? [cleanupDir copy] : nil;
+            avc.completionWithItemsHandler = ^(UIActivityType activityType, BOOL completed, NSArray *returnedItems, NSError *activityError) {
+                (void)activityType;
+                (void)completed;
+                (void)returnedItems;
+                (void)activityError;
+                if (cleanupCopy.length > 0) {
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                        ^{
+                            [[NSFileManager defaultManager] removeItemAtPath:cleanupCopy error:nil];
+                        }
+                    );
+                }
+            };
+            [vc presentViewController:avc animated:YES completion:nil];
+            presented = YES;
+        };
+
+        if (NSThread.isMainThread) {
+            presentBlock();
+        } else {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                presentBlock();
+                dispatch_semaphore_signal(sem);
+            });
+            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+        }
+
+        if (!presented) {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        return 0;
+    }
+#else
+    (void)file_path_c;
+    (void)title_c;
+    (void)cleanup_dir_c;
+    loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+    return -1;
+#endif
 }

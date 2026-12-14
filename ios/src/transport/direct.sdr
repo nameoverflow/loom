@@ -17,10 +17,10 @@ use std.codec.{VObj, VArr, VBool, VInt, VStr}
 use std.list.{listFilter}
 use std.str.{strSplitChar}
 use std.control.{contains}
-use std.str.{strStartsWith, strContains, strTrim}
+use std.str.{intToStr, strStartsWith, strContains, strTrim}
 use std.path.{pathJoin}
-use sys.fs.{mkdirAll, writeFileAtomicMode}
-use sys.time.{monotonicMs}
+use sys.fs.{fileExists, fileSize, mkdirAll, removeDirAll, renameFile, writeFileAtomicMode}
+use sys.time.{monotonicMs, nowMs}
 use json_sdr.{parse, stringify}
 use loom_wire.{valField}
 use loom_wire.node_protocol.{NodeProfile, NodeScope, TransportError, Offline, InvalidPath, UnsupportedProtocol, AuthenticationRequired, directOriginValid, apiPathValid}
@@ -30,7 +30,7 @@ use carafe.{AsyncHost, HostBridge, Runtime, runtimeOnHttpResponse, runtimeOnSseE
 use transport.state.{
     TransportCore, TransportState, ArtifactCacheCfg, HttpPayload, PayloadFileSlice, PayloadText, PayloadBytesStr,
     LoomIosConfig, loadLoomIosConfig, newTransportCore, readState, updateState, readEnvTrim, asciiLowerStr,
-    MtNetworkPathChanged, MtHttpResp, MtSseError, MtSseEvent, MtImageUpload, enqueueMainEvent, drainMainEventsAtomic,
+    MtNetworkPathChanged, MtHttpResp, MtSseError, MtSseEvent, MtImageUpload, MtMediaActionDone, enqueueMainEvent, drainMainEventsAtomic,
     registerSseCancel, cancelSseEntry, sseCancelled, recordDispatchedToBase, consumeDispatchedToBase, NetCellular, netPathFromSnapshot,
 }
 use transport.wire.{immCharsToByteString, base64EncodeStr}
@@ -40,6 +40,11 @@ use transport.cf_auth.{
     cfCookieClear, resolveCfAccessChallengeWithProfile
 }
 use transport.cache.{readArtifactFromDiskCache, writeArtifactToDiskCache, isLikelyImageBytes, artifactCacheFileName}
+use transport.media.{
+    decodeDataUrl, iosSaveImageToPhotosNative, iosShareFileNative, iosSupportsMediaActions,
+    mediaStageRoot, normalizeArtifactOriginalPath, sanitizeMediaFileName,
+    sweepStaleMediaStage, writeBinaryFileAtomic0600
+}
 
 pub data DirectRuntime {
     session: Option Paired,
@@ -47,6 +52,7 @@ pub data DirectRuntime {
     core: TransportCore,
     alive: AtomicInt,
     downloads: Cell (List (Int, String)),
+    mediaCallbacks: Cell (List (Int, (Result Void String) -> Void)),
     textures: Cell (List String),
     pickRequests: Cell (List Int),
 }
@@ -107,7 +113,7 @@ pub def mountedDirect(profile: NodeProfile, token: String, epoch: Int, cache: St
     updateState(core, s -> TransportState { ..s, artifactCache: ArtifactCacheCfg { cacheDir: cache, maxBytes: 134217728 } });
     DirectRuntime {
         session: None, scope: NodeScope { nodeId: profile.nodeId, deviceId: profile.deviceId, alias: profile.alias, epoch: epoch, embedded: false },
-        core: core, alive: atomicNew(if (directAddress(profile.origin)) 1 else 0), downloads: cell Nil, textures: cell Nil, pickRequests: cell Nil,
+        core: core, alive: atomicNew(if (directAddress(profile.origin)) 1 else 0), downloads: cell Nil, mediaCallbacks: cell Nil, textures: cell Nil, pickRequests: cell Nil,
     }
 }
 
@@ -217,10 +223,10 @@ def submitFallback(
                 suspect(p, g);
                 (0, "OFFLINE")
             } else if (exportPath != "") {
-                if (code == 200) match writeFileAtomicMode(exportPath, body, 384) {
+                if (code == 200) match writeBinaryFileAtomic0600(exportPath, body) {
                     Ok(_) -> (200, exportPath),
                     Err(e) -> (0, e),
-                } else (0, "HTTP " + std.str.intToStr(code))
+                } else (0, "HTTP " + intToStr(code))
             } else (code, body)
         },
     }
@@ -417,15 +423,184 @@ pub def directHost(rt: DirectRuntime, base: HostBridge, picker: Bool -> Void): H
                 }
             }
             else if (strStartsWith(path,"/api/artifacts/") && directPath(path)) {
-                let id = atomicAdd(resourceSeq,1);
-                rt.downloads <- Cons((id,path), @rt.downloads);
-                send(rt,id,"GET",path,"{}",PayloadText(""))
+                if (iosSupportsMediaActions()) {
+                    directShareMediaFile(rt, path, "", _ -> ())
+                } else {
+                    let id = atomicAdd(resourceSeq,1);
+                    rt.downloads <- Cons((id,path), @rt.downloads);
+                    send(rt,id,"GET",path,"{}",PayloadText(""))
+                }
             } else if ((strStartsWith(path,"https://") || strStartsWith(path,"http://")) && !strContains(path,"/api/")) {
                 h.openUrl(path)
             }
         },
     };
     HostBridge { ..base, asyncHost: a }
+}
+
+/// Stage an original lossless image or attachment into `<stageRoot>/<reqId>/<safeFileName>`
+/// using the active authenticated transport (disk cache -> LAN/P2P QUIC -> Fallback HTTPS -> Direct HTTP,
+/// or RFC 2397 `data:` URL decoding).
+pub def stageMediaFileForAction(
+    core: TransportCore,
+    session: Option Paired,
+    alive: AtomicInt,
+    g: Int,
+    reqId: Int,
+    rawUrl: String,
+    suggestedName: String,
+    isImage: Bool,
+    stageRoot: String
+): Result (String, String) String = {
+    let fallbackBase = if (isImage) "image" else "attachment";
+    let stageDir = pathJoin(stageRoot, intToStr(reqId));
+    match decodeDataUrl(rawUrl) {
+        Some((mime, rawBytes)) -> {
+            if (strLen(rawBytes) == 0) {
+                Err("unavailable")
+            } else if (isImage && !isLikelyImageBytes(rawBytes)) {
+                Err("unavailable")
+            } else match mkdirAll(stageDir) {
+                Err(_) -> Err("unavailable"),
+                Ok(_) -> {
+                    let fname = sanitizeMediaFileName(suggestedName, "", mime, rawBytes, fallbackBase);
+                    let dest = pathJoin(stageDir, fname);
+                    match writeBinaryFileAtomic0600(dest, rawBytes) {
+                        Ok(_) -> Ok((stageDir, dest)),
+                        Err(_) -> { let _ = removeDirAll(stageDir); Err("unavailable") },
+                    }
+                },
+            }
+        },
+        None -> {
+            let cleanPath = normalizeArtifactOriginalPath(rawUrl);
+            if (!strStartsWith(cleanPath, "/api/artifacts/") || !directPath(cleanPath)) {
+                Err("unavailable")
+            } else {
+                match readArtifactFromDiskCache(core, cleanPath) {
+                    Some(cachedBytes) if (!isImage || isLikelyImageBytes(cachedBytes)) -> {
+                        match mkdirAll(stageDir) {
+                            Err(_) -> Err("unavailable"),
+                            Ok(_) -> {
+                                let fname = sanitizeMediaFileName(suggestedName, cleanPath, "", cachedBytes, fallbackBase);
+                                let dest = pathJoin(stageDir, fname);
+                                match writeBinaryFileAtomic0600(dest, cachedBytes) {
+                                    Ok(_) -> Ok((stageDir, dest)),
+                                    Err(_) -> { let _ = removeDirAll(stageDir); Err("unavailable") },
+                                }
+                            },
+                        }
+                    },
+                    _ -> {
+                        if (atomicLoad(alive) == 0) {
+                            Err("offline")
+                        } else match mkdirAll(stageDir) {
+                            Err(_) -> Err("unavailable"),
+                            Ok(_) -> {
+                                let fname0 = sanitizeMediaFileName(suggestedName, cleanPath, "", "", fallbackBase);
+                                let dest0 = pathJoin(stageDir, fname0);
+                                recordDispatchedToBase(core, reqId);
+                                let (code, body) = submit(core, session, g, reqId, "GET", cleanPath, "{}", PayloadText(""), dest0);
+                                let _ = consumeDispatchedToBase(core, reqId);
+                                if (atomicLoad(alive) == 0) {
+                                    let _ = removeDirAll(stageDir);
+                                    Err("offline")
+                                } else if (code != 200) {
+                                    let _ = removeDirAll(stageDir);
+                                    if (code == 0 || body == "OFFLINE") Err("offline")
+                                    else Err("HTTP " + intToStr(code))
+                                } else {
+                                    let wroteOk = match session {
+                                        None -> match writeBinaryFileAtomic0600(dest0, body) { Ok(_) -> true, Err(_) -> false },
+                                        Some(_) -> fileExists(dest0),
+                                    };
+                                    if (!wroteOk) {
+                                        let _ = removeDirAll(stageDir);
+                                        Err("unavailable")
+                                    } else {
+                                        let headLen = match fileSize(dest0) {
+                                            Some(sz) if (sz > 0) -> if (sz < 4096) sz else 4096,
+                                            _ -> 0,
+                                        };
+                                        let headBytes = if (headLen > 0) match readFileSliceToByteString(dest0, 0, headLen) {
+                                            Ok(s) -> s,
+                                            Err(_) -> "",
+                                        } else "";
+                                        if (isImage && !isLikelyImageBytes(headBytes)) {
+                                            let _ = removeDirAll(stageDir);
+                                            Err("unavailable")
+                                        } else {
+                                            let fname = sanitizeMediaFileName(suggestedName, cleanPath, "", headBytes, fallbackBase);
+                                            let finalDest = if (fname != fname0) {
+                                                let renamed = pathJoin(stageDir, fname);
+                                                match renameFile(dest0, renamed) {
+                                                    Ok(_) -> renamed,
+                                                    Err(_) -> dest0,
+                                                }
+                                            } else dest0;
+                                            Ok((stageDir, finalDest))
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+pub def directSaveImageToPhotos(rt: DirectRuntime, rawUrl: String, title: String, onDone: (Result Void String) -> Void): Void = {
+    let reqId = atomicAdd(resourceSeq, 1);
+    rt.mediaCallbacks <- Cons((reqId, onDone), @rt.mediaCallbacks);
+    let core = rt.core;
+    let session = rt.session;
+    let alive = rt.alive;
+    let g = generation(session);
+    let root = mediaStageRoot();
+    let _ = spawn(() -> {
+        sweepStaleMediaStage(root, nowMs(), 3600000);
+        let outcome = match stageMediaFileForAction(core, session, alive, g, reqId, rawUrl, title, true, root) {
+            Err(e) -> Err(e),
+            Ok((stageDir, stagePath)) -> {
+                let res = iosSaveImageToPhotosNative(stagePath);
+                let _ = removeDirAll(stageDir);
+                res
+            },
+        };
+        if (atomicLoad(alive) != 0) {
+            match outcome {
+                Ok(()) -> enqueueMainEvent(core, MtMediaActionDone { reqId: reqId, ok: true, err: "" }),
+                Err(e) -> enqueueMainEvent(core, MtMediaActionDone { reqId: reqId, ok: false, err: e }),
+            }
+        }
+    });
+    ()
+}
+
+pub def directShareMediaFile(rt: DirectRuntime, rawUrl: String, title: String, onDone: (Result Void String) -> Void): Void = {
+    let reqId = atomicAdd(resourceSeq, 1);
+    rt.mediaCallbacks <- Cons((reqId, onDone), @rt.mediaCallbacks);
+    let core = rt.core;
+    let session = rt.session;
+    let alive = rt.alive;
+    let g = generation(session);
+    let root = mediaStageRoot();
+    let _ = spawn(() -> {
+        sweepStaleMediaStage(root, nowMs(), 3600000);
+        let outcome = match stageMediaFileForAction(core, session, alive, g, reqId, rawUrl, title, false, root) {
+            Err(e) -> Err(e),
+            Ok((stageDir, stagePath)) -> iosShareFileNative(stagePath, title, stageDir),
+        };
+        if (atomicLoad(alive) != 0) {
+            match outcome {
+                Ok(()) -> enqueueMainEvent(core, MtMediaActionDone { reqId: reqId, ok: true, err: "" }),
+                Err(e) -> enqueueMainEvent(core, MtMediaActionDone { reqId: reqId, ok: false, err: e }),
+            }
+        }
+    });
+    ()
 }
 
 pub def exportDir(scope: NodeScope): String =
@@ -462,6 +637,14 @@ pub def drainDirect(rt: DirectRuntime, ui: Runtime, host: HostBridge, logout: ()
                 MtImageUpload { url, b64 } -> uploadImage(url,b64),
                 MtSseEvent { subId, evType, payload } -> runtimeOnSseEvent(ui,subId,evType,payload),
                 MtSseError { subId, err } -> runtimeOnSseError(ui,subId,err),
+                MtMediaActionDone { reqId, ok, err } -> {
+                    for (id, cb) in @rt.mediaCallbacks {
+                        if (id == reqId) {
+                            cb(if (ok) Ok(()) else Err(err))
+                        }
+                    };
+                    rt.mediaCallbacks <- listFilter(@rt.mediaCallbacks, pair -> { let (id, _) = pair; id != reqId })
+                },
                 _ -> (),
             }
         }
