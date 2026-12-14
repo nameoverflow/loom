@@ -1590,59 +1590,200 @@ int32_t loom_device_delete(const char *account) {
 }
 
 // URLSession owns platform TLS trust and the system resolver on iOS.
-@interface LoomRendezvous : NSObject <NSURLSessionTaskDelegate>
+// Thread-safe handle table + condition-variable cancellation so epoch bumps or
+// background transitions can immediately abort an in-flight WebSocket step
+// without waiting for an 8s timeout or risking use-after-free.
+@interface LoomRendezvous : NSObject <NSURLSessionTaskDelegate> {
+    pthread_mutex_t _mu;
+    pthread_cond_t _cond;
+    BOOL _aborted;
+    BOOL _stepDone;
+    NSString *_stepReply;
+}
 @property(nonatomic,strong) NSURLSession *session;
 @property(nonatomic,strong) NSURLSessionWebSocketTask *socket;
-@end
-@implementation LoomRendezvous
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
- willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
- completionHandler:(void (^)(NSURLRequest *))completionHandler { completionHandler(nil); }
+- (instancetype)initWithUrl:(NSURL *)url;
+- (int32_t)stepWithPayload:(const char *)raw outBuf:(uint8_t **)out outLen:(int32_t *)len;
+- (void)abortAndClose;
 @end
 
+@implementation LoomRendezvous
+
+- (instancetype)initWithUrl:(NSURL *)url {
+    self = [super init];
+    if (!self) return nil;
+    pthread_mutex_init(&_mu, NULL);
+    pthread_cond_init(&_cond, NULL);
+    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.HTTPCookieStorage = nil;
+    cfg.HTTPShouldSetCookies = NO;
+    cfg.URLCredentialStorage = nil;
+    cfg.URLCache = nil;
+    cfg.timeoutIntervalForRequest = 6;
+    cfg.timeoutIntervalForResource = 10;
+    _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    _socket = [_session webSocketTaskWithURL:url];
+    _socket.maximumMessageSize = 32768;
+    [_socket resume];
+    return self;
+}
+
+- (void)dealloc {
+    pthread_cond_destroy(&_cond);
+    pthread_mutex_destroy(&_mu);
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    (void)session; (void)task; (void)response; (void)request;
+    completionHandler(nil);
+}
+
+- (void)abortAndClose {
+    NSURLSessionWebSocketTask *sock = nil;
+    NSURLSession *sess = nil;
+    pthread_mutex_lock(&_mu);
+    _aborted = YES;
+    _stepDone = YES;
+    sock = _socket;
+    sess = _session;
+    _socket = nil;
+    _session = nil;
+    pthread_cond_broadcast(&_cond);
+    pthread_mutex_unlock(&_mu);
+    if (sock) [sock cancel];
+    if (sess) [sess invalidateAndCancel];
+}
+
+- (int32_t)stepWithPayload:(const char *)raw outBuf:(uint8_t **)out outLen:(int32_t *)len {
+    if (!out || !len) return -1;
+    *out = NULL;
+    *len = 0;
+
+    NSURLSessionWebSocketTask *sock = nil;
+    pthread_mutex_lock(&_mu);
+    if (_aborted || !_socket) {
+        pthread_mutex_unlock(&_mu);
+        return -1;
+    }
+    _stepDone = NO;
+    _stepReply = nil;
+    sock = _socket;
+    pthread_mutex_unlock(&_mu);
+
+    __weak LoomRendezvous *weakSelf = self;
+    void (^finishStep)(NSString *) = ^(NSString *reply) {
+        LoomRendezvous *strong = weakSelf;
+        if (!strong) return;
+        pthread_mutex_lock(&strong->_mu);
+        if (!strong->_stepDone) {
+            if (!strong->_aborted) strong->_stepReply = reply;
+            strong->_stepDone = YES;
+            pthread_cond_broadcast(&strong->_cond);
+        }
+        pthread_mutex_unlock(&strong->_mu);
+    };
+
+    void (^receive)(NSError *) = ^(NSError *error) {
+        if (error) { finishStep(nil); return; }
+        [sock receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *err) {
+            if (!err && message.type == NSURLSessionWebSocketMessageTypeString) {
+                finishStep(message.string);
+            } else {
+                finishStep(nil);
+            }
+        }];
+    };
+
+    if (raw && *raw) {
+        NSString *msgStr = [NSString stringWithUTF8String:raw];
+        if (!msgStr) return -1;
+        [sock sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:msgStr] completionHandler:receive];
+    } else {
+        receive(nil);
+    }
+
+    NSString *reply = nil;
+    pthread_mutex_lock(&_mu);
+    if (!_stepDone && !_aborted) {
+        struct timespec ts;
+        ts.tv_sec = 5;
+        ts.tv_nsec = 0;
+        pthread_cond_timedwait_relative_np(&_cond, &_mu, &ts);
+    }
+    if (!_aborted && _stepDone && _stepReply) {
+        reply = _stepReply;
+    }
+    _stepReply = nil;
+    pthread_mutex_unlock(&_mu);
+
+    if (!reply) return -1;
+    NSData *data = [reply dataUsingEncoding:NSUTF8StringEncoding];
+    return loom_copy_bytes_out(data.bytes, data.length, out, len);
+}
+
+@end
+
+static pthread_mutex_t g_rendezvous_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber *, LoomRendezvous *> *g_rendezvous_map = nil;
+static int64_t g_next_rendezvous_handle = 1;
+
+static void loom_ensure_rendezvous_map(void) {
+    if (!g_rendezvous_map) {
+        g_rendezvous_map = [[NSMutableDictionary alloc] init];
+    }
+}
+
 int64_t loom_rendezvous_open(const char *raw) {
+    if (!raw || raw[0] == '\0') return 0;
     @autoreleasepool {
-        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:raw]];
+        NSString *uStr = [NSString stringWithUTF8String:raw];
+        NSURL *url = uStr ? [NSURL URLWithString:uStr] : nil;
         if (![url.scheme isEqual:@"wss"] || !url.host.length || url.user || url.password) return 0;
-        NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-        cfg.HTTPCookieStorage = nil;
-        cfg.HTTPShouldSetCookies = NO;
-        cfg.URLCredentialStorage = nil;
-        cfg.URLCache = nil;
-        cfg.timeoutIntervalForRequest = 8;
-        cfg.timeoutIntervalForResource = 12;
-        LoomRendezvous *ws = [LoomRendezvous new];
-        ws.session = [NSURLSession sessionWithConfiguration:cfg delegate:ws delegateQueue:nil];
-        ws.socket = [ws.session webSocketTaskWithURL:url];
-        ws.socket.maximumMessageSize = 32768;
-        [ws.socket resume];
-        return (int64_t)(intptr_t)CFBridgingRetain(ws);
+        LoomRendezvous *ws = [[LoomRendezvous alloc] initWithUrl:url];
+        if (!ws) return 0;
+        pthread_mutex_lock(&g_rendezvous_mu);
+        loom_ensure_rendezvous_map();
+        int64_t h = g_next_rendezvous_handle++;
+        g_rendezvous_map[@(h)] = ws;
+        pthread_mutex_unlock(&g_rendezvous_mu);
+        return h;
     }
 }
+
 int32_t loom_rendezvous_step(int64_t handle, const char *raw, uint8_t **out, int32_t *len) {
+    if (handle <= 0) return -1;
     @autoreleasepool {
-        LoomRendezvous *ws = (__bridge LoomRendezvous *)(void *)(intptr_t)handle;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block NSString *reply;
-        void (^receive)(NSError *) = ^(NSError *error) {
-            if (error) { dispatch_semaphore_signal(done); return; }
-            [ws.socket receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *err) {
-                if (!err && message.type == NSURLSessionWebSocketMessageTypeString) reply = message.string;
-                dispatch_semaphore_signal(done);
-            }];
-        };
-        if (*raw) [ws.socket sendMessage:[[NSURLSessionWebSocketMessage alloc]
-            initWithString:[NSString stringWithUTF8String:raw]] completionHandler:receive];
-        else receive(nil);
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC)) || !reply) return -1;
-        NSData *data = [reply dataUsingEncoding:NSUTF8StringEncoding];
-        return loom_copy_bytes_out(data.bytes, data.length, out, len);
+        LoomRendezvous *ws = nil;
+        pthread_mutex_lock(&g_rendezvous_mu);
+        ws = g_rendezvous_map[@(handle)];
+        pthread_mutex_unlock(&g_rendezvous_mu);
+        if (!ws) return -1;
+        return [ws stepWithPayload:raw outBuf:out outLen:len];
     }
 }
-void loom_rendezvous_close(int64_t handle) {
+
+void loom_rendezvous_abort(int64_t handle) {
+    if (handle <= 0) return;
     @autoreleasepool {
-        LoomRendezvous *ws = CFBridgingRelease((void *)(intptr_t)handle);
-        [ws.session invalidateAndCancel];
+        LoomRendezvous *ws = nil;
+        pthread_mutex_lock(&g_rendezvous_mu);
+        ws = g_rendezvous_map[@(handle)];
+        pthread_mutex_unlock(&g_rendezvous_mu);
+        if (ws) [ws abortAndClose];
+    }
+}
+
+void loom_rendezvous_close(int64_t handle) {
+    if (handle <= 0) return;
+    @autoreleasepool {
+        LoomRendezvous *ws = nil;
+        pthread_mutex_lock(&g_rendezvous_mu);
+        ws = g_rendezvous_map[@(handle)];
+        if (ws) [g_rendezvous_map removeObjectForKey:@(handle)];
+        pthread_mutex_unlock(&g_rendezvous_mu);
+        if (ws) [ws abortAndClose];
     }
 }
 

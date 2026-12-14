@@ -1,0 +1,465 @@
+/// Deterministic unit tests for iOS P2P/LAN resume, Connection Epoch isolation,
+/// cached LAN endpoint preservation, and bounded negotiation timeouts.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarEmpty, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use std.list.{listLen}
+use std.str.{strContains}
+use sys.time.{monotonicMs, sleepMs}
+use net.udp.{udpBindDualStack, udpClose}
+use net.quic.{
+    QuicServer, QuicConn, QuicStream,
+    quicServerBind, quicServerAcceptConn, quicServerLocalPort, quicServerFingerprint, quicServerClose,
+    quicConnect, quicConnOpenStream, quicConnAcceptStream, quicConnClose,
+    quicStreamRead, quicStreamWrite, quicStreamConclude, quicStreamClose
+}
+use loom_wire.node_protocol.{NodeProfile}
+use loom_apple.candidates.{Candidate, candidate}
+use loom_apple.identity.{Identity, identity, b64, seconds}
+use loom_apple.pair.{Profile}
+use loom_apple.signal.{Mailbox, Negotiated, Resume, rendezvousSplitCancelable}
+use loom_apple.session.{Link, usable, close}
+use transport.state.{newTransportCore, loadLoomIosConfig}
+use transport.session.{
+    startPairedCancelable, startPairedOfflineWithTiming,
+    current, snapshot, foreground, simulateBackgroundAgeForTest,
+    wakeNow, interfaceSwitched, encodeEndpointCache, selectCachedEndpoints
+}
+
+def testNodeProfile(): NodeProfile = NodeProfile {
+    nodeId: "ln1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst",
+    deviceId: "ld1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst",
+    alias: "LAN Mac",
+    origin: "wss://signal.loomd.dev/v1/ws",
+}
+
+def dummyAppleProfile(): Profile = {
+    let dev = Identity {
+        id: "ld1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst",
+        ed: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        box: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        signing: "0123456789abcdef0123456789abcdef",
+        decrypt: "0123456789abcdef0123456789abcdef",
+    };
+    Profile {
+        node: "ln1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst",
+        url: "wss://signal.loomd.dev/v1/ws",
+        ed: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        box: "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+        epoch: 1,
+        stuns: Nil,
+        device: dev,
+    }
+}
+
+def startVersionQuicServer(respondFlag: AtomicInt): (QuicServer, MVar Bool) = {
+    let srv = match quicServerBind("127.0.0.1", 0, "loom-quic/2") {
+        Ok(s) -> s,
+        Err(e) -> panic("quicServerBind failed: " + e),
+    };
+    let stopBox = mvarNew(false);
+    let _ = spawn(() -> {
+        while (!mvarRead(stopBox)) {
+            match quicServerAcceptConn(srv, 50) {
+                Ok(Some(conn)) -> {
+                    let _ = spawn(() -> {
+                        let done = cell false;
+                        while (!@done && !mvarRead(stopBox)) {
+                            match quicConnAcceptStream(conn, 50) {
+                                Ok(Some(st)) -> {
+                                    let _ = spawn(() -> {
+                                        let _ = quicStreamRead(st, 4096);
+                                        if (atomicLoad(respondFlag) != 0) {
+                                            let body = "{\"version\":1}";
+                                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n" + body;
+                                            let _ = quicStreamWrite(st, resp);
+                                            let _ = quicStreamConclude(st);
+                                            quicStreamClose(st)
+                                        } else {
+                                            // Simulate dead/blackholed socket after suspend: never respond until stream closes
+                                            let end = monotonicMs() + 3000;
+                                            while (monotonicMs() < end && !mvarRead(stopBox) && atomicLoad(respondFlag) == 0) {
+                                                sleepMs(20)
+                                            };
+                                            quicStreamClose(st)
+                                        }
+                                    });
+                                    ()
+                                },
+                                Ok(None) -> (),
+                                Err(_) -> done <- true,
+                            }
+                        };
+                        quicConnClose(conn)
+                    });
+                    ()
+                },
+                _ -> (),
+            }
+        }
+    });
+    (srv, stopBox)
+}
+
+def makeMockLink(srv: QuicServer, sid: String, boot: String): Link = {
+    let port = quicServerLocalPort(srv);
+    let fp = quicServerFingerprint(srv);
+    let conn = match quicConnect("127.0.0.1", port, "loom-quic/2", fp, 2000) {
+        Ok(c) -> c,
+        Err(e) -> panic("quicConnect failed: " + e),
+    };
+    let st = match quicConnOpenStream(conn) {
+        Ok(s) -> s,
+        Err(e) -> panic("quicConnOpenStream failed: " + e),
+    };
+    let ep = Candidate { kind: "host", ip: "192.168.2.144", port: port, delay: 0 };
+    let neg = Negotiated {
+        profile: dummyAppleProfile(),
+        sid: sid,
+        c: "cccccccccccccccccccccc",
+        s: "ssssssssssssssssssssss",
+        prev: "",
+        pairing: false,
+        fp: fp,
+        targets: [ep],
+    };
+    Link {
+        endpoint: ep,
+        conn: conn,
+        stream: st,
+        negotiated: neg,
+        boot: boot,
+        path: "lan-quic",
+        rtt: 4,
+        previous: mvarNew(""),
+        renewed: atomicNew(monotonicMs()),
+        renewedSec: atomicNew(seconds()),
+        closed: atomicNew(0),
+    }
+}
+
+/// 1. Background -> foreground cancels an in-flight old-epoch dial immediately,
+/// launches the new epoch without waiting, and discards late old-epoch errors
+/// (even a late REVOKED or stale Link!) so they never pollute the new connection.
+def testBackgroundResumeLateErrorDoesNotPolluteNewEpoch(srv: QuicServer): Void = {
+    let p = testNodeProfile();
+    let alive = atomicNew(1);
+    let attemptNum = atomicNew(0);
+    let epoch1Cancelled = atomicNew(0);
+    let releaseEpoch1: MVar Bool = mvarEmpty();
+    let epoch1Done: MVar Bool = mvarEmpty();
+
+    let sess = startPairedOfflineWithTiming(p, newTransportCore(loadLoomIosConfig()), alive, true, 4000, 4000, (_, cancelled) -> {
+        let n = atomicAdd(attemptNum, 1) + 1;
+        if (n == 1) {
+            // Wait until foreground/background bumps epoch and sets cancelled()
+            let dl = monotonicMs() + 2000;
+            while (!cancelled() && monotonicMs() < dl) { sleepMs(10) };
+            if (cancelled()) atomicStore(epoch1Cancelled, 1);
+            // Hold until epoch 2 is ALREADY online, then emit a late fatal error!
+            let _ = mvarTake(releaseEpoch1);
+            mvarPut(epoch1Done, true);
+            Err("REVOKED")
+        } else {
+            Ok(makeMockLink(srv, "sid-epoch-2", "boot-fresh"))
+        }
+    });
+
+    // Wait for epoch 1 dial to start
+    let w1 = monotonicMs() + 1500;
+    while (atomicLoad(attemptNum) < 1 && monotonicMs() < w1) { sleepMs(10) };
+    assert(atomicLoad(attemptNum) == 1);
+
+    // Go to background -> return to foreground (bumps epoch 1 -> 2 immediately)
+    foreground(sess, false);
+    let wCancel = monotonicMs() + 1000;
+    while (atomicLoad(epoch1Cancelled) == 0 && monotonicMs() < wCancel) { sleepMs(10) };
+    assert(atomicLoad(epoch1Cancelled) == 1);
+
+    let tResume = monotonicMs();
+    foreground(sess, true);
+
+    // Epoch 2 MUST connect promptly WITHOUT waiting for epoch 1 to return!
+    let w2 = monotonicMs() + 2000;
+    while (monotonicMs() < w2 && snapshot(sess).boot != "boot-fresh") { sleepMs(10) };
+    assert(monotonicMs() - tResume < 1200);
+    assert(snapshot(sess).generation == 2);
+    assert(snapshot(sess).path == "lan-quic");
+    assert(snapshot(sess).boot == "boot-fresh");
+
+    // Now release epoch 1 so its late Err("REVOKED") arrives AFTER epoch 2 is online
+    mvarPut(releaseEpoch1, true);
+    assert(mvarTake(epoch1Done));
+    sleepMs(80);
+
+    // Epoch 2 MUST remain completely unpolluted and online!
+    assert(atomicLoad(sess.revoked) == 0);
+    assert(snapshot(sess).generation == 2);
+    assert(snapshot(sess).path == "lan-quic");
+    assert(snapshot(sess).boot == "boot-fresh");
+    assert(match current(sess) { Some(l) -> l.negotiated.sid == "sid-epoch-2", None -> false });
+
+    atomicStore(alive, 0);
+    match current(sess) { Some(l) -> close(l), None -> () }
+}
+
+/// 2. Background resume on LAN:
+/// - Brief background (<15s) with live server keeps existing link via fast single probe.
+/// - Long background (>=15s) immediately invalidates stale link and resumes fresh LAN link in ms.
+/// - Brief background (<15s) with blackholed/dead socket fails single fast probe in ~1.2s (not 9s!) and recovers.
+def testForegroundResumeShortAndLongSuspend(): Void = {
+    let respond = atomicNew(1);
+    let (srv, stopBox) = startVersionQuicServer(respond);
+    let p = testNodeProfile();
+    let alive = atomicNew(1);
+    let redials = atomicNew(0);
+    let initial = makeMockLink(srv, "sid-init", "boot-1");
+
+    let sess = startPairedCancelable(p, initial, newTransportCore(loadLoomIosConfig()), alive, (_, _) -> {
+        let n = atomicAdd(redials, 1) + 1;
+        Ok(makeMockLink(srv, "sid-redial-" + (if (n == 1) "1" else "2"), "boot-1"))
+    });
+
+    // A. Brief background (<15s) with live peer -> fast probe succeeds, keeps generation 1
+    foreground(sess, false);
+    sleepMs(30);
+    foreground(sess, true);
+    sleepMs(250);
+    assert(snapshot(sess).generation == 1);
+    assert(atomicLoad(redials) == 0);
+    assert(usable(initial));
+
+    // B. Long background (>=15s simulated wall-clock sleep) -> immediate invalidation & fast LAN recovery
+    foreground(sess, false);
+    simulateBackgroundAgeForTest(sess, 30);
+    let tLong = monotonicMs();
+    foreground(sess, true);
+    // Old link must be invalidated immediately on foreground(true) before supervise finishes dialing
+    assert(snapshot(sess).generation == 2);
+    assert(!usable(initial));
+    let wLong = monotonicMs() + 2000;
+    while (monotonicMs() < wLong && snapshot(sess).boot == "") { sleepMs(10) };
+    assert(monotonicMs() - tLong < 1200);
+    assert(snapshot(sess).generation == 2 && snapshot(sess).path == "lan-quic");
+    assert(atomicLoad(redials) == 1);
+    let link2 = match current(sess) { Some(l) -> l, None -> panic("expected link2") };
+    assert(link2.negotiated.sid == "sid-redial-1");
+
+    // C. Brief background (<15s) where UDP socket became blackholed -> fast 1.2s probe detects & reconnects
+    atomicStore(respond, 0);
+    foreground(sess, false);
+    sleepMs(30);
+    let tDead = monotonicMs();
+    foreground(sess, true);
+    // Wait for fast probe (~1.2s) to invalidate and dial link3 (should complete well under 3.0s, vs 9s+ previously)
+    let wDead = monotonicMs() + 3500;
+    while (monotonicMs() < wDead && snapshot(sess).generation < 3) { sleepMs(20) };
+    assert(snapshot(sess).generation == 3);
+    assert(monotonicMs() - tDead < 2600);
+    atomicStore(respond, 1);
+    let wRec = monotonicMs() + 2000;
+    while (monotonicMs() < wRec && snapshot(sess).boot == "") { sleepMs(10) };
+    assert(snapshot(sess).path == "lan-quic" && snapshot(sess).boot == "boot-1");
+    assert(atomicLoad(redials) == 2);
+
+    atomicStore(alive, 0);
+    match current(sess) { Some(l) -> close(l), None -> () };
+    let _ = mvarTake(stopBox);
+    mvarPut(stopBox, true);
+    sleepMs(80);
+    quicServerClose(srv)
+}
+
+/// 3. Cached LAN endpoint preservation across Wi-Fi -> 5G cellular -> Wi-Fi handover.
+def testLanEndpointCachePreservedAcrossCellularHandover(): Void = {
+    let fpA = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+    let fpB = "11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF";
+    let lanCand = match candidate("host", "192.168.2.144", 55555) { Ok(c) -> c, Err(e) -> panic(e) };
+    let wanCand = match candidate("srflx", "36.101.79.56", 44444) { Ok(c) -> c, Err(e) -> panic(e) };
+    let now = seconds();
+
+    // 1. Save LAN endpoint on Wi-Fi
+    let raw1 = match encodeEndpointCache(lanCand, fpA, now, "") { Ok(s) -> s, Err(e) -> panic(e) };
+    // On Wi-Fi: returns LAN endpoint
+    match selectCachedEndpoints(raw1, now + 10, false) {
+        Ok((Cons(first, Nil), _)) -> assert(first.ip == "192.168.2.144" && first.port == 55555),
+        _ -> panic("expected single LAN candidate on Wi-Fi"),
+    };
+    // On cellular: skips LAN-only endpoint
+    assert(match selectCachedEndpoints(raw1, now + 10, true) { Err(_) -> true, Ok(_) -> false });
+
+    // 2. Switch to 5G cellular (same server fingerprint fpA) -> preserves lan_ip!
+    let raw2 = match encodeEndpointCache(wanCand, fpA, now + 60, raw1) { Ok(s) -> s, Err(e) -> panic(e) };
+    // On cellular: returns ONLY WAN candidate (skips LAN)
+    match selectCachedEndpoints(raw2, now + 70, true) {
+        Ok((Cons(first, Nil), _)) -> assert(first.ip == "36.101.79.56" && first.port == 44444),
+        _ -> panic("expected WAN candidate only on cellular"),
+    };
+    // Return home to Wi-Fi: tries LAN candidate FIRST, then WAN fallback!
+    match selectCachedEndpoints(raw2, now + 70, false) {
+        Ok((Cons(first, Cons(second, Nil)), _)) -> {
+            assert(first.ip == "192.168.2.144" && first.port == 55555);
+            assert(second.ip == "36.101.79.56" && second.port == 44444)
+        },
+        _ -> panic("expected [LAN, WAN] ordered candidates on Wi-Fi after cellular"),
+    };
+
+    // 3. Server restarted with NEW fingerprint fpB -> stale fpA LAN endpoint is NOT carried over
+    let raw3 = match encodeEndpointCache(wanCand, fpB, now + 120, raw2) { Ok(s) -> s, Err(e) -> panic(e) };
+    match selectCachedEndpoints(raw3, now + 130, false) {
+        Ok((Cons(first, Nil), _)) -> assert(first.ip == "36.101.79.56" && first.port == 44444),
+        _ -> panic("stale LAN endpoint from different fingerprint must not be preserved"),
+    }
+}
+
+/// 4. Negotiation hard timeout & offline grace never leave the UI permanently stuck
+/// in "connecting", and automatic retry / wakeNow recovers cleanly.
+def testNegotiationTimeoutDoesNotHangAndAutoRetries(srv: QuicServer): Void = {
+    let p = testNodeProfile();
+    let alive = atomicNew(1);
+    let attempts = atomicNew(0);
+    let sawTimeoutCancel = atomicNew(0);
+    let allowSuccess = atomicNew(0);
+
+    let sess = startPairedOfflineWithTiming(p, newTransportCore(loadLoomIosConfig()), alive, true, 260, 180, (_, cancelled) -> {
+        let n = atomicAdd(attempts, 1) + 1;
+        if (atomicLoad(allowSuccess) == 0 && n <= 2) {
+            // Simulate hung P2P negotiation that only exits when bounded timeout trips cancelled()
+            let dl = monotonicMs() + 2000;
+            while (!cancelled() && monotonicMs() < dl) { sleepMs(10) };
+            if (cancelled()) atomicStore(sawTimeoutCancel, 1);
+            Err("cancelled")
+        } else {
+            Ok(makeMockLink(srv, "sid-retry-ok", "boot-retry"))
+        }
+    });
+
+    // Bounded attempt timeout cancels hung attempt 1 and grace timer transitions connecting -> offline
+    let wOff = monotonicMs() + 1500;
+    while (monotonicMs() < wOff && snapshot(sess).path != "offline") { sleepMs(15) };
+    assert(atomicLoad(sawTimeoutCancel) == 1);
+    assert(snapshot(sess).path == "offline");
+
+    // Allow recovery and verify automatic retry (or wakeNow) recovers cleanly to lan-quic
+    atomicStore(allowSuccess, 1);
+    wakeNow(sess);
+    let wOk = monotonicMs() + 2000;
+    while (monotonicMs() < wOk && snapshot(sess).path != "lan-quic") { sleepMs(15) };
+    assert(snapshot(sess).path == "lan-quic");
+    assert(snapshot(sess).boot == "boot-retry");
+    assert(snapshot(sess).generation == 2);
+
+    atomicStore(alive, 0);
+    match current(sess) { Some(l) -> close(l), None -> () }
+}
+
+/// 5. Interface switch while disconnected cancels stale-interface negotiation immediately.
+def testInterfaceSwitchWhileDisconnectedCancelsOldDial(srv: QuicServer): Void = {
+    let p = testNodeProfile();
+    let alive = atomicNew(1);
+    let attempts = atomicNew(0);
+    let oldCancelled = atomicNew(0);
+
+    let sess = startPairedOfflineWithTiming(p, newTransportCore(loadLoomIosConfig()), alive, true, 3000, 3000, (_, cancelled) -> {
+        let n = atomicAdd(attempts, 1) + 1;
+        if (n == 1) {
+            let dl = monotonicMs() + 2500;
+            while (!cancelled() && monotonicMs() < dl) { sleepMs(10) };
+            if (cancelled()) atomicStore(oldCancelled, 1);
+            Err("old interface dead")
+        } else {
+            Ok(makeMockLink(srv, "sid-wifi-new", "boot-wifi"))
+        }
+    });
+
+    let w1 = monotonicMs() + 1000;
+    while (atomicLoad(attempts) < 1 && monotonicMs() < w1) { sleepMs(10) };
+    assert(atomicLoad(attempts) == 1);
+
+    // Switch interface to Wi-Fi while epoch 1 dial is stuck -> must bump epoch and connect immediately
+    let tSw = monotonicMs();
+    interfaceSwitched(sess, true, false);
+    let w2 = monotonicMs() + 1500;
+    while (monotonicMs() < w2 && snapshot(sess).boot != "boot-wifi") { sleepMs(10) };
+    assert(monotonicMs() - tSw < 1000);
+    assert(atomicLoad(oldCancelled) == 1);
+    assert(snapshot(sess).generation == 2 && snapshot(sess).path == "lan-quic");
+
+    atomicStore(alive, 0);
+    match current(sess) { Some(l) -> close(l), None -> () }
+}
+
+/// 6. `rendezvousSplitCancelable` immediately closes hung signaling mailbox on cancel OR hard timeout.
+def testRendezvousCancelableAbortsHungMailbox(): Void = {
+    let prof = dummyAppleProfile();
+    // Case A: external cancellation
+    let sockA = match udpBindDualStack(0) { Ok(s) -> s, Err(e) -> panic(e) };
+    let closedA = atomicNew(0);
+    let cancelFlag = atomicNew(0);
+    let _ = spawn(() -> { sleepMs(60); atomicStore(cancelFlag, 1) });
+    let tA = monotonicMs();
+    let resA = rendezvousSplitCancelable(
+        _ -> Ok(Mailbox {
+            close: () -> atomicStore(closedA, 1),
+            exchange: _ -> {
+                let dl = monotonicMs() + 3000;
+                while (atomicLoad(closedA) == 0 && monotonicMs() < dl) { sleepMs(10) };
+                Err("aborted")
+            },
+        }),
+        Resume(prof),
+        sockA,
+        None,
+        () -> atomicLoad(cancelFlag) != 0,
+        5000
+    );
+    let dtA = monotonicMs() - tA;
+    udpClose(sockA);
+    assert(atomicLoad(closedA) == 1);
+    assert(dtA < 1000);
+    assert(match resA { Err(e) -> e == "cancelled", Ok(_) -> false });
+
+    // Case B: hard signaling timeout
+    let sockB = match udpBindDualStack(0) { Ok(s) -> s, Err(e) -> panic(e) };
+    let closedB = atomicNew(0);
+    let tB = monotonicMs();
+    let resB = rendezvousSplitCancelable(
+        _ -> Ok(Mailbox {
+            close: () -> atomicStore(closedB, 1),
+            exchange: _ -> {
+                let dl = monotonicMs() + 3000;
+                while (atomicLoad(closedB) == 0 && monotonicMs() < dl) { sleepMs(10) };
+                Err("aborted")
+            },
+        }),
+        Resume(prof),
+        sockB,
+        None,
+        () -> false,
+        500
+    );
+    let dtB = monotonicMs() - tB;
+    udpClose(sockB);
+    assert(atomicLoad(closedB) == 1);
+    assert(dtB < 1500);
+    assert(match resB { Err(e) -> strContains(e, "超时"), Ok(_) -> false })
+}
+
+def main(): Void = {
+    let respond = atomicNew(1);
+    let (srv, stopBox) = startVersionQuicServer(respond);
+
+    testBackgroundResumeLateErrorDoesNotPolluteNewEpoch(srv);
+    testForegroundResumeShortAndLongSuspend();
+    testLanEndpointCachePreservedAcrossCellularHandover();
+    testNegotiationTimeoutDoesNotHangAndAutoRetries(srv);
+    testInterfaceSwitchWhileDisconnectedCancelsOldDial(srv);
+    testRendezvousCancelableAbortsHungMailbox();
+
+    let _ = mvarTake(stopBox);
+    mvarPut(stopBox, true);
+    sleepMs(80);
+    quicServerClose(srv);
+    printLn("PASS: loom_ios epoch isolation, background/LAN resume, endpoint cache, and negotiation timeouts")
+}

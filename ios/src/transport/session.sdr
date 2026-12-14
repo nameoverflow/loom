@@ -1,10 +1,12 @@
-/// One supervisor per mount. Path changes invalidate all workers holding the
-/// previous generation, while the Carafe store, drafts and outbox stay mounted.
+/// One supervisor per mount. Path changes, background resumes, and manual reconnects
+/// advance the connection epoch (`p.epoch`), immediately cancelling any in-flight
+/// negotiation and discarding late callbacks from superseded epochs, while the
+/// Carafe store, drafts, and outbox stay mounted.
 use std.conc.*
 use std.rand.{fromEntropy, nextInt}
 use sys.time.{sleepMs, monotonicMs}
-use loom_apple.session.{Link, usable, close, connectWithPath, renew, resumeDirect}
-use loom_apple.candidates.{candidate, isLanOnlyIp}
+use loom_apple.session.{Link, usable, close, connectWithPathCancelable, renew, resumeDirectCancelable}
+use loom_apple.candidates.{Candidate, candidate, isLanOnlyIp}
 use loom_apple.identity.{record, field, number, seconds, require}
 use loom_wire.node_protocol.canonical
 use net.ice.normalizeSha256Fingerprint
@@ -21,108 +23,291 @@ use loom_wire.node_protocol.NodeProfile
 
 pub data Status : Eq { generation: Int, path: String, boot: String, rtt: Int, error: String }
 pub data Paired {
-    profile: NodeProfile, link: MVar (Option Link), epoch: AtomicInt, online: AtomicInt, revoked: AtomicInt,
-    foreground: AtomicInt, probe: AtomicInt, wake: AtomicInt,
-    alive: AtomicInt, core: TransportCore, status: MVar Status,
+    profile: NodeProfile,
+    link: MVar (Option Link),
+    epoch: AtomicInt,
+    online: AtomicInt,
+    revoked: AtomicInt,
+    foreground: AtomicInt,
+    backgroundedAtSec: AtomicInt,
+    probe: AtomicInt,
+    probeFast: AtomicInt,
+    wake: AtomicInt,
+    dialEpoch: AtomicInt,
+    retryState: MVar (Int, Int, Int), // (epoch, failures, backoffUntilMs)
+    graceMs: Int,
+    dialTimeoutMs: Int,
+    alive: AtomicInt,
+    core: TransportCore,
+    status: MVar Status,
 }
+
 pub def snapshot(p: Paired): Status = mvarRead(p.status)
+
 pub def current(p: Paired): Option Link = match mvarRead(p.link) {
     Some(l) if (usable(l) && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) -> Some(l),
     _ -> None,
 }
+
 def publish(p: Paired, g: Int, path: String, boot: String, rtt: Int, error: String): Void = {
     let old = mvarTake(p.status);
     let ok = atomicLoad(p.epoch) == g;
     mvarPut(p.status, if (ok) Status { generation: g, path: path, boot: boot, rtt: rtt, error: error } else old);
     if (ok) enqueueMainEvent(p.core, MtQuicConnected)
 }
+
+def resetBackoffForEpoch(p: Paired, g: Int): Void = {
+    let _ = mvarTake(p.retryState);
+    mvarPut(p.retryState, (g, 0, 0))
+}
+
+def armOfflineGrace(p: Paired, g: Int, graceMs: Int): Void = {
+    let effGrace = if (graceMs < 50) 50 else graceMs;
+    let _ = spawn(() -> {
+        let deadline = monotonicMs() + effGrace;
+        while (atomicLoad(p.epoch) == g && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0 && monotonicMs() < deadline) {
+            let rem = deadline - monotonicMs();
+            sleepMs(if (rem > 100) 100 else if (rem < 5) 5 else rem)
+        };
+        if (atomicLoad(p.epoch) == g && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
+            let link = mvarTake(p.link);
+            if (atomicLoad(p.epoch) == g && match link { None -> true, _ -> false }) {
+                publish(p, g, "offline", "", -1, "")
+            };
+            mvarPut(p.link, link)
+        }
+    });
+    ()
+}
+
 pub def invalidate(p: Paired, g: Int, online: Bool): Void = {
     let old = mvarTake(p.link);
     if (atomicLoad(p.revoked) == 0 && atomicCas(p.epoch, g, g + 1)) {
+        let nextG = g + 1;
         atomicStore(p.online, if (online) 1 else 0);
-        publish(p, g + 1, "connecting", "", -1, "");
+        atomicStore(p.probe, 0);
+        atomicStore(p.probeFast, 0);
+        resetBackoffForEpoch(p, nextG);
+        let _ = atomicAdd(p.wake, 1);
+        publish(p, nextG, "connecting", "", -1, "");
         mvarPut(p.link, None);
-        let _ = spawn(() -> {
-            sleepMs(15000);
-            let link = mvarTake(p.link);
-            if (atomicLoad(p.epoch) == g + 1 && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0 &&
-                match link { None -> true, _ -> false }) publish(p, g + 1, "offline", "", -1, "");
-            mvarPut(p.link, link)
-        });
+        armOfflineGrace(p, nextG, p.graceMs);
         match old { Some(link) -> close(link), _ -> () }
     } else mvarPut(p.link, old)
 }
+
 pub def changed(p: Paired, online: Bool): Void = invalidate(p, atomicLoad(p.epoch), online)
+
 // Only the winning address and certificate pin are hints. The keychain
 // identity and a fresh signed, exporter-bound grant remain mandatory.
+// Preserves the last LAN candidate for the same fingerprint so returning home
+// from cellular still takes the 0-signal LAN direct path.
+pub def encodeEndpointCache(c: Candidate, fp: String, nowSec: Int, prevRaw: String): Result String String = {
+    let isLan = isLanOnlyIp(c.ip);
+    let (lanIp, lanPort, lanKind) = if (isLan) {
+        (c.ip, c.port, c.kind)
+    } else {
+        match record(prevRaw) {
+            Ok(prev) if (field(prev, "fp") == fp) -> {
+                let prevLanIp = field(prev, "lan_ip");
+                let prevLanPort = number(prev, "lan_port");
+                let prevLanKind = field(prev, "lan_kind");
+                if (prevLanIp != "" && prevLanPort > 0 && isLanOnlyIp(prevLanIp)) {
+                    (prevLanIp, prevLanPort, if (prevLanKind != "") prevLanKind else "host")
+                } else {
+                    let prevIp = field(prev, "ip");
+                    let prevPort = number(prev, "port");
+                    let prevKind = field(prev, "kind");
+                    if (prevIp != "" && prevPort > 0 && isLanOnlyIp(prevIp)) {
+                        (prevIp, prevPort, if (prevKind != "") prevKind else "host")
+                    } else ("", 0, "")
+                }
+            },
+            _ -> ("", 0, ""),
+        }
+    };
+    let baseFields = [("ip", VStr(c.ip)), ("port", VInt(c.port)), ("kind", VStr(c.kind)),
+        ("fp", VStr(fp)), ("ts", VInt(nowSec))];
+    let fields = if (lanIp != "" && lanPort > 0) {
+        [("ip", VStr(c.ip)), ("port", VInt(c.port)), ("kind", VStr(c.kind)),
+         ("fp", VStr(fp)), ("ts", VInt(nowSec)),
+         ("lan_ip", VStr(lanIp)), ("lan_port", VInt(lanPort)), ("lan_kind", VStr(lanKind))]
+    } else baseFields;
+    canonical(VObj(fields))
+}
+
+/// Select the ordered cached direct endpoint candidates for the current path.
+/// On non-cellular (Wi-Fi/LAN), prefers the cached LAN endpoint first.
+/// On cellular, skips RFC1918/ULA LAN-only addresses.
+pub def selectCachedEndpoints(raw: String, nowSec: Int, cellular: Bool): Result (List Candidate, String) String = {
+    let m = record(raw)?;
+    let age = nowSec - number(m, "ts");
+    require(age >= 0 && age < 86400, "stale endpoint")?;
+    let fp = match normalizeSha256Fingerprint(field(m, "fp")) { Some(v) -> Ok(v), _ -> Err("invalid pin") }?;
+    let primary = candidate(field(m, "kind"), field(m, "ip"), number(m, "port"))?;
+    let lanOpt = {
+        let lip = field(m, "lan_ip");
+        let lport = number(m, "lan_port");
+        let lkind = field(m, "lan_kind");
+        if (lip != "" && lport > 0 && isLanOnlyIp(lip)) {
+            match candidate(if (lkind != "") lkind else "host", lip, lport) {
+                Ok(lc) -> Some(lc),
+                Err(_) -> None,
+            }
+        } else None
+    };
+    let targets = if (cellular) {
+        if (!isLanOnlyIp(primary.ip)) [primary] else Nil
+    } else {
+        match lanOpt {
+            Some(lc) ->
+                if (lc.ip == primary.ip && lc.port == primary.port) [lc]
+                else [lc, primary],
+            None -> [primary],
+        }
+    };
+    match targets {
+        Nil -> Err("lan endpoint on cellular"),
+        _ -> Ok((targets, fp)),
+    }
+}
+
 def remember(profile: NodeProfile, l: Link): Void = {
-    let c = l.endpoint;
-    let raw = canonical(VObj([("ip", VStr(c.ip)), ("port", VInt(c.port)), ("kind", VStr(c.kind)),
-        ("fp", VStr(l.negotiated.fp)), ("ts", VInt(seconds()))]));
-    match raw {
-        Ok(s) -> { let _ = writeFileAtomicMode(profileDir(profile) + "/endpoint.json", s, 0o600); () },
+    let path = profileDir(profile) + "/endpoint.json";
+    let prevRaw = match readFile(path) { Ok(s) -> s, Err(_) -> "" };
+    match encodeEndpointCache(l.endpoint, l.negotiated.fp, seconds(), prevRaw) {
+        Ok(s) -> { let _ = writeFileAtomicMode(path, s, 0o600); () },
         _ -> (),
     }
 }
+
 use loom_apple.pair.Profile
-def cached(profile: NodeProfile, keys: Profile, cellular: Bool): Result Link String = {
-    let m = record(readFile(profileDir(profile) + "/endpoint.json")?)?;
-    let age = seconds() - number(m, "ts");
-    require(age >= 0 && age < 86400, "stale endpoint")?;
-    let c = candidate(field(m, "kind"), field(m, "ip"), number(m, "port"))?;
-    require(!cellular || !isLanOnlyIp(c.ip), "lan endpoint on cellular")?;
-    let fp = match normalizeSha256Fingerprint(field(m, "fp")) { Some(v) -> Ok(v), _ -> Err("invalid pin") }?;
-    resumeDirect(keys, c, fp)
+
+def cachedCancelable(profile: NodeProfile, keys: Profile, cellular: Bool, cancelled: () -> Bool): Result Link String = {
+    require(!cancelled(), "cancelled")?;
+    let raw = readFile(profileDir(profile) + "/endpoint.json")?;
+    let (targets, fp) = selectCachedEndpoints(raw, seconds(), cellular)?;
+    let out: Cell (Result Link String) = cell Err("cached direct failed");
+    let stop = cell false;
+    for c in targets {
+        if (!@stop) {
+            if (cancelled()) {
+                out <- Err("cancelled");
+                stop <- true
+            } else {
+                match resumeDirectCancelable(keys, c, fp, cancelled) {
+                    Ok(l) -> { out <- Ok(l); stop <- true },
+                    Err(e) if (e == "REVOKED" || e == "cancelled") -> { out <- Err(e); stop <- true },
+                    Err(e) -> out <- Err(e),
+                }
+            }
+        }
+    };
+    @out
 }
-pub def redialWhen(profile: NodeProfile, cellular: Bool, allowed: () -> Bool): Result Link String = {
+
+pub def redialWhenCancelable(profile: NodeProfile, cellular: Bool, allowed: () -> Bool, cancelled: () -> Bool): Result Link String = {
+    let isCancelled = () -> cancelled() || !allowed();
+    require(!isCancelled(), "paused")?;
     let keys = loadDevice(profile.nodeId, profile.deviceId)?;
-    match cached(profile, keys, cellular) {
+    match cachedCancelable(profile, keys, cellular, isCancelled) {
         Ok(l) -> Ok(l),
-        Err(e) if (e == "REVOKED") -> Err(e),
+        Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
         _ -> {
-            require(allowed(), "paused")?;
-            connectWithPath(appleWss, Resume(keys), cellular, _ -> Err("禁止自动重新配对"))
+            require(!isCancelled(), "paused")?;
+            connectWithPathCancelable(appleWss, Resume(keys), cellular, isCancelled, _ -> Err("禁止自动重新配对"))
         },
     }
 }
+
+pub def redialWhen(profile: NodeProfile, cellular: Bool, allowed: () -> Bool): Result Link String =
+    redialWhenCancelable(profile, cellular, allowed, () -> false)
+
 pub def redial(profile: NodeProfile): Result Link String = redialWhen(profile, isCellularPath(), () -> true)
 
 pub def suspect(p: Paired, g: Int): Void = {
     if (atomicLoad(p.epoch) == g) atomicStore(p.probe, 1)
 }
-pub def foreground(p: Paired, visible: Bool): Void = {
-    atomicStore(p.foreground, if (visible) 1 else 0);
-    if (visible) { atomicStore(p.probe, 1); let _ = atomicAdd(p.wake, 1); () }
+
+/// Test helper to simulate elapsed wall-clock time spent suspended in background.
+pub def simulateBackgroundAgeForTest(p: Paired, awaySec: Int): Void = {
+    if (atomicLoad(p.foreground) == 0) {
+        atomicStore(p.backgroundedAtSec, seconds() - awaySec)
+    }
 }
+
+pub def foreground(p: Paired, visible: Bool): Void = {
+    if (!visible) {
+        if (atomicCas(p.foreground, 1, 0)) {
+            atomicStore(p.backgroundedAtSec, seconds())
+        }
+    } else if (atomicCas(p.foreground, 0, 1)) {
+        let bgAt = atomicLoad(p.backgroundedAtSec);
+        let awaySec = if (bgAt > 0) seconds() - bgAt else 0;
+        atomicStore(p.backgroundedAtSec, 0);
+        let g = atomicLoad(p.epoch);
+        match current(p) {
+            Some(l) ->
+                if (!usable(l) || awaySec >= 15) {
+                    // Long suspend or expired lease: iOS likely reclaimed the UDP socket or server
+                    // hit QUIC idle timeout. Immediately invalidate so UI pauses sync instead of
+                    // stalling on a zombie socket, and LAN cached direct resumes in ~10-20ms.
+                    invalidate(p, g, atomicLoad(p.online) == 1)
+                } else {
+                    // Brief background peek (< 15s): verify liveness with a single fast probe.
+                    atomicStore(p.probeFast, 1);
+                    atomicStore(p.probe, 1);
+                    let _ = atomicAdd(p.wake, 1);
+                    ()
+                },
+            None -> {
+                // Disconnected / connecting / offline before background: advance epoch to drop any
+                // stale pre-background state or negotiation and immediately start a fresh cycle.
+                invalidate(p, g, atomicLoad(p.online) == 1)
+            },
+        }
+    }
+}
+
 pub def wakeNow(p: Paired): Void = {
     if (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
         atomicStore(p.online, 1);
         atomicStore(p.foreground, 1);
-        atomicStore(p.probe, 1);
-        let _ = atomicAdd(p.wake, 1);
+        atomicStore(p.backgroundedAtSec, 0);
+        let g = atomicLoad(p.epoch);
         match current(p) {
-            None -> publish(p, atomicLoad(p.epoch), "connecting", "", -1, ""),
-            Some(_) -> (),
+            None -> invalidate(p, g, true),
+            Some(_) -> {
+                atomicStore(p.probeFast, 1);
+                atomicStore(p.probe, 1);
+                let _ = atomicAdd(p.wake, 1);
+                ()
+            },
         }
     }
 }
+
 pub def pathUpdate(p: Paired, online: Bool): Void = {
     let g = atomicLoad(p.epoch);
     atomicStore(p.online, if (online) 1 else 0);
     let _ = atomicAdd(p.wake, 1);
-    if (online) suspect(p, g)
-    else {
+    if (online) {
+        match current(p) {
+            Some(_) -> suspect(p, g),
+            None -> invalidate(p, g, true),
+        }
+    } else {
         let _ = spawn(() -> {
             sleepMs(3000);
-            if (atomicLoad(p.online) == 0 && atomicLoad(p.alive) == 1)
+            if (atomicLoad(p.online) == 0 && atomicLoad(p.alive) == 1 && atomicLoad(p.epoch) == g)
                 invalidate(p, g, false)
         });
         ()
     }
 }
-/// React to a genuine interface switch (e.g. Wi-Fi <-> 5G cellular).
-/// Immediately invalidates links that cannot survive or should upgrade on the new interface
-/// (such as a LAN link after switching to cellular, or a P2P link after returning to Wi-Fi).
+
+/// React to a genuine interface switch (e.g. Wi-Fi <-> 5G cellular, or offline -> Wi-Fi).
+/// Immediately invalidates incompatible links and cancels any in-flight negotiation on the old interface.
 pub def interfaceSwitched(p: Paired, online: Bool, cellular: Bool): Void = {
     if (!online) pathUpdate(p, false)
     else {
@@ -130,102 +315,227 @@ pub def interfaceSwitched(p: Paired, online: Bool, cellular: Bool): Void = {
         atomicStore(p.online, 1);
         let _ = atomicAdd(p.wake, 1);
         match current(p) {
-            None -> (),
+            None -> invalidate(p, g, true),
             Some(l) ->
                 if ((cellular && isLanOnlyIp(l.endpoint.ip)) || (!cellular && l.path != "lan-quic")) {
                     invalidate(p, g, true)
                 } else {
-                    suspect(p, g)
+                    atomicStore(p.probeFast, 1);
+                    atomicStore(p.probe, 1);
+                    ()
                 },
         }
     }
 }
+
 def active(p: Paired, g: Int): Bool = atomicLoad(p.alive) == 1 && atomicLoad(p.online) == 1 &&
     atomicLoad(p.foreground) == 1 && atomicLoad(p.revoked) == 0 && atomicLoad(p.epoch) == g
+
 def install(p: Paired, g: Int, l: Link): Void = {
     let old = mvarTake(p.link);
     if (!active(p, g)) { mvarPut(p.link, old); close(l) }
     else {
         mvarPut(p.link, Some(l));
+        resetBackoffForEpoch(p, g);
         publish(p, g, l.path, l.boot, l.rtt, "");
-        remember(p.profile, l)
+        remember(p.profile, l);
+        match old { Some(prev) -> close(prev), None -> () }
     }
 }
+
 // One failed request (including an SSE stream reset) is stream-local.
-// Use independent, bounded reads before abandoning a seemingly live QUIC link.
-def responsive(p: Paired, g: Int, l: Link): Bool = {
-    let end = monotonicMs() + 4500;
+// Use bounded reads before abandoning a seemingly live QUIC link.
+def responsiveWithin(p: Paired, g: Int, l: Link, timeoutMs: Int): Bool = {
+    let end = monotonicMs() + timeoutMs;
     match quicExchange(l.conn, "GET", "loom.local", "/api/version", Nil, "",
         () -> !active(p, g) || monotonicMs() >= end) {
         Ok(_) -> true, Err(_) -> false,
     }
 }
-def supervise(p: Paired, dial: NodeProfile -> Result Link String): Void = {
-    let gen = cell -1;
-    let wake = cell -1;
-    let failures = cell 0;
+
+def recordEpochFailure(p: Paired, g: Int): (Bool, Int) = {
+    let (bg, bf, bu) = mvarTake(p.retryState);
+    if (!active(p, g)) {
+        mvarPut(p.retryState, (bg, bf, bu));
+        (false, 0)
+    } else {
+        let nextFails = (if (bg == g) bf else 0) + 1;
+        let (jitter, _) = nextInt(fromEntropy(), 21);
+        let delay = computeQuicBackoffMsWithJitter(nextFails - 1, 800, 30000, jitter);
+        mvarPut(p.retryState, (g, nextFails, monotonicMs() + delay));
+        (true, nextFails)
+    }
+}
+
+def shouldWaitBackoff(p: Paired, g: Int): Bool = {
+    let (bg, _, until) = mvarRead(p.retryState);
+    bg == g && until > monotonicMs()
+}
+
+def launchDialForEpoch(p: Paired, g: Int, dial: (NodeProfile, () -> Bool) -> Result Link String): Void = {
+    let _ = spawn(() -> {
+        let attemptDeadline = monotonicMs() + p.dialTimeoutMs;
+        let timedOut = atomicNew(0);
+        let cancelled = () -> {
+            if (!active(p, g)) true
+            else if (monotonicMs() >= attemptDeadline) {
+                atomicStore(timedOut, 1);
+                true
+            } else false
+        };
+        let res = dial(p.profile, cancelled);
+        // Only clear dialEpoch if we are still the active epoch's worker.
+        let _ = atomicCas(p.dialEpoch, g, 0);
+        match res {
+            Ok(link) -> install(p, g, link),
+            Err(e) -> if (active(p, g)) {
+                if (e == "REVOKED") {
+                    atomicStore(p.revoked, 1);
+                    publish(p, g, "offline", "", -1, "此设备已被撤销。草稿保留在本机，请重新配对。")
+                } else {
+                    let effErr = if (atomicLoad(timedOut) != 0) "P2P 协商超时" else e;
+                    let (recorded, failCount) = recordEpochFailure(p, g);
+                    if (recorded && failCount == 4) {
+                        publish(p, g, "offline", "", -1, "直连失败，草稿已保留。" + effErr)
+                    }
+                }
+            },
+        }
+    });
+    ()
+}
+
+def superviseCancelable(p: Paired, dial: (NodeProfile, () -> Bool) -> Result Link String): Void = {
     while (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
         let g = atomicLoad(p.epoch);
-        let w = atomicLoad(p.wake);
-        if (@gen != g || @wake != w) { gen <- g; wake <- w; failures <- 0 };
-        if (!active(p, g)) { sleepMs(if (atomicLoad(p.foreground) == 1) 250 else 1000); continue };
+        if (!active(p, g)) {
+            sleepMs(if (atomicLoad(p.foreground) == 1) 80 else 250);
+            continue
+        };
         match mvarRead(p.link) {
             Some(l) -> {
                 if (!usable(l)) invalidate(p, g, true)
                 else if (atomicCas(p.probe, 1, 0)) {
-                    if (!responsive(p, g, l) && active(p, g) && !responsive(p, g, l) && active(p, g))
-                        invalidate(p, g, true)
-                } else if (monotonicMs() - atomicLoad(l.renewed) >= 660000) {
+                    let fast = atomicCas(p.probeFast, 1, 0);
+                    let ok = if (fast) {
+                        responsiveWithin(p, g, l, 1200)
+                    } else {
+                        responsiveWithin(p, g, l, 2000) || (active(p, g) && responsiveWithin(p, g, l, 2000))
+                    };
+                    if (!ok && active(p, g)) invalidate(p, g, true)
+                } else if (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660) {
                     let _ = spawn(() -> {
-                        let until = monotonicMs() + 30000;
-                        while (atomicLoad(p.epoch) == g && monotonicMs() < until && monotonicMs() - atomicLoad(l.renewed) >= 660000) { sleepMs(100) };
-                        if (monotonicMs() - atomicLoad(l.renewed) >= 660000) invalidate(p, g, atomicLoad(p.online) == 1)
+                        let until = monotonicMs() + 15000;
+                        while (atomicLoad(p.epoch) == g && monotonicMs() < until &&
+                            (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660)) {
+                            sleepMs(100)
+                        };
+                        if (atomicLoad(p.epoch) == g &&
+                            (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660)) {
+                            invalidate(p, g, atomicLoad(p.online) == 1)
+                        }
                     });
                     match renew(l) { Err(_) -> invalidate(p, g, atomicLoad(p.online) == 1), _ -> () }
                 };
-                sleepMs(350)
+                sleepMs(150)
             },
-            None -> match dial(p.profile) {
-                Ok(link) -> install(p, g, link),
-                Err(e) -> if (active(p, g)) {
-                    if (e == "REVOKED") {
-                        atomicStore(p.revoked, 1);
-                        publish(p, g, "offline", "", -1, "此设备已被撤销。草稿保留在本机，请重新配对。")
-                    } else {
-                        failures <- @failures + 1;
-                        if (@failures == 6) publish(p, g, "offline", "", -1, "直连失败，草稿已保留。" + e);
-                        let (jitter, _) = nextInt(fromEntropy(), 21);
-                        let until = monotonicMs() + computeQuicBackoffMsWithJitter(@failures - 1, 1000, 30000, jitter);
-                        while (active(p, g) && atomicLoad(p.wake) == w && monotonicMs() < until) { sleepMs(200) }
-                    }
-                },
+            None -> {
+                let curDial = atomicLoad(p.dialEpoch);
+                if (curDial == g) {
+                    // Current epoch's dial worker is in flight. If epoch bumps to g+1,
+                    // supervise immediately sees curDial != g+1 and launches g+1 without waiting.
+                    sleepMs(30)
+                } else if (shouldWaitBackoff(p, g)) {
+                    sleepMs(40)
+                } else if (atomicCas(p.dialEpoch, curDial, g)) {
+                    launchDialForEpoch(p, g, dial);
+                    sleepMs(30)
+                }
             },
         }
     }
 }
-pub def startPaired(profile: NodeProfile, initial: Link, core: TransportCore, alive: AtomicInt, dial: NodeProfile -> Result Link String): Paired = {
-    let p = Paired { profile: profile, core: core, alive: alive, online: atomicNew(1), revoked: atomicNew(0),
-        foreground: atomicNew(1), probe: atomicNew(0), wake: atomicNew(0),
-        epoch: atomicNew(1), link: mvarNew(Some(initial)), status: mvarNew(Status {
-            generation: 1, path: initial.path, rtt: initial.rtt, boot: initial.boot, error: "" }) };
-    let _ = spawn(() -> { remember(profile, initial); supervise(p, dial) });
+
+pub def startPairedCancelable(
+    profile: NodeProfile,
+    initial: Link,
+    core: TransportCore,
+    alive: AtomicInt,
+    dial: (NodeProfile, () -> Bool) -> Result Link String
+): Paired = {
+    let p = Paired {
+        profile: profile,
+        core: core,
+        alive: alive,
+        online: atomicNew(1),
+        revoked: atomicNew(0),
+        foreground: atomicNew(1),
+        backgroundedAtSec: atomicNew(0),
+        probe: atomicNew(0),
+        probeFast: atomicNew(0),
+        wake: atomicNew(0),
+        dialEpoch: atomicNew(0),
+        retryState: mvarNew((1, 0, 0)),
+        graceMs: 12000,
+        dialTimeoutMs: 15000,
+        epoch: atomicNew(1),
+        link: mvarNew(Some(initial)),
+        status: mvarNew(Status {
+            generation: 1, path: initial.path, rtt: initial.rtt, boot: initial.boot, error: ""
+        }),
+    };
+    let _ = spawn(() -> { remember(profile, initial); superviseCancelable(p, dial) });
     p
 }
 
+pub def startPaired(profile: NodeProfile, initial: Link, core: TransportCore, alive: AtomicInt, dial: NodeProfile -> Result Link String): Paired =
+    startPairedCancelable(profile, initial, core, alive, (prof, _) -> dial(prof))
+
 /// Start a paired session without an initial live link so the UI can immediately
-/// display local snapshot cache while `supervise` reconnects silently in the background.
-pub def startPairedOffline(profile: NodeProfile, core: TransportCore, alive: AtomicInt, dial: NodeProfile -> Result Link String): Paired = {
-    let p = Paired { profile: profile, core: core, alive: alive, online: atomicNew(1), revoked: atomicNew(0),
-        foreground: atomicNew(1), probe: atomicNew(0), wake: atomicNew(0),
-        epoch: atomicNew(1), link: mvarNew(None), status: mvarNew(Status {
-            generation: 1, path: "connecting", rtt: -1, boot: "", error: "" }) };
-    let _ = spawn(() -> {
-        sleepMs(12000);
-        let link = mvarTake(p.link);
-        if (atomicLoad(p.epoch) == 1 && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0 &&
-            match link { None -> true, _ -> false }) publish(p, 1, "offline", "", -1, "");
-        mvarPut(p.link, link)
-    });
-    let _ = spawn(() -> supervise(p, dial));
+/// display local snapshot cache while `superviseCancelable` reconnects silently in the background.
+pub def startPairedOfflineWithTiming(
+    profile: NodeProfile,
+    core: TransportCore,
+    alive: AtomicInt,
+    initialOnline: Bool,
+    graceMs: Int,
+    dialTimeoutMs: Int,
+    dial: (NodeProfile, () -> Bool) -> Result Link String
+): Paired = {
+    let p = Paired {
+        profile: profile,
+        core: core,
+        alive: alive,
+        online: atomicNew(if (initialOnline) 1 else 0),
+        revoked: atomicNew(0),
+        foreground: atomicNew(1),
+        backgroundedAtSec: atomicNew(0),
+        probe: atomicNew(0),
+        probeFast: atomicNew(0),
+        wake: atomicNew(0),
+        dialEpoch: atomicNew(0),
+        retryState: mvarNew((1, 0, 0)),
+        graceMs: if (graceMs < 50) 50 else graceMs,
+        dialTimeoutMs: if (dialTimeoutMs < 50) 50 else dialTimeoutMs,
+        epoch: atomicNew(1),
+        link: mvarNew(None),
+        status: mvarNew(Status {
+            generation: 1, path: "connecting", rtt: -1, boot: "", error: ""
+        }),
+    };
+    armOfflineGrace(p, 1, p.graceMs);
+    let _ = spawn(() -> superviseCancelable(p, dial));
     p
 }
+
+pub def startPairedOfflineCancelable(
+    profile: NodeProfile,
+    core: TransportCore,
+    alive: AtomicInt,
+    initialOnline: Bool,
+    dial: (NodeProfile, () -> Bool) -> Result Link String
+): Paired =
+    startPairedOfflineWithTiming(profile, core, alive, initialOnline, 12000, 15000, dial)
+
+pub def startPairedOffline(profile: NodeProfile, core: TransportCore, alive: AtomicInt, dial: NodeProfile -> Result Link String): Paired =
+    startPairedOfflineCancelable(profile, core, alive, true, (prof, _) -> dial(prof))
