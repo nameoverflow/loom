@@ -111,6 +111,40 @@ ensure_noto_serif_font() {
 ensure_noto_serif_font "NotoSerifSC-Medium.otf" "e4e9beb5aaeb951e101aa8f122e2a6801ea9e48ac9f9b6bdfeef2436b55bc8ee"
 ensure_noto_serif_font "NotoSerifSC-Bold.otf"   "24693d48bdb9152f0a06b02af625638a1097abd6de4010ebba027f6e82710527"
 
+echo "==> Bundling Source Serif 4 fonts (Regular + Italic + Bold + BoldItalic) into $OUT_APP/Fonts..."
+LATIN_SERIF_FONT_CACHE_DIR="$SIGN_HOME/.cache/loom/fonts/source-serif-4-4.005R"
+mkdir -p "$LATIN_SERIF_FONT_CACHE_DIR"
+ensure_source_serif_font() {
+  local fname="$1"
+  local expected_sha="$2"
+  local url="https://github.com/adobe-fonts/source-serif/raw/4.005R/OTF/${fname}"
+  local cached="$LATIN_SERIF_FONT_CACHE_DIR/$fname"
+  if [[ -f "$cached" ]]; then
+    local got_sha
+    got_sha="$(shasum -a 256 "$cached" | awk '{print $1}')"
+    if [[ "$got_sha" != "$expected_sha" ]]; then
+      rm -f "$cached"
+    fi
+  fi
+  if [[ ! -f "$cached" ]]; then
+    echo "    Downloading $fname from official adobe-fonts/source-serif 4.005R release..."
+    curl -fsSL -o "${cached}.tmp" "$url"
+    local dl_sha
+    dl_sha="$(shasum -a 256 "${cached}.tmp" | awk '{print $1}')"
+    if [[ "$dl_sha" != "$expected_sha" ]]; then
+      rm -f "${cached}.tmp"
+      echo "ERROR: SHA-256 mismatch for $fname (got $dl_sha, expected $expected_sha)" >&2
+      exit 1
+    fi
+    mv "${cached}.tmp" "$cached"
+  fi
+  cp "$cached" "$OUT_APP/Fonts/$fname"
+}
+ensure_source_serif_font "SourceSerif4-Regular.otf" "edf160d0d584deee8a3bb2c3371b2a7624ca63580fbe02c57c1f4c91e84d8787"
+ensure_source_serif_font "SourceSerif4-It.otf"      "f8062257f4693e438a8e317c9fe2b4393f0d4eed84d897edcbfd733c30a1c1a1"
+ensure_source_serif_font "SourceSerif4-Bold.otf"    "f5fb9a7b1611353fdfebcf8b1e46c7d9108470f25999b841816d8b643b1856ff"
+ensure_source_serif_font "SourceSerif4-BoldIt.otf"  "ebb5394e1e11e09480619c9bb10f020aded9530833edcbdb735a4702ae6fa09e"
+
 echo "==> Compiling Assets.xcassets (Default / Dark / Tinted AppIcon)..."
 PARTIAL_PLIST="$IOS_DIR/build/partial-info.plist"
 DEVELOPER_DIR="$DEV_DIR" xcrun actool \
