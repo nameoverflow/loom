@@ -121,6 +121,6 @@ test("trimOfferSdp drops relay and caps excess desktop candidates prioritizing U
   assert.equal(kept.filter((l) => l.includes(" udp ")).length, 10);
   await assert.rejects(
     invitation("L1-000G4-0R40M-30E20-9185G-R38E1W-QS@wss://a.example/v1/ws@extra"),
-    /配对码格式错误/,
+    /Invalid pairing code format|配对码格式错误/,
   );
 });

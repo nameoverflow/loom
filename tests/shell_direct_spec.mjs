@@ -243,7 +243,7 @@ if (process.env.LOOM_BROWSER_TEST)
       assert.equal(await page.evaluate(() => window.fetch === window.originalFetch), true);
     };
     const add = async (page, node, name) => {
-      if (!(await page.locator("#nodes [data-add]").isVisible())) await page.getByText("＋ 添加节点").click();
+      if (!(await page.locator("#nodes [data-add]").isVisible())) await page.locator("#nodes [data-add-node]").click();
       if (!(await page.locator("#nodes [data-legacy]").isVisible())) await page.locator("#nodes summary").click();
       await page.locator("#nodes [data-legacy]").click();
       await page.locator("#nodes [name=alias]").fill(name);
@@ -270,14 +270,14 @@ if (process.env.LOOM_BROWSER_TEST)
     });
     await page.locator("#nodes section div button:first-child").first().click();
     await page.waitForFunction(() =>
-      document.querySelector("#nodes [role=alert]").textContent.includes("保留当前节点"),
+      /kept the current node|保留当前节点/i.test(document.querySelector("#nodes [role=alert]").textContent),
     );
     assert.equal((await snap(page))["loom.chatDraft"], "private A");
-    await page.getByText("＋ 添加节点").click();
+    await page.locator("#nodes [data-add-node]").click();
     await add(page, b, "B");
     assert.equal((await snap(page))["loom.chatDraft"], "");
     const second = await tab();
-    await second.locator("#nodes section div").filter({ hasText: /^B/ }).getByText("编辑").click();
+    await second.locator("#nodes section div").filter({ hasText: /^B/ }).getByRole("button", { name: /^(Edit|编辑)$/ }).click();
     await second.locator("#nodes [name=token]").fill("B");
     await second.locator("#nodes form button").click();
     await ready(second, "B");
@@ -295,10 +295,10 @@ if (process.env.LOOM_BROWSER_TEST)
     assert.equal(await page.evaluate(() => localStorage.getItem("loom.outbox")), "legacy");
     await manage(page);
     page.on("dialog", (d) => d.accept());
-    await page.locator("#nodes section div").filter({ hasText: /^B/ }).getByText("删除").click();
+    await page.locator("#nodes section div").filter({ hasText: /^B/ }).locator("[data-del]").click();
     await second.waitForFunction(() => !window.__loomUi);
     assert.equal((await snap(page))["loom.nodeId"], idA);
-    await page.getByText("退出节点").click();
+    await page.locator("#nodes [data-logout]").click();
     await page.waitForFunction(() => !window.__loomUi);
     assert.deepEqual(leaks, []);
     assert.deepEqual(errors, []);
@@ -410,7 +410,7 @@ test("connectOffline enables cache-only offline mount and connectSignal cancels 
   const offlineRt = new NodeRuntime(profile, 1, { shell });
   offlineRt.connectOffline();
   assert.equal(offlineRt.status, "offline");
-  assert.equal(offlineRt.reason, "离线查看缓存");
+  assert.equal(offlineRt.reason, "Viewing cached data offline");
   await assert.rejects(offlineRt.request("/api/chat", { method: "POST" }), { code: "OFFLINE" });
   offlineRt.close();
 

@@ -1,4 +1,29 @@
 // Signed transcripts use the same restricted JCS profile as loom_wire.node_protocol.
+export function resolveWebLang() {
+  try {
+    if (typeof globalThis.__loomResolveLangChrome === "function") {
+      return globalThis.__loomResolveLangChrome().eff === "zh" ? "zh" : "en";
+    }
+  } catch {}
+  try {
+    const docLang = globalThis.document?.documentElement?.dataset?.lang;
+    if (docLang === "zh" || docLang === "en") return docLang;
+  } catch {}
+  try {
+    const saved = globalThis.localStorage?.getItem?.("loom.langPref");
+    if (saved === "zh" || saved === "en") return saved;
+  } catch {}
+  try {
+    const sys = String(globalThis.navigator?.languages?.[0] || globalThis.navigator?.language || "en")
+      .trim()
+      .toLowerCase();
+    if (sys === "zh" || sys.startsWith("zh-") || sys.startsWith("zh_")) return "zh";
+  } catch {}
+  return "en";
+}
+export function webTr(en, zh) {
+  return resolveWebLang() === "zh" ? zh : en;
+}
 const utf = (s) => new TextEncoder().encode(s);
 const string = (b) => new TextDecoder("utf-8", { fatal: true }).decode(b);
 const join = (...parts) =>
@@ -7,8 +32,8 @@ const now = () => Math.floor(Date.now() / 1000);
 const fail = (why, code = "IDENTITY") => {
   throw Object.assign(Error(why), { code });
 };
-function check(ok, why = "节点身份验证失败，请核对原机器的密钥") {
-  if (!ok) fail(why);
+function check(ok, why) {
+  if (!ok) fail(why ?? webTr("Node identity verification failed; check the original machine's key", "节点身份验证失败，请核对原机器的密钥"));
 }
 export const encode = (b) =>
   btoa(String.fromCharCode(...new Uint8Array(b)))
@@ -60,14 +85,14 @@ export async function keyId(prefix, ed) {
 function address(r) {
   if (typeof r === "string" && r.startsWith("https://")) {
     const u = new URL(r);
-    check(u.href === u.origin + "/v1/handshake" && u.href === r, "无效的 HTTPS 配对入口");
+    check(u.href === u.origin + "/v1/handshake" && u.href === r, webTr("Invalid HTTPS pairing endpoint", "无效的 HTTPS 配对入口"));
     return r;
   }
   check(
     typeof r === "string" &&
       /^wss:\/\/[a-z0-9.-]+(:\d+)?\/[a-zA-Z0-9_./-]+$/.test(r) &&
       new URL(r).href === r,
-    "请使用完整的 WSS 信令地址",
+    webTr("Enter a complete WSS signaling URL", "请使用完整的 WSS 信令地址"),
   );
   return r;
 }
@@ -93,25 +118,25 @@ export async function invitation(input) {
   let qr, k, r, fallback_url = "";
   if (text.startsWith("loom://pair/v1#")) {
     qr = parse(string(decode(text.slice("loom://pair/v1#".length))));
-    check(qr.v === 1 && qr.exp > now() && qr.exp <= now() + 330, "二维码已过期或格式错误");
+    check(qr.v === 1 && qr.exp > now() && qr.exp <= now() + 330, webTr("QR code is invalid or expired", "二维码已过期或格式错误"));
     k = decode(qr.k, 16);
     r = qr.r;
     check((await keyId("ln1_", qr.ed)) === qr.n);
     decode(qr.x, 32);
     if (qr.fb !== undefined) {
       fallback_url = normalizeFallbackUrl(qr.fb);
-      check(!fallback_url || fallbackUrlValid(fallback_url), "二维码中的备用 HTTPS 地址无效");
+      check(!fallback_url || fallbackUrlValid(fallback_url), webTr("Invalid fallback HTTPS URL in QR code", "二维码中的备用 HTTPS 地址无效"));
     }
   } else {
     const [code, signal, ...rest] = text.split("@");
-    check(!rest.length, "配对码格式错误，请确认只粘贴了一次完整配对码");
+    check(!rest.length, webTr("Invalid pairing code format; paste the full code once", "配对码格式错误，请确认只粘贴了一次完整配对码"));
     r = signal || globalThis.document?.querySelector("meta[name=loom-signal]")?.content;
     const s = code.replace(/[-\s]/g, "").toUpperCase();
-    check(s.length === 30 && s.startsWith("L1"), "请粘贴完整配对码");
+    check(s.length === 30 && s.startsWith("L1"), webTr("Paste the full pairing code", "请粘贴完整配对码"));
     k = new Uint8Array(16);
     for (let i = 0; i < 128; i++)
       k[i >> 3] |= ((crock.indexOf(s[2 + Math.floor(i / 5)]) >> (4 - (i % 5))) & 1) << (7 - (i % 8));
-    check(s.slice(2) === base32(k) + base32(await hash(k)).slice(0, 2), "配对码校验失败");
+    check(s.slice(2) === base32(k) + base32(await hash(k)).slice(0, 2), webTr("Pairing code checksum mismatch", "配对码校验失败"));
   }
   const rid = encode((await hash(join("loom/1/invite", k))).slice(0, 16));
   check(!qr || qr.rid === rid);
@@ -197,8 +222,8 @@ export function fingerprint(sdp) {
     lines.filter((l) => l.startsWith("m=")).length === 1 && lines.some((l) => l.startsWith("m=application ")),
   );
   const candidates = lines.filter((l) => /^a=candidate:/i.test(l));
-  check(candidates.every((l) => !/\btyp\s+relay\b/i.test(l)), "禁止中继候选地址");
-  check(candidates.length <= 16, "直连候选地址数量超限");
+  check(candidates.every((l) => !/\btyp\s+relay\b/i.test(l)), webTr("Relay candidates are not allowed", "禁止中继候选地址"));
+  check(candidates.length <= 16, webTr("Too many direct candidates", "直连候选地址数量超限"));
   return fps[0].slice(14);
 }
 export function trimOfferSdp(sdp) {
@@ -251,7 +276,7 @@ function wait(target, event, signal) {
     }
     function bad() {
       clean();
-      reject(Object.assign(Error("连接中断"), { code: "OFFLINE" }));
+      reject(Object.assign(Error(webTr("Connection interrupted", "连接中断")), { code: "OFFLINE" }));
     }
     target.addEventListener(event, ok);
     target.addEventListener("close", bad);
@@ -262,7 +287,7 @@ function wait(target, event, signal) {
 }
 async function mailbox(r, room, sid, signal) {
   const endpoint = address(r);
-  check(endpoint.startsWith("wss://") && new URL(endpoint).host !== location.host, "请使用独立信令地址");
+  check(endpoint.startsWith("wss://") && new URL(endpoint).host !== location.host, webTr("Use an independent signaling URL", "请使用独立信令地址"));
   const ws = new WebSocket(endpoint + "?room=" + room);
   signal.addEventListener("abort", () => ws.close(), { once: true });
   const read = async () => parse((await wait(ws, "message", signal)).data);
@@ -271,7 +296,7 @@ async function mailbox(r, room, sid, signal) {
     check(utf(raw).length <= (message.t.startsWith("pair.") ? 2048 : 32768));
     ws.send(raw);
     const reply = await read();
-    if (reply.t === "error") fail("节点暂不可达，请检查节点和邀请有效期", "OFFLINE");
+    if (reply.t === "error") fail(webTr("Node is unreachable; check the node and invitation expiry", "节点暂不可达，请检查节点和邀请有效期"), "OFFLINE");
     check(reply.sid === sid);
     return reply;
   };
@@ -289,7 +314,7 @@ async function mailbox(r, room, sid, signal) {
 async function introduce(invite, keys, sid, c, signal, alias, stun_urls, manualFallback = "") {
   const { rid, r, qr } = invite;
   const normManualFb = normalizeFallbackUrl(manualFallback);
-  check(!normManualFb || fallbackUrlValid(normManualFb), "备用 HTTPS 地址需为不含路径的 https:// 域名");
+  check(!normManualFb || fallbackUrlValid(normManualFb), webTr("Fallback HTTPS URL must be an https:// origin without a path", "备用 HTTPS 地址需为不含路径的 https:// 域名"));
   const effFallback = normManualFb || normalizeFallbackUrl(invite.fallback_url || "");
   const direct = r.startsWith("https:");
   const ws = direct ? httpsMailbox(r, signal) : await mailbox(r, "i_" + rid, sid, signal);
@@ -319,7 +344,7 @@ async function introduce(invite, keys, sid, c, signal, alias, stun_urls, manualF
         m.prev === (await digest(init)) &&
         tag === (await mac(invite, accept, m)),
     );
-    check(m.exp > now() && m.exp <= now() + 330, "配对邀请已过期或本机时钟偏差过大，请重新生成配对码");
+    check(m.exp > now() && m.exp <= now() + 330, webTr("Pairing invitation expired or system clock is skewed; generate a new pairing code", "配对邀请已过期或本机时钟偏差过大，请重新生成配对码"));
     await verify(m.ed, accept, m);
     check(
       m.node === (await keyId("ln1_", m.ed)) &&
@@ -380,15 +405,15 @@ async function acceptAnswer(m, profile, keys, offer, c, pair) {
       m.sid === offer.sid &&
       m.prev === (await digest(offer)),
   );
-  check(m.exp > now() && m.exp <= now() + 90, "信令回复已过期或本机时钟偏差过大，请检查系统时间后重试");
+  check(m.exp > now() && m.exp <= now() + 90, webTr("Signaling reply expired or system clock is skewed; check your system clock and retry", "信令回复已过期或本机时钟偏差过大，请检查系统时间后重试"));
   await verify(identity.ed, domain, m);
   const { enc, ct, sig, ...aad } = m;
   const data = parse(string(await openBox(keys, domain, canonical(aad), enc, ct)));
   check(data.c === c);
-  if (data.error === "REVOKED") fail("此设备已被撤销，请重新配对", "REVOKED");
+  if (data.error === "REVOKED") fail(webTr("This device was revoked; please pair again", "此设备已被撤销，请重新配对"), "REVOKED");
   check(data.path === "dc" && data.version === 1 && data.end === true && (!pair || pair.s === data.s));
   decode(data.s, 16);
-  check(fingerprint(data.sdp) === data.fp, "DTLS 证书指纹与签名不一致");
+  check(fingerprint(data.sdp) === data.fp, webTr("DTLS certificate fingerprint does not match signature", "DTLS 证书指纹与签名不一致"));
   return data;
 }
 function controlFrame(m) {
@@ -413,7 +438,7 @@ async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal) {
     for (;;) {
       const ev = await wait(dc, "message", signal);
       const view = new DataView(ev.data);
-      if (view.getUint32(0) > 4096) fail("控制帧超限");
+      if (view.getUint32(0) > 4096) fail(webTr("Control frame size limit exceeded", "控制帧超限"));
       const meta = JSON.parse(string(new Uint8Array(ev.data, 4, view.getUint32(0))));
       if (meta.id === 0 && meta.t === expected) {
         result = readControl(ev.data);
@@ -441,7 +466,7 @@ async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal) {
   );
   check(
     caps.api === 1 && caps.rpc === 1 && caps.max_frame === 16384 && caps.caps.includes("device_auth"),
-    "需要升级 Loom",
+    webTr("Please upgrade Loom", "需要升级 Loom"),
   );
   decode(caps.challenge, 16);
   const grant = await exchange(
@@ -474,7 +499,7 @@ export async function installAnswer(pc, sdp, signal) {
   await pc.setRemoteDescription({ type: "answer", sdp: base });
   const started = performance.now();
   const first = groups.findIndex((g) => g.length);
-  check(first >= 0, "未收集到可用的直连候选地址");
+  check(first >= 0, webTr("No usable direct ICE candidates gathered", "未收集到可用的直连候选地址"));
   for (let i = first; i < 3; i++) {
     if (!groups[i].length) continue;
     const delay = [0, 150, 350][i] - [0, 150, 350][first] - (performance.now() - started);
@@ -506,7 +531,7 @@ export async function selectedPath(pc) {
     if (!pair || pair.state !== "succeeded") continue;
     const local = stats.get(pair.localCandidateId),
       remote = stats.get(pair.remoteCandidateId);
-    check(local?.candidateType !== "relay" && remote?.candidateType !== "relay", "禁止中继");
+    check(local?.candidateType !== "relay" && remote?.candidateType !== "relay", webTr("Relay is not allowed", "禁止中继"));
     const host = ["host", "prflx"].includes(local?.candidateType) && remote?.candidateType === "host";
     const ip = remote?.address || remote?.ip || "";
     const lan = host && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd][\da-f]{2}:)/i.test(ip);
@@ -532,7 +557,7 @@ function directMailbox(origin, signal) {
         method: "POST", body: canonical(message), headers: { "Content-Type": "application/json" },
         signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
       });
-      if (!res.ok) fail("直连入口不可用", "OFFLINE");
+      if (!res.ok) fail(webTr("Direct endpoint unavailable", "直连入口不可用"), "OFFLINE");
       return parse(await res.text());
     },
   };
@@ -564,7 +589,7 @@ export async function routeThreeTierWeb({ canLan, hasFallback, signal, tryLan, t
 
 export async function probeDirectPeer(options) {
   const { profile, signal } = options;
-  if (!profile?.signal_url?.startsWith("wss:")) fail("仅支持直连探测", "OFFLINE");
+  if (!profile?.signal_url?.startsWith("wss:")) fail(webTr("Direct probe is only supported for WSS nodes", "仅支持直连探测"), "OFFLINE");
   return routeThreeTierWeb({
     canLan: Boolean(profile.direct_url),
     hasFallback: false,
@@ -588,7 +613,7 @@ export async function connectPeer(options) {
     tryP2p: (tight) =>
       attemptPeer(options, undefined, tight ? (options.p2pFallbackTimeoutMs ?? 5000) : 18000),
     tryFallback: () => {
-      options.stage?.("切换备用 HTTPS");
+      options.stage?.(webTr("Switching to fallback HTTPS", "切换备用 HTTPS"));
       return fallbackHttpsPeer(profile, options.keys, fbOrigin, signal, options.fetchImpl);
     },
   });
@@ -608,14 +633,30 @@ async function attemptPeer({
   const life = AbortSignal.any([signal, timeout]);
   const sid = random(),
     c = random();
+  const phaseLabel = (key) => {
+    switch (key) {
+      case "rendezvous":
+        return webTr("Rendezvous", "会合");
+      case "gather":
+        return webTr("Gathering candidates", "收集候选");
+      case "sign":
+        return webTr("Exchanging signatures", "交换签名");
+      case "connectivity":
+        return webTr("Checking connectivity", "检查连通性");
+      case "verify":
+        return webTr("Verifying identity", "验证身份");
+      default:
+        return key;
+    }
+  };
   let ws,
     pc,
     pair,
-    phase = "会合";
+    phaseKey = "rendezvous";
   try {
     if (!(invite?.r || profile?.signal_url)?.startsWith("https:") && !globalThis.RTCPeerConnection)
-      fail("此浏览器不支持 WebRTC", "PLATFORM");
-    stage(phase);
+      fail(webTr("WebRTC is not supported in this browser", "此浏览器不支持 WebRTC"), "PLATFORM");
+    stage(phaseLabel(phaseKey));
     if (invite) {
       pair = await introduce(invite, keys, sid, c, life, alias, stuns, fallback_url);
       ({ ws, profile } = pair);
@@ -630,11 +671,12 @@ async function attemptPeer({
       return await httpsPeer(profile, keys, sid, c, pair, signal, life, persist);
     check(
       stun_urls.length <= 4 && stun_urls.every((s) => /^stun:(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(:[0-9]+)?$/.test(s)),
-      "仅支持 STUN",
+      webTr("Only stun: URLs are supported", "仅支持 STUN"),
     );
     // Start ICE/STUN gathering concurrently with signaling WebSocket open+join
     // so weak-network STUN RTT overlaps signaling instead of adding a serial stall.
-    stage((phase = "收集候选"));
+    phaseKey = "gather";
+    stage(phaseLabel(phaseKey));
     pc = new RTCPeerConnection({
       iceServers: direct ? [] : stun_urls.map((urls) => ({ urls })),
       bundlePolicy: "max-bundle",
@@ -666,16 +708,19 @@ async function attemptPeer({
     };
     const encrypted = await sealBox(identity.x, domain, canonical(outer), utf(canonical(body)));
     const offer = await sign(keys, domain, { ...outer, ...encrypted });
-    stage((phase = "交换签名"));
+    phaseKey = "sign";
+    stage(phaseLabel(phaseKey));
     const reply = await ws.exchange(offer);
     ws.close();
     const answer = await acceptAnswer(reply, profile, keys, offer, c, pair);
     life.throwIfAborted();
-    stage((phase = "检查连通性"));
+    phaseKey = "connectivity";
+    stage(phaseLabel(phaseKey));
     await installAnswer(pc, answer.sdp, life);
     if (dc.readyState !== "open") await wait(dc, "open", life);
     const path = await selectedPath(pc);
-    stage((phase = "验证身份"));
+    phaseKey = "verify";
+    stage(phaseLabel(phaseKey));
     if (pair) await persist(profile, keys);
     let auth = await authorize(dc, keys, profile, sid, c, answer.s, await digest(reply), !!pair, life);
     life.throwIfAborted();
@@ -727,9 +772,9 @@ async function attemptPeer({
     pc?.close();
     if (timeout.aborted || err.code === "OFFLINE" || err.name === "NetworkError")
       fail(
-        phase === "检查连通性"
-          ? "未能直连，可能是 UDP 或 NAT 受限。草稿保留在本机。"
-          : phase + "失败，请检查信令、节点和配对码有效期。",
+        phaseKey === "connectivity"
+          ? webTr("Could not connect directly (UDP or NAT may be restricted). Drafts are preserved locally.", "未能直连，可能是 UDP 或 NAT 受限。草稿保留在本机。")
+          : webTr(phaseLabel(phaseKey) + " failed; check signaling, node status, and pairing code expiry.", phaseLabel(phaseKey) + "失败，请检查信令、节点和配对码有效期。"),
         "OFFLINE",
       );
     throw err;
@@ -758,7 +803,10 @@ async function keyProbe(store) {
     return restored;
   } catch {
     fail(
-      "无法安全保存设备密钥。请使用支持 Ed25519、X25519 和 IndexedDB 的浏览器，或改用 Loom App。",
+      webTr(
+        "Unable to store device keys securely. Use a browser supporting Ed25519, X25519, and IndexedDB, or use the Loom App.",
+        "无法安全保存设备密钥。请使用支持 Ed25519、X25519 和 IndexedDB 的浏览器，或改用 Loom App。",
+      ),
       "PLATFORM",
     );
   } finally {
@@ -798,7 +846,10 @@ export async function storedKeys() {
     });
     if (!keys?.signing || !keys?.decrypt || keys.signing.extractable || keys.decrypt.extractable)
       fail(
-        "无法安全保存设备密钥。请换用支持 Ed25519、X25519 和 IndexedDB 的浏览器，或改用 Loom App。",
+        webTr(
+          "Unable to store device keys securely. Switch to a browser supporting Ed25519, X25519, and IndexedDB, or use the Loom App.",
+          "无法安全保存设备密钥。请换用支持 Ed25519、X25519 和 IndexedDB 的浏览器，或改用 Loom App。",
+        ),
         "PLATFORM",
       );
     return keys;
@@ -812,9 +863,9 @@ export async function storedKeys() {
 // credentials include for CF_Authorization cookie reuse + anti-loop CF Access errors).
 function httpsMailbox(r, signal, { originOverride = "", isFallback = false, fetchImpl = fetch } = {}) {
   const origin = isFallback ? normalizeFallbackUrl(originOverride) : new URL(address(r)).origin;
-  if (isFallback) check(fallbackUrlValid(origin), "备用 HTTPS 地址无效");
+  if (isFallback) check(fallbackUrlValid(origin), webTr("Invalid fallback HTTPS URL", "备用 HTTPS 地址无效"));
   if (typeof location !== "undefined" && location?.origin)
-    check(origin !== location.origin, "独立静态壳不能接收配对或业务请求");
+    check(origin !== location.origin, webTr("Standalone shell cannot receive pairing or API requests", "独立静态壳不能接收配对或业务请求"));
   return {
     close() {},
     async exchange(message) {
@@ -838,21 +889,30 @@ function httpsMailbox(r, signal, { originOverride = "", isFallback = false, fetc
         if (signal?.aborted) throw err;
         fail(
           isFallback
-            ? "无法连接备用 HTTPS（如已启用 Cloudflare Access，请先打开 " + origin + " 完成登录后重试）"
-            : "无法与 HTTPS 节点会合",
+            ? webTr(
+                "Unable to reach fallback HTTPS (if Cloudflare Access is enabled, open " + origin + " to sign in first and retry)",
+                "无法连接备用 HTTPS（如已启用 Cloudflare Access，请先打开 " + origin + " 完成登录后重试）",
+              )
+            : webTr("Unable to rendezvous with HTTPS node", "无法与 HTTPS 节点会合"),
           "OFFLINE",
         );
       }
       const ctype = res.headers.get("content-type") || "";
       if (isFallback && (res.status === 403 || ctype.includes("text/html"))) {
-        fail("备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试", "CF_AUTH");
+        fail(
+          webTr(
+            "Fallback HTTPS requires authentication (e.g. Cloudflare Access); open " + origin + " to sign in first and retry",
+            "备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试",
+          ),
+          "CF_AUTH",
+        );
       }
       if (res.status === 401) {
         const errText = await res.text().catch(() => "");
-        if (errText.includes("REVOKED")) fail("此设备已被撤销，请重新配对", "REVOKED");
-        fail("设备未授权，邀请已失效或设备已撤销", "AUTH");
+        if (errText.includes("REVOKED")) fail(webTr("This device was revoked; please pair again", "此设备已被撤销，请重新配对"), "REVOKED");
+        fail(webTr("Device unauthorized; invitation expired or device was revoked", "设备未授权，邀请已失效或设备已撤销"), "AUTH");
       }
-      if (!res.ok) fail(isFallback ? "备用 HTTPS 节点暂不可达" : "无法与 HTTPS 节点会合", "OFFLINE");
+      if (!res.ok) fail(isFallback ? webTr("Fallback HTTPS node is unreachable", "备用 HTTPS 节点暂不可达") : webTr("Unable to rendezvous with HTTPS node", "无法与 HTTPS 节点会合"), "OFFLINE");
       const reply = parse(await res.text());
       check(reply.sid === message.sid);
       return reply;
@@ -902,7 +962,7 @@ async function httpsSession(
     },
     "welcome",
   );
-  check(caps.exp > now() && caps.exp <= now() + 90, "节点握手已过期或本机时钟偏差过大，请检查系统时间后重试");
+  check(caps.exp > now() && caps.exp <= now() + 90, webTr("Node handshake expired or system clock is skewed; check your system clock and retry", "节点握手已过期或本机时钟偏差过大，请检查系统时间后重试"));
   check(
     caps.origin === origin &&
       caps.rpc === 1 &&
@@ -935,7 +995,7 @@ async function signedRequest(
       uri.pathname.startsWith("/api/") &&
       !uri.hash &&
       !/^\/api\/(auth|worker|dev|session|p2p|router\/tool)(\/|$)/.test(uri.pathname),
-    "无效的节点路径",
+    webTr("Invalid node path", "无效的节点路径"),
   );
   const method = (init.method || "GET").toUpperCase();
   const request = new Request(uri, { method, body: init.body });
@@ -984,7 +1044,7 @@ async function signedRequest(
 }
 export async function fallbackHttpsPeer(profile, keys, fallbackOrigin, signal, fetchImpl = fetch) {
   const origin = normalizeFallbackUrl(fallbackOrigin);
-  check(fallbackUrlValid(origin), "备用 HTTPS 地址无效");
+  check(fallbackUrlValid(origin), webTr("Invalid fallback HTTPS URL", "备用 HTTPS 地址无效"));
   const start = performance.now();
   const life = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
   let auth = await httpsSession(profile, keys, random(), random(), null, life, null, {
@@ -1025,18 +1085,30 @@ export async function fallbackHttpsPeer(profile, keys, fallbackOrigin, signal, f
       let res = await sendOnce();
       const ctype = res.headers.get("content-type") || "";
       if (res.status === 403 || ctype.includes("text/html")) {
-        fail("备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试", "CF_AUTH");
+        fail(
+          webTr(
+            "Fallback HTTPS requires authentication (e.g. Cloudflare Access); open " + origin + " to sign in first and retry",
+            "备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试",
+          ),
+          "CF_AUTH",
+        );
       }
       if (res.status === 401) {
         const errText = await res.clone().text().catch(() => "");
-        if (errText.includes("REVOKED")) fail("此设备已被撤销，请重新配对", "REVOKED");
+        if (errText.includes("REVOKED")) fail(webTr("This device was revoked; please pair again", "此设备已被撤销，请重新配对"), "REVOKED");
         // Ephemeral fallback session expired or node reloaded: transparently re-handshake once.
         auth = await renewLease();
         const method = (init.method || "GET").toUpperCase();
         if (method === "GET" || method === "HEAD") {
           res = await sendOnce();
           if (res.status === 403 || (res.headers.get("content-type") || "").includes("text/html")) {
-            fail("备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试", "CF_AUTH");
+            fail(
+              webTr(
+                "Fallback HTTPS requires authentication (e.g. Cloudflare Access); open " + origin + " to sign in first and retry",
+                "备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试",
+              ),
+              "CF_AUTH",
+            );
           }
         }
       }

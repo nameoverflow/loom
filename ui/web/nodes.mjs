@@ -6,18 +6,137 @@ import {
   selectedPath,
   normalizeFallbackUrl,
   fallbackUrlValid,
+  resolveWebLang,
+  webTr,
 } from "./pair.mjs";
 import { createDataChannelTransport } from "./p2p.js";
-const pathLabels = {
-  connecting: "正在重连",
-  "paired-https": "HTTPS 直达",
-  "fallback-https": "备用 HTTPS",
-  "lan-webrtc": "局域网直连",
-  "ipv6-webrtc": "IPv6 直连",
-  "p2p-webrtc": "P2P 直连",
-  direct: "直达 HTTP · 旧版",
-  embedded: "本机",
+export const SHELL_I18N = {
+  en: {
+    openNodes: "Manage Loom Nodes",
+    titleManage: "Loom Nodes",
+    titleOnboard: "Connect your machine",
+    back: "Back",
+    connectingNode: "Connecting to node…",
+    cancel: "Cancel",
+    onboardLead: "Connect your machine in 2 steps: run Loom locally and connect end-to-end encrypted from your browser — no public IP or cloud relay required.",
+    step1Title: "Install and start Loom",
+    copy: "Copy",
+    copied: "Copied",
+    onboardHintPre: "Already installed? Run ",
+    onboardHintMid: ", then run ",
+    onboardHintPost: " in another terminal.",
+    step2Title: "Scan QR or paste pairing code",
+    addNode: "Add node",
+    pairDescPre: "Run ",
+    pairDescPost: " on your computer to get a 5-minute one-time pairing code (end-to-end encrypted; once authorized, this device can manage your node).",
+    scanQr: "Scan QR code",
+    stopScan: "Stop scanning",
+    inviteLabel: "Pairing code or QR content",
+    aliasOptLabel: "Node name (optional)",
+    aliasPlaceholder: "Studio",
+    pairAndConnect: "Pair & connect",
+    moreOptions: "More options · Fallback HTTPS / Local direct",
+    fallbackUrlLabel: "Fallback HTTPS URL (optional; used automatically if direct fails)",
+    stunsLabel: "Custom STUN servers (optional, comma-separated)",
+    legacyDirectBtn: "Connect via local or HTTP(S) URL",
+    backToPair: "← Back to QR / pairing code",
+    legacyDirectTitle: "Connect via local or HTTP(S) URL",
+    aliasLabel: "Node name",
+    addressLabel: "Direct URL",
+    addressPlaceholder: "http://127.0.0.1:7420 or https://node.example.org",
+    tokenSessionLabel: "Access token (kept in this window only)",
+    legacyWarning: "Legacy direct connection does not verify node keys. Verify the URL and only use HTTPS or a trusted local network. To change the URL, add a new node.",
+    addAndConnect: "Add & connect",
+    saveAndConnect: "Save & connect",
+  },
+  zh: {
+    openNodes: "管理 Loom 节点",
+    titleManage: "Loom 节点",
+    titleOnboard: "连接你的机器",
+    back: "返回",
+    connectingNode: "正在连接节点…",
+    cancel: "取消",
+    onboardLead: "2 步连上你的机器：在本地运行 Loom，浏览器经端到端加密直连，无需公网 IP 或云端中转。",
+    step1Title: "安装并启动 Loom",
+    copy: "复制",
+    copied: "已复制",
+    onboardHintPre: "已安装？直接运行 ",
+    onboardHintMid: "，并在另一终端运行 ",
+    onboardHintPost: "。",
+    step2Title: "扫码或粘贴配对码",
+    addNode: "添加节点",
+    pairDescPre: "在电脑运行 ",
+    pairDescPost: " 获取 5 分钟单次配对码（端到端加密，授权后此设备可管理你的节点）。",
+    scanQr: "扫码配对",
+    stopScan: "停止扫码",
+    inviteLabel: "配对码或二维码内容",
+    aliasOptLabel: "节点名称（可选）",
+    aliasPlaceholder: "工作室",
+    pairAndConnect: "配对并连接",
+    moreOptions: "更多选项 · 备用 HTTPS / 本地直连",
+    fallbackUrlLabel: "备用 HTTPS 兜底地址（可选，直连失败自动切换）",
+    stunsLabel: "自定义 STUN 服务器（可选，逗号分隔）",
+    legacyDirectBtn: "直连本地或 HTTP(S) 地址",
+    backToPair: "← 返回扫码 / 配对码连接",
+    legacyDirectTitle: "直连本地或 HTTP(S) 地址",
+    aliasLabel: "节点名称",
+    addressLabel: "直达地址",
+    addressPlaceholder: "http://127.0.0.1:7420 或 https://node.example.org",
+    tokenSessionLabel: "访问令牌（仅保留在当前窗口）",
+    legacyWarning: "旧版直达连接，未验证节点密钥。请核对地址，使用 HTTPS 或可信本机连接。更换地址请添加新节点。",
+    addAndConnect: "添加并连接",
+    saveAndConnect: "保存并连接",
+  },
 };
+const PATH_LABELS = {
+  en: {
+    connecting: "Reconnecting",
+    "paired-https": "HTTPS direct",
+    "fallback-https": "Fallback HTTPS",
+    "lan-webrtc": "LAN direct",
+    "ipv6-webrtc": "IPv6 direct",
+    "p2p-webrtc": "P2P direct",
+    direct: "Direct HTTP · legacy",
+    embedded: "Local",
+  },
+  zh: {
+    connecting: "正在重连",
+    "paired-https": "HTTPS 直达",
+    "fallback-https": "备用 HTTPS",
+    "lan-webrtc": "局域网直连",
+    "ipv6-webrtc": "IPv6 直连",
+    "p2p-webrtc": "P2P 直连",
+    direct: "直达 HTTP · 旧版",
+    embedded: "本机",
+  },
+};
+function pathLabel(status) {
+  const dict = PATH_LABELS[resolveWebLang()] || PATH_LABELS.en;
+  return dict[status];
+}
+export function applyNodesDialogLocale(doc = globalThis.document, lang = resolveWebLang()) {
+  if (!doc) return;
+  const tr = SHELL_I18N[lang === "zh" ? "zh" : "en"] || SHELL_I18N.en;
+  const openBtn = doc.getElementById?.("open-nodes");
+  if (openBtn) openBtn.textContent = tr.openNodes;
+  const dialog = doc.getElementById?.("nodes");
+  if (!dialog) return;
+  for (const el of dialog.querySelectorAll?.("[data-i18n]") || []) {
+    const key = el.getAttribute?.("data-i18n");
+    if (!key) continue;
+    if (key === "copy" && el.dataset?.copied === "1") {
+      el.textContent = tr.copied;
+    } else if (key === "titleManage" && dialog.dataset?.onboarding === "1") {
+      el.textContent = tr.titleOnboard;
+    } else if (tr[key] !== undefined) {
+      el.textContent = tr[key];
+    }
+  }
+  for (const el of dialog.querySelectorAll?.("[data-i18n-placeholder]") || []) {
+    const key = el.getAttribute?.("data-i18n-placeholder");
+    if (key && tr[key] !== undefined) el.setAttribute?.("placeholder", tr[key]);
+  }
+}
 const keyRef = (p) => "keys:" + p.node_id + ":" + p.device_id;
 const isPaired = (p) => p?.mode === "paired";
 
@@ -84,7 +203,7 @@ function directOrigin(address, shell, embedded) {
     url.href !== url.origin + "/" ||
     (url.origin === shell) !== embedded
   ) {
-    throw Error("请输入节点的 HTTP(S) 来源地址，不含路径、凭据或查询参数。独立壳不能连接自身。");
+    throw Error(webTr("Enter an HTTP(S) node origin without path, credentials, or query. The standalone shell cannot connect to itself.", "请输入节点的 HTTP(S) 来源地址，不含路径、凭据或查询参数。独立壳不能连接自身。"));
   }
   return url;
 }
@@ -132,7 +251,7 @@ export class HttpTransport {
       /^\/api\/(p2p|worker|router\/tool|auth\/(login|logout))(\/|$)/.test(url.pathname) ||
       (!this.embedded && url.pathname.startsWith("/api/dev/"))
     ) {
-      throw new DirectError("PATH", "无效的节点路径");
+      throw new DirectError("PATH", webTr("Invalid node path", "无效的节点路径"));
     }
     const headers = new Headers();
     for (const [key, value] of new Headers(init.headers)) {
@@ -183,17 +302,17 @@ export class NodeRuntime {
         profile.policy !== "direct_only" ||
         profile.origin
       )
-        throw Error("无效的已配对节点");
+        throw Error(webTr("Invalid paired node", "无效的已配对节点"));
     } else {
       if (profile.mode !== "legacy" && !(profile.mode === "embedded" && embedded))
-        throw new DirectError("MODE", "不支持此节点模式");
+        throw new DirectError("MODE", webTr("Unsupported node mode", "不支持此节点模式"));
       const checked = directOrigin(profile.origin, shell, profile.mode === "embedded");
       if (
         checked.origin !== profile.origin ||
         !/^legacy_[a-f0-9]{32}$/.test(profile.node_id) ||
         !/^[a-f0-9]{32}$/.test(profile.device_id)
       )
-        throw Error("无效的节点记录");
+        throw Error(webTr("Invalid node record", "无效的节点记录"));
     }
     this.profile = Object.freeze({ ...profile });
     this.scope = "loom:v2:" + profile.node_id + ":" + profile.device_id + ":";
@@ -208,7 +327,7 @@ export class NodeRuntime {
   }
   check() {
     this.signal.throwIfAborted();
-    if (!this.valid()) throw new DirectError("REMOVED", "节点已移除或退出");
+    if (!this.valid()) throw new DirectError("REMOVED", webTr("Node was removed or signed out", "节点已移除或退出"));
   }
   setStatus(status) {
     this.status = status;
@@ -370,7 +489,7 @@ export class NodeRuntime {
     this.#grace = setTimeout(() => {
       this.#grace = null;
       if (this.signal.aborted || this.status !== "connecting") return;
-      this.reason = "连接中断，草稿保留在本机";
+      this.reason = webTr("Connection interrupted; drafts are preserved locally", "连接中断，草稿保留在本机");
       this.setStatus("offline");
     }, 15000);
   }
@@ -423,7 +542,7 @@ export class NodeRuntime {
     this.#grace = setTimeout(() => {
       this.#grace = null;
       if (this.signal.aborted || this.status !== "connecting") return;
-      this.reason = "连接超时，草稿保留在本机";
+      this.reason = webTr("Connection timed out; drafts are preserved locally", "连接超时，草稿保留在本机");
       this.setStatus("offline");
     }, 12000);
     const triggerImmediate = () => {
@@ -457,7 +576,7 @@ export class NodeRuntime {
     this.#grace = setTimeout(() => {
       this.#grace = null;
       if (this.signal.aborted || this.status !== "connecting") return;
-      this.reason = "节点暂不可达，草稿保留在本机";
+      this.reason = webTr("Node is unreachable; drafts are preserved locally", "节点暂不可达，草稿保留在本机");
       this.setStatus("offline");
     }, 12000);
     const parked = () =>
@@ -489,7 +608,7 @@ export class NodeRuntime {
             this.reason = err.message;
             this.setStatus("auth");
           } else if (!this.#grace && this.status !== "offline") {
-            this.reason = "节点暂不可达，草稿保留在本机";
+            this.reason = webTr("Node is unreachable; drafts are preserved locally", "节点暂不可达，草稿保留在本机");
             this.setStatus("offline");
           }
         } finally {
@@ -515,7 +634,7 @@ export class NodeRuntime {
   connectOffline(keys = "") {
     this.check();
     this.#ready = false;
-    this.reason = "离线查看缓存";
+    this.reason = webTr("Viewing cached data offline", "离线查看缓存");
     this.setStatus("offline");
     if (isPaired(this.profile) && keys?.signing && keys?.decrypt) {
       const resume = () => {
@@ -540,7 +659,7 @@ export class NodeRuntime {
   }
   async connect(token = "", initial, connectSignal, background = false) {
     this.check();
-    if (this.#transport) throw Error("请重新挂载");
+    if (this.#transport) throw Error(webTr("Please remount the node", "请重新挂载"));
     if (!background) this.setStatus("connecting");
     if (isPaired(this.profile)) {
       if (connectSignal) {
@@ -562,7 +681,7 @@ export class NodeRuntime {
     try {
       // Never supply legacy credentials to an unrecognised protocol.
       const caps = await probe.send("/api/capabilities", {}, signal);
-      if (caps.status !== 404) throw new DirectError("VERSION", "无法确认旧版接口，请检查地址或升级客户端");
+      if (caps.status !== 404) throw new DirectError("VERSION", webTr("Unable to verify legacy endpoint; check the URL or upgrade the client", "无法确认旧版接口，请检查地址或升级客户端"));
       this.check();
       const http = new HttpTransport(
         this.profile.origin,
@@ -573,17 +692,17 @@ export class NodeRuntime {
       const read = async (path) => {
         this.check();
         const r = await http.send(path, {}, signal);
-        if (r.status === 401 || r.status === 403) throw new DirectError("AUTH", "需要有效的节点访问令牌");
+        if (r.status === 401 || r.status === 403) throw new DirectError("AUTH", webTr("A valid node access token is required", "需要有效的节点访问令牌"));
         if (!r.ok || !r.headers.get("content-type")?.includes("application/json"))
-          throw Error("未找到 Loom API");
+          throw Error(webTr("Loom API not found", "未找到 Loom API"));
         return r.json();
       };
       const auth = await read("/api/auth/status");
       if (typeof auth.required !== "boolean" || auth.authenticated !== true)
-        throw new DirectError("AUTH", "需要有效的节点访问令牌");
+        throw new DirectError("AUTH", webTr("A valid node access token is required", "需要有效的节点访问令牌"));
       const started = performance.now();
       const state = await read("/api/state?space=main&limit=1");
-      if (!Number.isInteger(state.version) || !Array.isArray(state.tasks)) throw Error("节点状态格式不兼容");
+      if (!Number.isInteger(state.version) || !Array.isArray(state.tasks)) throw Error(webTr("Incompatible node state format", "节点状态格式不兼容"));
       this.check();
       this.#transport = http;
       this.#ready = true;
@@ -605,8 +724,8 @@ export class NodeRuntime {
       !this.#ready ||
       (this.status === "offline" && !["HEAD", "GET"].includes(init.method || "GET"))
     )
-      throw new DirectError("OFFLINE", "尚未连接节点");
-    if (path.startsWith("/api/auth/")) throw new DirectError("AUTH", "请通过节点管理登录");
+      throw new DirectError("OFFLINE", webTr("Not connected to a node yet", "尚未连接节点"));
+    if (path.startsWith("/api/auth/")) throw new DirectError("AUTH", webTr("Sign in through node management", "请通过节点管理登录"));
     const signals = [this.signal];
     if (init.signal) signals.push(init.signal);
     if (path.split("?")[0] !== "/api/events") signals.push(AbortSignal.timeout(90000));
@@ -617,7 +736,7 @@ export class NodeRuntime {
     try {
       response = await transport.send(path, init, signal);
       this.check();
-      if (transport !== this.#transport) throw new DirectError("STALE", "连接已切换");
+      if (transport !== this.#transport) throw new DirectError("STALE", webTr("Connection switched", "连接已切换"));
     } catch (err) {
       if (signal.aborted || err instanceof DirectError || transport !== this.#transport) throw err;
       if (isPaired(this.profile) && (err.code === "REVOKED" || err.code === "IDENTITY")) {
@@ -667,25 +786,25 @@ export class NodeRuntime {
         if (this.#keys) this.reconnect(this.#keys, false);
       } else if (!isPaired(this.profile)) this.recovering();
       if (!["HEAD", "GET"].includes(init.method || "GET"))
-        throw new DirectError("RESULT_UNCONFIRMED", "连接中断，写入结果待确认");
+        throw new DirectError("RESULT_UNCONFIRMED", webTr("Connection interrupted; write outcome is unconfirmed", "连接中断，写入结果待确认"));
       throw err;
     }
     if (response.status === 401 || response.headers.get("content-type")?.includes("text/html")) {
       if (isPaired(this.profile) && transport.peer?.path?.type === "fallback-https") {
         if (!["HEAD", "GET"].includes(init.method || "GET")) {
-          throw new DirectError("RESULT_UNCONFIRMED", "会话已续期，写入结果待确认");
+          throw new DirectError("RESULT_UNCONFIRMED", webTr("Session renewed; write outcome is unconfirmed", "会话已续期，写入结果待确认"));
         }
         this.#ready = false;
         this.#transport = null;
         transport.clear();
         this.recovering();
         if (this.#keys) this.reconnect(this.#keys, false);
-        throw new DirectError("OFFLINE", "备用 HTTPS 会话重连中");
+        throw new DirectError("OFFLINE", webTr("Fallback HTTPS session reconnecting", "备用 HTTPS 会话重连中"));
       }
       this.#ready = false;
       this.#transport.clear();
       this.setStatus("auth");
-      throw new DirectError("AUTH", "请重新连接节点");
+      throw new DirectError("AUTH", webTr("Please reconnect to the node", "请重新连接节点"));
     } else if (
       this.#ready &&
       (response.ok || response.status === 304) &&
@@ -720,7 +839,7 @@ export class NodeRuntime {
   }
   async resource(path) {
     this.check();
-    if (this.#terminal || this.status === "auth") throw new DirectError("AUTH", "请重新连接节点");
+    if (this.#terminal || this.status === "auth") throw new DirectError("AUTH", webTr("Please reconnect to the node", "请重新连接节点"));
     const shared = path.startsWith("/api/artifacts/") && !/[?&]_r=/.test(path);
     if (shared && this.#downloads.has(path)) return this.#downloads.get(path);
     const cached = shared && this.#media.get(path);
@@ -900,7 +1019,7 @@ class LocalStore {
       try {
         return await new Promise((resolve, reject) => {
           const tx = db.transaction("kv", mode);
-          tx.onabort = () => reject(tx.error || new DOMException("无法写入本机存储", "AbortError"));
+          tx.onabort = () => reject(tx.error || new DOMException(webTr("Unable to write to local storage", "无法写入本机存储"), "AbortError"));
           try {
             const result = fn(tx.objectStore("kv"));
             tx.oncomplete = () => resolve(result?.result);
@@ -1046,7 +1165,7 @@ async function claimSlot(runtime, db) {
     sessionStorage.setItem(key, slot);
     return slot;
   }
-  throw Error("无法独占发件箱");
+  throw Error(webTr("Unable to lock outbox exclusively", "无法独占发件箱"));
 }
 
 async function openPartition(runtime) {
@@ -1101,13 +1220,14 @@ const element = (tag, text, className = "") => {
   return el;
 };
 
-function formatNodeSubtitle(p, selected, runtime) {
+export function formatNodeSubtitle(p, selected, runtime) {
   const suffix = "#" + String(p.node_id || "").slice(-8);
+  const lang = resolveWebLang();
   if (selected && runtime) {
-    const label = pathLabels[runtime.status];
+    const label = pathLabel(runtime.status);
     const stateText = label
-      ? (p.mode === "embedded" ? "本机" : label) + (runtime.rtt >= 0 ? " · " + runtime.rtt + " ms" : "")
-      : "离线 · " + (runtime.reason || "等待重连");
+      ? (p.mode === "embedded" ? webTr("Local", "本机") : label) + (runtime.rtt >= 0 ? " · " + runtime.rtt + " ms" : "")
+      : webTr("Offline · ", "离线 · ") + (runtime.reason || webTr("Waiting to reconnect", "等待重连"));
     return stateText + " · " + suffix;
   }
   let base;
@@ -1118,17 +1238,24 @@ function formatNodeSubtitle(p, selected, runtime) {
         fbHost = new URL(normalizeFallbackUrl(p.fallback_url)).host;
       } catch {}
     }
-    base = "加密直连配对 · " + suffix + (fbHost ? " · 备用 " + fbHost : "");
-  } else if (p.mode === "embedded") base = "本机 · " + suffix;
+    base =
+      webTr("Encrypted direct · ", "加密直连配对 · ") +
+      suffix +
+      (fbHost ? webTr(" · Fallback ", " · 备用 ") + fbHost : "");
+  } else if (p.mode === "embedded") base = webTr("Local · ", "本机 · ") + suffix;
   else {
     let host = p.origin || "";
     try {
       host = new URL(p.origin).host;
     } catch {}
-    const proto = String(p.origin || "").startsWith("https://") ? "HTTPS 直达" : "HTTP 直达";
+    const proto = String(p.origin || "").startsWith("https://")
+      ? webTr("HTTPS direct", "HTTPS 直达")
+      : webTr("HTTP direct", "HTTP 直达");
     base = proto + (host ? " · " + host : " · " + suffix);
   }
-  return p.last_ok_at ? base + " · 上次连接 " + new Date(p.last_ok_at).toLocaleString() : base;
+  return p.last_ok_at
+    ? base + webTr(" · Last connected ", " · 上次连接 ") + new Date(p.last_ok_at).toLocaleString(lang === "zh" ? "zh-CN" : "en-US")
+    : base;
 }
 
 export { LocalStore };
@@ -1166,7 +1293,7 @@ export async function startNodes(mount) {
     video.srcObject?.getTracks().forEach((track) => track.stop());
     video.srcObject = null;
     video.hidden = true;
-    scan.textContent = "扫码配对";
+    scan.textContent = webTr("Scan QR code", "扫码配对");
   };
   const boot = document.getElementById("boot-loader");
   const secrets = new Map();
@@ -1202,11 +1329,11 @@ export async function startNodes(mount) {
   function showRecovery(p, err) {
     if (!recovery || !p || err?.code === "VERSION" || err?.code === "CANCELLED") return;
     recovery.replaceChildren();
-    const offlineBtn = element("button", "离线查看缓存", "btn-primary");
+    const offlineBtn = element("button", webTr("View cached offline", "离线查看缓存"), "btn-primary");
     offlineBtn.type = "button";
     offlineBtn.dataset.openOffline = "1";
     offlineBtn.onclick = action(() => activateOffline(p));
-    const retryBtn = element("button", "重试", "btn-secondary");
+    const retryBtn = element("button", webTr("Retry", "重试"), "btn-secondary");
     retryBtn.type = "button";
     retryBtn.dataset.retry = "1";
     retryBtn.onclick = action(() => activate(p));
@@ -1216,7 +1343,9 @@ export async function startNodes(mount) {
   function showError(err) {
     if (err?.code === "CANCELLED") return;
     error.textContent =
-      err instanceof TypeError ? "无法连接此节点，请检查网络、地址或证书后重试。" : err.message;
+      err instanceof TypeError
+        ? webTr("Unable to connect to this node; check your network, URL, or certificate and retry.", "无法连接此节点，请检查网络、地址或证书后重试。")
+        : err.message;
     if (!dialog.open) dialog.showModal();
     boot?.classList.add("done");
   }
@@ -1256,7 +1385,7 @@ export async function startNodes(mount) {
     address.readOnly = !!p;
     token.value = "";
     if (backToPairLink) backToPairLink.hidden = !!p;
-    form.querySelector("button").textContent = p ? "保存并连接" : "添加并连接";
+    form.querySelector("button").textContent = p ? webTr("Save & connect", "保存并连接") : webTr("Add & connect", "添加并连接");
     form.hidden = false;
   }
   function addNode() {
@@ -1268,29 +1397,29 @@ export async function startNodes(mount) {
   async function manageDevices() {
     const { runtime } = current;
     const response = await runtime.request("/api/devices");
-    if (!response.ok) throw Error("无法读取授权设备列表");
-    devices.replaceChildren(element("h3", "授权设备"));
+    if (!response.ok) throw Error(webTr("Unable to load authorized devices", "无法读取授权设备列表"));
+    devices.replaceChildren(element("h3", webTr("Authorized devices", "授权设备")));
     for (const device of await response.json()) {
       const row = element(
         "p",
         (device.label || "Web") +
           " · " +
           device.device_id.slice(-8) +
-          (device.revoked_at ? " · 已撤销" : ""),
+          (device.revoked_at ? webTr(" · Revoked", " · 已撤销") : ""),
       );
       if (!device.revoked_at)
-        button(row, "撤销", async () => {
-          if (!confirm("确认撤销 " + device.device_id + "？")) return;
+        button(row, webTr("Revoke", "撤销"), async () => {
+          if (!confirm(webTr("Revoke " + device.device_id + "?", "确认撤销 " + device.device_id + "？"))) return;
           const r = await runtime.request("/api/devices/" + device.device_id, { method: "DELETE" });
-          if (!r.ok) throw Error("无法撤销设备，请刷新列表后重试");
+          if (!r.ok) throw Error(webTr("Unable to revoke device; refresh and try again", "无法撤销设备，请刷新列表后重试"));
           await manageDevices();
         });
       devices.append(row);
     }
-    button(devices, "邀请新设备", async () => {
+    button(devices, webTr("Invite new device", "邀请新设备"), async () => {
       const r = await runtime.request("/api/pairings", { method: "POST" });
-      if (!r.ok) throw Error("暂时无法生成配对码");
-      const output = element("p", "新设备将获得完整权限。请仅向可信设备分享此配对码。");
+      if (!r.ok) throw Error(webTr("Unable to generate a pairing code right now", "暂时无法生成配对码"));
+      const output = element("p", webTr("The new device will receive full access. Only share this pairing code with a trusted device.", "新设备将获得完整权限。请仅向可信设备分享此配对码。"));
       output.append(element("br", ""), element("code", (await r.json()).code));
       devices.append(output);
       setTimeout(() => output.remove(), 300000);
@@ -1298,6 +1427,7 @@ export async function startNodes(mount) {
     devices.hidden = false;
   }
   async function manage() {
+    applyNodesDialogLocale(document);
     stopScan();
     devices.replaceChildren();
     const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p.node_id);
@@ -1306,7 +1436,7 @@ export async function startNodes(mount) {
     if (emptyNotice) emptyNotice.hidden = !isEmpty;
     if (isEmpty) dialog.dataset.onboarding = "1";
     else delete dialog.dataset.onboarding;
-    if (titleEl) titleEl.textContent = isEmpty ? "连接你的机器" : "Loom 节点";
+    if (titleEl) titleEl.textContent = isEmpty ? webTr("Connect your machine", "连接你的机器") : webTr("Loom Nodes", "Loom 节点");
     list.replaceChildren();
     for (const p of rows) {
       const selected = current?.runtime.profile.node_id === p.node_id;
@@ -1319,35 +1449,35 @@ export async function startNodes(mount) {
       const dotClass = selected
         ? runtime?.status === "connecting"
           ? "wait"
-          : pathLabels[runtime?.status]
+          : pathLabel(runtime?.status)
             ? "ok"
             : "err"
         : "";
       titleRow.append(element("span", "", "node-dot" + (dotClass ? " " + dotClass : "")));
       titleRow.append(document.createTextNode(p.alias));
-      if (selected) titleRow.append(element("span", "当前", "node-badge"));
+      if (selected) titleRow.append(element("span", webTr("Current", "当前"), "node-badge"));
       connect.append(titleRow, element("small", formatNodeSubtitle(p, selected, runtime)));
       row.append(connect);
 
       const actions = element("span", "", "node-actions");
-      if (selected && isPaired(p)) button(actions, "管理设备", manageDevices);
+      if (selected && isPaired(p)) button(actions, webTr("Devices", "管理设备"), manageDevices);
       if (isPaired(p))
-        button(actions, "更名", async () => {
-          const alias = prompt("节点名称", p.alias)?.trim().slice(0, 48);
+        button(actions, webTr("Rename", "更名"), async () => {
+          const alias = prompt(webTr("Node name", "节点名称"), p.alias)?.trim().slice(0, 48);
           if (alias) await profiles.write(p.node_id, { ...p, alias });
           await manage();
         });
       else
-        button(actions, "编辑", () => {
+        button(actions, webTr("Edit", "编辑"), () => {
           edit(p);
           alias.focus();
         });
       if (isPaired(p) && p.signal_url.startsWith("wss://")) {
-        button(actions, "备用地址", async () => {
-          const raw = prompt("备用 HTTPS 兜底地址（如 https://loom.example.com，留空清除）", p.fallback_url || "");
+        button(actions, webTr("Fallback URL", "备用地址"), async () => {
+          const raw = prompt(webTr("Fallback HTTPS URL (e.g. https://loom.example.com, leave blank to clear)", "备用 HTTPS 兜底地址（如 https://loom.example.com，留空清除）"), p.fallback_url || "");
           if (raw === null) return;
           const norm = normalizeFallbackUrl(raw);
-          if (norm && !fallbackUrlValid(norm)) throw Error("备用 HTTPS 地址需为不含路径的 https:// 域名");
+          if (norm && !fallbackUrlValid(norm)) throw Error(webTr("Fallback HTTPS URL must be an https:// origin without a path", "备用 HTTPS 地址需为不含路径的 https:// 域名"));
           await profiles.write(p.node_id, { ...p, fallback_url: norm });
           if (selected && current?.runtime) {
             current.runtime.setFallbackUrl(norm);
@@ -1355,11 +1485,11 @@ export async function startNodes(mount) {
           }
           await manage();
         });
-        button(actions, "信令", async () => {
-          const url = prompt("自建 WSS 地址（连接时仍会核对原节点公钥）", p.signal_url)?.trim();
+        button(actions, webTr("Signaling", "信令"), async () => {
+          const url = prompt(webTr("Custom WSS URL (the node's pinned public key is still verified)", "自建 WSS 地址（连接时仍会核对原节点公钥）"), p.signal_url)?.trim();
           if (!url) return;
-          if (!url.startsWith("wss://")) throw Error("需要 WSS 地址");
-          const stuns = prompt("STUN 地址，多个用逗号分隔", p.stun_urls.join(","));
+          if (!url.startsWith("wss://")) throw Error(webTr("A wss:// URL is required", "需要 WSS 地址"));
+          const stuns = prompt(webTr("STUN URLs, comma-separated", "STUN 地址，多个用逗号分隔"), p.stun_urls.join(","));
           if (stuns === null) return;
           await activate({
             ...p,
@@ -1371,8 +1501,8 @@ export async function startNodes(mount) {
           });
         });
       }
-      const delBtn = button(actions, "删除", async () => {
-        if (!confirm("删除「" + p.alias + "」的本机草稿、发件箱和缓存？")) return;
+      const delBtn = button(actions, webTr("Delete", "删除"), async () => {
+        if (!confirm(webTr("Delete local drafts, outbox, and cache for “" + p.alias + "”?", "删除「" + p.alias + "」的本机草稿、发件箱和缓存？"))) return;
         await invalidate(p, true);
       });
       delBtn.dataset.del = "1";
@@ -1383,14 +1513,17 @@ export async function startNodes(mount) {
     add.hidden = !!rows.length;
     devices.hidden = true;
     const footer = element("p", "", "node-footer");
-    if (rows.length) button(footer, "＋ 添加节点", addNode);
+    if (rows.length) {
+      const addBtn = button(footer, webTr("+ Add node", "＋ 添加节点"), addNode);
+      addBtn.dataset.addNode = "1";
+    }
     if (current) {
-      const outBtn = button(footer, "退出节点", () => invalidate(current.runtime.profile, false));
+      const outBtn = button(footer, webTr("Sign out of node", "退出节点"), () => invalidate(current.runtime.profile, false));
       outBtn.dataset.logout = "1";
     }
     if (footer.childNodes.length) list.append(footer);
     if (sessionStorage.getItem("loom.ui.resume")) {
-      button(list, "导出旧版未归属草稿", () => {
+      button(list, webTr("Export legacy unassigned drafts", "导出旧版未归属草稿"), () => {
         const a = element("a", "");
         a.href = URL.createObjectURL(
           new Blob([sessionStorage.getItem("loom.ui.resume")], { type: "application/json" }),
@@ -1399,15 +1532,15 @@ export async function startNodes(mount) {
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 3000);
       });
-      button(list, "丢弃旧版草稿", () => {
-        if (confirm("删除旧版草稿？")) {
+      button(list, webTr("Discard legacy drafts", "丢弃旧版草稿"), () => {
+        if (confirm(webTr("Delete legacy drafts?", "删除旧版草稿？"))) {
           sessionStorage.removeItem("loom.ui.resume");
           return manage();
         }
       });
     }
     if (localStorage.getItem("loom.outbox")) {
-      button(list, "导出旧版未归属发件箱", () => {
+      button(list, webTr("Export legacy unassigned outbox", "导出旧版未归属发件箱"), () => {
         const a = element("a", "");
         a.href = URL.createObjectURL(
           new Blob([localStorage.getItem("loom.outbox")], { type: "application/json" }),
@@ -1416,8 +1549,8 @@ export async function startNodes(mount) {
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 3000);
       });
-      button(list, "丢弃旧版发件箱", () => {
-        if (confirm("删除旧版发件箱？")) {
+      button(list, webTr("Discard legacy outbox", "丢弃旧版发件箱"), () => {
+        if (confirm(webTr("Delete legacy outbox?", "删除旧版发件箱？"))) {
           localStorage.removeItem("loom.outbox");
           return manage();
         }
@@ -1444,7 +1577,7 @@ export async function startNodes(mount) {
       await previous.persist();
     } catch (err) {
       previous.runtime.frozen = false;
-      throw Error("无法保存本机草稿，已保留当前节点。请检查存储空间。");
+      throw Error(webTr("Unable to save local drafts; kept the current node active. Please check storage space.", "无法保存本机草稿，已保留当前节点。请检查存储空间。"));
     }
   }
   async function saveDurableActive(id) {
@@ -1484,7 +1617,7 @@ export async function startNodes(mount) {
         const req = indexedDB.deleteDatabase(prefix);
         req.onsuccess = resolve;
         req.onerror = () => reject(req.error);
-        req.onblocked = () => showError(Error("请关闭仍占用该节点的标签页"));
+        req.onblocked = () => showError(Error(webTr("Close other tabs using this node first", "请关闭仍占用该节点的标签页")));
       });
     }
     await manage();
@@ -1498,7 +1631,7 @@ export async function startNodes(mount) {
     const warning = document.getElementById("storage-warning");
     const storageStatus = (err) => {
       if (runtime.signal.aborted) return;
-      warning.textContent = err ? "本机保存失败，请保留此页面并检查浏览器存储空间。" : "";
+      warning.textContent = err ? webTr("Local save failed; keep this page open and check browser storage space.", "本机保存失败，请保留此页面并检查浏览器存储空间。") : "";
       if (err) console.warn("Loom local save failed", err);
     };
     runtime.signal.addEventListener(
@@ -1611,10 +1744,10 @@ export async function startNodes(mount) {
     });
     const controller = new AbortController();
     pendingAbort = controller;
-    setConnecting("正在连接「" + p.alias + "」…");
+    setConnecting(webTr("Connecting to “" + p.alias + "”…", "正在连接「" + p.alias + "」…"));
     try {
       if (isPaired(p) && (!credential?.signing || !credential?.decrypt))
-        throw Error("本机设备密钥不可用，请重新配对");
+        throw Error(webTr("Local device key is unavailable; please pair again", "本机设备密钥不可用，请重新配对"));
       await runtime.connect(credential, initial, controller.signal);
       if (pendingAbort === controller) pendingAbort = null;
       await mountWithRuntime(p, runtime, credential, true);
@@ -1660,10 +1793,10 @@ export async function startNodes(mount) {
       }
       if (ok) {
         clearTimeout(copyResetTimer);
-        copyInstallBtn.textContent = "已复制";
+        copyInstallBtn.textContent = webTr("Copied", "已复制");
         copyInstallBtn.dataset.copied = "1";
         copyResetTimer = setTimeout(() => {
-          copyInstallBtn.textContent = "复制";
+          copyInstallBtn.textContent = webTr("Copy", "复制");
           delete copyInstallBtn.dataset.copied;
         }, 1800);
       }
@@ -1684,7 +1817,7 @@ export async function startNodes(mount) {
       stopScan();
       return;
     }
-    if (!window.BarcodeDetector || !navigator.mediaDevices) throw Error("浏览器无法扫码，请粘贴配对码");
+    if (!window.BarcodeDetector || !navigator.mediaDevices) throw Error(webTr("QR scanning is not supported in this browser; paste the pairing code instead", "浏览器无法扫码，请粘贴配对码"));
     const reader = new BarcodeDetector({ formats: ["qr_code"] });
     video.srcObject = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: "environment" } },
@@ -1694,7 +1827,7 @@ export async function startNodes(mount) {
       return;
     }
     video.hidden = false;
-    scan.textContent = "停止扫码";
+    scan.textContent = webTr("Stop scanning", "停止扫码");
     try {
       await video.play();
     } catch (err) {
@@ -1725,12 +1858,12 @@ export async function startNodes(mount) {
     stopScan();
     const invite = await invitation(code.value);
     const manualFb = normalizeFallbackUrl(fallbackInput?.value || "");
-    if (manualFb && !fallbackUrlValid(manualFb)) throw Error("备用 HTTPS 地址需为不含路径的 https:// 域名");
-    if (!confirm("通过 " + new URL(invite.r).host + " 配对？此设备可启动 Worker、修改设置和管理其他设备。")) return;
+    if (manualFb && !fallbackUrlValid(manualFb)) throw Error(webTr("Fallback HTTPS URL must be an https:// origin without a path", "备用 HTTPS 地址需为不含路径的 https:// 域名"));
+    if (!confirm(webTr("Pair via " + new URL(invite.r).host + "? This device will be able to start workers, change settings, and manage other devices.", "通过 " + new URL(invite.r).host + " 配对？此设备可启动 Worker、修改设置和管理其他设备。"))) return;
     const keys = await storedKeys();
     const controller = new AbortController();
     pendingAbort = controller;
-    setConnecting("正在配对节点…");
+    setConnecting(webTr("Pairing node…", "正在配对节点…"));
     let peer;
     try {
       peer = await connectPeer({
@@ -1745,7 +1878,7 @@ export async function startNodes(mount) {
           .filter(Boolean),
         stage: (text) => setConnecting(text + "…"),
         persist: async (p) => {
-          if (await profiles.read(p.node_id)) throw Error("该节点已添加，请先处理原节点的草稿并移除旧记录");
+          if (await profiles.read(p.node_id)) throw Error(webTr("This node is already added; handle existing drafts and delete the old entry first", "该节点已添加，请先处理原节点的草稿并移除旧记录"));
           await profiles.run((s) => {
             s.add(keys, keyRef(p));
             s.add(p, p.node_id);
@@ -1779,7 +1912,7 @@ export async function startNodes(mount) {
       p.mode !== "embedded" &&
       token.value &&
       !["localhost", "127.0.0.1", "[::1]"].includes(new URL(p.origin).hostname) &&
-      !confirm("HTTP 会明文传输令牌和工作内容。确认这是可信网络并继续连接？")
+      !confirm(webTr("HTTP sends tokens and workspace content in cleartext. Confirm this is a trusted network and continue?", "HTTP 会明文传输令牌和工作内容。确认这是可信网络并继续连接？"))
     )
       return;
     await activate(p, token.value.trim() || secrets.get(p.node_id) || "");
@@ -1803,7 +1936,7 @@ export async function startNodes(mount) {
   dialog.onclose = () => {
     clearTimeout(copyResetTimer);
     if (copyInstallBtn) {
-      copyInstallBtn.textContent = "复制";
+      copyInstallBtn.textContent = webTr("Copy", "复制");
       delete copyInstallBtn.dataset.copied;
     }
     cancelPending();
@@ -1834,6 +1967,25 @@ export async function startNodes(mount) {
     },
     true,
   );
+  const syncShellLocale = () => {
+    applyNodesDialogLocale(document);
+    if (dialog.open && !busy && profiles) {
+      manage().catch(() => {});
+    }
+  };
+  applyNodesDialogLocale(document);
+  window.addEventListener("loom:langchange", syncShellLocale);
+  window.addEventListener("languagechange", () => {
+    try {
+      if ((localStorage.getItem("loom.langPref") || "system") === "system") {
+        if (window.__loomResolveLangChrome && window.__loomApplyLangChrome) {
+          window.__loomApplyLangChrome(window.__loomResolveLangChrome().eff);
+        } else {
+          syncShellLocale();
+        }
+      }
+    } catch {}
+  });
   document.getElementById("open-nodes").onclick = action(manage);
   await action(async () => {
     profiles = new LocalStore("loom_profiles_v2");
@@ -1874,7 +2026,7 @@ export async function startNodes(mount) {
         r.onsuccess = () => {
           if (r.result) local = r.result;
           else {
-            const p = directProfile(shell, "本机 Loom", shell, true);
+            const p = directProfile(shell, webTr("Local Loom", "本机 Loom"), shell, true);
             local = p.node_id;
             s.put(p, local);
             s.put(local, "embedded");

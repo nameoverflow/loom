@@ -373,10 +373,10 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
   }
   assert.equal(JSON.parse(await cli("devices")).length, 2);
   await other.evaluate(() => window.__loomUi.api.loom_a11y_action("manage_nodes", ""));
-  await other.getByRole("button", { name: "管理设备" }).click();
+  await other.getByRole("button", { name: /^(Devices|管理设备)$/ }).click();
   const panel = other.locator("#nodes [data-devices]");
-  await panel.getByRole("button", { name: "邀请新设备" }).waitFor();
-  assert.equal(await panel.getByRole("button", { name: "撤销" }).count(), 2);
+  await panel.getByRole("button", { name: /^(Invite new device|邀请新设备)$/ }).waitFor();
+  assert.equal(await panel.getByRole("button", { name: /^(Revoke|撤销)$/ }).count(), 2);
   assert.doesNotMatch(await panel.innerText(), /owner|operator/i);
   await other.keyboard.press("Escape");
   console.log("Wasm pairing, key reload and device management passed");
@@ -484,7 +484,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
   await page.waitForFunction(() => !rpc.isReady());
   await assert.rejects(
     page.evaluate(() => redial()),
-    /撤销/,
+    /revoked|撤销/i,
   );
   assert.equal(JSON.parse(await cli("devices")).filter((d) => !d.revoked_at).length, 1);
   await other.reload();

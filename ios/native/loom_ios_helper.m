@@ -27,6 +27,24 @@
 static const int32_t LOOM_HTTP_CF_CHALLENGE = -401;
 static const int32_t LOOM_HTTP_ABORTED = -2;
 
+static BOOL loom_apple_is_zh(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    id prefObj = [ud objectForKey:@"loom.langPref"];
+    if ([prefObj isKindOfClass:[NSString class]]) {
+        NSString *pref = [(NSString *)prefObj lowercaseString];
+        if ([pref isEqualToString:@"en"] || [pref hasPrefix:@"en-"] || [pref hasPrefix:@"en_"]) {
+            return NO;
+        }
+        if ([pref isEqualToString:@"zh"] || [pref hasPrefix:@"zh-"] || [pref hasPrefix:@"zh_"]) {
+            return YES;
+        }
+    }
+    NSString *sys = [NSLocale preferredLanguages].firstObject;
+    if (!sys) return NO;
+    NSString *low = [sys lowercaseString];
+    return [low isEqualToString:@"zh"] || [low hasPrefix:@"zh-"] || [low hasPrefix:@"zh_"];
+}
+
 // ---------------------------------------------------------------------------
 // Buffer Copy Helper
 // ---------------------------------------------------------------------------
@@ -993,7 +1011,7 @@ static UIViewController *loom_top_presenting_vc(void) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    BOOL isZh = [[NSLocale preferredLanguages].firstObject hasPrefix:@"zh"];
+    BOOL isZh = loom_apple_is_zh();
     self.title = isZh ? @"Cloudflare Access 登录" : @"Cloudflare Access";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
@@ -1726,7 +1744,7 @@ void loom_rendezvous_close(int64_t handle) {
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     self.window = window;
     window.delegate = self;
-    window.title = @"Loom · 扫码配对";
+    window.title = loom_apple_is_zh() ? @"Loom · 扫码配对" : @"Loom · Scan QR";
     window.contentView.wantsLayer = YES;
     [window center];
     [self showWindow:nil];
@@ -1751,7 +1769,7 @@ void loom_rendezvous_close(int64_t handle) {
 #if TARGET_OS_IPHONE
     [self.view.layer addSublayer:self.preview];
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
-    [cancel setTitle:@"取消扫码" forState:UIControlStateNormal];
+    [cancel setTitle:(loom_apple_is_zh() ? @"取消扫码" : @"Cancel") forState:UIControlStateNormal];
     [cancel setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     cancel.backgroundColor = UIColor.blackColor;
     [cancel addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
@@ -1908,6 +1926,18 @@ int32_t loom_apple_pref_get(const char *key, uint8_t **out_buf, int32_t *out_len
         NSString *v = (NSString *)raw;
         if (v.length == 0) return 0;
         loom_copy_nsstring_out(v, out_buf, out_len);
+        return 0;
+    }
+}
+
+int32_t loom_apple_system_lang(uint8_t **out_buf, int32_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (!out_buf || !out_len) return -1;
+    @autoreleasepool {
+        NSString *lang = [NSLocale preferredLanguages].firstObject;
+        if (!lang || lang.length == 0) lang = @"en";
+        loom_copy_nsstring_out(lang, out_buf, out_len);
         return 0;
     }
 }
