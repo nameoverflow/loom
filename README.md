@@ -15,14 +15,15 @@ Single native binary, plain local files, no Docker or database.
 
 ## Quick Start
 
-Requires the Sidra toolchain and at least one logged-in CLI agent (`claude`, `codex`, `agy`, or `pi`) or API key.
+Requires at least one logged-in CLI agent (`claude`, `codex`, `agy`, or `pi`) or an API key.
 
-1. **Build the binary**
+1. **Install Loom** *(macOS Apple Silicon, Linux x86_64 / arm64)*
 
    ```sh
-   # macOS (on Linux, omit MACOSX_DEPLOYMENT_TARGET)
-   MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
+   curl -fsSL https://loomd.dev/install.sh | sh
    ```
+
+   Downloads the prebuilt single binary from [GitHub Releases](https://github.com/nameoverflow/loom/releases), verifies `SHA256SUMS`, and installs to `~/.local/bin/loom` (override with `LOOM_INSTALL_DIR` or `LOOM_VERSION`).
 
 2. **Create `~/.loom/loom.toml`**
 
@@ -34,10 +35,23 @@ Requires the Sidra toolchain and at least one logged-in CLI agent (`claude`, `co
 3. **Start Loom**
 
    ```sh
-   ./build/loom serve
+   loom serve
    ```
 
-   Open `http://127.0.0.1:7420` in your browser. On macOS, run `./build/loom service install` to keep Loom running as a background LaunchAgent.
+   Open `http://127.0.0.1:7420` in your browser, or run `loom pair` to connect [app.loomd.dev](https://app.loomd.dev) or the native iOS app. On macOS, run `loom service install` to keep Loom running as a background LaunchAgent.
+
+<a id="build-from-source"></a>
+
+<details>
+<summary>Build from source (requires Sidra toolchain &amp; OpenSSL 3.6+)</summary>
+
+```sh
+# macOS (on Linux, omit MACOSX_DEPLOYMENT_TARGET)
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
+./build/loom serve
+```
+
+</details>
 
 <a id="pair-a-trusted-browser"></a>
 
@@ -54,10 +68,10 @@ signal_url = "wss://signal.loomd.dev/v1/ws" # or self-host via cf-signal/
 With `loom serve` running, generate a 5-minute single-use invite in another terminal:
 
 ```sh
-./build/loom pair
+loom pair
 ```
 
-Scan the QR code or paste the invite code in [app.loomd.dev](https://app.loomd.dev) or the native Apple app. Every paired device has full control of your node, so only pair devices you trust. Revoke access anytime with `loom devices revoke <device-id>`.
+Scan the QR code or paste the invite code in [app.loomd.dev](https://app.loomd.dev) or the native Apple app. All traffic is end-to-end encrypted directly between your device and your machine over WebRTC/QUIC with no cloud relay. Every paired device has full control of your node, so only pair devices you trust. Revoke access anytime with `loom devices revoke <device-id>`.
 
 ## Configuration
 
@@ -134,3 +148,7 @@ Everything lives as plain files under `~/.loom` (override with `loom --data <dir
 ```
 
 Loom is written in pure Sidra with an embedded Carafe WasmGC WebUI (`ui/`) and native Apple clients (`ios/`). For internal module architecture, UI rebuild/embedding steps, test suites, and contribution guidelines, see [AGENTS.md](AGENTS.md). For self-hosting the pairing signaling worker, see [cf-signal/README.md](cf-signal/README.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

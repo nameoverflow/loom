@@ -974,6 +974,10 @@ export async function startNodes(mount) {
   const connectingLabel = dialog.querySelector("[data-connecting-label]");
   const cancelBtn = dialog.querySelector("[data-cancel]");
   const emptyNotice = dialog.querySelector("[data-empty]");
+  const titleEl = dialog.querySelector("#node-title");
+  const installCmdEl = dialog.querySelector("[data-install-cmd]");
+  const copyInstallBtn = dialog.querySelector("[data-copy-install]");
+  const backToPairLink = form.querySelector("[data-back-pair]");
   const token = form.elements.token,
     alias = form.elements.alias,
     address = form.elements.address;
@@ -997,6 +1001,7 @@ export async function startNodes(mount) {
     editing,
     profiles,
     pendingAbort = null,
+    copyResetTimer = null,
     epoch = 0,
     busy = false;
   function clearRecovery() {
@@ -1077,6 +1082,7 @@ export async function startNodes(mount) {
     address.value = p?.origin || "";
     address.readOnly = !!p;
     token.value = "";
+    if (backToPairLink) backToPairLink.hidden = !!p;
     form.querySelector("button").textContent = p ? "保存并连接" : "添加并连接";
     form.hidden = false;
   }
@@ -1123,7 +1129,11 @@ export async function startNodes(mount) {
     devices.replaceChildren();
     const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p.node_id);
     close.hidden = !current;
-    if (emptyNotice) emptyNotice.hidden = !!rows.length;
+    const isEmpty = !rows.length;
+    if (emptyNotice) emptyNotice.hidden = !isEmpty;
+    if (isEmpty) dialog.dataset.onboarding = "1";
+    else delete dialog.dataset.onboarding;
+    if (titleEl) titleEl.textContent = isEmpty ? "连接你的机器" : "Loom 节点";
     list.replaceChildren();
     for (const p of rows) {
       const selected = current?.runtime.profile.node_id === p.node_id;
@@ -1434,6 +1444,47 @@ export async function startNodes(mount) {
       throw err;
     }
   }
+  if (copyInstallBtn && installCmdEl) {
+    copyInstallBtn.onclick = async () => {
+      const cmd = (installCmdEl.textContent || "").trim();
+      if (!cmd) return;
+      let ok = false;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(cmd);
+          ok = true;
+        }
+      } catch {}
+      if (!ok) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = cmd;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          dialog.append(ta);
+          ta.select();
+          ok = document.execCommand("copy");
+          ta.remove();
+        } catch {}
+      }
+      if (ok) {
+        clearTimeout(copyResetTimer);
+        copyInstallBtn.textContent = "已复制";
+        copyInstallBtn.dataset.copied = "1";
+        copyResetTimer = setTimeout(() => {
+          copyInstallBtn.textContent = "复制";
+          delete copyInstallBtn.dataset.copied;
+        }, 1800);
+      }
+    };
+  }
+  if (backToPairLink) {
+    backToPairLink.onclick = (e) => {
+      e.preventDefault();
+      addNode();
+    };
+  }
   add.querySelector("[data-legacy]").onclick = action(() => {
     edit(null);
     alias.focus();
@@ -1556,6 +1607,11 @@ export async function startNodes(mount) {
     dialog.close();
   };
   dialog.onclose = () => {
+    clearTimeout(copyResetTimer);
+    if (copyInstallBtn) {
+      copyInstallBtn.textContent = "复制";
+      delete copyInstallBtn.dataset.copied;
+    }
     cancelPending();
     stopScan();
     code.value = "";

@@ -75,6 +75,43 @@
     });
   }
 
+  document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
+    var resetTimer = null;
+    btn.addEventListener('click', function () {
+      var target = document.getElementById(btn.getAttribute('data-copy-target'));
+      var text = target ? (target.textContent || '').trim() : '';
+      if (!text) return;
+      function markCopied() {
+        clearTimeout(resetTimer);
+        btn.textContent = 'Copied';
+        btn.setAttribute('data-copied', '1');
+        resetTimer = setTimeout(function () {
+          btn.textContent = 'Copy';
+          btn.removeAttribute('data-copied');
+        }, 1600);
+      }
+      function fallbackCopy() {
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          var ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (ok) markCopied();
+        } catch (e) {}
+      }
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text).then(markCopied, fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    });
+  });
+
   /* ------------------------------------------------------------------------
      2. HERO KINETIC "LIVING LOOM" CANVAS (1:1 Isotropic, 60fps, Strictly Flat)
      ------------------------------------------------------------------------ */
