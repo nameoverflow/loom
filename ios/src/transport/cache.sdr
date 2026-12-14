@@ -1,42 +1,27 @@
-/// Disk LRU artifact cache, image magic-byte validation, binary HTTP image fallback,
-/// and atomic Outbox / Cold-Start Snapshot persistence for `loom_ios`.
+/// Disk LRU artifact cache, image magic-byte validation, and atomic Outbox /
+/// Cold-Start Snapshot persistence for `loom_ios`.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.bytes.{bytesLen, bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.codec.{VArr, VObj}
-use std.conc.{mvarPut, mvarTake, spawn}
+use std.conc.{mvarPut, mvarTake}
 use std.list.{listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, isSpaceByte, strEndsWith, strStartsWith, strTrim}
-use sys.ffi.{offset, withStack}
 use sys.fs.{
     fileExists, fileMtimeMs, fileSize, mkdirAll, readDir, readFile, readFileBytes,
     removeFile, renameFile, writeFileAtomic, writeFileBytes
 }
-use sys.time.{monotonicMs, nowMs, sleepMs}
+use sys.time.{monotonicMs, nowMs}
 use json_sdr.{parse as jsonParse}
 use loom_wire.{valField, valInt}
-use net.quic.{QuicConn}
 use transport.state.{
-    ArtifactCacheCfg, CacheDiskEntry, MtImageUpload, TransportCore,
-    apiHostHeader, enqueueMainEvent, ensureParentDir, extractApiPathForBases,
-    getActiveBase, mergeAuthHeadersPairs, mergeHeadersJsonForCore,
-    pairsToHttpHeaders, readEnvTrim, readState, tryQueueImageWhileCfInFlightAtomic
+    ArtifactCacheCfg, CacheDiskEntry, TransportCore,
+    ensureParentDir, readState
 }
-use transport.cf_auth.{
-    cfChallengeSentinelStatus, extractCfChallengeLoginUrl, isCfAccessChallengeResponse
-}
-use transport.wire.{base64EncodeStr, quicHttpExchange, readOwnedCBuffer}
 
 extern "loom_ios_touch_file" def c_loom_ios_touch_file(path: String): Int32
-extern "loom_ios_http_get_binary" def c_loom_ios_http_get_binary(
-    url: String,
-    headersJson: String,
-    timeoutMs: Int32,
-    outBufOut: ScopedPtr,
-    outLenOut: ScopedPtr,
-): Int32
 extern "arc4random" def c_arc4random(): Int32
 
 // ---------------------------------------------------------------------------
@@ -48,12 +33,6 @@ pub def generateHighEntropyIosNonce(): String = {
     let r1 = i32ToInt(c_arc4random()) & 2147483647;
     let r2 = i32ToInt(c_arc4random()) & 2147483647;
     intToStr(nowMs()) + "-" + intToStr(monotonicMs()) + "-" + intToStr(r1) + "-" + intToStr(r2)
-}
-
-/// Canonical iOS Outbox persistence file under `$HOME/Documents/loom-outbox.json`.
-pub def iosOutboxFilePath(): String = {
-    let home = readEnvTrim("HOME");
-    if (strLen(home) > 0) pathJoin(pathJoin(home, "Documents"), "loom-outbox.json") else ""
 }
 
 pub def loadOutboxJsonAt(path: String): String =
@@ -77,16 +56,6 @@ pub def saveOutboxJsonAtomicAt(path: String, json: String): Void = {
             ()
         }
     }
-}
-
-pub def loadPersistedOutboxJson(): String = loadOutboxJsonAt(iosOutboxFilePath())
-
-pub def savePersistedOutboxJsonAtomic(json: String): Void = saveOutboxJsonAtomicAt(iosOutboxFilePath(), json)
-
-/// Canonical iOS Cold-Start Snapshot Cache file under `$HOME/Documents/loom-snapshot-cache.json`.
-pub def iosSnapCacheFilePath(): String = {
-    let home = readEnvTrim("HOME");
-    if (strLen(home) > 0) pathJoin(pathJoin(home, "Documents"), "loom-snapshot-cache.json") else ""
 }
 
 def isValidColdSnapCacheJson(raw: String): Bool = match jsonParse(raw) {
@@ -140,10 +109,6 @@ pub def saveSnapCacheJsonAtomicAt(path: String, json: String): Void = {
         }
     }
 }
-
-pub def loadPersistedSnapCacheJson(): String = loadSnapCacheJsonAt(iosSnapCacheFilePath())
-
-pub def savePersistedSnapCacheJsonAtomic(json: String): Void = saveSnapCacheJsonAtomicAt(iosSnapCacheFilePath(), json)
 
 // ---------------------------------------------------------------------------
 // Artifact Cache Keying & Image Signature Validation
@@ -410,19 +375,6 @@ def evictArtifactCacheLru(dir: String, maxBytes: Int): Void = match readDir(dir)
     },
 }
 
-def deleteArtifactFromDiskCache(core: TransportCore, pathKey: String): Void = {
-    let cfg = getArtifactCacheCfg(core);
-    if (strLen(cfg.cacheDir) > 0) {
-        withArtifactCacheLock(core, () -> {
-            let fp = pathJoin(cfg.cacheDir, artifactCacheFileName(pathKey));
-            if (fileExists(fp)) {
-                let _ = removeFile(fp);
-                ()
-            }
-        })
-    }
-}
-
 pub def readArtifactFromDiskCache(core: TransportCore, pathKey: String): Option String = {
     let cfg = getArtifactCacheCfg(core);
     if (strLen(cfg.cacheDir) == 0 || cfg.maxBytes <= 0) {
@@ -476,132 +428,6 @@ pub def writeArtifactToDiskCache(core: TransportCore, pathKey: String, rawBody: 
                 },
             }
         })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Binary-Safe Host HTTP Fallback & Image Request Pipeline
-// ---------------------------------------------------------------------------
-
-def nativeBinaryHttpGet(url: String, headersJson: String, timeoutMs: Int): (Int, String) =
-    withStack(16, (outBox: ScopedPtr) -> {
-        let outLenPtr = offset(outBox, 8);
-        let status = c_loom_ios_http_get_binary(url, headersJson, intToI32(timeoutMs), outBox, outLenPtr);
-        let body = readOwnedCBuffer(outBox);
-        (i32ToInt(status), body)
-    })
-
-def fetchBinaryHttpWithFallbackAndRetry(core: TransportCore, activeBase: String, path: String): (Int, String) = {
-    let hasActive = strLen(activeBase) > 0 && activeBase != core.cfg.apiBase;
-    let firstRes = if (hasActive) {
-        nativeBinaryHttpGet(activeBase + path, mergeHeadersJsonForCore(core, activeBase, "{}"), 6000)
-    } else {
-        nativeBinaryHttpGet(core.cfg.apiBase + path, mergeHeadersJsonForCore(core, core.cfg.apiBase, "{}"), 10000)
-    };
-    let (st1, b1) = firstRes;
-    if (st1 == cfChallengeSentinelStatus() || isCfAccessChallengeResponse(st1, b1)) {
-        firstRes
-    } else if (st1 >= 200 && st1 < 300 && strLen(b1) > 0) {
-        (st1, b1)
-    } else if (st1 >= 400 && st1 < 500) {
-        firstRes
-    } else {
-        if (!hasActive) { sleepMs(120) };
-        nativeBinaryHttpGet(core.cfg.apiBase + path, mergeHeadersJsonForCore(core, core.cfg.apiBase, "{}"), 12000)
-    }
-}
-
-def tryFetchImageOverQuic(
-    core: TransportCore,
-    activeBase: String,
-    trimmedKey: String,
-    getQuicConn: () -> Option (Int, QuicConn),
-    onQuicDrop: (Int) -> Void
-): Option (Int, String) =
-    if (!strStartsWith(trimmedKey, "/")) {
-        None
-    } else match getQuicConn() {
-        None -> None,
-        Some((connId, conn)) -> {
-            let hdrs = pairsToHttpHeaders(mergeAuthHeadersPairs(core.cfg, "{}", false));
-            match quicHttpExchange(conn, "GET", apiHostHeader(activeBase), trimmedKey, hdrs, "") {
-                Ok((st, rawBody)) if (st >= 200 && st < 300 && strLen(rawBody) > 0 && isLikelyImageBytes(rawBody)) ->
-                    Some((st, rawBody)),
-                Ok((st, _)) if (st >= 400 && st < 500) ->
-                    Some((st, "")),
-                Ok(_) -> None,
-                Err(_) -> {
-                    onQuicDrop(connId);
-                    None
-                },
-            }
-        },
-    }
-
-def cacheAndUploadImage(core: TransportCore, url: String, trimmedKey: String, rawBody: String): Void = {
-    writeArtifactToDiskCache(core, trimmedKey, rawBody);
-    enqueueMainEvent(core, MtImageUpload { url: url, b64: base64EncodeStr(rawBody) })
-}
-
-/// Handle a Carafe `OP_IMAGE` request: disk LRU cache -> active QUIC -> authenticated binary HTTP fallback.
-/// When the fallback hits Cloudflare Access, routes into `onCfChallenge(url, sentAuthEpoch, authRetries, loginUrl)`
-/// so images participate in the single-flight CF Access auth gate and retry automatically.
-pub def handleImageRequestWithQuic(
-    core: TransportCore,
-    url: String,
-    authRetries: Int,
-    getQuicConn: () -> Option (Int, QuicConn),
-    onQuicDrop: (Int) -> Void,
-    onCfChallenge: (String, Int, Int, String) -> Void
-): Void = {
-    let activeBase = getActiveBase(core);
-    let pathKey = match extractApiPathForBases(core.cfg.apiBase, activeBase, url) {
-        Some(p) -> p,
-        None -> strTrim(url),
-    };
-    if (strLen(pathKey) > 0) {
-        let _ = spawn(() -> {
-            let trimmedKey = strTrim(pathKey);
-            let cacheHit = if (stripRetryParamLocal(trimmedKey) != trimmedKey) {
-                deleteArtifactFromDiskCache(core, trimmedKey);
-                None
-            } else {
-                readArtifactFromDiskCache(core, trimmedKey)
-            };
-            match cacheHit {
-                Some(cachedRaw) ->
-                    enqueueMainEvent(core, MtImageUpload { url: url, b64: base64EncodeStr(cachedRaw) }),
-                None -> match tryFetchImageOverQuic(core, activeBase, trimmedKey, getQuicConn, onQuicDrop) {
-                    Some((st, rawBody)) if (st >= 200 && st < 300 && strLen(rawBody) > 0 && isLikelyImageBytes(rawBody)) ->
-                        cacheAndUploadImage(core, url, trimmedKey, rawBody),
-                    Some(_) ->
-                        enqueueMainEvent(core, MtImageUpload { url: url, b64: "" }),
-                    None -> {
-                        let isApiRel = strStartsWith(trimmedKey, "/");
-                        if (isApiRel && authRetries == 0 && tryQueueImageWhileCfInFlightAtomic(core, url)) {
-                            ()
-                        } else {
-                            let sentEpoch = readState(core).cfAuthSuccessEpoch;
-                            let freshBase = getActiveBase(core);
-                            let (fbSt, fbBody) = if (isApiRel) {
-                                fetchBinaryHttpWithFallbackAndRetry(core, freshBase, trimmedKey)
-                            } else {
-                                nativeBinaryHttpGet(trimmedKey, "{}", 10000)
-                            };
-                            if (isApiRel && isCfAccessChallengeResponse(fbSt, fbBody)) {
-                                let loginUrl = extractCfChallengeLoginUrl(core.cfg.apiBase, fbSt, fbBody);
-                                onCfChallenge(url, sentEpoch, authRetries, loginUrl)
-                            } else if (fbSt >= 200 && fbSt < 300 && strLen(fbBody) > 0 && isLikelyImageBytes(fbBody)) {
-                                cacheAndUploadImage(core, url, trimmedKey, fbBody)
-                            } else {
-                                enqueueMainEvent(core, MtImageUpload { url: url, b64: "" })
-                            }
-                        }
-                    },
-                },
-            }
-        });
-        ()
     }
 }
 

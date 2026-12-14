@@ -509,6 +509,8 @@ data HubState {
     persistentSessions: Map String PersistentHandle,
     nextWaiterId: Cell Int,
     versionWaiters: Map Int VersionWaiter,
+    lastSseWakeMonoMs: Cell Int,
+    sseWakeFlushArmed: Cell Bool,
     nextSseEventId: Cell Int,
     sseEventsRev: Cell (List SseBufferEvent),
     nextNoticeSeq: Cell Int,
@@ -569,6 +571,8 @@ def newHubState(): HubState = HubState {
     persistentSessions: mapNew(),
     nextWaiterId: cell 0,
     versionWaiters: mapNew(),
+    lastSseWakeMonoMs: cell 0,
+    sseWakeFlushArmed: cell false,
     nextSseEventId: cell 0,
     sseEventsRev: cell Nil,
     nextNoticeSeq: cell 0,
@@ -668,12 +672,37 @@ def takeFirstNLocal(xs: List a, cap: Int): List a = {
     vecToList(out)
 }
 
+def sseWakeCoalesceMs(): Int = 60
+
+def flushDeferredSseWaiters(hub: RuntimeHub): Void = {
+    let (curV, waiterChs) = actorAsk(hub.stateActor, (st: HubState) -> {
+        st.sseWakeFlushArmed <- false;
+        let chs = if (mapLen(st.versionWaiters) == 0) {
+            Nil
+        } else {
+            st.lastSseWakeMonoMs <- monotonicMs();
+            let acc: Cell (List (Chan VersionWaitEvent)) = cell Nil;
+            forEach(mapEntries(st.versionWaiters), (pair: (Int, VersionWaiter)) -> match pair {
+                (_, w) -> acc <- Cons(w.ch, @acc),
+            });
+            mapClear(st.versionWaiters);
+            listRev(@acc)
+        };
+        (atomicLoad(hub.stateVersion), chs)
+    });
+    forEach(waiterChs, (ch: Chan VersionWaitEvent) -> {
+        let _ = chanSend(ch, WaitVersion(curV));
+        chanClose(ch)
+    })
+}
+
 /// Bump the shared state version with event metadata, record into the bounded 128-event SSE replay buffer,
-/// and immediately wake all waiting SSE subscribers.
+/// and wake waiting SSE subscribers (immediate on leading edge, 60ms coalescing on rapid bursts).
 pub def bumpHubVersionEvent(hub: RuntimeHub, kind: String, spaceId: String): Int = {
     let ts = nowMs();
+    let monoNow = monotonicMs();
     let effKind = if (strTrim(kind) != "") strTrim(kind) else "state";
-    let (nextV, waiterChs) = actorAsk(hub.stateActor, (st: HubState) -> {
+    let (nextV, waiterChs, armFlush) = actorAsk(hub.stateActor, (st: HubState) -> {
         let nv = atomicAdd(hub.stateVersion, 1) + 1;
         let evId = @(st.nextSseEventId) + 1;
         st.nextSseEventId <- evId;
@@ -685,22 +714,38 @@ pub def bumpHubVersionEvent(hub: RuntimeHub, kind: String, spaceId: String): Int
             tsMs: ts,
         };
         st.sseEventsRev <- takeFirstNLocal(Cons(ev, @(st.sseEventsRev)), sseReplayBufferCap());
-        let chs = if (mapLen(st.versionWaiters) == 0) {
-            Nil
+        if (mapLen(st.versionWaiters) == 0) {
+            (nv, Nil, false)
         } else {
-            let acc: Cell (List (Chan VersionWaitEvent)) = cell Nil;
-            forEach(mapEntries(st.versionWaiters), (pair: (Int, VersionWaiter)) -> match pair {
-                (_, w) -> acc <- Cons(w.ch, @acc),
-            });
-            mapClear(st.versionWaiters);
-            listRev(@acc)
-        };
-        (nv, chs)
+            let lastW = @(st.lastSseWakeMonoMs);
+            if (lastW == 0 || monoNow - lastW >= sseWakeCoalesceMs()) {
+                st.lastSseWakeMonoMs <- monoNow;
+                st.sseWakeFlushArmed <- false;
+                let acc: Cell (List (Chan VersionWaitEvent)) = cell Nil;
+                forEach(mapEntries(st.versionWaiters), (pair: (Int, VersionWaiter)) -> match pair {
+                    (_, w) -> acc <- Cons(w.ch, @acc),
+                });
+                mapClear(st.versionWaiters);
+                (nv, listRev(@acc), false)
+            } else if (!(@(st.sseWakeFlushArmed))) {
+                st.sseWakeFlushArmed <- true;
+                (nv, Nil, true)
+            } else {
+                (nv, Nil, false)
+            }
+        }
     });
     forEach(waiterChs, (ch: Chan VersionWaitEvent) -> {
         let _ = chanSend(ch, WaitVersion(nextV));
         chanClose(ch)
     });
+    if (armFlush) {
+        let _ = spawn(() -> {
+            sleepMs(sseWakeCoalesceMs());
+            flushDeferredSseWaiters(hub)
+        });
+        ()
+    };
     nextV
 }
 
@@ -752,6 +797,8 @@ pub def publishDesktopNotice(
         let chs = if (mapLen(st.versionWaiters) == 0) {
             Nil
         } else {
+            st.lastSseWakeMonoMs <- monotonicMs();
+            st.sseWakeFlushArmed <- false;
             let acc: Cell (List (Chan VersionWaitEvent)) = cell Nil;
             forEach(mapEntries(st.versionWaiters), (pair: (Int, VersionWaiter)) -> match pair {
                 (_, w) -> acc <- Cons(w.ch, @acc),
@@ -793,6 +840,28 @@ pub def desktopNoticesSince(hub: RuntimeHub, lastSeq: Int): List DesktopNotice =
 /// Read the latest monotonic SSE event ID recorded by `hub` (0 if none yet).
 pub def latestSseEventId(hub: RuntimeHub): Int =
     actorAsk(hub.stateActor, (st: HubState) -> @(st.nextSseEventId))
+
+/// Single-RPC helper for SSE wake frames: returns `(eventId, kind, spaceId, newNotices)` in one `actorAsk`.
+pub def latestSseWakeMeta(hub: RuntimeHub, lastNoticeSeq: Int): (Int, String, String, List DesktopNotice) =
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let (evId, evKind, evSpace) = match @(st.sseEventsRev) {
+            Cons(head, _) -> (head.eventId, head.kind, head.spaceId),
+            Nil -> (@(st.nextSseEventId), "state", ""),
+        };
+        let notices = if (@(st.nextNoticeSeq) <= lastNoticeSeq) {
+            Nil
+        } else {
+            let asc = listRev(@(st.desktopNoticesRev));
+            let acc: Cell (List DesktopNotice) = cell Nil;
+            forEach(asc, (n: DesktopNotice) -> {
+                if (n.seq > lastNoticeSeq) {
+                    acc <- Cons(n, @acc)
+                }
+            });
+            listRev(@acc)
+        };
+        (evId, evKind, evSpace, notices)
+    })
 
 /// Query the bounded 128-event SSE replay buffer for events strictly after `lastEventId`.
 pub def sseEventsSince(hub: RuntimeHub, lastEventId: Int): SseReplayResult =
@@ -1600,14 +1669,15 @@ pub def inferPhaseKindFromText(lineRaw: String): String = {
     else "working"
 }
 
-def setTaskProgressInActor(
+def setTaskProgressInActorEx(
     hub: RuntimeHub,
     taskId: String,
     kindRaw: String,
     line: String,
     refreshActivity: Bool,
-    forceNewStep: Bool
-): Void = {
+    forceNewStep: Bool,
+    notify: Bool
+): Bool = {
     let tsNow = nowMs();
     let effKind = if (strTrim(kindRaw) != "") strTrim(kindRaw) else inferPhaseKindFromText(line);
     let changed = actorAsk(hub.stateActor, (st: HubState) -> {
@@ -1623,10 +1693,23 @@ def setTaskProgressInActor(
         };
         didChange
     });
-    if (changed) {
+    if (notify && changed) {
         let _ = bumpHubVersion(hub);
         ()
-    }
+    };
+    changed
+}
+
+def setTaskProgressInActor(
+    hub: RuntimeHub,
+    taskId: String,
+    kindRaw: String,
+    line: String,
+    refreshActivity: Bool,
+    forceNewStep: Bool
+): Void = {
+    let _ = setTaskProgressInActorEx(hub, taskId, kindRaw, line, refreshActivity, forceNewStep, true);
+    ()
 }
 
 /// Update the live progress line and canonical `phaseKind` for `taskId` and notify SSE listeners.
@@ -1639,6 +1722,13 @@ pub def setTaskProgressWithKind(hub: RuntimeHub, taskId: String, kindRaw: String
 pub def advanceTaskStep(hub: RuntimeHub, taskId: String, kindRaw: String, line: String): Void =
     setTaskProgressInActor(hub, taskId, kindRaw, line, true, true)
 
+/// Enter a brand-new execution step for `taskId` without bumping `hub.stateVersion`
+/// (caller will emit a single combined version bump after persisting the paired transcript entry).
+pub def advanceTaskStepQuiet(hub: RuntimeHub, taskId: String, kindRaw: String, line: String): Void = {
+    let _ = setTaskProgressInActorEx(hub, taskId, kindRaw, line, true, true, false);
+    ()
+}
+
 /// Update the live progress line and canonical `phaseKind` for `taskId` WITHOUT refreshing
 /// `lastActivityMs` (used when restoring a still-running tool phase after quiet mid-turn text
 /// so real silence tracking remains accurate).
@@ -1646,17 +1736,17 @@ pub def setTaskPhaseDisplayOnly(hub: RuntimeHub, taskId: String, kindRaw: String
     setTaskProgressInActor(hub, taskId, kindRaw, line, false, false)
 
 /// Restore a still-running tool's live display and original `phaseSinceMs` WITHOUT refreshing `lastActivityMs`
-/// or resetting the tool's true step start time.
-pub def restoreTaskPhaseDisplay(
+/// or bumping `hub.stateVersion`. Returns `true` if display fields changed.
+pub def restoreTaskPhaseDisplayQuiet(
     hub: RuntimeHub,
     taskId: String,
     kindRaw: String,
     line: String,
     restoredPhaseSinceMs: Int
-): Void = {
+): Bool = {
     let tsNow = nowMs();
     let effKind = if (strTrim(kindRaw) != "") strTrim(kindRaw) else inferPhaseKindFromText(line);
-    let changed = actorAsk(hub.stateActor, (st: HubState) -> {
+    actorAsk(hub.stateActor, (st: HubState) -> {
         let ts = getOrCreateTask(st, taskId);
         let nextSince = if (restoredPhaseSinceMs > 0) restoredPhaseSinceMs
             else if (@(ts.phaseSinceMs) > 0) @(ts.phaseSinceMs)
@@ -1668,8 +1758,19 @@ pub def restoreTaskPhaseDisplay(
             ts.phaseSinceMs <- nextSince
         };
         didChange
-    });
-    if (changed) {
+    })
+}
+
+/// Restore a still-running tool's live display and original `phaseSinceMs` WITHOUT refreshing `lastActivityMs`
+/// or resetting the tool's true step start time.
+pub def restoreTaskPhaseDisplay(
+    hub: RuntimeHub,
+    taskId: String,
+    kindRaw: String,
+    line: String,
+    restoredPhaseSinceMs: Int
+): Void = {
+    if (restoreTaskPhaseDisplayQuiet(hub, taskId, kindRaw, line, restoredPhaseSinceMs)) {
         let _ = bumpHubVersion(hub);
         ()
     }
@@ -1920,14 +2021,15 @@ pub def setSpaceRouterRunning(hub: RuntimeHub, spaceId: String, running: Bool, s
     ()
 }
 
-def updateSpaceRouterStatusInActorEx(
+def updateSpaceRouterStatusInActorWithNotify(
     hub: RuntimeHub,
     spaceId: String,
     kindRaw: String,
     status: String,
     refreshActivity: Bool,
-    forceNewStep: Bool
-): Void = {
+    forceNewStep: Bool,
+    notify: Bool
+): Bool = {
     let sid = normalizeSpaceId(spaceId);
     let ts = nowMs();
     let effKind = if (strTrim(kindRaw) != "") strTrim(kindRaw) else inferPhaseKindFromText(status);
@@ -1947,10 +2049,23 @@ def updateSpaceRouterStatusInActorEx(
         };
         didChange
     });
-    if (changed) {
-        let _ = bumpHubVersion(hub);
+    if (notify && changed) {
+        let _ = bumpHubVersionEvent(hub, "state", sid);
         ()
-    }
+    };
+    changed
+}
+
+def updateSpaceRouterStatusInActorEx(
+    hub: RuntimeHub,
+    spaceId: String,
+    kindRaw: String,
+    status: String,
+    refreshActivity: Bool,
+    forceNewStep: Bool
+): Void = {
+    let _ = updateSpaceRouterStatusInActorWithNotify(hub, spaceId, kindRaw, status, refreshActivity, forceNewStep, true);
+    ()
 }
 
 /// Update the live step status label and `phaseKind` for `spaceId`.
@@ -1962,24 +2077,30 @@ pub def setSpaceRouterStatusWithKind(hub: RuntimeHub, spaceId: String, kindRaw: 
 pub def advanceSpaceRouterStep(hub: RuntimeHub, spaceId: String, kindRaw: String, status: String): Void =
     updateSpaceRouterStatusInActorEx(hub, spaceId, kindRaw, status, true, true)
 
+/// Enter a brand-new execution step for `spaceId`'s Router without bumping `hub.stateVersion`.
+pub def advanceSpaceRouterStepQuiet(hub: RuntimeHub, spaceId: String, kindRaw: String, status: String): Void = {
+    let _ = updateSpaceRouterStatusInActorWithNotify(hub, spaceId, kindRaw, status, true, true, false);
+    ()
+}
+
 /// Update the live step status label and `phaseKind` for `spaceId` WITHOUT refreshing
 /// `lastActivityMs` (preserves honest silence tracking when restoring an active tool phase).
 pub def setSpaceRouterPhaseDisplayOnly(hub: RuntimeHub, spaceId: String, kindRaw: String, status: String): Void =
     updateSpaceRouterStatusInActorEx(hub, spaceId, kindRaw, status, false, false)
 
 /// Restore an active tool's display and original `phaseSinceMs` for `spaceId`'s Router
-/// WITHOUT refreshing `lastActivityMs` or altering `turnStartedAtMs`.
-pub def restoreSpaceRouterPhaseDisplay(
+/// WITHOUT refreshing `lastActivityMs` or bumping `hub.stateVersion`.
+pub def restoreSpaceRouterPhaseDisplayQuiet(
     hub: RuntimeHub,
     spaceId: String,
     kindRaw: String,
     status: String,
     restoredPhaseSinceMs: Int
-): Void = {
+): Bool = {
     let sid = normalizeSpaceId(spaceId);
     let ts = nowMs();
     let effKind = if (strTrim(kindRaw) != "") strTrim(kindRaw) else inferPhaseKindFromText(status);
-    let changed = actorAsk(hub.stateActor, (st: HubState) -> {
+    actorAsk(hub.stateActor, (st: HubState) -> {
         let sp = getOrCreateSpace(st, sid);
         let cur = @(sp.runState);
         let next = spaceRunStateRestorePhaseDisplay(cur, effKind, status, restoredPhaseSinceMs, ts);
@@ -1994,9 +2115,20 @@ pub def restoreSpaceRouterPhaseDisplay(
             sp.runState <- next
         };
         didChange
-    });
-    if (changed) {
-        let _ = bumpHubVersion(hub);
+    })
+}
+
+/// Restore an active tool's display and original `phaseSinceMs` for `spaceId`'s Router
+/// WITHOUT refreshing `lastActivityMs` or altering `turnStartedAtMs`.
+pub def restoreSpaceRouterPhaseDisplay(
+    hub: RuntimeHub,
+    spaceId: String,
+    kindRaw: String,
+    status: String,
+    restoredPhaseSinceMs: Int
+): Void = {
+    if (restoreSpaceRouterPhaseDisplayQuiet(hub, spaceId, kindRaw, status, restoredPhaseSinceMs)) {
+        let _ = bumpHubVersionEvent(hub, "state", normalizeSpaceId(spaceId));
         ()
     }
 }
@@ -2095,15 +2227,6 @@ pub def isSpaceRouterActiveNow(hub: RuntimeHub, spaceId: String): Bool = {
     actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
         Some(sp) -> spaceRunStateIsRunning(@(sp.runState)) || @(sp.actorActive),
         None -> false,
-    })
-}
-
-/// Read the last epoch-ms timestamp when `spaceId`'s Router was active (persists after turn finishes).
-pub def getSpaceRouterLastActiveEpochMs(hub: RuntimeHub, spaceId: String): Int = {
-    let sid = normalizeSpaceId(spaceId);
-    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
-        Some(sp) -> @(sp.lastActiveEpochMs),
-        None -> 0,
     })
 }
 
@@ -2558,10 +2681,6 @@ pub def unregisterJobChild(hub: RuntimeHub, jobId: String): Void = {
 pub def hasLiveJobChild(hub: RuntimeHub, jobId: String): Bool =
     actorAsk(hub.stateActor, (st: HubState) -> mapContains(st.jobChildren, jobId))
 
-/// Record that `jobId` was intentionally stopped via `job_stop` (so exit waiter marks `"stopped"` quietly).
-pub def markJobStoppedIntent(hub: RuntimeHub, jobId: String): Void =
-    actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.stoppedJobs, jobId, true))
-
 /// Check and clear intentional stop flag for `jobId`.
 pub def consumeJobStoppedIntent(hub: RuntimeHub, jobId: String): Bool =
     actorAsk(hub.stateActor, (st: HubState) -> mapRemove(st.stoppedJobs, jobId))
@@ -2910,9 +3029,6 @@ pub def setPersistentCurrentModelId(h: PersistentHandle, mdl: String): Void =
 
 pub def persistentHandleOpenToolCalls(h: PersistentHandle): Int =
     mvarRead(h.state).openToolCalls
-
-pub def persistentHandleActiveSubagents(h: PersistentHandle): Int =
-    mvarRead(h.state).activeSubagents
 
 pub def persistentHandleSubagentsLaunched(h: PersistentHandle): Int =
     mvarRead(h.state).subagentsLaunchedInTurn
@@ -3357,16 +3473,6 @@ def commitSteerWriteEx(
         },
     }
 }
-
-def commitSteerWrite(
-    hub: RuntimeHub,
-    key: String,
-    h: PersistentHandle,
-    reqId: String,
-    text: String,
-    entrySeq: Int,
-    payload: String
-): Bool = commitSteerWriteEx(hub, key, h, reqId, text, entrySeq, payload, true)
 
 def sendSteerToPersistentSession(hub: RuntimeHub, key: String, textRaw: String, entrySeq: Int, touchActivity: Bool, imagePaths: List String): Bool = {
     let text = strTrim(textRaw);
