@@ -1965,3 +1965,34 @@ int32_t loom_apple_register_bundled_fonts(void) {
         return count;
     }
 }
+
+void loom_apple_pref_set(const char *key, const char *val) {
+    if (!key || key[0] == '\0') return;
+    @autoreleasepool {
+        NSString *k = [NSString stringWithUTF8String:key];
+        if (!k || k.length == 0) return;
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        if (!val || val[0] == '\0') {
+            [ud removeObjectForKey:k];
+        } else {
+            NSString *v = [NSString stringWithUTF8String:val];
+            if (v) [ud setObject:v forKey:k];
+        }
+    }
+}
+
+int32_t loom_apple_pref_get(const char *key, uint8_t **out_buf, int32_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (!key || key[0] == '\0' || !out_buf || !out_len) return -1;
+    @autoreleasepool {
+        NSString *k = [NSString stringWithUTF8String:key];
+        if (!k || k.length == 0) return -1;
+        id raw = [[NSUserDefaults standardUserDefaults] objectForKey:k];
+        if (![raw isKindOfClass:[NSString class]]) return -1;
+        NSString *v = (NSString *)raw;
+        if (v.length == 0) return 0;
+        loom_copy_nsstring_out(v, out_buf, out_len);
+        return 0;
+    }
+}
