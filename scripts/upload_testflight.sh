@@ -543,7 +543,7 @@ def api_req(method, path, body=None):
 deadline = time.time() + timeout
 build_obj = None
 while time.time() < deadline:
-    code, res = api_req("GET", f"/v1/apps/{app_id}/builds?filter[version]={build_ver}&limit=5")
+    code, res = api_req("GET", f"/v1/builds?filter[app]={app_id}&filter[version]={build_ver}&limit=5")
     if code == 200 and res.get("data"):
         build_obj = res["data"][0]
         state = build_obj["attributes"].get("processingState")
