@@ -83,7 +83,7 @@ export async function invitation(input) {
     decode(qr.x, 32);
   } else {
     const [code, signal, ...rest] = text.split("@");
-    check(!rest.length);
+    check(!rest.length, "配对码格式错误，请确认只粘贴了一次完整配对码");
     r = signal || globalThis.document?.querySelector("meta[name=loom-signal]")?.content;
     const s = code.replace(/[-\s]/g, "").toUpperCase();
     check(s.length === 30 && s.startsWith("L1"), "请粘贴完整配对码");
@@ -176,8 +176,44 @@ export function fingerprint(sdp) {
     lines.filter((l) => l.startsWith("m=")).length === 1 && lines.some((l) => l.startsWith("m=application ")),
   );
   const candidates = lines.filter((l) => /^a=candidate:/i.test(l));
-  check(candidates.length <= 16 && candidates.every((l) => !/\btyp\s+relay\b/i.test(l)));
+  check(candidates.every((l) => !/\btyp\s+relay\b/i.test(l)), "禁止中继候选地址");
+  check(candidates.length <= 16, "直连候选地址数量超限");
   return fps[0].slice(14);
+}
+export function trimOfferSdp(sdp) {
+  if (typeof sdp !== "string") return sdp;
+  const lines = sdp.split("\r\n");
+  const cands = [];
+  const kept = [];
+  let insertAt = -1;
+  for (const line of lines) {
+    if (/^a=candidate:/i.test(line)) {
+      if (insertAt < 0) insertAt = kept.length;
+      cands.push(line);
+    } else {
+      kept.push(line);
+    }
+  }
+  const direct = cands.filter((l) => !/\btyp\s+relay\b/i.test(l));
+  if (direct.length === cands.length && direct.length <= 16) return sdp;
+  const rank = (line) => {
+    const parts = line.split(/ +/);
+    const proto = (parts[2] || "").toLowerCase();
+    const ip = parts[4] || "";
+    const kind = (parts[7] || "").toLowerCase();
+    const protoScore = proto === "udp" ? 0 : 10;
+    const kindScore =
+      kind === "host" && privateHost(ip) ? 0 : kind === "srflx" ? 1 : kind === "host" ? 2 : kind === "prflx" ? 3 : 4;
+    return protoScore + kindScore;
+  };
+  const selected = direct
+    .map((line, index) => ({ line, index, score: rank(line) }))
+    .sort((a, b) => a.score - b.score || a.index - b.index)
+    .slice(0, 16)
+    .map((x) => x.line);
+  const pos = insertAt >= 0 ? insertAt : Math.max(0, kept.length - 1);
+  kept.splice(pos, 0, ...selected);
+  return kept.join("\r\n");
 }
 
 function wait(target, event, signal) {
@@ -257,10 +293,9 @@ async function introduce(invite, keys, sid, c, signal, alias, stun_urls) {
         m.rid === rid &&
         m.c === c &&
         m.prev === (await digest(init)) &&
-        m.exp > now() &&
-        m.exp <= now() + 330 &&
         tag === (await mac(invite, accept, m)),
     );
+    check(m.exp > now() && m.exp <= now() + 330, "配对邀请已过期或本机时钟偏差过大，请重新生成配对码");
     await verify(m.ed, accept, m);
     check(
       m.node === (await keyId("ln1_", m.ed)) &&
@@ -318,10 +353,9 @@ async function acceptAnswer(m, profile, keys, offer, c, pair) {
       m.from === node_id &&
       m.to === device_id &&
       m.sid === offer.sid &&
-      m.prev === (await digest(offer)) &&
-      m.exp > now() &&
-      m.exp <= now() + 60,
+      m.prev === (await digest(offer)),
   );
+  check(m.exp > now() && m.exp <= now() + 90, "信令回复已过期或本机时钟偏差过大，请检查系统时间后重试");
   await verify(identity.ed, domain, m);
   const { enc, ct, sig, ...aad } = m;
   const data = parse(string(await openBox(keys, domain, canonical(aad), enc, ct)));
@@ -540,7 +574,7 @@ async function attemptPeer({
     const gatherPromise = gather(pc, life);
     gatherPromise.catch(() => {});
     if (!ws) ws = direct ? directMailbox(direct, life) : await mailbox(signal_url, node_id, sid, life);
-    const sdp = await gatherPromise;
+    const sdp = trimOfferSdp(await gatherPromise);
     const domain = "loom/signal/1/offer";
     const outer = {
       t: "offer",
@@ -767,10 +801,9 @@ async function httpsSession(profile, keys, sid, c, pair, signal, persist) {
     },
     "welcome",
   );
+  check(caps.exp > now() && caps.exp <= now() + 90, "节点握手已过期或本机时钟偏差过大，请检查系统时间后重试");
   check(
     caps.origin === origin &&
-      caps.exp > now() &&
-      caps.exp <= now() + 60 &&
       caps.rpc === 1 &&
       caps.api === 1 &&
       caps.caps.includes("device_auth"),

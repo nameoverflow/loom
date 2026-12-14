@@ -4,6 +4,7 @@ import {
   canonical,
   invitation,
   fingerprint,
+  trimOfferSdp,
   openBox,
   sealBox,
   deviceKeys,
@@ -103,4 +104,23 @@ test("stage LAN, global IPv6 and STUN in that order from one authenticated answe
   };
   await installAnswer(remote, lines.join("\r\n"), new AbortController().signal);
   assert.deepEqual(seen, ["192.168.1.3", "2001:db8::a", "203.0.113.2"]);
+});
+test("trimOfferSdp drops relay and caps excess desktop candidates prioritizing UDP", async () => {
+  const fp = "sha-256 " + "22:".repeat(31) + "22";
+  const header = ["v=0", "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "a=fingerprint:" + fp];
+  const tcpCands = Array.from({ length: 12 }, (_, i) => `a=candidate:t${i} 1 tcp 1000 10.0.0.${i + 1} 9 typ host tcptype active`);
+  const udpCands = Array.from({ length: 10 }, (_, i) => `a=candidate:u${i} 1 udp 2000 192.168.2.${i + 1} 50000 typ host`);
+  const relay = "a=candidate:r0 1 udp 100 198.51.100.1 3478 typ relay";
+  const bloated = [...header, ...tcpCands, relay, ...udpCands, "a=end-of-candidates", ""].join("\r\n");
+  assert.throws(() => fingerprint(bloated));
+  const trimmed = trimOfferSdp(bloated);
+  assert.equal(fingerprint(trimmed), fp);
+  const kept = trimmed.split("\r\n").filter((l) => l.startsWith("a=candidate:"));
+  assert.equal(kept.length, 16);
+  assert.ok(kept.every((l) => !l.includes("typ relay")));
+  assert.equal(kept.filter((l) => l.includes(" udp ")).length, 10);
+  await assert.rejects(
+    invitation("L1-000G4-0R40M-30E20-9185G-R38E1W-QS@wss://a.example/v1/ws@extra"),
+    /配对码格式错误/,
+  );
 });
