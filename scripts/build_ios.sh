@@ -43,6 +43,10 @@ rm -rf "$OUT_APP"
 echo "==> Building Loom iOS binary ($BUNDLE_ID) with Sidra..."
 (cd "$IOS_DIR" && MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target ios-app --release -o "$OUT_APP")
 
+if [[ -f "$IOS_DIR/PrivacyInfo.xcprivacy" ]]; then
+  cp "$IOS_DIR/PrivacyInfo.xcprivacy" "$OUT_APP/PrivacyInfo.xcprivacy"
+fi
+
 echo "==> Bundling LXGW WenKai Lite fonts (Regular + Medium) into $OUT_APP/Fonts..."
 FONT_CACHE_DIR="$SIGN_HOME/.cache/loom/fonts/lxgw-wenkai-lite-v1.530"
 mkdir -p "$FONT_CACHE_DIR" "$OUT_APP/Fonts"

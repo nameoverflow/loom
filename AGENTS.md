@@ -81,6 +81,9 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl list de
   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl device info apps --device 00008150-001A74C23A52401C --bundle-id dev.loomd.app
 )
 
+# Remote iOS OTA update via TestFlight Internal (auto-bumps build number, signs, uploads, waits for VALID)
+./scripts/upload_testflight.sh
+
 # Re-embed starter skills (after skills/ changes)
 python3 scripts/embed_skills.py
 
