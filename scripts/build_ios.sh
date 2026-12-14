@@ -138,6 +138,10 @@ for path in candidates:
     except Exception:
         continue
     ent = pl.get("Entitlements") or {}
+    # Local device builds sign with `get-task-allow=true` and install via devicectl;
+    # skip App Store / TestFlight distribution profiles (`beta-reports-active` or no `get-task-allow`).
+    if ent.get("beta-reports-active") or not ent.get("get-task-allow", False):
+        continue
     app_id = ent.get("application-identifier", "")
     teams = pl.get("TeamIdentifier") or []
     if team_id and team_id not in teams:
