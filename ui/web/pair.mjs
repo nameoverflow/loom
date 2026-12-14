@@ -71,9 +71,26 @@ function address(r) {
   );
   return r;
 }
+export function normalizeFallbackUrl(raw) {
+  const t = typeof raw === "string" ? raw.trim() : "";
+  return t.length > 8 && t.endsWith("/") ? t.slice(0, -1) : t;
+}
+export function fallbackUrlValid(raw) {
+  const u = normalizeFallbackUrl(raw);
+  if (!u || !u.startsWith("https://") || u.length > 200) return false;
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false;
+    if (parsed.href !== parsed.origin + "/") return false;
+    if (typeof location !== "undefined" && location?.origin && parsed.origin === location.origin) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 export async function invitation(input) {
   const text = input.trim();
-  let qr, k, r;
+  let qr, k, r, fallback_url = "";
   if (text.startsWith("loom://pair/v1#")) {
     qr = parse(string(decode(text.slice("loom://pair/v1#".length))));
     check(qr.v === 1 && qr.exp > now() && qr.exp <= now() + 330, "二维码已过期或格式错误");
@@ -81,6 +98,10 @@ export async function invitation(input) {
     r = qr.r;
     check((await keyId("ln1_", qr.ed)) === qr.n);
     decode(qr.x, 32);
+    if (qr.fb !== undefined) {
+      fallback_url = normalizeFallbackUrl(qr.fb);
+      check(!fallback_url || fallbackUrlValid(fallback_url), "二维码中的备用 HTTPS 地址无效");
+    }
   } else {
     const [code, signal, ...rest] = text.split("@");
     check(!rest.length, "配对码格式错误，请确认只粘贴了一次完整配对码");
@@ -94,7 +115,7 @@ export async function invitation(input) {
   }
   const rid = encode((await hash(join("loom/1/invite", k))).slice(0, 16));
   check(!qr || qr.rid === rid);
-  return { rid, r: address(r), k, qr };
+  return { rid, r: address(r), k, qr, fallback_url };
 }
 const publicBytes = async (pair) => new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
 export async function deviceKeys() {
@@ -265,8 +286,11 @@ async function mailbox(r, room, sid, signal) {
     throw e;
   }
 }
-async function introduce(invite, keys, sid, c, signal, alias, stun_urls) {
+async function introduce(invite, keys, sid, c, signal, alias, stun_urls, manualFallback = "") {
   const { rid, r, qr } = invite;
+  const normManualFb = normalizeFallbackUrl(manualFallback);
+  check(!normManualFb || fallbackUrlValid(normManualFb), "备用 HTTPS 地址需为不含路径的 https:// 域名");
+  const effFallback = normManualFb || normalizeFallbackUrl(invite.fallback_url || "");
   const direct = r.startsWith("https:");
   const ws = direct ? httpsMailbox(r, signal) : await mailbox(r, "i_" + rid, sid, signal);
   try {
@@ -315,6 +339,7 @@ async function introduce(invite, keys, sid, c, signal, alias, stun_urls) {
       signal_url: r,
       stun_urls,
       policy: "direct_only",
+      ...(effFallback ? { fallback_url: effFallback } : {}),
     };
     return { profile, ws, rid, prev: await digest(reply), s: m.s };
   } catch (e) {
@@ -512,17 +537,61 @@ function directMailbox(origin, signal) {
     },
   };
 }
-export async function connectPeer(options) {
-  const { profile, invite, signal } = options;
-  if (!invite && profile?.signal_url?.startsWith("wss:") && profile.direct_url) {
+// Pure three-tier router shared by Web standalone shell and deterministic tests:
+//   1. LAN direct (`canLan`)
+//   2. P2P WebRTC (short timeout when `hasFallback` is true; unchanged 18s when false)
+//   3. Optional `fallback_url` HTTPS + SSE (only when `hasFallback` is true and not REVOKED/IDENTITY/aborted)
+export async function routeThreeTierWeb({ canLan, hasFallback, signal, tryLan, tryP2p, tryFallback }) {
+  signal?.throwIfAborted();
+  if (canLan) {
     try {
-      return await attemptPeer(options, profile.direct_url);
+      return await tryLan();
     } catch (err) {
-      signal.throwIfAborted();
-      if (err.code === "REVOKED" || err.code === "IDENTITY") throw err;
+      signal?.throwIfAborted();
+      if (err?.code === "REVOKED" || err?.code === "IDENTITY") throw err;
     }
   }
-  return attemptPeer(options);
+  signal?.throwIfAborted();
+  try {
+    return await tryP2p(Boolean(hasFallback));
+  } catch (err) {
+    signal?.throwIfAborted();
+    if (err?.code === "REVOKED" || err?.code === "IDENTITY") throw err;
+    if (!hasFallback) throw err;
+    return await tryFallback();
+  }
+}
+
+export async function probeDirectPeer(options) {
+  const { profile, signal } = options;
+  if (!profile?.signal_url?.startsWith("wss:")) fail("仅支持直连探测", "OFFLINE");
+  return routeThreeTierWeb({
+    canLan: Boolean(profile.direct_url),
+    hasFallback: false,
+    signal,
+    tryLan: () => attemptPeer(options, profile.direct_url, 2000),
+    tryP2p: () => attemptPeer(options, undefined, options.p2pProbeTimeoutMs ?? 4500),
+    tryFallback: () => fail("no fallback", "OFFLINE"),
+  });
+}
+
+export async function connectPeer(options) {
+  const { profile, invite, signal } = options;
+  const isWssResume = !invite && profile?.signal_url?.startsWith("wss:");
+  const fbOrigin = isWssResume ? normalizeFallbackUrl(profile.fallback_url || "") : "";
+  const hasFallback = isWssResume && fallbackUrlValid(fbOrigin);
+  return routeThreeTierWeb({
+    canLan: Boolean(isWssResume && profile.direct_url),
+    hasFallback,
+    signal,
+    tryLan: () => attemptPeer(options, profile.direct_url, 2000),
+    tryP2p: (tight) =>
+      attemptPeer(options, undefined, tight ? (options.p2pFallbackTimeoutMs ?? 5000) : 18000),
+    tryFallback: () => {
+      options.stage?.("切换备用 HTTPS");
+      return fallbackHttpsPeer(profile, options.keys, fbOrigin, signal, options.fetchImpl);
+    },
+  });
 }
 async function attemptPeer({
   profile,
@@ -530,11 +599,12 @@ async function attemptPeer({
   invite,
   alias = "",
   stuns = [],
+  fallback_url = "",
   persist,
   signal,
   stage = () => {},
-}, direct) {
-  const timeout = AbortSignal.timeout(direct ? 2000 : 18000);
+}, direct, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs ?? (direct ? 2000 : 18000));
   const life = AbortSignal.any([signal, timeout]);
   const sid = random(),
     c = random();
@@ -547,7 +617,7 @@ async function attemptPeer({
       fail("此浏览器不支持 WebRTC", "PLATFORM");
     stage(phase);
     if (invite) {
-      pair = await introduce(invite, keys, sid, c, life, alias, stuns);
+      pair = await introduce(invite, keys, sid, c, life, alias, stuns, fallback_url);
       ({ ws, profile } = pair);
     }
     const { node_id, device_id, identity, signal_url, stun_urls } = profile;
@@ -737,30 +807,52 @@ export async function storedKeys() {
   }
 }
 
-// This transport is selected only by an HTTPS invitation. It never handles
-// WebRTC failure. All URI construction and credentials are per paired origin.
-function httpsMailbox(r, signal) {
-  const { origin } = new URL(address(r));
-  check(origin !== location.origin, "独立静态壳不能接收配对或业务请求");
+// Direct-TLS HTTPS mailbox (`isFallback = false`, credentials omit) and paired
+// reverse-proxy / Cloudflare Tunnel fallback HTTPS mailbox (`isFallback = true`,
+// credentials include for CF_Authorization cookie reuse + anti-loop CF Access errors).
+function httpsMailbox(r, signal, { originOverride = "", isFallback = false, fetchImpl = fetch } = {}) {
+  const origin = isFallback ? normalizeFallbackUrl(originOverride) : new URL(address(r)).origin;
+  if (isFallback) check(fallbackUrlValid(origin), "备用 HTTPS 地址无效");
+  if (typeof location !== "undefined" && location?.origin)
+    check(origin !== location.origin, "独立静态壳不能接收配对或业务请求");
   return {
     close() {},
     async exchange(message) {
       const url =
-        message.t === "pair.init"
+        !isFallback && message.t === "pair.init"
           ? r
           : origin + (message.t === "hello" ? "/api/session/challenge" : "/api/session/open");
-      const res = await fetch(url, {
-        method: "POST",
-        signal,
-        body: canonical(message),
-        headers: { "Content-Type": "application/json" },
-        redirect: "error",
-        credentials: "omit",
-        referrerPolicy: "no-referrer",
-        cache: "no-store",
-      });
-      if (res.status === 401) fail("设备未授权，邀请已失效或设备已撤销", "AUTH");
-      if (!res.ok) fail("无法与 HTTPS 节点会合", "OFFLINE");
+      let res;
+      try {
+        res = await fetchImpl(url, {
+          method: "POST",
+          signal,
+          body: canonical(message),
+          headers: { "Content-Type": "application/json" },
+          redirect: "error",
+          credentials: isFallback ? "include" : "omit",
+          referrerPolicy: "no-referrer",
+          cache: "no-store",
+        });
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        fail(
+          isFallback
+            ? "无法连接备用 HTTPS（如已启用 Cloudflare Access，请先打开 " + origin + " 完成登录后重试）"
+            : "无法与 HTTPS 节点会合",
+          "OFFLINE",
+        );
+      }
+      const ctype = res.headers.get("content-type") || "";
+      if (isFallback && (res.status === 403 || ctype.includes("text/html"))) {
+        fail("备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试", "CF_AUTH");
+      }
+      if (res.status === 401) {
+        const errText = await res.text().catch(() => "");
+        if (errText.includes("REVOKED")) fail("此设备已被撤销，请重新配对", "REVOKED");
+        fail("设备未授权，邀请已失效或设备已撤销", "AUTH");
+      }
+      if (!res.ok) fail(isFallback ? "备用 HTTPS 节点暂不可达" : "无法与 HTTPS 节点会合", "OFFLINE");
       const reply = parse(await res.text());
       check(reply.sid === message.sid);
       return reply;
@@ -768,10 +860,19 @@ function httpsMailbox(r, signal) {
   };
 }
 
-async function httpsSession(profile, keys, sid, c, pair, signal, persist) {
+async function httpsSession(
+  profile,
+  keys,
+  sid,
+  c,
+  pair,
+  signal,
+  persist,
+  { originOverride = "", isFallback = false, fetchImpl = fetch } = {},
+) {
   const { node_id: node, device_id: device, identity, signal_url: r } = profile;
-  const origin = new URL(r).origin;
-  const ws = httpsMailbox(r, signal);
+  const origin = isFallback ? normalizeFallbackUrl(originOverride) : new URL(r).origin;
+  const ws = httpsMailbox(r, signal, { originOverride: origin, isFallback, fetchImpl });
   const base = { id: 0, path: "https", node, device, sid };
   const exchange = async (t, extra, expected) => {
     const m = await sign(keys, "loom/https/1/" + t, { ...base, t, ...extra });
@@ -819,7 +920,14 @@ async function httpsSession(profile, keys, sid, c, pair, signal, persist) {
   return { caps, sid, origin, renewAt: performance.now() + 720000 };
 }
 const std64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
-async function signedRequest(auth, keys, path, init, signal) {
+async function signedRequest(
+  auth,
+  keys,
+  path,
+  init,
+  signal,
+  { credentials = "omit", fetchImpl = fetch } = {},
+) {
   const uri = new URL(path, auth.origin);
   check(
     uri.origin === auth.origin &&
@@ -863,16 +971,78 @@ async function signedRequest(auth, keys, path, init, signal) {
   for (const [k, v] of new Headers(init.headers))
     if (["accept", "content-type", "if-none-match", "range", "if-range", "last-event-id"].includes(k))
       headers.set(k, v);
-  return fetch(uri, {
+  return fetchImpl(uri, {
     method,
     body: init.body,
     signal,
     headers,
-    credentials: "omit",
+    credentials,
     redirect: "error",
     referrerPolicy: "no-referrer",
     cache: "no-store",
   });
+}
+export async function fallbackHttpsPeer(profile, keys, fallbackOrigin, signal, fetchImpl = fetch) {
+  const origin = normalizeFallbackUrl(fallbackOrigin);
+  check(fallbackUrlValid(origin), "备用 HTTPS 地址无效");
+  const start = performance.now();
+  const life = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
+  let auth = await httpsSession(profile, keys, random(), random(), null, life, null, {
+    originOverride: origin,
+    isFallback: true,
+    fetchImpl,
+  });
+  let renewing;
+  const end = new AbortController();
+  const renewLease = () => {
+    renewing ??= httpsSession(
+      profile,
+      keys,
+      random(),
+      random(),
+      null,
+      AbortSignal.any([signal, end.signal, AbortSignal.timeout(10000)]),
+      null,
+      { originOverride: origin, isFallback: true, fetchImpl },
+    ).finally(() => (renewing = null));
+    return renewing;
+  };
+  return {
+    auth,
+    profile,
+    path: { type: "fallback-https", rtt: Math.max(0, Math.round(performance.now() - start)) },
+    close() {
+      end.abort();
+    },
+    async refresh() {
+      if (end.signal.aborted || signal.aborted) return;
+      if (performance.now() >= auth.renewAt) auth = await renewLease();
+    },
+    async send(path, init, cancel) {
+      const local = AbortSignal.any([cancel, end.signal, signal]);
+      if (performance.now() >= auth.renewAt) auth = await renewLease();
+      const sendOnce = () => signedRequest(auth, keys, path, init, local, { credentials: "include", fetchImpl });
+      let res = await sendOnce();
+      const ctype = res.headers.get("content-type") || "";
+      if (res.status === 403 || ctype.includes("text/html")) {
+        fail("备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试", "CF_AUTH");
+      }
+      if (res.status === 401) {
+        const errText = await res.clone().text().catch(() => "");
+        if (errText.includes("REVOKED")) fail("此设备已被撤销，请重新配对", "REVOKED");
+        // Ephemeral fallback session expired or node reloaded: transparently re-handshake once.
+        auth = await renewLease();
+        const method = (init.method || "GET").toUpperCase();
+        if (method === "GET" || method === "HEAD") {
+          res = await sendOnce();
+          if (res.status === 403 || (res.headers.get("content-type") || "").includes("text/html")) {
+            fail("备用 HTTPS 需要鉴权（如 Cloudflare Access），请先打开 " + origin + " 完成登录后重试", "CF_AUTH");
+          }
+        }
+      }
+      return res;
+    },
+  };
 }
 async function httpsPeer(profile, keys, sid, c, pair, signal, life, persist) {
   const start = performance.now();

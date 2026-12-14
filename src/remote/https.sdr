@@ -1,21 +1,24 @@
-/// Explicit, node-terminated HTTPS. This listener has no local, legacy,
-/// supervisor or worker routes. Sessions cannot outlive the process or ACL.
+/// Explicit, node-terminated HTTPS (`startHttps`) and reverse-proxy / Cloudflare
+/// Tunnel paired fallback HTTPS (`PairedFallbackLayer`) sharing one Ed25519
+/// session + RFC 9421 verification engine. Sessions cannot outlive the process or ACL.
 use std.codec.*
 use std.conc.*
 use std.list.{listAny, listFilter, listLen}
 use std.control.findMap
-use std.str.{intToStr, parseInt, strStartsWith, strEndsWith}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strSplitChar, strStartsWith, strTrim}
 use sys.time.{sleepMs, monotonicMs}
 use sys.fs.{withMmap, mmapSliceToString, mmapLen}
 use crypto_sdr.{base64Encode, base64Decode}
 use crypto_box.edVerify
 use net_sdr.http.parseUrl
 use net_sdr.tls.{tlsListen, tlsHandshake, tlsClose, tlsListenerClose, tlsAccept, tlsDiscard}
-use web_sdr.core.{Service, Request, Get, Post, Options, Response, BodyStream, BodyFile, methodToString, headersGet, headersGetAll, immBytesToString, responseEmpty, responseJsonRaw, responseSetHeader}
+use web_sdr.core.{Layer, Service, Request, Get, Post, Options, Response, BodyStream, BodyFile, methodToString, headersGet, headersGetAll, immBytesToString, responseEmpty, responseJsonRaw, responseSetHeader}
 use web_sdr.server.{serveStreamWithHooks, serverConfig, ServerConfig}
 use webui.static.WebState
-use types.DirectTls
-use loom_wire.node_protocol.{canonical, directOriginValid}
+use store.loadConfig
+use util.toLowerAscii
+use types.{DirectTls, LoomConfig}
+use loom_wire.node_protocol.{canonical, directOriginValid, fallbackUrlValid, normalizeFallbackUrl}
 use remote.identity.*
 use remote.pair.*
 use remote.session.*
@@ -25,6 +28,32 @@ use remote.dispatch.serveBusiness
 
 data Lease { session: Session, nonces: MVar (List (String, Int)) }
 data Endpoint { signal: Option SignalService, web: WebState, ctx: Context, origin: String, origins: List String, leases: MVar (List Lease), limit: Int }
+data FallbackEndpoint { ctx: Context, fallbackUrl: String, leases: MVar (List Lease), limit: Int }
+
+def fallbackRegistry: MVar (List (String, FallbackEndpoint)) = mvarNew(Nil)
+
+pub def registerFallbackEndpoint(dataDir: String, ctx: Context, fallbackUrl: String, maxPeers: Int): Void = {
+    let ep = FallbackEndpoint {
+        ctx: ctx,
+        fallbackUrl: normalizeFallbackUrl(fallbackUrl),
+        leases: mvarNew(Nil),
+        limit: if (maxPeers > 0) maxPeers else 8,
+    };
+    let old = mvarTake(fallbackRegistry);
+    let cleaned = listFilter(old, ((dir, _)) -> dir != dataDir);
+    mvarPut(fallbackRegistry, Cons((dataDir, ep), cleaned))
+}
+
+pub def unregisterFallbackEndpoint(dataDir: String): Void = {
+    let old = mvarTake(fallbackRegistry);
+    mvarPut(fallbackRegistry, listFilter(old, ((dir, _)) -> dir != dataDir))
+}
+
+def lookupFallbackEndpoint(dataDir: String): Option FallbackEndpoint =
+    findMap(mvarRead(fallbackRegistry), (pair: (String, FallbackEndpoint)) -> match pair {
+        (dir, ep) if (dir == dataDir && atomicLoad(ep.ctx.stopped) == 0) -> Some(ep),
+        _ -> None,
+    })
 
 pub def originOf(tls: DirectTls): Result String String = {
     let origin = match tls.urls { Cons(o, Nil) -> Ok(o), _ -> Err("configure one TLS origin") }?;
@@ -35,17 +64,21 @@ def ticketFor(ep: Endpoint, rid: String): Result Ticket String =
     match findMap(mvarRead(ep.ctx.tickets), (t: Ticket) -> if (t.rid == rid && active(t) && t.url == ep.origin + "/v1/handshake") Some(t) else None) {
         Some(t) -> Ok(t), None -> Err("invitation unavailable"),
     }
-def challenge(ep: Endpoint, m: Value): Result String String = {
-    let ctx = ep.ctx;
+def challengeWith(
+    ctx: Context,
+    leasesBox: MVar (List Lease),
+    limit: Int,
+    expectedOrigin: String,
+    ticket: Option Ticket,
+    m: Value
+): Result String String = {
     let sid = field(m, "sid");
-    let rid = field(m, "rid");
     let id = field(m, "device");
     let c = field(m, "c");
     let _ = decode(sid, 16)?;
     let _ = decode(c, 16)?;
-    require(field(m, "origin") == ep.origin && field(m, "t") == "hello" && number(m, "exp") > seconds()
+    require(field(m, "origin") == expectedOrigin && field(m, "t") == "hello" && number(m, "exp") > seconds()
         && number(m, "exp") <= seconds() + 90, "challenge expired")?;
-    let ticket = if (rid == "") None else Some(ticketFor(ep, rid)?);
     let (device, prev, s) = match ticket {
         Some(t) -> {
             let p = claim(t, sid)?;
@@ -54,25 +87,32 @@ def challenge(ep: Endpoint, m: Value): Result String String = {
         },
         None -> (lookupDevice(ctx.access, id)?, "", ""),
     };
-    require(device.revoked == 0, "revoked")?;
-    let a = Attempt { candidates: Nil, principal: Principal { node: ctx.root.id, device: device, sid: sid }, transport: ep.origin,
+    require(device.revoked == 0, "REVOKED")?;
+    let a = Attempt { candidates: Nil, principal: Principal { node: ctx.root.id, device: device, sid: sid }, transport: expectedOrigin,
         ticket: ticket, prev: prev, c: c, s: s, sdp: "", expires: monotonicMs() + 60000 };
     let session = newSession(ctx, a);
     let _ = mvarTake(session.control);
     mvarPut(session.control, AwaitHello(prev));
     let reply = control(session, m)?;
     once(ctx.access, sid)?;
-    let leases = listFilter(mvarTake(ep.leases), (l: Lease) -> live(l.session));
-    let allowed = listLen(leases) < ep.limit * 4;
+    let leases = listFilter(mvarTake(leasesBox), (l: Lease) -> live(l.session));
+    let allowed = listLen(leases) < limit * 4;
     let lease = Lease { session: session, nonces: mvarNew(Nil) };
-    mvarPut(ep.leases, if (allowed) Cons(lease, leases) else leases);
+    mvarPut(leasesBox, if (allowed) Cons(lease, leases) else leases);
     require(allowed, "busy")?;
     Ok(reply)
 }
-def findLease(ep: Endpoint, sid: String): Result Lease String =
-    match findMap(mvarRead(ep.leases), (l: Lease) -> if (l.session.attempt.principal.sid == sid && live(l.session)) Some(l) else None) {
+def challenge(ep: Endpoint, m: Value): Result String String = {
+    let rid = field(m, "rid");
+    let ticket = if (rid == "") None else Some(ticketFor(ep, rid)?);
+    challengeWith(ep.ctx, ep.leases, ep.limit, ep.origin, ticket, m)
+}
+def findLeaseIn(leasesBox: MVar (List Lease), sid: String): Result Lease String =
+    match findMap(mvarRead(leasesBox), (l: Lease) -> if (l.session.attempt.principal.sid == sid && live(l.session)) Some(l) else None) {
         Some(l) -> Ok(l), None -> Err("expired session"),
     }
+def findLease(ep: Endpoint, sid: String): Result Lease String =
+    findLeaseIn(ep.leases, sid)
 def handshake(ep: Endpoint, path: String, raw: String): Result String String = {
     require(strLen(raw) <= 4096, "control frame too large")?;
     let m = record(raw)?;
@@ -99,10 +139,12 @@ def markNonce(l: Lease, n: String): Result Void String = {
 }
 /// Fixed RFC 9421 profile. Match the entire serialized signature input before
 /// verifying. A duplicated field cannot change the interpretation of the base.
-def authenticated(ep: Endpoint, req: Request): Result Session String = {
+def authenticatedIn(leasesBox: MVar (List Lease), req: Request): Result Session String = {
     let sid = header(req, "loom-session")?;
-    let lease = findLease(ep, sid)?;
+    let lease = findLeaseIn(leasesBox, sid)?;
     let s = lease.session;
+    let dev = s.attempt.principal.device;
+    if (!authorized(s.ctx.access, dev)) Err("REVOKED")? else ();
     require(ready(s), "unauthorized")?;
     let created = header(req, "loom-created")?;
     let nonce = header(req, "loom-nonce")?;
@@ -112,15 +154,18 @@ def authenticated(ep: Endpoint, req: Request): Result Session String = {
     let params = "(\"@method\" \"@target-uri\" \"content-digest\" \"loom-session\");created=" + created + ";nonce=\"" + nonce + "\";alg=\"ed25519\"";
     let content = "sha-256=:" + base64Encode(hashBytes(body(req))) + ":";
     require(header(req, "signature-input")? == "loom=" + params && header(req, "content-digest")? == content, "signature input")?;
-    let msg = "\"@method\": " + methodToString(req.parts.method) + "\n\"@target-uri\": " + ep.origin + target(req)
+    let boundOrigin = s.attempt.transport;
+    let msg = "\"@method\": " + methodToString(req.parts.method) + "\n\"@target-uri\": " + boundOrigin + target(req)
         + "\n\"content-digest\": " + content + "\n\"loom-session\": " + sid + "\n\"@signature-params\": " + params;
     let signature = header(req, "signature")?;
     require(strLen(signature) == 95 && strStartsWith(signature, "loom=:") && strEndsWith(signature, ":"), "signature format")?;
     let sig = base64Decode(strSlice(signature, 6, 94))?;
-    require(edVerify(decode(s.attempt.principal.device.ed, 32)?, msg, sig), "bad signature")?;
+    require(edVerify(decode(dev.ed, 32)?, msg, sig), "bad signature")?;
     markNonce(lease, nonce)?;
     Ok(s)
 }
+def authenticated(ep: Endpoint, req: Request): Result Session String =
+    authenticatedIn(ep.leases, req)
 def process(ep: Endpoint, r: Request): Result Response String = {
     let path = r.parts.path;
     let method = r.parts.method;
@@ -160,6 +205,148 @@ instance Service Endpoint Request Response {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Reverse-Proxy / Cloudflare Tunnel Paired Fallback HTTPS Layer (`src/webui.sdr`)
+// ---------------------------------------------------------------------------
+
+def firstHeaderHost(raw: String): String = match strSplitChar(raw, ',') {
+    Cons(first, _) -> toLowerAscii(strTrim(first)),
+    Nil -> "",
+}
+
+def fallbackRequestMatchesOrigin(req: Request, candidateOrigin: String): Bool = {
+    let authority = toLowerAscii(strSlice(candidateOrigin, 8, strLen(candidateOrigin)));
+    let fwdHost = match headersGet(req.parts.headers, "x-forwarded-host") {
+        Some(h) -> firstHeaderHost(h),
+        None -> "",
+    };
+    let directHost = match headersGet(req.parts.headers, "host") {
+        Some(h) -> toLowerAscii(strTrim(h)),
+        None -> "",
+    };
+    (fwdHost != "" && fwdHost == authority) || (directHost != "" && directHost == authority)
+}
+
+def fallbackCorsOriginAllowed(req: Request, cfg: LoomConfig, origin: String): Bool = {
+    let sameHost = match headersGet(req.parts.headers, "host") {
+        Some(h) -> {
+            let lh = toLowerAscii(strTrim(h));
+            let lo = toLowerAscii(origin);
+            lo == "http://" + lh || lo == "https://" + lh
+        },
+        None -> false,
+    };
+    let sameFwd = match headersGet(req.parts.headers, "x-forwarded-host") {
+        Some(h) -> {
+            let fh = firstHeaderHost(h);
+            fh != "" && toLowerAscii(origin) == "https://" + fh
+        },
+        None -> false,
+    };
+    let inTls = match cfg.remote.tls {
+        Some(tls) -> listAny(tls.origins, (o: String) -> o == origin),
+        None -> false,
+    };
+    sameHost
+        || sameFwd
+        || origin == "https://app.loomd.dev"
+        || listAny(cfg.allowedWebOrigins, (o: String) -> o == origin)
+        || listAny(cfg.remote.allowedWebOrigins, (o: String) -> o == origin)
+        || inTls
+}
+
+def withFallbackCorsHeaders(resp: Response, originOpt: Option String): Response = {
+    let v0 = match headersGet(resp.headers, "cache-control") {
+        Some(_) -> resp,
+        None -> responseSetHeader(resp, "cache-control", "no-store"),
+    };
+    let v = responseSetHeader(v0, "vary", "Origin");
+    match originOpt {
+        None -> v,
+        Some(o) -> {
+            let c = responseSetHeader(v, "access-control-allow-origin", o);
+            let cred = responseSetHeader(c, "access-control-allow-credentials", "true");
+            let m = responseSetHeader(cred, "access-control-allow-methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS");
+            let h = responseSetHeader(m, "access-control-allow-headers",
+                "Content-Type, If-None-Match, Range, If-Range, Last-Event-ID, Content-Digest, Signature, Signature-Input, Loom-Session, Loom-Created, Loom-Nonce, CF-Access-Client-Id, CF-Access-Client-Secret");
+            responseSetHeader(h, "access-control-expose-headers", "ETag, Content-Range")
+        },
+    }
+}
+
+def isPairedFallbackRequest(req: Request): Bool = {
+    let path = req.parts.path;
+    let method = req.parts.method;
+    if (!strStartsWith(path, "/api/")) false
+    else if (path == "/api/session/challenge" || path == "/api/session/open")
+        method == Post || method == Options
+    else if (headersGet(req.parts.headers, "loom-session") != None) true
+    else if (method == Options) match headersGet(req.parts.headers, "access-control-request-headers") {
+        Some(hdrs) -> strContains(toLowerAscii(hdrs), "loom-session"),
+        None -> false,
+    } else false
+}
+
+def fallbackAuthErrorResponse(err: String): Response =
+    if (err == "REVOKED") responseJsonRaw(401, "{\"error\":\"REVOKED\"}")
+    else if (err == "expired session") responseJsonRaw(401, "{\"error\":\"expired_session\"}")
+    else responseJsonRaw(401, "{\"error\":\"unauthorized\"}")
+
+def processFallback(ep: FallbackEndpoint, web: WebState, req: Request): Result Response String = {
+    let path = req.parts.path;
+    let method = req.parts.method;
+    if (method == Options) Ok(responseEmpty(204))
+    else if (method == Post && path == "/api/session/challenge") {
+        let raw = body(req);
+        require(strLen(raw) <= 4096, "control frame too large")?;
+        let m = record(raw)?;
+        require(field(m, "rid") == "", "pairing not allowed on fallback")?;
+        let reqOrigin = normalizeFallbackUrl(field(m, "origin"));
+        require(fallbackUrlValid(reqOrigin), "invalid fallback origin")?;
+        let allowed = (ep.fallbackUrl != "" && reqOrigin == ep.fallbackUrl)
+            || fallbackRequestMatchesOrigin(req, reqOrigin);
+        require(allowed, "origin mismatch")?;
+        Ok(responseJsonRaw(200, challengeWith(ep.ctx, ep.leases, ep.limit, reqOrigin, None, m)?))
+    } else if (method == Post && path == "/api/session/open") {
+        let raw = body(req);
+        require(strLen(raw) <= 4096, "control frame too large")?;
+        let m = record(raw)?;
+        require(field(m, "t") == "finish", "unexpected control")?;
+        let l = findLeaseIn(ep.leases, field(m, "sid"))?;
+        Ok(responseJsonRaw(200, control(l.session, m)?))
+    } else {
+        let s = authenticatedIn(ep.leases, req)?;
+        serveBusiness(web, s, req)
+    }
+}
+
+pub data PairedFallbackLayer { PairedFallbackLayer }
+
+instance Layer PairedFallbackLayer WebState {
+    def applyLayer(_layer: PairedFallbackLayer, next: (Request, WebState) -> Response): (Request, WebState) -> Response =
+        (req: Request, st: WebState) ->
+            if (!isPairedFallbackRequest(req)) next(req, st)
+            else match lookupFallbackEndpoint(st.dataDir) {
+                None -> next(req, st),
+                Some(ep) -> {
+                    let originOpt = headersGet(req.parts.headers, "origin");
+                    let cfg = loadConfig(st.dataDir);
+                    let corsOk = match originOpt {
+                        None -> true,
+                        Some(o) -> fallbackCorsOriginAllowed(req, cfg, o),
+                    };
+                    if (!corsOk) responseEmpty(403)
+                    else {
+                        let resp = match processFallback(ep, st, req) {
+                            Ok(v) -> v,
+                            Err(e) -> fallbackAuthErrorResponse(e),
+                        };
+                        withFallbackCorsHeaders(resp, originOpt)
+                    }
+                },
+            }
 }
 
 pub def startHttps(ctx: Context, tls: DirectTls, web: WebState, maxPeers: Int, signal: Option SignalService): Result Void String = {

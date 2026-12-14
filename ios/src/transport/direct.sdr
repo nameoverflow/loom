@@ -1,11 +1,17 @@
 /// A mount chooses its transport once. A disconnected paired node retains its
-/// QUIC policy and never enters the legacy HTTP or cookie path.
-use transport.session.{Paired,startPairedCancelable,startPairedOfflineCancelable,redialWhenCancelable,current,suspect,changed,wakeNow}
+/// paired identity policy (LAN -> P2P QUIC -> optional Ed25519 fallback HTTPS)
+/// and never enters the legacy HTTP or cookie-auth path.
+use transport.session.{
+    Paired, ActiveLink, QuicActive, FallbackActive, FallbackLink,
+    startPairedActiveCancelable, startPairedActiveOfflineCancelable,
+    redialActiveWhenCancelable, currentActive, buildFallbackRequestHeadersJson,
+    suspect, changed, invalidate, wakeNow
+}
 use transport.network.{readInitialNetworkPathSnapshot}
 use loom_apple.session.Link
 use transport.state.pairsToHttpHeaders
 use transport.wire.{quicExchange,sseLoop,readFileSliceToByteString,download}
-use std.conc.{AtomicInt, atomicLoad, atomicNew, atomicStore, atomicAdd, spawn}
+use std.conc.{AtomicInt, atomicLoad, atomicNew, atomicStore, atomicAdd, mvarTake, mvarPut, spawn}
 use std.codec.{VObj, VArr, VBool, VInt, VStr}
 use std.list.{listFilter}
 use std.str.{strSplitChar}
@@ -27,7 +33,11 @@ use transport.state.{
     registerSseCancel, cancelSseEntry, recordDispatchedToBase, consumeDispatchedToBase, NetCellular, netPathFromSnapshot,
 }
 use transport.wire.{immCharsToByteString, base64EncodeStr}
-use transport.cf_auth.{nativeHttpRequest, nativeHttpAbort, runNativeSseLoop, cfChallengeSentinelStatus}
+use transport.cf_auth.{
+    nativeHttpRequest, nativeHttpAbort, runNativeSseLoop,
+    cfChallengeSentinelStatus, cfAuthFailedHttpStatus, cfAuthFailedJsonBody,
+    cfCookieClear, resolveCfAccessChallenge
+}
 use transport.cache.{readArtifactFromDiskCache, writeArtifactToDiskCache, isLikelyImageBytes, artifactCacheFileName}
 
 pub data DirectRuntime {
@@ -100,7 +110,7 @@ pub def mountedDirect(profile: NodeProfile, token: String, epoch: Int, cache: St
     }
 }
 
-pub def mountedPaired(profile:NodeProfile,link:Link,epoch:Int,cache:String):DirectRuntime = {
+pub def mountedPairedActive(profile:NodeProfile,link:ActiveLink,epoch:Int,cache:String):DirectRuntime = {
     let base = mountedDirect(NodeProfile { ..profile, origin:"" },"",epoch,cache);
     atomicStore(base.alive,1);
     let core = base.core;
@@ -109,11 +119,16 @@ pub def mountedPaired(profile:NodeProfile,link:Link,epoch:Int,cache:String):Dire
         _ -> (),
     };
     let alive = base.alive;
-    let session = startPairedCancelable(profile, link, core, alive, (p, cancelled) ->
-        redialWhenCancelable(p, readState(core).netPath.interfaceKind == NetCellular, () ->
+    let cfId = core.cfg.cfClientId;
+    let cfSec = core.cfg.cfClientSecret;
+    let session = startPairedActiveCancelable(profile, link, core, alive, (p, cancelled) ->
+        redialActiveWhenCancelable(p, readState(core).netPath.interfaceKind == NetCellular, cfId, cfSec, () ->
             atomicLoad(alive) == 1 && readState(core).foreground && readState(core).netPath.satisfied, cancelled));
     DirectRuntime { ..base,session:Some(session) }
 }
+
+pub def mountedPaired(profile:NodeProfile,link:Link,epoch:Int,cache:String):DirectRuntime =
+    mountedPairedActive(profile, QuicActive(link), epoch, cache)
 
 pub def mountedPairedOffline(profile:NodeProfile,epoch:Int,cache:String):DirectRuntime = {
     let base = mountedDirect(NodeProfile { ..profile, origin:"" },"",epoch,cache);
@@ -124,9 +139,11 @@ pub def mountedPairedOffline(profile:NodeProfile,epoch:Int,cache:String):DirectR
         _ -> (),
     };
     let alive = base.alive;
+    let cfId = core.cfg.cfClientId;
+    let cfSec = core.cfg.cfClientSecret;
     let initOnline = readState(core).netPath.satisfied;
-    let session = startPairedOfflineCancelable(profile, core, alive, initOnline, (p, cancelled) ->
-        redialWhenCancelable(p, readState(core).netPath.interfaceKind == NetCellular, () ->
+    let session = startPairedActiveOfflineCancelable(profile, core, alive, initOnline, (p, cancelled) ->
+        redialActiveWhenCancelable(p, readState(core).netPath.interfaceKind == NetCellular, cfId, cfSec, () ->
             atomicLoad(alive) == 1 && readState(core).foreground && readState(core).netPath.satisfied, cancelled));
     DirectRuntime { ..base,session:Some(session) }
 }
@@ -148,12 +165,72 @@ pub def directPath(path: String): Bool =
 
 def resourceSeq: AtomicInt = atomicNew(1000000000)
 
+def submitFallback(
+    p: Paired,
+    g: Int,
+    fb: FallbackLink,
+    id: Int,
+    method: String,
+    path: String,
+    headers: String,
+    payload: HttpPayload,
+    exportPath: String,
+    cancelled: () -> Bool
+): (Int, String) = {
+    let bodyRes = match payload {
+        PayloadText(s) -> Ok(s),
+        PayloadBytesStr(s) -> Ok(s),
+        PayloadFileSlice { fileHandleId: _, filePathStr, offset, len } ->
+            if (filePathStr == "" || len > 2097152) Err("文件不可用") else readFileSliceToByteString(filePathStr, offset, len),
+    };
+    if (cancelled()) (0, "OFFLINE")
+    else match bodyRes {
+        Err(e) -> (0, e),
+        Ok(rawBody) -> {
+            let runOnce = () -> match buildFallbackRequestHeadersJson(fb, method, path, rawBody, headers) {
+                Err(e) -> (0, e),
+                Ok(hdrJson) -> nativeHttpRequest(id, method, fb.origin + path, hdrJson, PayloadBytesStr(rawBody), 30000),
+            };
+            let (code0, body0) = runOnce();
+            let (code, body) = if (code0 == cfChallengeSentinelStatus() && !cancelled()) {
+                cfCookieClear(fb.origin);
+                let _ = mvarTake(fb.cfCookie);
+                mvarPut(fb.cfCookie, "");
+                match resolveCfAccessChallenge(fb.origin, body0) {
+                    Ok(freshCookie) -> {
+                        let _ = mvarTake(fb.cfCookie);
+                        mvarPut(fb.cfCookie, freshCookie);
+                        if (cancelled()) (0, "OFFLINE") else runOnce()
+                    },
+                    Err(_) -> (cfAuthFailedHttpStatus(), cfAuthFailedJsonBody()),
+                }
+            } else (code0, body0);
+            if (cancelled()) (0, "OFFLINE")
+            else if (code == cfChallengeSentinelStatus()) (cfAuthFailedHttpStatus(), cfAuthFailedJsonBody())
+            else if (code == 401) {
+                // Paired fallback 401 means ephemeral session lease expired or server reloaded (or device revoked).
+                // Invalidate to re-handshake transparently instead of logging the user out.
+                invalidate(p, g, true);
+                (0, "OFFLINE")
+            } else if (code == 0) {
+                suspect(p, g);
+                (0, "OFFLINE")
+            } else if (exportPath != "") {
+                if (code == 200) match writeFileAtomicMode(exportPath, body, 384) {
+                    Ok(_) -> (200, exportPath),
+                    Err(e) -> (0, e),
+                } else (0, "HTTP " + std.str.intToStr(code))
+            } else (code, body)
+        },
+    }
+}
+
 def submit(core:TransportCore,session:Option Paired,g:Int,id:Int,method:String,path:String,headers:String,
     payload:HttpPayload,exportPath:String):(Int,String) = match session {
     None -> nativeHttpRequest(id,method,core.cfg.apiBase+path,directHeaders(core.cfg.apiToken,headers),payload,30000),
-    Some(p) -> match current(p) {
+    Some(p) -> match currentActive(p) {
         None -> (0,"OFFLINE"),
-        Some(link) -> {
+        Some(QuicActive(link)) -> {
             let cancelled = () -> atomicLoad(p.epoch) != g || !contains(readState(core).dispatchedToBase,id);
             let body = match payload {
                 PayloadText(s) -> Ok(s), PayloadBytesStr(s) -> Ok(s),
@@ -171,6 +248,10 @@ def submit(core:TransportCore,session:Option Paired,g:Int,id:Int,method:String,p
                     Err(_) -> { if (!cancelled()) suspect(p,g); (0,"OFFLINE") },
                 },
             }
+        },
+        Some(FallbackActive(fb)) -> {
+            let cancelled = () -> atomicLoad(p.epoch) != g || !contains(readState(core).dispatchedToBase,id);
+            submitFallback(p, g, fb, id, method, path, headers, payload, exportPath, cancelled)
         },
     },
 }
@@ -258,7 +339,15 @@ pub def directHost(rt: DirectRuntime, base: HostBridge, picker: Bool -> Void): H
         httpSendFileSlice: (id,m,path,hdr,f,off,n) -> send(rt,id,m,path,hdr,PayloadFileSlice {
             fileHandleId: f, filePathStr: h.filePath(f), offset: off, len: n,
         }),
-        httpAbort: id -> if (consumeDispatchedToBase(core,id)) match rt.session { None -> nativeHttpAbort(id), _ -> () },
+        httpAbort: id -> if (consumeDispatchedToBase(core,id)) {
+            match rt.session {
+                None -> nativeHttpAbort(id),
+                Some(p) -> match currentActive(p) {
+                    Some(FallbackActive(_)) -> nativeHttpAbort(id),
+                    _ -> (),
+                },
+            }
+        },
         sseOpen: (id,path) -> {
             if (atomicLoad(rt.alive) == 0 || !directPath(path)) {
                 enqueueMainEvent(core, MtSseError { subId: id, err: "OFFLINE" })
@@ -272,9 +361,36 @@ pub def directHost(rt: DirectRuntime, base: HostBridge, picker: Bool -> Void): H
                     },
                     Some(p) -> {
                         let g = atomicLoad(p.epoch);
-                        match current(p) {
-                            Some(l) -> {
+                        match currentActive(p) {
+                            Some(QuicActive(l)) -> {
                                 let _ = spawn(() -> sseLoop(core,g,l.conn,id,path,flag,old -> suspect(p,old),true));
+                                ()
+                            },
+                            Some(FallbackActive(fb)) -> {
+                                let _ = spawn(() -> {
+                                    match buildFallbackRequestHeadersJson(fb, "GET", path, "", "{\"Accept\":\"text/event-stream\"}") {
+                                        Err(_) -> {
+                                            let _ = cancelSseEntry(core, id);
+                                            enqueueMainEvent(core, MtSseError { subId: id, err: "OFFLINE" })
+                                        },
+                                        Ok(hdrJson) -> {
+                                            runNativeSseLoop(core, id, fb.origin + path, hdrJson, flag, loginUrl -> {
+                                                cfCookieClear(fb.origin);
+                                                let _ = mvarTake(fb.cfCookie);
+                                                mvarPut(fb.cfCookie, "");
+                                                match resolveCfAccessChallenge(fb.origin, loginUrl) {
+                                                    Ok(freshCookie) -> {
+                                                        let _ = mvarTake(fb.cfCookie);
+                                                        mvarPut(fb.cfCookie, freshCookie);
+                                                        enqueueMainEvent(core, MtSseError { subId: id, err: "cf_auth_refreshed" })
+                                                    },
+                                                    Err(_) -> enqueueMainEvent(core, MtSseError { subId: id, err: "HTTP 511" }),
+                                                }
+                                            });
+                                            if (atomicLoad(p.epoch) == g) suspect(p, g)
+                                        },
+                                    }
+                                });
                                 ()
                             },
                             None -> { let _ = cancelSseEntry(core,id); enqueueMainEvent(core,MtSseError {subId:id,err:"OFFLINE"}) },
@@ -326,7 +442,7 @@ pub def drainDirect(rt: DirectRuntime, ui: Runtime, host: HostBridge, logout: ()
         if (atomicLoad(rt.alive) != 0) {
             match event {
                 MtHttpResp { reqId, status, body } -> {
-                    if (status == 401) { atomicStore(rt.alive,0); logout() }
+                    if (status == 401 && match rt.session { None -> true, Some(_) -> false }) { atomicStore(rt.alive,0); logout() }
                     else if (reqId >= 1000000000) {
                         for (id,path) in @rt.downloads {
                             if (id == reqId && (status != 200 || !exportFile(rt,path,body,host))) { fail() }

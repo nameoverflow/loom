@@ -1,8 +1,17 @@
-import { connectPeer, storedKeys, invitation, selectedPath } from "./pair.mjs";
+import {
+  connectPeer,
+  probeDirectPeer,
+  storedKeys,
+  invitation,
+  selectedPath,
+  normalizeFallbackUrl,
+  fallbackUrlValid,
+} from "./pair.mjs";
 import { createDataChannelTransport } from "./p2p.js";
 const pathLabels = {
   connecting: "正在重连",
   "paired-https": "HTTPS 直达",
+  "fallback-https": "备用 HTTPS",
   "lan-webrtc": "局域网直连",
   "ipv6-webrtc": "IPv6 直连",
   "p2p-webrtc": "P2P 直连",
@@ -155,9 +164,13 @@ export class NodeRuntime {
   #retry;
   #attempt = 0;
   #dialing = false;
+  #upgrading = false;
   #terminal = false;
   #ready = false;
   #retryFn = null;
+  #keys = null;
+  #fallbackUrlOverride = undefined;
+  #cfAuthCooldownUntil = 0;
   constructor(
     profile,
     epoch,
@@ -201,16 +214,28 @@ export class NodeRuntime {
     this.status = status;
     this.onStatus?.(status, this.rtt);
   }
-  async attach(keys, initial) {
-    this.check();
-    const profile = this.caps ? { ...this.profile, direct_url: this.caps.direct_url } : this.profile;
-    const peer = initial || (await connectPeer({ keys, profile, signal: this.signal }));
-    try {
-      this.check();
-    } catch (e) {
-      peer.close();
-      throw e;
+  setFallbackUrl(raw) {
+    this.#fallbackUrlOverride = normalizeFallbackUrl(raw);
+    this.#cfAuthCooldownUntil = 0;
+  }
+  #effectiveProfile() {
+    let effFb;
+    if (this.#fallbackUrlOverride !== undefined) {
+      effFb = this.#fallbackUrlOverride;
+    } else if (this.profile.fallback_url !== undefined) {
+      effFb = normalizeFallbackUrl(this.profile.fallback_url);
+    } else if (this.caps?.fallback_url && fallbackUrlValid(this.caps.fallback_url)) {
+      effFb = normalizeFallbackUrl(this.caps.fallback_url);
+    } else {
+      effFb = "";
     }
+    return {
+      ...this.profile,
+      ...(this.caps?.direct_url ? { direct_url: this.caps.direct_url } : {}),
+      ...(effFb ? { fallback_url: effFb } : { fallback_url: "" }),
+    };
+  }
+  #installTransport(peer, keys) {
     const transport = peer.send
       ? { send: peer.send, clear: peer.close, peer }
       : new P2pTransport(peer, (status, rtt) => {
@@ -225,27 +250,89 @@ export class NodeRuntime {
           }
           this.setStatus(status);
         });
+    const prev = this.#transport;
     this.#transport = transport;
-    if (!this.watchingNetwork && !peer.send) {
-      this.watchingNetwork = true;
-      const options = { signal: this.signal };
+    if (prev && prev !== transport) {
+      try {
+        prev.clear();
+      } catch {}
+    }
+    return transport;
+  }
+  async #tryUpgradeFromFallback(keys) {
+    if (
+      this.#upgrading ||
+      this.#dialing ||
+      this.#terminal ||
+      !this.#ready ||
+      this.signal.aborted ||
+      this.#transport?.peer?.path?.type !== "fallback-https" ||
+      (typeof document !== "undefined" && document.hidden) ||
+      (typeof navigator !== "undefined" && navigator.onLine === false)
+    )
+      return;
+    this.#upgrading = true;
+    try {
+      const upgraded = await probeDirectPeer({
+        keys,
+        profile: this.#effectiveProfile(),
+        signal: this.signal,
+      });
+      if (
+        this.signal.aborted ||
+        !this.#ready ||
+        this.#transport?.peer?.path?.type !== "fallback-https"
+      ) {
+        upgraded.close();
+        return;
+      }
+      this.#installTransport(upgraded, keys);
+      if (this.caps && this.caps.boot_id !== upgraded.auth.caps.boot_id) this.resetCursor = true;
+      this.caps = upgraded.auth.caps;
+      this.rtt = upgraded.path.rtt;
+      this.onConnected?.(this.caps);
+      this.setStatus(upgraded.path.type);
+    } catch {
+      // Keep the active fallback HTTPS link untouched if LAN/P2P is still unreachable.
+    } finally {
+      this.#upgrading = false;
+    }
+  }
+  async attach(keys, initial) {
+    this.check();
+    this.#keys = keys;
+    const profile = this.#effectiveProfile();
+    const peer =
+      initial || (await connectPeer({ keys, profile, signal: this.signal, fetchImpl: this.fetchImpl }));
+    try {
+      this.check();
+    } catch (e) {
+      peer.close();
+      throw e;
+    }
+    this.#installTransport(peer, keys);
+    if (!this.watchingNetwork && (!peer.send || peer.path.type === "fallback-https")) {
       const resume = () => {
-        if (document.hidden || this.#terminal || this.signal.aborted) return;
+        if ((typeof document !== "undefined" && document.hidden) || this.#terminal || this.signal.aborted)
+          return;
         clearTimeout(this.#retry);
         this.#attempt = 0;
         if (!this.#ready) return this.reconnect(keys, true);
+        if (this.#transport?.peer?.path?.type === "fallback-https") {
+          this.#transport.peer.refresh?.().catch(() => {});
+          this.#tryUpgradeFromFallback(keys);
+          return;
+        }
         this.#transport?.peer.refresh?.();
-        this.#transport?.rpc.resume();
+        this.#transport?.rpc?.resume();
       };
       const park = () => clearTimeout(this.#retry);
-      window.addEventListener("online", resume, options);
-      window.addEventListener("offline", park, options);
-      window.addEventListener("pageshow", resume, options);
-      document.addEventListener("visibilitychange", () => document.hidden ? park() : resume(), options);
-      this.signal.addEventListener("abort", park, { once: true });
+      this.#retryFn = resume;
+      this.#ensureWatchers(resume, park);
     }
     this.#ready = true;
     this.#attempt = 0;
+    this.#cfAuthCooldownUntil = 0;
     clearTimeout(this.#grace);
     this.#grace = null;
     this.reason = "";
@@ -263,10 +350,17 @@ export class NodeRuntime {
     window.addEventListener("offline", park, options);
     window.addEventListener("pageshow", resume, options);
     document.addEventListener("visibilitychange", () => (document.hidden ? park() : resume()), options);
+    const conn = navigator?.connection || navigator?.mozConnection || navigator?.webkitConnection;
+    if (conn && typeof conn.addEventListener === "function") {
+      try {
+        conn.addEventListener("change", resume, options);
+      } catch {}
+    }
     this.signal.addEventListener("abort", park, { once: true });
   }
   retryNow() {
     if (this.#terminal || this.signal.aborted) return;
+    this.#cfAuthCooldownUntil = 0;
     this.#retryFn?.();
   }
   recovering() {
@@ -281,11 +375,19 @@ export class NodeRuntime {
     }, 15000);
   }
   reconnect(keys, immediate = false) {
-    const parked = () => this.signal.aborted || this.#terminal || this.#ready ||
-      document.hidden || navigator.onLine === false;
+    const parked = () =>
+      this.signal.aborted ||
+      this.#terminal ||
+      this.#ready ||
+      (typeof document !== "undefined" && document.hidden) ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
     if (this.#dialing || parked()) return;
     clearTimeout(this.#retry);
     const base = Math.min(30000, 1000 * 2 ** Math.min(this.#attempt, 5));
+    const cooldownRem = Math.max(0, this.#cfAuthCooldownUntil - Date.now());
+    const delay = immediate
+      ? cooldownRem
+      : Math.max(cooldownRem, base * (0.75 + Math.random() * 0.5));
     this.#retry = setTimeout(async () => {
       if (parked() || this.#dialing) return;
       this.#dialing = true;
@@ -301,12 +403,17 @@ export class NodeRuntime {
           this.reason = err.message;
           if (err.code === "REVOKED") this.onRevoke?.();
           this.setStatus(err.code === "REVOKED" ? "revoked" : "identity");
+        } else if (err.code === "CF_AUTH") {
+          // Anti-loop protection: do not spin on Cloudflare Access / 403 failures.
+          this.#cfAuthCooldownUntil = Date.now() + 60000;
+          this.reason = err.message;
+          this.setStatus("offline");
         }
       } finally {
         this.#dialing = false;
         if (!parked()) this.reconnect(keys, this.#attempt === 0);
       }
-    }, immediate ? 0 : base * (0.75 + Math.random() * 0.5));
+    }, delay);
   }
   connectBackground(keys) {
     this.check();
@@ -327,8 +434,13 @@ export class NodeRuntime {
         if (this.status === "offline") this.setStatus("connecting");
         return this.reconnect(keys, true);
       }
+      if (this.#transport?.peer?.path?.type === "fallback-https") {
+        this.#transport.peer.refresh?.().catch(() => {});
+        this.#tryUpgradeFromFallback(keys);
+        return;
+      }
       this.#transport?.peer.refresh?.();
-      this.#transport?.rpc.resume();
+      this.#transport?.rpc?.resume();
     };
     const park = () => clearTimeout(this.#retry);
     this.#retryFn = triggerImmediate;
@@ -407,12 +519,18 @@ export class NodeRuntime {
     this.setStatus("offline");
     if (isPaired(this.profile) && keys?.signing && keys?.decrypt) {
       const resume = () => {
-        if (document.hidden || this.#terminal || this.signal.aborted) return;
+        if ((typeof document !== "undefined" && document.hidden) || this.#terminal || this.signal.aborted)
+          return;
         clearTimeout(this.#retry);
         this.#attempt = 0;
         if (!this.#ready) return this.reconnect(keys, true);
+        if (this.#transport?.peer?.path?.type === "fallback-https") {
+          this.#transport.peer.refresh?.().catch(() => {});
+          this.#tryUpgradeFromFallback(keys);
+          return;
+        }
         this.#transport?.peer.refresh?.();
-        this.#transport?.rpc.resume();
+        this.#transport?.rpc?.resume();
       };
       const park = () => clearTimeout(this.#retry);
       this.#retryFn = resume;
@@ -502,7 +620,37 @@ export class NodeRuntime {
       if (transport !== this.#transport) throw new DirectError("STALE", "连接已切换");
     } catch (err) {
       if (signal.aborted || err instanceof DirectError || transport !== this.#transport) throw err;
+      if (isPaired(this.profile) && (err.code === "REVOKED" || err.code === "IDENTITY")) {
+        this.#ready = false;
+        this.#terminal = true;
+        this.#transport = null;
+        transport.clear();
+        this.#media.clear();
+        this.#mediaBytes = 0;
+        this.reason = err.message;
+        if (err.code === "REVOKED") this.onRevoke?.();
+        this.setStatus(err.code === "REVOKED" ? "revoked" : "identity");
+        throw err;
+      }
+      if (isPaired(this.profile) && err.code === "CF_AUTH") {
+        this.#ready = false;
+        this.#transport = null;
+        transport.clear();
+        this.#cfAuthCooldownUntil = Date.now() + 60000;
+        this.reason = err.message;
+        this.setStatus("offline");
+        if (this.#keys) this.reconnect(this.#keys, false);
+        throw err;
+      }
       if (isPaired(this.profile) && err.code === "AUTH") {
+        if (transport.peer?.path?.type === "fallback-https") {
+          this.#ready = false;
+          this.#transport = null;
+          transport.clear();
+          this.recovering();
+          if (this.#keys) this.reconnect(this.#keys, true);
+          throw err;
+        }
         this.#ready = false;
         this.#transport?.clear();
         this.setStatus("auth");
@@ -511,12 +659,29 @@ export class NodeRuntime {
       // RPC pressure and individual timeouts are local to a stream.
       // Only the transport watchdog can retire the peer.
       if (transport.rpc) transport.rpc.probe();
-      else if (!isPaired(this.profile)) this.recovering();
+      else if (isPaired(this.profile) && transport.peer?.path?.type === "fallback-https") {
+        this.#ready = false;
+        this.#transport = null;
+        transport.clear();
+        this.recovering();
+        if (this.#keys) this.reconnect(this.#keys, false);
+      } else if (!isPaired(this.profile)) this.recovering();
       if (!["HEAD", "GET"].includes(init.method || "GET"))
         throw new DirectError("RESULT_UNCONFIRMED", "连接中断，写入结果待确认");
       throw err;
     }
     if (response.status === 401 || response.headers.get("content-type")?.includes("text/html")) {
+      if (isPaired(this.profile) && transport.peer?.path?.type === "fallback-https") {
+        if (!["HEAD", "GET"].includes(init.method || "GET")) {
+          throw new DirectError("RESULT_UNCONFIRMED", "会话已续期，写入结果待确认");
+        }
+        this.#ready = false;
+        this.#transport = null;
+        transport.clear();
+        this.recovering();
+        if (this.#keys) this.reconnect(this.#keys, false);
+        throw new DirectError("OFFLINE", "备用 HTTPS 会话重连中");
+      }
       this.#ready = false;
       this.#transport.clear();
       this.setStatus("auth");
@@ -946,8 +1111,15 @@ function formatNodeSubtitle(p, selected, runtime) {
     return stateText + " · " + suffix;
   }
   let base;
-  if (isPaired(p)) base = "加密直连配对 · " + suffix;
-  else if (p.mode === "embedded") base = "本机 · " + suffix;
+  if (isPaired(p)) {
+    let fbHost = "";
+    if (p.fallback_url && fallbackUrlValid(p.fallback_url)) {
+      try {
+        fbHost = new URL(normalizeFallbackUrl(p.fallback_url)).host;
+      } catch {}
+    }
+    base = "加密直连配对 · " + suffix + (fbHost ? " · 备用 " + fbHost : "");
+  } else if (p.mode === "embedded") base = "本机 · " + suffix;
   else {
     let host = p.origin || "";
     try {
@@ -986,6 +1158,7 @@ export async function startNodes(mount) {
   const devices = dialog.querySelector("[data-devices]");
   const code = add.querySelector("[name=invitation]");
   const name = add.querySelector("[name=pairAlias]");
+  const fallbackInput = add.querySelector("[name=fallbackUrl]");
   const stuns = add.querySelector("[name=stuns]");
   const video = add.querySelector("video");
   const scan = add.querySelector("[data-scan]");
@@ -1169,7 +1342,19 @@ export async function startNodes(mount) {
           edit(p);
           alias.focus();
         });
-      if (isPaired(p) && p.signal_url.startsWith("wss://"))
+      if (isPaired(p) && p.signal_url.startsWith("wss://")) {
+        button(actions, "备用地址", async () => {
+          const raw = prompt("备用 HTTPS 兜底地址（如 https://loom.example.com，留空清除）", p.fallback_url || "");
+          if (raw === null) return;
+          const norm = normalizeFallbackUrl(raw);
+          if (norm && !fallbackUrlValid(norm)) throw Error("备用 HTTPS 地址需为不含路径的 https:// 域名");
+          await profiles.write(p.node_id, { ...p, fallback_url: norm });
+          if (selected && current?.runtime) {
+            current.runtime.setFallbackUrl(norm);
+            if (current.runtime.status === "offline") current.runtime.retryNow();
+          }
+          await manage();
+        });
         button(actions, "信令", async () => {
           const url = prompt("自建 WSS 地址（连接时仍会核对原节点公钥）", p.signal_url)?.trim();
           if (!url) return;
@@ -1185,6 +1370,7 @@ export async function startNodes(mount) {
               .filter(Boolean),
           });
         });
+      }
       const delBtn = button(actions, "删除", async () => {
         if (!confirm("删除「" + p.alias + "」的本机草稿、发件箱和缓存？")) return;
         await invalidate(p, true);
@@ -1324,11 +1510,15 @@ export async function startNodes(mount) {
     );
     const partition = await openPartition(runtime);
     const persistProfileOnline = async (caps) => {
-      const profile = { ...p, last_ok_at: Date.now() };
+      const latest = (await profiles.read(p.node_id).catch(() => null)) || p;
+      const profile = { ...latest, last_ok_at: Date.now() };
       if (isPaired(p) && caps) {
-        if (p.boot_id && p.boot_id !== caps.boot_id) runtime.resetCursor = true;
+        if (latest.boot_id && latest.boot_id !== caps.boot_id) runtime.resetCursor = true;
         profile.boot_id = caps.boot_id;
         profile.direct_url = caps.direct_url || "";
+        if (latest.fallback_url === undefined && caps.fallback_url && fallbackUrlValid(caps.fallback_url)) {
+          profile.fallback_url = normalizeFallbackUrl(caps.fallback_url);
+        }
       } else if (!isPaired(p) && p.mode === "legacy") {
         profile.auth_required = Boolean(credential);
       }
@@ -1534,6 +1724,8 @@ export async function startNodes(mount) {
   const pair = action(async () => {
     stopScan();
     const invite = await invitation(code.value);
+    const manualFb = normalizeFallbackUrl(fallbackInput?.value || "");
+    if (manualFb && !fallbackUrlValid(manualFb)) throw Error("备用 HTTPS 地址需为不含路径的 https:// 域名");
     if (!confirm("通过 " + new URL(invite.r).host + " 配对？此设备可启动 Worker、修改设置和管理其他设备。")) return;
     const keys = await storedKeys();
     const controller = new AbortController();
@@ -1545,6 +1737,7 @@ export async function startNodes(mount) {
         keys,
         invite,
         alias: name.value,
+        fallback_url: manualFb,
         signal: controller.signal,
         stuns: stuns.value
           .split(",")
@@ -1564,6 +1757,7 @@ export async function startNodes(mount) {
       if (pendingAbort === controller) pendingAbort = null;
     }
     code.value = name.value = "";
+    if (fallbackInput) fallbackInput.value = "";
     try {
       await activate(peer.profile, keys, peer);
     } catch (e) {
@@ -1615,6 +1809,7 @@ export async function startNodes(mount) {
     cancelPending();
     stopScan();
     code.value = "";
+    if (fallbackInput) fallbackInput.value = "";
     devices.replaceChildren();
     token.value = "";
     error.textContent = "";
