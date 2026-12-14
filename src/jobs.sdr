@@ -28,7 +28,8 @@ use store.{
 use dev_tools.{httpRequestTool}
 use runtime.{
     RuntimeHub, bumpHubVersion, consumeJobStoppedIntent, getServerApiEndpoint, hasLiveJobChild,
-    registerJobChild, sendHubEvent, setTaskProgress, stopJobChild, unregisterJobChild, withIdLock,
+    isHubShuttingDown, registerJobChild, sendHubEvent, setTaskProgress, stopJobChild,
+    unregisterJobChild, withIdLock, withTaskSessionLock,
 }
 
 def parentDirOfExe(p: String): String = {
@@ -236,50 +237,55 @@ pub def startBgJob(
                 let _ = bumpHubVersion(hub);
                 let _ = spawn(() -> {
                     let waitRes = childWait(child);
-                    unregisterJobChild(hub, jobId);
-                    let wasStopped = consumeJobStoppedIntent(hub, jobId);
-                    let endTs = nowMs();
-                    let (finalStatus, code) = if (wasStopped) {
-                        ("stopped", -1)
-                    } else match waitRes {
-                        Ok(Exited(0)) -> ("exited", 0),
-                        Ok(Exited(c)) -> ("failed", c),
-                        Ok(Signaled(_)) -> ("failed", -1),
-                        Err(_) -> ("failed", -1),
-                    };
-                    let updated = BgJobRecord {
-                        ..jobRec,
-                        status: finalStatus,
-                        exitCode: code,
-                        updatedAtMs: endTs,
-                        endedAtMs: endTs,
-                    };
-                    let _ = saveBgJob(dataDir, updated);
-                    let _ = bumpHubVersion(hub);
-                    if (!wasStopped) {
-                        let tail = match readFile(logPath) {
-                            Ok(raw) -> compactJobTail(raw, 12, 800),
-                            Err(_) -> "",
-                        };
-                        let taskTag = if (tid != "") " [task=" + tid + "]" else "";
-                        let codeTag = if (code >= 0) " (exit=" + intToStr(code) + ")" else "";
-                        let line = "[job] " + jobId + " (" + jobRec.name + ") -> " + finalStatus + codeTag + taskTag
-                            + (if (tail != "") ": " + tail else "");
-                        let _ = appendNotification(dataDir, endTs, "job", line);
-                        if (tid != "") {
-                            let tsess = loadSession(dataDir, "task_" + tid);
-                            let _ = appendSessionEntry(dataDir, tsess, plainEntry(
-                                nextSeq(tsess.entries), endTs, tsess.generation, RoleSystem, line, "job_exit", jobId
-                            ));
+                    // During graceful drain/hot-reload or shutdown, leave the job marked `"running"`
+                    // on disk (and avoid calling `actorAsk` on a stopped stateActor) so the incoming
+                    // Loom process deterministically reconciles it as interrupted and wakes its Task.
+                    if (!isHubShuttingDown(hub)) {
+                        unregisterJobChild(hub, jobId);
+                        let wasStopped = consumeJobStoppedIntent(hub, jobId);
+                        if (!wasStopped) {
+                            let endTs = nowMs();
+                            let (finalStatus, code) = match waitRes {
+                                Ok(Exited(0)) -> ("exited", 0),
+                                Ok(Exited(c)) -> ("failed", c),
+                                Ok(Signaled(_)) -> ("failed", -1),
+                                Err(_) -> ("failed", -1),
+                            };
+                            let updated = BgJobRecord {
+                                ..jobRec,
+                                status: finalStatus,
+                                exitCode: code,
+                                updatedAtMs: endTs,
+                                endedAtMs: endTs,
+                            };
+                            let _ = saveBgJob(dataDir, updated);
                             let _ = bumpHubVersion(hub);
-                            ()
-                        };
-                        match eventChOpt {
-                            Some(ch) -> {
-                                let _ = sendHubEvent(hub, ch, line);
+                            let tail = match readFile(logPath) {
+                                Ok(raw) -> compactJobTail(raw, 12, 800),
+                                Err(_) -> "",
+                            };
+                            let taskTag = if (tid != "") " [task=" + tid + "]" else "";
+                            let codeTag = if (code >= 0) " (exit=" + intToStr(code) + ")" else "";
+                            let line = "[job] " + jobId + " (" + jobRec.name + ") -> " + finalStatus + codeTag + taskTag
+                                + (if (tail != "") ": " + tail else "");
+                            let _ = appendNotification(dataDir, endTs, "job", line);
+                            if (tid != "") {
+                                let _ = withTaskSessionLock(hub, tid, () -> {
+                                    let tsess = loadSession(dataDir, "task_" + tid);
+                                    appendSessionEntry(dataDir, tsess, plainEntry(
+                                        nextSeq(tsess.entries), endTs, tsess.generation, RoleSystem, line, "job_exit", jobId
+                                    ))
+                                });
+                                let _ = bumpHubVersion(hub);
                                 ()
-                            },
-                            None -> (),
+                            };
+                            match eventChOpt {
+                                Some(ch) -> {
+                                    let _ = sendHubEvent(hub, ch, line);
+                                    ()
+                                },
+                                None -> (),
+                            }
                         }
                     }
                 });
@@ -401,9 +407,19 @@ pub def notifyBgJob(
     }
 }
 
-/// Startup recovery: mark any `"running"` jobs left on disk from a previous Loom process as `"stopped"`.
-pub def recoverOrphanedBgJobs(dataDir: String, hub: RuntimeHub, tsMs: Int): Int =
-    listFold(listBgJobs(dataDir), 0, (count: Int, j: BgJobRecord) ->
+/// Format the canonical `[job]` interruption line for an orphaned job stopped on Loom restart/reload.
+pub def formatInterruptedBgJobLine(j: BgJobRecord): String = {
+    let tid = strTrim(j.taskId);
+    let taskTag = if (tid != "") " [task=" + tid + "]" else "";
+    let watchTag = if (j.watch) " [watch]" else "";
+    "[job] " + j.id + " (" + j.name + ") -> stopped (interrupted by Loom restart)" + watchTag + taskTag
+}
+
+/// Startup recovery: mark any `"running"` jobs left on disk from a previous Loom process as `"stopped"`,
+/// record audit entries in notifications and owning task sessions, and return the recovered job list
+/// so startup task reconciliation can reliably wake affected `TaskWaiting` tasks.
+pub def recoverOrphanedBgJobsList(dataDir: String, hub: RuntimeHub, tsMs: Int): List BgJobRecord = {
+    let recoveredRev = listFold(listBgJobs(dataDir), Nil, (acc: List BgJobRecord, j: BgJobRecord) ->
         if (j.status == "running" && !hasLiveJobChild(hub, j.id)) {
             let stopped = BgJobRecord {
                 ..j,
@@ -412,11 +428,37 @@ pub def recoverOrphanedBgJobs(dataDir: String, hub: RuntimeHub, tsMs: Int): Int 
                 endedAtMs: tsMs,
             };
             let _ = saveBgJob(dataDir, stopped);
-            count + 1
+            let line = formatInterruptedBgJobLine(stopped);
+            let _ = appendNotification(dataDir, tsMs, "job", line);
+            let tid = strTrim(stopped.taskId);
+            if (tid != "") {
+                let _ = withTaskSessionLock(hub, tid, () -> {
+                    let tsess = loadSession(dataDir, "task_" + tid);
+                    appendSessionEntry(dataDir, tsess, plainEntry(
+                        nextSeq(tsess.entries), tsMs, tsess.generation, RoleSystem, line, "job_exit", stopped.id
+                    ))
+                });
+                ()
+            };
+            Cons(stopped, acc)
         } else {
-            count
+            acc
         }
-    )
+    );
+    let recovered = listRev(recoveredRev);
+    match recovered {
+        Nil -> (),
+        Cons(_, _) -> {
+            let _ = bumpHubVersion(hub);
+            ()
+        },
+    };
+    recovered
+}
+
+/// Startup recovery: mark any `"running"` jobs left on disk from a previous Loom process as `"stopped"`.
+pub def recoverOrphanedBgJobs(dataDir: String, hub: RuntimeHub, tsMs: Int): Int =
+    listLen(recoverOrphanedBgJobsList(dataDir, hub, tsMs))
 
 /// CLI helper invoked by `loom job notify <msg...>` inside a running background job.
 pub def cliJobNotify(dataDir: String, messageRaw: String): Result String String = {
