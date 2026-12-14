@@ -6,14 +6,16 @@ use loom_wire.node_protocol.canonical
 use std.control.findMap
 use std.list.{listAny, listFilter, listLen}
 use std.vec.{vecNew, vecPush}
-use std.str.{strContains, strStartsWith}
+use std.str.{intToStr, strContains, strStartsWith}
+use sys.io.eprintLn
 use sys.time.{monotonicMs, sleepMs}
 use net_sdr.udp.{UdpSocket, udpBindDualStack, udpBind, udpClose}
+use net_sdr.ice.stunHasDistinctMappings
 use net_sdr.quic.*
 use web_sdr.core.{Service, Request, Response, BodyStream, headersGet, responseEmpty}
 use web_sdr.server.{ServerConfig, serverConfig, serveStreamWithHooks}
 use loom_apple.channel.*
-use loom_apple.candidates.localCandidates
+use loom_apple.candidates.{Candidate, localCandidatesMulti}
 use remote.identity.*
 use remote.session.*
 use remote.dispatch.serveBusiness
@@ -53,46 +55,121 @@ instance Service Business Request Response {
     }
 }
 
-def prune(l: Listener, sid: String): List Reservation =
-    listFilter(mvarTake(l.pending), (r: Reservation) -> r.attempt.expires > monotonicMs() && r.attempt.principal.sid != sid)
+/// Initial delay (ms) before the server's first punch burst so the WSS `answer` frame flushes first.
+pub def serverPunchInitialDelayMs(): Int = 40
+
+/// Follow-up inter-punch intervals (ms) after the initial burst, covering ~5.5s total to align
+/// with the client's 6.5s QUIC dial budget across proxied WSS signaling latency.
+pub def serverPunchScheduleMs(): List Int = [120, 200, 300, 450, 600, 750, 900, 1000, 1100]
+
+pub def serverPunchWindowMs(): Int = {
+    let total = cell serverPunchInitialDelayMs();
+    for gap in serverPunchScheduleMs() { total <- @total + gap };
+    @total
+}
+
+pub def shortLogId(s: String, maxLen: Int): String =
+    if (strLen(s) <= maxLen) s else strSlice(s, 0, maxLen)
+
+pub def formatSrflxLog(mapped: List (String, Int)): String = match mapped {
+    Nil -> "none",
+    _ -> {
+        let out = cell "";
+        for (ip, port) in mapped {
+            let item = if (strContains(ip, ":")) "[" + ip + "]:" + intToStr(port) else ip + ":" + intToStr(port);
+            out <- if (@out == "") item else @out + "," + item
+        };
+        if (stunHasDistinctMappings(mapped)) @out + " (multi)" else @out
+    },
+}
+
+pub def formatPunchTargetsLog(cands: List Candidate, ipv6: Bool): String = {
+    let out = cell "";
+    for c in cands {
+        if (ipv6 || !strContains(c.ip, ":")) {
+            let addr = if (strContains(c.ip, ":")) "[" + c.ip + "]:" + intToStr(c.port) else c.ip + ":" + intToStr(c.port);
+            let item = c.kind + ":" + addr;
+            out <- if (@out == "") item else @out + "," + item
+        }
+    };
+    if (@out == "") "none" else @out
+}
+
+def prune(l: Listener, sid: String): List Reservation = {
+    let now = monotonicMs();
+    let cur = mvarTake(l.pending);
+    if (sid == "") {
+        for r in cur {
+            if (r.attempt.expires <= now) {
+                eprintLn("[remote.quic] expired sid=" + shortLogId(r.attempt.principal.sid, 8)
+                    + " dev=" + shortLogId(r.attempt.principal.device.id, 12))
+            }
+        }
+    };
+    listFilter(cur, (r: Reservation) -> r.attempt.expires > now && r.attempt.principal.sid != sid)
+}
 
 def reservationPending(l: Listener, sid: String): Bool =
     listAny(mvarRead(l.pending), (r: Reservation) -> r.attempt.principal.sid == sid)
+
+def sleepPunchGap(l: Listener, sid: String, gapMs: Int): Bool = {
+    let until = monotonicMs() + gapMs;
+    let alive = cell true;
+    while (@alive && monotonicMs() < until) {
+        let rem = until - monotonicMs();
+        sleepMs(if (rem > 100) 100 else if (rem < 1) 1 else rem);
+        if (atomicLoad(l.ctx.stopped) != 0 || atomicLoad(l.web.shutdownFlag) != 0 || !reservationPending(l, sid)) {
+            alive <- false
+        }
+    };
+    @alive
+}
 
 pub def offer(l: Listener, a: Attempt): Result Value String = {
     require(a.transport == "quic" && a.principal.device.revoked == 0, "invalid QUIC attempt")?;
     let servers = vecNew();
     for u in l.cfg.stunUrls { vecPush(servers, u) };
-    let mapped = if (l.cfg.stunUrls == Nil) None else quicServerGatherSrflx(l.srv, servers, 900);
+    let stunStart = monotonicMs();
+    let mapped = if (l.cfg.stunUrls == Nil) Nil else quicServerGatherSrflxMulti(l.srv, servers, 900);
+    let stunMs = monotonicMs() - stunStart;
     let msg = endpointAnswer(l, a, mapped)?;
     let entry = Reservation { attempt: a, hash: digest(msg)? };
     let old = prune(l, "");
     let space = listLen(old) < l.cfg.maxPeers * 2;
     mvarPut(l.pending, if (space) Cons(entry, old) else old);
     require(space, "QUIC busy")?;
+    let sid = a.principal.sid;
+    let hasTargets = match a.candidates { Cons(_, _) -> true, Nil -> false };
+    let windowMs = if (hasTargets) serverPunchWindowMs() else 0;
+    eprintLn("[remote.quic] offer sid=" + shortLogId(sid, 8)
+        + " dev=" + shortLogId(a.principal.device.id, 12)
+        + " stun=" + intToStr(stunMs) + "ms"
+        + " srflx=" + formatSrflxLog(mapped)
+        + " punch=" + formatPunchTargetsLog(a.candidates, l.cfg.ipv6)
+        + " window=" + intToStr(windowMs) + "ms");
     let punchOnce = (burst: Int) -> {
         for c in a.candidates {
             if (l.cfg.ipv6 || !strContains(c.ip, ":")) { let _ = quicServerPunch(l.srv, c.ip, c.port, burst); () }
         }
     };
-    punchOnce(2);
-    if (match a.candidates { Cons(_, _) -> true, Nil -> false }) {
-        let sid = a.principal.sid;
+    if (hasTargets) {
         let _ = spawn(() -> {
-            for gapMs in [150, 250, 350, 500, 650, 800] {
-                sleepMs(gapMs);
-                if (atomicLoad(l.ctx.stopped) != 0 || atomicLoad(l.web.shutdownFlag) != 0 || !reservationPending(l, sid)) break;
-                punchOnce(1)
+            if (sleepPunchGap(l, sid, serverPunchInitialDelayMs())) {
+                punchOnce(2);
+                for gapMs in serverPunchScheduleMs() {
+                    if (!sleepPunchGap(l, sid, gapMs)) break;
+                    punchOnce(1)
+                }
             }
         });
         ()
     };
     Ok(msg)
 }
-def endpointAnswer(l: Listener, a: Attempt, mapped: Option (String, Int)): Result Value String = {
+def endpointAnswer(l: Listener, a: Attempt, mapped: List (String, Int)): Result Value String = {
     let inner = VObj([("path", VStr("quic")), ("version", VInt(1)), ("alpn", VStr(alpn())), ("end", VBool(true)),
         ("c", VStr(a.c)), ("s", VStr(a.s)), ("fp", VStr("sha-256 " + quicServerFingerprint(l.srv))),
-        ("candidates", localCandidates(l.socket, mapped, l.cfg.ipv6))]);
+        ("candidates", localCandidatesMulti(l.socket, mapped, l.cfg.ipv6))]);
     encryptedAnswer(l.ctx, a, inner)
 }
 // A known pin and endpoint let us exchange the same encrypted, signed
@@ -101,12 +178,12 @@ def localOffer(l: Listener, stream: QuicStream, msg: Value): Result Reservation 
     let a = authenticate(l.ctx, None, msg)?;
     require(a.transport == "quic" && a.candidates == Nil, "invalid direct offer")?;
     let revoked = a.principal.device.revoked != 0;
-    let reply = if (revoked) answer(l.ctx, a, "")? else endpointAnswer(l, a, None)?;
+    let reply = if (revoked) answer(l.ctx, a, "")? else endpointAnswer(l, a, Nil)?;
     sendControl(stream, canonical(reply)?)?;
     require(!revoked, "revoked")?;
     Ok(Reservation { attempt: a, hash: digest(reply)? })
 }
-def handshake(l: Listener, conn: QuicConn, stream: QuicStream): Result Session String = {
+def handshake(l: Listener, conn: QuicConn, stream: QuicStream): Result (Session, Bool) String = {
     let first = receiveControl(stream)?;
     let sid = field(first, "sid");
     let direct = field(first, "t") == "offer";
@@ -125,7 +202,7 @@ def handshake(l: Listener, conn: QuicConn, stream: QuicStream): Result Session S
     require(ready(s), "grant required")?;
     mvarPut(l.pending, prune(l, sid));
     sendControl(stream, grant)?;
-    Ok(s)
+    Ok((s, direct))
 }
 def runBusiness(b: Business, stream: QuicStream, count: AtomicInt): Void = {
     let cfg = ServerConfig { ..serverConfig("", 0), maxBodyBytes: 2097152, maxRequestsPerConn: 1, maxHeaderBytes: 16384 };
@@ -145,8 +222,8 @@ def runBusiness(b: Business, stream: QuicStream, count: AtomicInt): Void = {
     let _ = atomicAdd(count, -1);
     ()
 }
-def serve(l: Listener, conn: QuicConn, stream: QuicStream, established: AtomicInt): Result Void String = {
-    let s = handshake(l, conn, stream)?;
+def serve(l: Listener, conn: QuicConn, stream: QuicStream, established: AtomicInt, startedMs: Int): Result Void String = {
+    let (s, direct) = handshake(l, conn, stream)?;
     let p = s.attempt.principal;
     let registry = l.ctx.access.connections;
     let admitted = cell (atomicAdd(l.established, 1) < l.cfg.maxPeers);
@@ -175,6 +252,10 @@ def serve(l: Listener, conn: QuicConn, stream: QuicStream, established: AtomicIn
         Err("peer limit")
     } else {
         atomicStore(established, 1);
+        eprintLn("[remote.quic] connected sid=" + shortLogId(p.sid, 8)
+            + " dev=" + shortLogId(p.device.id, 12)
+            + " mode=" + (if (direct) "direct" else "signal")
+            + " hs=" + intToStr(monotonicMs() - startedMs) + "ms");
         mvarPut(registry, Cons((p.device.id, p.sid, s.stopped), mvarTake(registry)));
         let _ = spawn(() -> {
             while (live(s)) {
@@ -208,11 +289,19 @@ def serve(l: Listener, conn: QuicConn, stream: QuicStream, established: AtomicIn
     }
 }
 def handle(l: Listener, conn: QuicConn): Void = {
+    let startedMs = monotonicMs();
     let established = atomicNew(0);
     let _ = spawn(() -> { sleepMs(8000); if (atomicLoad(established) == 0) quicConnClose(conn) });
     match quicConnAcceptStream(conn, 5000) {
-        Ok(Some(st)) -> { let _ = serve(l, conn, st, established); quicStreamClose(st) },
-        _ -> (),
+        Ok(Some(st)) -> {
+            match serve(l, conn, st, established, startedMs) {
+                Ok(()) -> (),
+                Err(e) -> eprintLn("[remote.quic] handshake_failed hs=" + intToStr(monotonicMs() - startedMs) + "ms err=" + e),
+            };
+            quicStreamClose(st)
+        },
+        Ok(None) -> eprintLn("[remote.quic] accept_stream_timeout hs=" + intToStr(monotonicMs() - startedMs) + "ms"),
+        Err(e) -> eprintLn("[remote.quic] accept_stream_err hs=" + intToStr(monotonicMs() - startedMs) + "ms err=" + e),
     };
     atomicStore(established, 1);
     quicConnClose(conn);
