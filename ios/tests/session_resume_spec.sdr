@@ -14,12 +14,14 @@ use net.quic.{
     quicConnect, quicConnOpenStream, quicConnAcceptStream, quicConnClose,
     quicStreamRead, quicStreamWrite, quicStreamConclude, quicStreamClose
 }
-use loom_wire.node_protocol.{NodeProfile}
+use std.codec.{Value, VObj, VArr, VInt, VStr}
+use loom_wire.node_protocol.{NodeProfile, canonical}
 use loom_apple.candidates.{Candidate, candidate}
-use loom_apple.identity.{Identity, identity, b64, seconds}
-use loom_apple.pair.{Profile}
+use loom_apple.identity.{Identity, identity, b64, seconds, nonce, sign, digest, field, plus}
+use loom_apple.pair.{Profile, newDevice}
+use loom_apple.channel.{sendControl, receiveControl}
 use loom_apple.signal.{Mailbox, Negotiated, Resume, rendezvousSplitCancelable}
-use loom_apple.session.{Link, usable, close}
+use loom_apple.session.{Link, usable, close, dialWithSocketsCancelable}
 use transport.state.{newTransportCore, loadLoomIosConfig}
 use transport.session.{
     startPairedCancelable, startPairedOfflineWithTiming,
@@ -446,6 +448,121 @@ def testRendezvousCancelableAbortsHungMailbox(): Void = {
     assert(match resB { Err(e) -> strContains(e, "超时"), Ok(_) -> false })
 }
 
+/// 7. Regression for self-killing `dialOne` watchdog:
+/// When the winning candidate claims `won` after `welcome`, a slow `save` (e.g. iOS Keychain)
+/// + `finish` round-trip (> 40ms) MUST NOT be killed by its own watchdog (`QUIC stream closed`),
+/// while a concurrent losing candidate IS still closed promptly when the winner claims `won`.
+def testDialOneWinnerSurvivesSlowSaveAndFinishWhileLoserCloses(): Void = {
+    let root = match identity("1111111111111111111111111111111122222222222222222222222222222222") {
+        Ok(id) -> id,
+        Err(e) -> panic("root identity failed: " + e),
+    };
+    let dev = match newDevice() {
+        Ok(d) -> d,
+        Err(e) -> panic("newDevice failed: " + e),
+    };
+    let srv = match quicServerBind("127.0.0.1", 0, "loom-quic/2") {
+        Ok(s) -> s,
+        Err(e) -> panic("quicServerBind failed: " + e),
+    };
+    let port = quicServerLocalPort(srv);
+    let fp = quicServerFingerprint(srv);
+    let sid = match nonce() { Ok(v) -> v, Err(e) -> panic(e) };
+    let cNonce = match nonce() { Ok(v) -> v, Err(e) -> panic(e) };
+    let sNonce = match nonce() { Ok(v) -> v, Err(e) -> panic(e) };
+    let challenge = match nonce() { Ok(v) -> v, Err(e) -> panic(e) };
+    let bootId = match nonce() { Ok(v) -> v, Err(e) -> panic(e) };
+
+    let stopBox = mvarNew(false);
+    let connSeq = atomicNew(0);
+    let loserClosed = atomicNew(0);
+    let _ = spawn(() -> {
+        while (!mvarRead(stopBox)) {
+            match quicServerAcceptConn(srv, 50) {
+                Ok(Some(conn)) -> {
+                    let idx = atomicAdd(connSeq, 1) + 1;
+                    let _ = spawn(() -> {
+                        match quicConnAcceptStream(conn, 2000) {
+                            Ok(Some(st)) -> {
+                                match receiveControl(st) {
+                                    Ok(hello) ->
+                                        if (idx == 1) {
+                                            let base = [("id", VInt(0)), ("node", VStr(root.id)), ("device", VStr(dev.id)),
+                                                ("sid", VStr(sid)), ("path", VStr("quic")), ("prev", VStr(match digest(hello) { Ok(h) -> h, Err(_) -> "" }))];
+                                            let welcomeMsg = match sign(root, "loom/quic/1/welcome", plus(VObj(base), [
+                                                ("t", VStr("welcome")), ("challenge", VStr(challenge)), ("rpc", VInt(1)), ("api", VInt(1)),
+                                                ("boot_id", VStr(bootId)), ("max_frame", VInt(16384)), ("max_chunk", VInt(524288)), ("replay", VInt(128)),
+                                                ("caps", VArr([VStr("device_auth"), VStr("events.resume"), VStr("chunks"), VStr("range")])),
+                                            ])) { Ok(v) -> v, Err(e) -> panic(e) };
+                                            let _ = sendControl(st, match canonical(welcomeMsg) { Ok(s) -> s, Err(e) -> panic(e) });
+                                            match receiveControl(st) {
+                                                Ok(fin) -> {
+                                                    // Simulate real WAN/Wi-Fi RTT + disk write on server (> 40ms watchdog tick)
+                                                    sleepMs(60);
+                                                    let gBase = [("id", VInt(0)), ("node", VStr(root.id)), ("device", VStr(dev.id)),
+                                                        ("sid", VStr(sid)), ("path", VStr("quic")), ("prev", VStr(match digest(fin) { Ok(h) -> h, Err(_) -> "" }))];
+                                                    let grantMsg = match sign(root, "loom/quic/1/grant", plus(VObj(gBase), [
+                                                        ("t", VStr("grant")), ("role", VStr("owner")), ("grant_epoch", VInt(1)), ("lease", VInt(900)),
+                                                    ])) { Ok(v) -> v, Err(e) -> panic(e) };
+                                                    let _ = sendControl(st, match canonical(grantMsg) { Ok(s) -> s, Err(e) -> panic(e) });
+                                                    let keepDl = monotonicMs() + 1500;
+                                                    while (!mvarRead(stopBox) && monotonicMs() < keepDl) { sleepMs(20) }
+                                                },
+                                                Err(_) -> (),
+                                            }
+                                        } else {
+                                            // Losing candidate: stall after receiving hello and wait for loser watchdog to close it
+                                            let _ = receiveControl(st);
+                                            atomicStore(loserClosed, 1)
+                                        },
+                                    Err(_) -> if (idx != 1) atomicStore(loserClosed, 1),
+                                };
+                                quicStreamClose(st)
+                            },
+                            _ -> if (idx != 1) atomicStore(loserClosed, 1),
+                        };
+                        quicConnClose(conn)
+                    });
+                    ()
+                },
+                _ -> (),
+            }
+        }
+    });
+
+    let prof = Profile {
+        node: root.id, url: "wss://signal.loomd.dev/v1/ws", ed: root.ed, box: root.box,
+        device: dev, epoch: 1, stuns: Nil,
+    };
+    let ep = Candidate { kind: "host", ip: "127.0.0.1", port: port, delay: 0 };
+    let neg = Negotiated {
+        profile: prof, sid: sid, c: cNonce, s: sNonce, prev: "ans-hash", pairing: true, fp: fp,
+        targets: [ep, ep],
+    };
+    let t0 = monotonicMs();
+    let res = dialWithSocketsCancelable(neg, None, None, false, t0 + 5000, () -> false, _ -> {
+        // Simulate real iOS Keychain + profiles.json persistence (> 40ms watchdog tick)
+        sleepMs(150);
+        Ok(())
+    });
+    match res {
+        Err(e) -> panic("winning candidate must survive slow save+finish without self-kill, got: " + e),
+        Ok(link) -> {
+            assert(usable(link));
+            assert(link.boot == bootId);
+            // Concurrent losing candidate must be closed promptly well before the 5000ms deadline
+            let wLose = monotonicMs() + 1200;
+            while (atomicLoad(loserClosed) == 0 && monotonicMs() < wLose) { sleepMs(15) };
+            assert(atomicLoad(loserClosed) == 1);
+            close(link)
+        },
+    };
+    let _ = mvarTake(stopBox);
+    mvarPut(stopBox, true);
+    sleepMs(80);
+    quicServerClose(srv)
+}
+
 def main(): Void = {
     let respond = atomicNew(1);
     let (srv, stopBox) = startVersionQuicServer(respond);
@@ -456,6 +573,7 @@ def main(): Void = {
     testNegotiationTimeoutDoesNotHangAndAutoRetries(srv);
     testInterfaceSwitchWhileDisconnectedCancelsOldDial(srv);
     testRendezvousCancelableAbortsHungMailbox();
+    testDialOneWinnerSurvivesSlowSaveAndFinishWhileLoserCloses();
 
     let _ = mvarTake(stopBox);
     mvarPut(stopBox, true);

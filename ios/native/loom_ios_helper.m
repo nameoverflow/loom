@@ -1705,6 +1705,8 @@ int32_t loom_device_delete(const char *account) {
     }
 
     NSString *reply = nil;
+    BOOL wasAborted = NO;
+    BOOL wasTimeout = NO;
     pthread_mutex_lock(&_mu);
     if (!_stepDone && !_aborted) {
         struct timespec ts;
@@ -1712,12 +1714,20 @@ int32_t loom_device_delete(const char *account) {
         ts.tv_nsec = 0;
         pthread_cond_timedwait_relative_np(&_cond, &_mu, &ts);
     }
-    if (!_aborted && _stepDone && _stepReply) {
-        reply = _stepReply;
+    wasAborted = _aborted;
+    if (!_aborted) {
+        if (!_stepDone) {
+            wasTimeout = YES;
+            _stepDone = YES;
+        } else if (_stepReply) {
+            reply = _stepReply;
+        }
     }
     _stepReply = nil;
     pthread_mutex_unlock(&_mu);
 
+    if (wasAborted) return -3;
+    if (wasTimeout) return -2;
     if (!reply) return -1;
     NSData *data = [reply dataUsingEncoding:NSUTF8StringEncoding];
     return loom_copy_bytes_out(data.bytes, data.length, out, len);
