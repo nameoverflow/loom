@@ -1,0 +1,135 @@
+/// Unit tests for iOS Cloudflare Access IdP navigation policy, dynamic Safari UA,
+/// HPKE-sealed ASWebAuthenticationSession handoff, and challenge cooldowns.
+
+use std.control.{findMap}
+use std.str.{strContains, strStartsWith, strSplitChar}
+use crypto_box.{randomBytes}
+use loom_apple.identity.{Identity, identity, keyId, decode}
+use loom_apple.pair.{Profile}
+use loom_apple.fallback.{
+    buildCfHandoffRequest, sealCfHandoffCallbackUrl, unsealCfHandoffCallbackUrl,
+    cfHandoffScheme, cfJwtPlausible
+}
+use transport.cf_auth.{
+    cfClassifyNavUrl, cfBuildSafariUaSuffix,
+    cfChallengeSentinelStatus, cfAuthFailedHttpStatus, cfAuthFailedJsonBody,
+    resolveCfAccessChallengeWithProfile, resetCfAuthCooldown
+}
+
+def unwrap(r: Result a String): a = match r {
+    Ok(v) -> v,
+    Err(e) -> panic(e),
+}
+
+def isErr(r: Result a String): Bool = match r {
+    Err(_) -> true,
+    Ok(_) -> false,
+}
+
+def testNavUrlClassification(): Void = {
+    // Standard HTTP/HTTPS cross-domain OAuth/IdP hops & WebKit internal frames stay inside WKWebView (0)
+    assert(cfClassifyNavUrl("https://spring-glitter-1ad3.cloudflareaccess.com/cdn-cgi/access/login/loom.example") == 0);
+    assert(cfClassifyNavUrl("https://dash.cloudflare.com/oauth2/auth?client_id=abc") == 0);
+    assert(cfClassifyNavUrl("https://accounts.google.com/o/oauth2/v2/auth") == 0);
+    assert(cfClassifyNavUrl("https://appleid.apple.com/auth/authorize") == 0);
+    assert(cfClassifyNavUrl("https://github.com/login/oauth/authorize") == 0);
+    assert(cfClassifyNavUrl("http://127.0.0.1:7420/api/health") == 0);
+    assert(cfClassifyNavUrl("about:blank") == 0);
+    assert(cfClassifyNavUrl("blob:https://dash.cloudflare.com/1234") == 0);
+    assert(cfClassifyNavUrl("data:text/html,ok") == 0);
+
+    // Custom authenticator / IdP app schemes delegate to UIApplication.openURL (1)
+    assert(cfClassifyNavUrl("okta://verify?token=1") == 1);
+    assert(cfClassifyNavUrl("msauth://broker/callback") == 1);
+    assert(cfClassifyNavUrl("duo://authenticate") == 1);
+    assert(cfClassifyNavUrl("otpauth://totp/Example") == 1);
+    assert(cfClassifyNavUrl("cloudflare-warp://login") == 1);
+
+    // Unsafe or empty URLs are blocked (2)
+    assert(cfClassifyNavUrl("") == 2);
+    assert(cfClassifyNavUrl("javascript:alert(1)") == 2);
+    assert(cfClassifyNavUrl("file:///etc/passwd") == 2);
+    printLn("PASS: testNavUrlClassification")
+}
+
+def testDynamicSafariUaSuffix(): Void = {
+    assert(cfBuildSafariUaSuffix("18.7.1") == "Version/18.7 Mobile/15E148 Safari/604.1");
+    assert(cfBuildSafariUaSuffix("26.5") == "Version/26.5 Mobile/15E148 Safari/604.1");
+    assert(cfBuildSafariUaSuffix("17") == "Version/17.0 Mobile/15E148 Safari/604.1");
+    assert(cfBuildSafariUaSuffix("") == "Version/18.0 Mobile/15E148 Safari/604.1");
+    printLn("PASS: testDynamicSafariUaSuffix")
+}
+
+def testHpkeSafariHandoffRoundTrip(): Void = {
+    let devIdt = unwrap(identity(unwrap(randomBytes(64))));
+    let nodeIdt = unwrap(identity(unwrap(randomBytes(64))));
+    let devId = keyId("ld1_", unwrap(decode(devIdt.ed, 32)));
+    let prof = Profile {
+        url: "wss://signal.loomd.dev/v1/ws",
+        node: nodeIdt.id,
+        ed: nodeIdt.ed,
+        box: nodeIdt.box,
+        device: Identity { ..devIdt, id: devId },
+        epoch: 1,
+        stuns: Nil,
+    };
+
+    let req1 = unwrap(buildCfHandoffRequest(prof, "https://loom.example/"));
+    assert(strStartsWith(req1.url, "https://loom.example/api/auth/cf-handoff?dev=" + devId + "&ts="));
+    assert(strContains(req1.url, "&state=" + req1.state + "&pk="));
+    assert(strContains(req1.url, "&sig="));
+
+    // Extract pk from query string and seal a realistic CF_Authorization JWT
+    let sampleJwt = "eyJhbGciOiJSUzI1NiIsImtpZCI6InQxIn0.eyJleHAiOjE5OTk5OTk5OTksInN1YiI6InUifQ.sig_abc_123";
+    assert(cfJwtPlausible(sampleJwt));
+    assert(!cfJwtPlausible("not-a-jwt"));
+    assert(!cfJwtPlausible("a.b.c with spaces"));
+
+    // Parse pk=... from req1.url query parameters
+    let pkB64 = match findMap(strSplitChar(req1.url, '&'), (seg: String) ->
+        if (strStartsWith(seg, "pk=")) Some(strSlice(seg, 3, strLen(seg))) else None
+    ) {
+        Some(v) -> v,
+        None -> panic("missing pk"),
+    };
+
+    let cbUrl = unwrap(sealCfHandoffCallbackUrl(devId, req1.state, pkB64, sampleJwt));
+    assert(strStartsWith(cbUrl, cfHandoffScheme() + "://callback#state=" + req1.state + "&enc="));
+    assert(!strContains(cbUrl, sampleJwt));
+
+    // Matching ephemeral secret key unseals exact JWT
+    assert(unwrap(unsealCfHandoffCallbackUrl(req1, cbUrl)) == sampleJwt);
+
+    // Different ephemeral request cannot unseal or pass state check
+    let req2 = unwrap(buildCfHandoffRequest(prof, "https://loom.example"));
+    assert(isErr(unsealCfHandoffCallbackUrl(req2, cbUrl)));
+
+    // Wrong callback scheme or tampered ciphertext is rejected
+    assert(isErr(unsealCfHandoffCallbackUrl(req1, "https://evil.example/callback#state=" + req1.state)));
+    assert(isErr(unsealCfHandoffCallbackUrl(req1, cbUrl + "A")));
+    printLn("PASS: testHpkeSafariHandoffRoundTrip")
+}
+
+def testSentinelAndCooldown(): Void = {
+    assert(cfChallengeSentinelStatus() == -401);
+    assert(cfAuthFailedHttpStatus() == 511);
+    assert(strContains(cfAuthFailedJsonBody(), "cf_access_auth_required"));
+
+    let origin = "https://cf-test.example";
+    resetCfAuthCooldown(origin);
+    // On macOS host test runner, native iOS modal returns unavailable (2) and arms cooldown
+    assert(resolveCfAccessChallengeWithProfile(origin, "https://team.cloudflareaccess.com/cdn-cgi/access/login", None) == Err("CF_AUTH_UNAVAILABLE"));
+    assert(resolveCfAccessChallengeWithProfile(origin, "https://team.cloudflareaccess.com/cdn-cgi/access/login", None) == Err("CF_AUTH_COOLDOWN"));
+    resetCfAuthCooldown(origin);
+    assert(resolveCfAccessChallengeWithProfile(origin, "https://team.cloudflareaccess.com/cdn-cgi/access/login", None) == Err("CF_AUTH_UNAVAILABLE"));
+    resetCfAuthCooldown(origin);
+    printLn("PASS: testSentinelAndCooldown")
+}
+
+def main(): Void = {
+    testNavUrlClassification();
+    testDynamicSafariUaSuffix();
+    testHpkeSafariHandoffRoundTrip();
+    testSentinelAndCooldown();
+    printLn("ALL TRANSPORT_CF_AUTH_SPEC PASSED")
+}

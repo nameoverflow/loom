@@ -14,6 +14,7 @@
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <AuthenticationServices/AuthenticationServices.h>
 #import <Security/Security.h>
 #endif
 #include <pthread.h>
@@ -904,6 +905,52 @@ static BOOL loom_cookie_matches_host(NSHTTPCookie *cookie, NSString *host) {
     return [host isEqualToString:dom];
 }
 
+// Classify a WKWebView navigation URL scheme:
+//   0 = allow inside WKWebView (http, https, about, blob, data)
+//   1 = delegate to external OS handler via UIApplication.openURL (custom IdP/SSO/authenticator schemes)
+//   2 = block (empty, file, javascript, etc.)
+int32_t loom_ios_cf_classify_nav_url(const char *url_c) {
+    if (!url_c || url_c[0] == '\0') {
+        return 2;
+    }
+    @autoreleasepool {
+        NSString *raw = [NSString stringWithUTF8String:url_c];
+        NSURL *url = raw ? [NSURL URLWithString:raw] : nil;
+        NSString *scheme = url.scheme.lowercaseString ?: @"";
+        if (scheme.length == 0) {
+            return 2;
+        }
+        if ([scheme isEqualToString:@"http"]
+            || [scheme isEqualToString:@"https"]
+            || [scheme isEqualToString:@"about"]
+            || [scheme isEqualToString:@"blob"]
+            || [scheme isEqualToString:@"data"]) {
+            return 0;
+        }
+        if ([scheme isEqualToString:@"file"] || [scheme isEqualToString:@"javascript"]) {
+            return 2;
+        }
+        return 1;
+    }
+}
+
+int32_t loom_ios_cf_build_safari_ua_suffix(const char *sys_ver_c, uint8_t **out_buf, int32_t *out_len) {
+    if (!out_buf || !out_len) {
+        return -1;
+    }
+    *out_buf = NULL;
+    *out_len = 0;
+    @autoreleasepool {
+        NSString *ver = (sys_ver_c && sys_ver_c[0] != '\0') ? [NSString stringWithUTF8String:sys_ver_c] : @"18.0";
+        NSArray<NSString *> *parts = [ver componentsSeparatedByString:@"."];
+        NSString *maj = (parts.count > 0 && parts[0].length > 0) ? parts[0] : @"18";
+        NSString *min = (parts.count > 1 && parts[1].length > 0) ? parts[1] : @"0";
+        NSString *ua = [NSString stringWithFormat:@"Version/%@.%@ Mobile/15E148 Safari/604.1", maj, min];
+        loom_copy_nsstring_out(ua, out_buf, out_len);
+        return 0;
+    }
+}
+
 #if TARGET_OS_IPHONE
 
 static NSString *const kLoomCfKeychainService = @"dev.loomd.cf-access.v1";
@@ -996,13 +1043,46 @@ static UIViewController *loom_top_presenting_vc(void) {
     return vc;
 }
 
+static NSString *loom_ios_current_safari_ua_suffix(void) {
+    NSString *ver = [UIDevice currentDevice].systemVersion ?: @"18.0";
+    NSArray<NSString *> *parts = [ver componentsSeparatedByString:@"."];
+    NSString *maj = (parts.count > 0 && parts[0].length > 0) ? parts[0] : @"18";
+    NSString *min = (parts.count > 1 && parts[1].length > 0) ? parts[1] : @"0";
+    return [NSString stringWithFormat:@"Version/%@.%@ Mobile/15E148 Safari/604.1", maj, min];
+}
+
+static BOOL loom_cf_is_benign_nav_error(NSError *error) {
+    if (!error) return YES;
+    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+        return YES;
+    }
+    if ([error.domain isEqualToString:@"WebKitErrorDomain"] && (error.code == 102 || error.code == 204)) {
+        return YES;
+    }
+    return NO;
+}
+
 @interface LoomCfAuthViewController : UIViewController
-    <WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver, UIAdaptivePresentationControllerDelegate>
+    <WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver,
+     UIAdaptivePresentationControllerDelegate, ASWebAuthenticationPresentationContextProviding>
 @property (nonatomic, copy) NSString *targetHost;
 @property (nonatomic, strong) NSURL *entryUrl;
+@property (nonatomic, strong) NSURL *safariHandoffUrl;
+@property (nonatomic, copy) NSString *callbackScheme;
+@property (nonatomic, strong) UIStackView *topStack;
+@property (nonatomic, strong) UIView *safariBar;
+@property (nonatomic, strong) UIView *errorBanner;
+@property (nonatomic, strong) UILabel *errorLabel;
+@property (nonatomic, strong) UIView *webContainer;
 @property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) WKWebView *popupWebView;
+@property (nonatomic, strong) UIProgressView *progressView;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, strong) UIBarButtonItem *backButton;
+@property (nonatomic, strong) ASWebAuthenticationSession *safariSession;
 @property (nonatomic, copy) void (^completion)(int32_t code, NSString *value);
+@property (nonatomic) BOOL isZh;
+@property (nonatomic) BOOL observingProgress;
 @property (nonatomic) BOOL finished;
 @property (nonatomic) BOOL startedLoad;
 @end
@@ -1011,38 +1091,109 @@ static UIViewController *loom_top_presenting_vc(void) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    BOOL isZh = loom_apple_is_zh();
-    self.title = isZh ? @"Cloudflare Access 登录" : @"Cloudflare Access";
+    self.isZh = loom_apple_is_zh();
+    self.title = self.isZh ? @"Cloudflare Access 登录" : @"Cloudflare Access";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-        initWithTitle:(isZh ? @"取消" : @"Cancel")
+    UIBarButtonItem *cancelBtn = [[UIBarButtonItem alloc]
+        initWithTitle:(self.isZh ? @"取消" : @"Cancel")
                 style:UIBarButtonItemStylePlain
                target:self
                action:@selector(onCancelTap)];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+    self.backButton = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"chevron.backward"]
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(onBackTap)];
+    self.backButton.enabled = NO;
+    self.navigationItem.leftBarButtonItems = @[cancelBtn, self.backButton];
+
+    UIBarButtonItem *reloadBtn = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                              target:self
                              action:@selector(onReloadTap)];
+    if (self.safariHandoffUrl && self.callbackScheme.length > 0) {
+        UIBarButtonItem *safariBtn = [[UIBarButtonItem alloc]
+            initWithImage:[UIImage systemImageNamed:@"safari"]
+                    style:UIBarButtonItemStylePlain
+                   target:self
+                   action:@selector(onSafariSignInTap)];
+        safariBtn.accessibilityLabel = self.isZh ? @"使用 Safari 登录" : @"Sign in with Safari";
+        self.navigationItem.rightBarButtonItems = @[reloadBtn, safariBtn];
+    } else {
+        self.navigationItem.rightBarButtonItem = reloadBtn;
+    }
+
+    self.topStack = [[UIStackView alloc] init];
+    self.topStack.axis = UILayoutConstraintAxisVertical;
+    self.topStack.spacing = 0.0;
+    self.topStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.topStack];
+
+    if (self.safariHandoffUrl && self.callbackScheme.length > 0) {
+        self.safariBar = [self buildSafariBar];
+        [self.topStack addArrangedSubview:self.safariBar];
+    }
+
+    self.errorBanner = [self buildErrorBanner];
+    self.errorBanner.hidden = YES;
+    [self.topStack addArrangedSubview:self.errorBanner];
+
+    self.webContainer = [[UIView alloc] init];
+    self.webContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.webContainer];
 
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
-    cfg.applicationNameForUserAgent = @"Version/17.0 Mobile/15E148 Safari/604.1";
+    cfg.applicationNameForUserAgent = loom_ios_current_safari_ua_suffix();
+    cfg.defaultWebpagePreferences.allowsContentJavaScript = YES;
+    cfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+    cfg.allowsInlineMediaPlayback = YES;
 
-    self.webView = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:cfg];
-    self.webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:cfg];
+    self.webView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.webView.allowsBackForwardNavigationGestures = YES;
     self.webView.navigationDelegate = self;
     self.webView.UIDelegate = self;
-    [self.view addSubview:self.webView];
+    [self.webContainer addSubview:self.webView];
+
+    self.progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleBar];
+    self.progressView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.progressView.progress = 0.0f;
+    self.progressView.hidden = YES;
+    [self.view addSubview:self.progressView];
 
     self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     self.spinner.hidesWhenStopped = YES;
     self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.spinner];
+    [self.webContainer addSubview:self.spinner];
+
     [NSLayoutConstraint activateConstraints:@[
-        [self.spinner.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [self.spinner.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [self.topStack.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [self.topStack.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.topStack.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+
+        [self.webContainer.topAnchor constraintEqualToAnchor:self.topStack.bottomAnchor],
+        [self.webContainer.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.webContainer.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.webContainer.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+
+        [self.webView.topAnchor constraintEqualToAnchor:self.webContainer.topAnchor],
+        [self.webView.leadingAnchor constraintEqualToAnchor:self.webContainer.leadingAnchor],
+        [self.webView.trailingAnchor constraintEqualToAnchor:self.webContainer.trailingAnchor],
+        [self.webView.bottomAnchor constraintEqualToAnchor:self.webContainer.bottomAnchor],
+
+        [self.progressView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [self.progressView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.progressView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.progressView.heightAnchor constraintEqualToConstant:2.0],
+
+        [self.spinner.centerXAnchor constraintEqualToAnchor:self.webContainer.centerXAnchor],
+        [self.spinner.centerYAnchor constraintEqualToAnchor:self.webContainer.centerYAnchor],
     ]];
+
+    [self.webView addObserver:self forKeyPath:@"estimatedProgress" options:NSKeyValueObservingOptionNew context:NULL];
+    self.observingProgress = YES;
     [self.spinner startAnimating];
 
     WKHTTPCookieStore *store = cfg.websiteDataStore.httpCookieStore;
@@ -1070,8 +1221,152 @@ static UIViewController *loom_top_presenting_vc(void) {
     }];
 }
 
+- (UIView *)buildSafariBar {
+    UIView *bar = [[UIView alloc] init];
+    bar.backgroundColor = [UIColor secondarySystemBackgroundColor];
+
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+    lbl.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular];
+    lbl.textColor = [UIColor secondaryLabelColor];
+    lbl.numberOfLines = 1;
+    lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    lbl.text = self.isZh ? @"支持 Cloudflare / Google / Apple / Passkey" : @"Use Safari for Cloudflare, Google, Apple & Passkey";
+    [bar addSubview:lbl];
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    [btn setTitle:(self.isZh ? @"Safari 登录" : @"Safari") forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    [btn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [btn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [btn addTarget:self action:@selector(onSafariSignInTap) forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:btn];
+
+    UIView *sep = [[UIView alloc] init];
+    sep.translatesAutoresizingMaskIntoConstraints = NO;
+    sep.backgroundColor = [UIColor separatorColor];
+    [bar addSubview:sep];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [lbl.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16.0],
+        [lbl.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [lbl.trailingAnchor constraintLessThanOrEqualToAnchor:btn.leadingAnchor constant:-12.0],
+
+        [btn.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16.0],
+        [btn.topAnchor constraintEqualToAnchor:bar.topAnchor constant:8.0],
+        [btn.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-8.0],
+
+        [sep.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [sep.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [sep.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+        [sep.heightAnchor constraintEqualToConstant:(1.0 / [UIScreen mainScreen].scale)],
+    ]];
+    return bar;
+}
+
+- (UIView *)buildErrorBanner {
+    UIView *banner = [[UIView alloc] init];
+    banner.backgroundColor = [UIColor secondarySystemBackgroundColor];
+
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+    lbl.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular];
+    lbl.textColor = [UIColor systemRedColor];
+    lbl.numberOfLines = 2;
+    self.errorLabel = lbl;
+    [banner addSubview:lbl];
+
+    UIButton *retry = [UIButton buttonWithType:UIButtonTypeSystem];
+    retry.translatesAutoresizingMaskIntoConstraints = NO;
+    [retry setTitle:(self.isZh ? @"重试" : @"Retry") forState:UIControlStateNormal];
+    retry.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    [retry setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [retry setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [retry addTarget:self action:@selector(onReloadTap) forControlEvents:UIControlEventTouchUpInside];
+    [banner addSubview:retry];
+
+    UIView *sep = [[UIView alloc] init];
+    sep.translatesAutoresizingMaskIntoConstraints = NO;
+    sep.backgroundColor = [UIColor separatorColor];
+    [banner addSubview:sep];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [lbl.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor constant:16.0],
+        [lbl.topAnchor constraintEqualToAnchor:banner.topAnchor constant:8.0],
+        [lbl.bottomAnchor constraintEqualToAnchor:banner.bottomAnchor constant:-8.0],
+        [lbl.trailingAnchor constraintLessThanOrEqualToAnchor:retry.leadingAnchor constant:-12.0],
+
+        [retry.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor constant:-16.0],
+        [retry.centerYAnchor constraintEqualToAnchor:banner.centerYAnchor],
+
+        [sep.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor],
+        [sep.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor],
+        [sep.bottomAnchor constraintEqualToAnchor:banner.bottomAnchor],
+        [sep.heightAnchor constraintEqualToConstant:(1.0 / [UIScreen mainScreen].scale)],
+    ]];
+    return banner;
+}
+
+- (void)showErrorMessage:(NSString *)msg {
+    NSString *prefix = self.isZh ? @"加载失败：" : @"Load failed: ";
+    self.errorLabel.text = [prefix stringByAppendingString:(msg.length > 0 ? msg : @"network error")];
+    self.errorBanner.hidden = NO;
+}
+
+- (void)hideErrorBanner {
+    self.errorBanner.hidden = YES;
+}
+
+- (void)closePopupWebView {
+    if (!self.popupWebView) return;
+    WKWebView *p = self.popupWebView;
+    self.popupWebView = nil;
+    [p stopLoading];
+    p.navigationDelegate = nil;
+    p.UIDelegate = nil;
+    [p removeFromSuperview];
+    [self updateNavControls];
+}
+
+- (void)updateNavControls {
+    WKWebView *active = self.popupWebView ?: self.webView;
+    self.backButton.enabled = (self.popupWebView != nil) || active.canGoBack;
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    (void)change;
+    (void)context;
+    if ([keyPath isEqualToString:@"estimatedProgress"] && object == self.webView) {
+        double p = self.webView.estimatedProgress;
+        if (p >= 0.995) {
+            [self.progressView setProgress:1.0f animated:YES];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (self.webView.estimatedProgress >= 0.995) {
+                    self.progressView.hidden = YES;
+                    self.progressView.progress = 0.0f;
+                }
+            });
+        } else {
+            self.progressView.hidden = NO;
+            [self.progressView setProgress:(float)(p < 0.08 ? 0.08 : p) animated:YES];
+        }
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
 - (void)dealloc {
-    [self.webView.configuration.websiteDataStore.httpCookieStore removeObserver:self];
+    if (_observingProgress && _webView) {
+        _observingProgress = NO;
+        [_webView removeObserver:self forKeyPath:@"estimatedProgress"];
+    }
+    [_safariSession cancel];
+    _safariSession = nil;
+    [_webView.configuration.websiteDataStore.httpCookieStore removeObserver:self];
     if (!_finished) {
         _finished = YES;
         void (^cb)(int32_t, NSString *) = _completion;
@@ -1085,8 +1380,19 @@ static UIViewController *loom_top_presenting_vc(void) {
         return;
     }
     self.finished = YES;
+    if (self.safariSession) {
+        [self.safariSession cancel];
+        self.safariSession = nil;
+    }
+    if (self.observingProgress && self.webView) {
+        self.observingProgress = NO;
+        [self.webView removeObserver:self forKeyPath:@"estimatedProgress"];
+    }
+    [self closePopupWebView];
     [self.webView.configuration.websiteDataStore.httpCookieStore removeObserver:self];
     [self.webView stopLoading];
+    self.webView.navigationDelegate = nil;
+    self.webView.UIDelegate = nil;
     void (^cb)(int32_t, NSString *) = self.completion;
     self.completion = nil;
     NSString *outVal = val ?: @"";
@@ -1103,11 +1409,75 @@ static UIViewController *loom_top_presenting_vc(void) {
     [self completeOnceWithCode:1 value:@""];
 }
 
+- (void)onBackTap {
+    if (self.popupWebView) {
+        if (self.popupWebView.canGoBack) {
+            [self.popupWebView goBack];
+        } else {
+            [self closePopupWebView];
+        }
+        [self updateNavControls];
+        return;
+    }
+    if (self.webView.canGoBack) {
+        [self.webView goBack];
+        [self updateNavControls];
+    }
+}
+
 - (void)onReloadTap {
-    if (self.webView.URL) {
-        [self.webView reload];
+    [self hideErrorBanner];
+    WKWebView *active = self.popupWebView ?: self.webView;
+    if (active.URL) {
+        [active reload];
     } else if (self.entryUrl) {
         [self.webView loadRequest:[NSURLRequest requestWithURL:self.entryUrl]];
+    }
+}
+
+- (ASPresentationAnchor)presentationAnchorForWebAuthenticationSession:(ASWebAuthenticationSession *)session {
+    (void)session;
+    if (self.view.window) {
+        return self.view.window;
+    }
+    UIViewController *top = loom_top_presenting_vc();
+    return top.view.window ?: [[UIWindow alloc] init];
+}
+
+- (void)onSafariSignInTap {
+    if (self.finished || !self.safariHandoffUrl || self.callbackScheme.length == 0) {
+        return;
+    }
+    [self hideErrorBanner];
+    if (self.safariSession) {
+        [self.safariSession cancel];
+        self.safariSession = nil;
+    }
+    __weak typeof(self) weakSelf = self;
+    ASWebAuthenticationSession *sess = [[ASWebAuthenticationSession alloc]
+        initWithURL:self.safariHandoffUrl
+        callbackURLScheme:self.callbackScheme
+        completionHandler:^(NSURL * _Nullable callbackURL, NSError * _Nullable error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (!s || s.finished) return;
+                s.safariSession = nil;
+                if (callbackURL && callbackURL.absoluteString.length > 0) {
+                    [s completeOnceWithCode:3 value:callbackURL.absoluteString];
+                    return;
+                }
+                if (error && !([error.domain isEqualToString:ASWebAuthenticationSessionErrorDomain]
+                               && error.code == ASWebAuthenticationSessionErrorCodeCanceledLogin)) {
+                    [s showErrorMessage:error.localizedDescription ?: @"Safari sign-in failed"];
+                }
+            });
+        }];
+    sess.presentationContextProvider = self;
+    sess.prefersEphemeralWebBrowserSession = NO;
+    self.safariSession = sess;
+    if (![sess start]) {
+        self.safariSession = nil;
+        [self showErrorMessage:(self.isZh ? @"无法启动 Safari 登录" : @"Unable to start Safari sign-in")];
     }
 }
 
@@ -1159,6 +1529,48 @@ static UIViewController *loom_top_presenting_vc(void) {
 }
 
 - (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+    preferences:(WKWebpagePreferences *)preferences
+decisionHandler:(void (^)(WKNavigationActionPolicy, WKWebpagePreferences *))decisionHandler {
+    (void)webView;
+    preferences.allowsContentJavaScript = YES;
+    NSURL *url = navigationAction.request.URL;
+    if (!url || url.absoluteString.length == 0) {
+        decisionHandler(WKNavigationActionPolicyAllow, preferences);
+        return;
+    }
+    int32_t kind = loom_ios_cf_classify_nav_url(url.absoluteString.UTF8String);
+    if (kind == 0) {
+        decisionHandler(WKNavigationActionPolicyAllow, preferences);
+        return;
+    }
+    if (kind == 1) {
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        decisionHandler(WKNavigationActionPolicyCancel, preferences);
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyCancel, preferences);
+}
+
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView;
+    (void)navigation;
+    [self hideErrorBanner];
+    self.progressView.hidden = NO;
+    if (self.progressView.progress < 0.08f) {
+        [self.progressView setProgress:0.08f animated:YES];
+    }
+    [self.spinner startAnimating];
+    [self updateNavControls];
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)webView;
+    (void)navigation;
+    [self updateNavControls];
+}
+
+- (void)webView:(WKWebView *)webView
 decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
 decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     (void)webView;
@@ -1181,8 +1593,8 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
     [self.spinner stopAnimating];
-    NSURL *u = webView.URL;
-    if (u && [u.host.lowercaseString isEqualToString:self.targetHost] && !loom_url_is_cf_access_login(u)) {
+    [self updateNavControls];
+    if (webView.URL) {
         [self inspectCookieStore];
     }
 }
@@ -1191,19 +1603,144 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     (void)webView;
     (void)navigation;
     [self.spinner stopAnimating];
-    (void)error;
+    self.progressView.hidden = YES;
+    [self updateNavControls];
+    if (!loom_cf_is_benign_nav_error(error)) {
+        [self showErrorMessage:error.localizedDescription];
+    }
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView;
+    (void)navigation;
+    [self.spinner stopAnimating];
+    self.progressView.hidden = YES;
+    [self updateNavControls];
+    if (!loom_cf_is_benign_nav_error(error)) {
+        [self showErrorMessage:error.localizedDescription];
+    }
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    [self.spinner stopAnimating];
+    self.progressView.hidden = YES;
+    if (!self.finished) {
+        [webView reload];
+    }
 }
 
 - (WKWebView *)webView:(WKWebView *)webView
 createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
    forNavigationAction:(WKNavigationAction *)navigationAction
         windowFeatures:(WKWindowFeatures *)windowFeatures {
-    (void)configuration;
+    (void)webView;
     (void)windowFeatures;
-    if (!navigationAction.targetFrame.isMainFrame && navigationAction.request.URL) {
-        [webView loadRequest:navigationAction.request];
+    (void)navigationAction;
+    if (self.finished) {
+        return nil;
     }
-    return nil;
+    // Preserve `window.opener`, `postMessage`, `window.open("", ...)` and shared
+    // cookies by mounting a genuine child WKWebView with WebKit's configuration.
+    [self closePopupWebView];
+    WKWebView *popup = [[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration];
+    popup.translatesAutoresizingMaskIntoConstraints = NO;
+    popup.allowsBackForwardNavigationGestures = YES;
+    popup.navigationDelegate = self;
+    popup.UIDelegate = self;
+    [self.webContainer addSubview:popup];
+    [NSLayoutConstraint activateConstraints:@[
+        [popup.topAnchor constraintEqualToAnchor:self.webContainer.topAnchor],
+        [popup.leadingAnchor constraintEqualToAnchor:self.webContainer.leadingAnchor],
+        [popup.trailingAnchor constraintEqualToAnchor:self.webContainer.trailingAnchor],
+        [popup.bottomAnchor constraintEqualToAnchor:self.webContainer.bottomAnchor],
+    ]];
+    self.popupWebView = popup;
+    [self updateNavControls];
+    return popup;
+}
+
+- (void)webViewDidClose:(WKWebView *)webView {
+    if (webView == self.popupWebView) {
+        [self closePopupWebView];
+        [self inspectCookieStore];
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptAlertPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(void))completionHandler {
+    (void)webView;
+    (void)frame;
+    if (self.finished || !self.view.window) {
+        completionHandler();
+        return;
+    }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:nil
+                                                                message:message
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:(self.isZh ? @"确定" : @"OK")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        completionHandler();
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptConfirmPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(BOOL))completionHandler {
+    (void)webView;
+    (void)frame;
+    if (self.finished || !self.view.window) {
+        completionHandler(NO);
+        return;
+    }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:nil
+                                                                message:message
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:(self.isZh ? @"取消" : @"Cancel")
+                                           style:UIAlertActionStyleCancel
+                                         handler:^(__unused UIAlertAction *a) {
+        completionHandler(NO);
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:(self.isZh ? @"确定" : @"OK")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        completionHandler(YES);
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+    defaultText:(NSString *)defaultText
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSString * _Nullable))completionHandler {
+    (void)webView;
+    (void)frame;
+    if (self.finished || !self.view.window) {
+        completionHandler(nil);
+        return;
+    }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:nil
+                                                                message:prompt
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = defaultText;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:(self.isZh ? @"取消" : @"Cancel")
+                                           style:UIAlertActionStyleCancel
+                                         handler:^(__unused UIAlertAction *a) {
+        completionHandler(nil);
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:(self.isZh ? @"确定" : @"OK")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        completionHandler(ac.textFields.firstObject.text ?: @"");
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 @end
@@ -1273,9 +1810,11 @@ void loom_ios_cf_cookie_clear(const char *api_base_c) {
     }
 }
 
-int32_t loom_ios_cf_auth_present(
+int32_t loom_ios_cf_auth_present_v2(
     const char *api_base_c,
     const char *login_url_c,
+    const char *safari_handoff_url_c,
+    const char *callback_scheme_c,
     uint8_t **out_buf,
     int32_t *out_len
 ) {
@@ -1297,6 +1836,16 @@ int32_t loom_ios_cf_auth_present(
             loom_copy_nsstring_out(@"invalid origin for Cloudflare Access", out_buf, out_len);
             return -1;
         }
+        NSURL *handoffUrl = nil;
+        if (safari_handoff_url_c && safari_handoff_url_c[0] != '\0') {
+            NSString *hs = [NSString stringWithUTF8String:safari_handoff_url_c];
+            handoffUrl = hs ? [NSURL URLWithString:hs] : nil;
+        }
+        NSString *cbScheme = nil;
+        if (callback_scheme_c && callback_scheme_c[0] != '\0') {
+            cbScheme = [NSString stringWithUTF8String:callback_scheme_c];
+        }
+
         __block int32_t resultCode = 2;
         __block NSString *resultVal = @"";
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -1318,6 +1867,8 @@ int32_t loom_ios_cf_auth_present(
             LoomCfAuthViewController *authVc = [[LoomCfAuthViewController alloc] init];
             authVc.targetHost = host;
             authVc.entryUrl = entryUrl;
+            authVc.safariHandoffUrl = handoffUrl;
+            authVc.callbackScheme = cbScheme;
             authVc.completion = ^(int32_t code, NSString *val) {
                 resultCode = code;
                 resultVal = val ?: @"";
@@ -1342,8 +1893,19 @@ int32_t loom_ios_cf_auth_present(
     }
 #else
     (void)api_base_c;
+    (void)safari_handoff_url_c;
+    (void)callback_scheme_c;
     return 2;
 #endif
+}
+
+int32_t loom_ios_cf_auth_present(
+    const char *api_base_c,
+    const char *login_url_c,
+    uint8_t **out_buf,
+    int32_t *out_len
+) {
+    return loom_ios_cf_auth_present_v2(api_base_c, login_url_c, NULL, NULL, out_buf, out_len);
 }
 
 // ---------------------------------------------------------------------------
