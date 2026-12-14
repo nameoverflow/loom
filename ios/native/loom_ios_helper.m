@@ -599,7 +599,11 @@ int32_t loom_ios_http_request(
     _chunks = [[NSMutableArray alloc] init];
 
     NSURLSessionConfiguration *cfg = loom_ephemeral_config();
-    cfg.timeoutIntervalForRequest = 3600;
+    // Backend sends SSE heartbeats every 18s; a 45s per-chunk idle timeout detects
+    // silently half-open CF Tunnel / cellular sockets instead of hanging for 1 hour,
+    // while `timeoutIntervalForResource = 0` allows healthy streams to stay open indefinitely.
+    cfg.timeoutIntervalForRequest = 45.0;
+    cfg.timeoutIntervalForResource = 0;
     NSOperationQueue *q = [[NSOperationQueue alloc] init];
     q.name = @"dev.loomd.sse";
     q.maxConcurrentOperationCount = 1;
@@ -607,12 +611,18 @@ int32_t loom_ios_http_request(
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:3600];
+                                                   timeoutInterval:45.0];
     req.HTTPMethod = @"GET";
     req.HTTPShouldHandleCookies = NO;
     loom_apply_headers_json(req, headersJson);
     if (![req valueForHTTPHeaderField:@"Accept"]) {
         [req setValue:@"text/event-stream" forHTTPHeaderField:@"Accept"];
+    }
+    if (![req valueForHTTPHeaderField:@"Cache-Control"]) {
+        [req setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
+    }
+    if (![req valueForHTTPHeaderField:@"Accept-Encoding"]) {
+        [req setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
     }
     _task = [_session dataTaskWithRequest:req];
     [_task resume];

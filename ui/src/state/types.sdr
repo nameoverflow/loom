@@ -9,6 +9,7 @@ use std.list.{listAppend, listLen, listRev, listFilter, listMap, listFold, listA
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear, mapEntries, mapLen}
 use std.str.{intToStr, parseInt, strTrim, strSplitChar, strStartsWith, strContains}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use sys.time.{nowMs}
 use carafe.signal.{Signal, Memo, signal, memo, get, getMemo, peekMemo, setEq, peek, batch, untracked, (:=), (~=)}
 use carafe.hmr.{hmrBool, hmrString, hmrSignal, hmrRegister}
 use carafe.view.{
@@ -825,6 +826,11 @@ pub data SyncStore {
     liveClockMs: Signal Int,
     coarseClockMs: Signal Int,
     liveClockTimer: Cell Int,
+    serverClockAnchorServerMs: Cell Int,
+    serverClockAnchorWallMs: Cell Int,
+    serverClockAnchorTicksMs: Cell Int,
+    serverClockFloorMs: Cell Int,
+    clientWallNowFn: Cell (() -> Int),
     lastBadgeCount: Cell Int,
     lastAssistantSeq: Cell Int,
     seenNoticeIds: Map String Bool,
@@ -997,6 +1003,8 @@ pub data TaskViewStore {
     lastAppliedDetailReqSeq: Cell Int,
     loadReqSeq: Cell Int,
     viewGen: Cell Int,
+    silentRetryTimer: Cell Int,
+    silentRetryCount: Cell Int,
     diff: Signal (Option TaskDiffDto),
     diffError: Signal String,
     showDiff: Signal Bool,
@@ -1051,6 +1059,8 @@ pub data ExecStore {
     inFlightTargetKey: Cell String,
     pendingSilentRefresh: Cell Bool,
     timeoutTimer: Cell Int,
+    silentRetryTimer: Cell Int,
+    silentRetryCount: Cell Int,
     loadingOlder: Signal Bool,
     olderReqSeq: Cell Int,
     olderHttpId: Cell Int,
@@ -2445,6 +2455,10 @@ pub def stopAllAuthTimers(st: AppStore): Void = {
     clearTimerCell(st.sync.resumeThrottleTimer);
     clearTimerCell(st.sync.stateRetryTimer);
     clearTimerCell(st.sync.snapCacheSaveTimer);
+    clearTimerCell(st.taskView.silentRetryTimer);
+    st.taskView.silentRetryCount <- 0;
+    clearTimerCell(st.exec.silentRetryTimer);
+    st.exec.silentRetryCount <- 0;
     clearTimerCell(st.outbox.retryTimerId);
     clearDevReloadGrace(st);
     st.sync.stateDecodeRetries <- 0;
@@ -2548,6 +2562,8 @@ pub def abortExecInFlight(st: AppStore): Void = {
 
 pub def invalidateExecSession(st: AppStore): Void = {
     abortExecInFlight(st);
+    clearTimerCell(st.exec.silentRetryTimer);
+    st.exec.silentRetryCount <- 0;
     st.exec.viewGen <- @st.exec.viewGen + 1;
     setIfDiff(st.exec.loading, false);
     setIfDiff(st.exec.error, "");
@@ -2555,6 +2571,8 @@ pub def invalidateExecSession(st: AppStore): Void = {
 }
 
 pub def invalidateTaskSession(st: AppStore): Void = {
+    clearTimerCell(st.taskView.silentRetryTimer);
+    st.taskView.silentRetryCount <- 0;
     st.taskView.viewGen <- @st.taskView.viewGen + 1;
     setIfDiff(st.taskView.loadingId, "");
     setIfDiff(st.taskView.detailError, "")
@@ -2843,6 +2861,102 @@ pub def syncMemorySlicesFromSnapshot(st: AppStore, snap: StateSnapshotDto): Void
 
 pub def stopWeChatPoll(st: AppStore): Void = clearTimerCell(st.im.wechatPollTimer)
 
+pub def setUiWallClockForTest(st: AppStore, fn: () -> Int): Void = {
+    st.sync.clientWallNowFn <- fn
+}
+
+def readClientWallNowMs(st: AppStore): Int = (@(st.sync.clientWallNowFn))()
+
+/// Estimate the current server epoch timestamp (ms) from the calibrated server clock anchor:
+///   `anchorServerMs + max(elapsedWallMs, elapsedTicksMs)`
+/// clamped against the monotonic floor. Immune to client clock skew, burst timer double-counting
+/// on wake-from-sleep, view switches, and background suspension.
+pub def estimateServerNowMs(st: AppStore): Int = {
+    let floor = @(st.sync.serverClockFloorMs);
+    let prevLive = peek(st.sync.liveClockMs);
+    let baseFloor = if (prevLive > floor) prevLive else floor;
+    let anchorSrv = @(st.sync.serverClockAnchorServerMs);
+    if (anchorSrv > 0) {
+        let cNow = readClientWallNowMs(st);
+        let wallDelta = cNow - @(st.sync.serverClockAnchorWallMs);
+        let effWallDelta = if (wallDelta > 0) wallDelta else 0;
+        let tickDelta = @(st.sync.serverClockAnchorTicksMs);
+        let effDelta = if (effWallDelta > tickDelta) effWallDelta else tickDelta;
+        let est = anchorSrv + effDelta;
+        if (est > baseFloor) est else baseFloor
+    } else {
+        baseFloor
+    }
+}
+
+/// Calibrate the client's server-clock anchor from a server-provided epoch timestamp (`serverNowMs`).
+/// - `authoritative = true`: fresh network payload (`/api/state`, `/api/execution`, `/api/accounts`, SSE `ts`).
+///   Re-anchors server/wall/tick baselines and smoothly advances `liveClockMs` without minor RTT backwards jumps.
+/// - `authoritative = false`: cached snapshot / detail fallback. Only seeds the clock when no anchor exists yet,
+///   NEVER rewinding an already calibrated live clock on view/space switch.
+pub def calibrateServerClock(st: AppStore, serverNowMs: Int, authoritative: Bool): Int = {
+    if (serverNowMs <= 0) {
+        estimateServerNowMs(st)
+    } else {
+        let hasAnchor = @(st.sync.serverClockAnchorServerMs) > 0;
+        if (authoritative || !hasAnchor) {
+            let prevEst = estimateServerNowMs(st);
+            let cNow = readClientWallNowMs(st);
+            // Guard against small RTT / 1Hz tick overshoot causing a visible 1s backwards jump,
+            // while still honoring genuine large jumps (e.g. clock reset or test fixture epoch switches).
+            let effNow = if (prevEst > 0 && serverNowMs < prevEst && (prevEst - serverNowMs) <= 3000) {
+                prevEst
+            } else {
+                serverNowMs
+            };
+            st.sync.serverClockAnchorServerMs <- effNow;
+            st.sync.serverClockAnchorWallMs <- cNow;
+            st.sync.serverClockAnchorTicksMs <- 0;
+            st.sync.serverClockFloorMs <- effNow;
+            let coarseMinMs = (effNow / 60000) * 60000;
+            let _ = setEq(st.sync.coarseClockMs, coarseMinMs);
+            let prevLive = peek(st.sync.liveClockMs);
+            let needUpdateLive = prevLive == 0
+                || effNow > prevLive
+                || (prevLive - effNow) > 3000;
+            if (needUpdateLive) {
+                let _ = setEq(st.sync.liveClockMs, effNow);
+                ()
+            };
+            effNow
+        } else {
+            let effNow = estimateServerNowMs(st);
+            if (effNow > @(st.sync.serverClockFloorMs)) {
+                st.sync.serverClockFloorMs <- effNow
+            };
+            if (effNow > 0) {
+                let coarseMinMs = (effNow / 60000) * 60000;
+                let _ = setEq(st.sync.coarseClockMs, coarseMinMs);
+                let prevLive = peek(st.sync.liveClockMs);
+                if (prevLive == 0 || (effNow - prevLive) >= 1000) {
+                    let _ = setEq(st.sync.liveClockMs, effNow);
+                    ()
+                }
+            };
+            effNow
+        }
+    }
+}
+
+def advanceClockOneTick(st: AppStore): Int = {
+    if (@(st.sync.serverClockAnchorServerMs) > 0) {
+        st.sync.serverClockAnchorTicksMs <- @(st.sync.serverClockAnchorTicksMs) + 1000;
+        let nextMs = estimateServerNowMs(st);
+        if (nextMs > @(st.sync.serverClockFloorMs)) {
+            st.sync.serverClockFloorMs <- nextMs
+        };
+        nextMs
+    } else {
+        let prev = peek(st.sync.liveClockMs);
+        if (prev > 0) prev + 1000 else 0
+    }
+}
+
 pub def stopLiveClock(st: AppStore): Void = clearTimerCell(st.sync.liveClockTimer)
 
 def hasVisibleLiveClock(st: AppStore, snap: StateSnapshotDto): Bool = {
@@ -2862,14 +2976,25 @@ pub def resyncLiveClock(st: AppStore): Void = match peek(st.sync.snapshot) {
     None -> stopLiveClock(st),
 }
 
+pub def syncLiveClockFromFresh(st: AppStore, snap: StateSnapshotDto): Void = {
+    if (snap.serverNowMs > 0) {
+        let _ = calibrateServerClock(st, snap.serverNowMs, true);
+        ()
+    };
+    syncLiveClock(st, snap)
+}
+
 pub def syncLiveClock(st: AppStore, snap: StateSnapshotDto): Void = {
     let needLive = hasVisibleLiveClock(st, snap);
-    if (snap.serverNowMs > 0) {
-        let coarseMinMs = (snap.serverNowMs / 60000) * 60000;
-        let _ = setEq(st.sync.coarseClockMs, coarseMinMs);
+    let effNow = if (snap.serverNowMs > 0) {
+        calibrateServerClock(st, snap.serverNowMs, false)
+    } else {
+        estimateServerNowMs(st)
+    };
+    if (effNow > 0) {
         let prevLive = peek(st.sync.liveClockMs);
-        if (needLive || prevLive == 0 || snap.serverNowMs < prevLive || (snap.serverNowMs - prevLive) >= 60000) {
-            let _ = setEq(st.sync.liveClockMs, snap.serverNowMs);
+        if (prevLive == 0 || (effNow - prevLive) >= 1000) {
+            let _ = setEq(st.sync.liveClockMs, effNow);
             ()
         }
     };
@@ -2878,8 +3003,13 @@ pub def syncLiveClock(st: AppStore, snap: StateSnapshotDto): Void = {
             let tid = setInterval(1000, () -> {
                 if (!@st.nav.transitioning && !@st.nav.swipingBack) {
                     match peek(st.sync.snapshot) {
-                        Some(cur) if (hasVisibleLiveClock(st, cur)) ->
-                            st.sync.liveClockMs ~= (ms -> if (ms > 0) ms + 1000 else ms),
+                        Some(cur) if (hasVisibleLiveClock(st, cur)) -> {
+                            let nextMs = advanceClockOneTick(st);
+                            if (nextMs > 0) {
+                                let _ = setEq(st.sync.liveClockMs, nextMs);
+                                ()
+                            }
+                        },
                         _ -> stopLiveClock(st),
                     }
                 }
@@ -2893,19 +3023,47 @@ pub def syncLiveClock(st: AppStore, snap: StateSnapshotDto): Void = {
 
 pub def stopExecClock(st: AppStore): Void = clearTimerCell(st.exec.clockTimer)
 
-pub def syncExecClock(st: AppStore, det: ExecutionDetailDto): Void = {
+def execAnchorStartMs(det: ExecutionDetailDto): Int =
+    if (det.phaseSinceMs > 0) det.phaseSinceMs
+    else if (det.startedAtMs > 0) det.startedAtMs
+    else if (det.status == "waiting" && det.updatedAtMs > 0) det.updatedAtMs
+    else 0
+
+def syncExecClockEx(st: AppStore, det: ExecutionDetailDto, authoritative: Bool): Void = {
+    let effNow = if (det.serverNowMs > 0) {
+        calibrateServerClock(st, det.serverNowMs, authoritative)
+    } else {
+        estimateServerNowMs(st)
+    };
     if (@st.sync.pageVisible && (det.running || det.status == "waiting")) {
-        let baseSec = if (det.phaseSinceMs > 0 && det.serverNowMs >= det.phaseSinceMs) {
-            (det.serverNowMs - det.phaseSinceMs) / 1000
+        let anchorMs = execAnchorStartMs(det);
+        let baseSec = if (anchorMs > 0 && effNow >= anchorMs) {
+            (effNow - anchorMs) / 1000
+        } else if (anchorMs > 0 && det.serverNowMs >= anchorMs) {
+            (det.serverNowMs - anchorMs) / 1000
         } else {
             0
         };
-        st.exec.elapsedSec := baseSec;
+        let _ = setEq(st.exec.elapsedSec, baseSec);
         if (@st.exec.clockTimer < 0) {
             let tid = setInterval(1000, () -> {
                 if (peek(st.nav.activeView) == ViewExecution) {
                     match peek(st.exec.detail) {
-                        Some(cur) if (cur.running || cur.status == "waiting") -> st.exec.elapsedSec ~= (n -> n + 1),
+                        Some(cur) if (cur.running || cur.status == "waiting") -> {
+                            let nextNow = advanceClockOneTick(st);
+                            if (nextNow > 0 && nextNow > peek(st.sync.liveClockMs)) {
+                                let _ = setEq(st.sync.liveClockMs, nextNow);
+                                ()
+                            };
+                            let curAnchor = execAnchorStartMs(cur);
+                            if (curAnchor > 0 && nextNow >= curAnchor) {
+                                let calcSec = (nextNow - curAnchor) / 1000;
+                                let _ = setEq(st.exec.elapsedSec, calcSec);
+                                ()
+                            } else {
+                                st.exec.elapsedSec ~= (n -> n + 1)
+                            }
+                        },
                         _ -> stopExecClock(st),
                     }
                 } else {
@@ -2916,9 +3074,16 @@ pub def syncExecClock(st: AppStore, det: ExecutionDetailDto): Void = {
         }
     } else {
         stopExecClock(st);
-        st.exec.elapsedSec := 0
+        let _ = setEq(st.exec.elapsedSec, 0);
+        ()
     }
 }
+
+pub def syncExecClockFromFresh(st: AppStore, det: ExecutionDetailDto): Void =
+    syncExecClockEx(st, det, true)
+
+pub def syncExecClock(st: AppStore, det: ExecutionDetailDto): Void =
+    syncExecClockEx(st, det, false)
 
 pub def stopFallbackPoll(st: AppStore): Void = clearTimerCell(st.sync.pollTimerId)
 
@@ -3863,6 +4028,11 @@ pub def syncStoreNew(cold: InitialColdCacheHydration): SyncStore = {
         liveClockMs: signal(0),
         coarseClockMs: signal(0),
         liveClockTimer: cell (-1),
+        serverClockAnchorServerMs: cell 0,
+        serverClockAnchorWallMs: cell 0,
+        serverClockAnchorTicksMs: cell 0,
+        serverClockFloorMs: cell 0,
+        clientWallNowFn: cell (() -> nowMs()),
         lastBadgeCount: cell (-1),
         lastAssistantSeq: cell (-1),
         seenNoticeIds: mapNew(),
@@ -4128,6 +4298,8 @@ pub def taskViewStoreNew(initSelTidSig: Signal String): TaskViewStore = {
         lastAppliedDetailReqSeq: cell 0,
         loadReqSeq: cell 0,
         viewGen: cell 0,
+        silentRetryTimer: cell (-1),
+        silentRetryCount: cell 0,
         diff: signal(None),
         diffError: signal(""),
         showDiff: hmrBool("loom.showTaskDiff", false),
@@ -4183,6 +4355,8 @@ pub def execStoreNew(initExecKindSig: Signal String, initExecIdSig: Signal Strin
     inFlightTargetKey: cell "",
     pendingSilentRefresh: cell false,
     timeoutTimer: cell (-1),
+    silentRetryTimer: cell (-1),
+    silentRetryCount: cell 0,
     loadingOlder: signal(false),
     olderReqSeq: cell 0,
     olderHttpId: cell (-1),
