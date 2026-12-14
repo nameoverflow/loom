@@ -43,6 +43,38 @@ rm -rf "$OUT_APP"
 echo "==> Building Loom iOS binary ($BUNDLE_ID) with Sidra..."
 (cd "$IOS_DIR" && MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target ios-app --release -o "$OUT_APP")
 
+echo "==> Bundling LXGW WenKai Lite fonts (Regular + Medium) into $OUT_APP/Fonts..."
+FONT_CACHE_DIR="$SIGN_HOME/.cache/loom/fonts/lxgw-wenkai-lite-v1.530"
+mkdir -p "$FONT_CACHE_DIR" "$OUT_APP/Fonts"
+ensure_wenkai_font() {
+  local fname="$1"
+  local expected_sha="$2"
+  local url="https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/${fname}"
+  local cached="$FONT_CACHE_DIR/$fname"
+  if [[ -f "$cached" ]]; then
+    local got_sha
+    got_sha="$(shasum -a 256 "$cached" | awk '{print $1}')"
+    if [[ "$got_sha" != "$expected_sha" ]]; then
+      rm -f "$cached"
+    fi
+  fi
+  if [[ ! -f "$cached" ]]; then
+    echo "    Downloading $fname from official LxgwWenKai-Lite v1.530 release..."
+    curl -fsSL -o "${cached}.tmp" "$url"
+    local dl_sha
+    dl_sha="$(shasum -a 256 "${cached}.tmp" | awk '{print $1}')"
+    if [[ "$dl_sha" != "$expected_sha" ]]; then
+      rm -f "${cached}.tmp"
+      echo "ERROR: SHA-256 mismatch for $fname (got $dl_sha, expected $expected_sha)" >&2
+      exit 1
+    fi
+    mv "${cached}.tmp" "$cached"
+  fi
+  cp "$cached" "$OUT_APP/Fonts/$fname"
+}
+ensure_wenkai_font "LXGWWenKaiLite-Regular.ttf" "f799a538a3355877e597a0ae04050e897932c9ae7689eb9227c2953c5dd549ea"
+ensure_wenkai_font "LXGWWenKaiLite-Medium.ttf"  "9282063131640c9558a102560cf6d6f8ecc4bb441e74f2bcff032ce4786238d0"
+
 echo "==> Compiling Assets.xcassets (Default / Dark / Tinted AppIcon)..."
 PARTIAL_PLIST="$IOS_DIR/build/partial-info.plist"
 DEVELOPER_DIR="$DEV_DIR" xcrun actool \

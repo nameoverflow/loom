@@ -9,6 +9,7 @@
 
 #import <TargetConditionals.h>
 #import <Foundation/Foundation.h>
+#import <CoreText/CoreText.h>
 #import <Network/Network.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
@@ -1786,4 +1787,40 @@ int32_t loom_protect_directory(const char *path) {
     (void)path;
     return 0;
 #endif
+}
+
+// Register all bundled TrueType/OpenType fonts inside `<Bundle>/Fonts` (or root bundle fallback)
+// with CoreText for the current process so offline CJK emphasis faces hit 100% deterministically.
+int32_t loom_apple_register_bundled_fonts(void) {
+    @autoreleasepool {
+        static int32_t s_registered = -1;
+        if (s_registered >= 0) return s_registered;
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+        for (NSString *ext in @[@"ttf", @"otf"]) {
+            NSArray<NSURL *> *sub = [bundle URLsForResourcesWithExtension:ext subdirectory:@"Fonts"];
+            if (sub.count > 0) [urls addObjectsFromArray:sub];
+            NSArray<NSURL *> *top = [bundle URLsForResourcesWithExtension:ext subdirectory:nil];
+            if (top.count > 0) [urls addObjectsFromArray:top];
+        }
+        int32_t count = 0;
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (NSURL *u in urls) {
+            NSString *p = u.path ?: @"";
+            if (p.length == 0 || [seen containsObject:p]) continue;
+            [seen addObject:p];
+            CFErrorRef err = NULL;
+            BOOL ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)u, kCTFontManagerScopeProcess, &err);
+            if (ok) {
+                count++;
+            } else if (err) {
+                if (CFErrorGetCode(err) == kCTFontManagerErrorAlreadyRegistered) {
+                    count++;
+                }
+                CFRelease(err);
+            }
+        }
+        s_registered = count;
+        return count;
+    }
 }
