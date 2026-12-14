@@ -9,12 +9,13 @@ description: 当用户询问 Loom 的使用、配置（loom.toml）、部署、C
 
 - loom.toml 常用键包括 provider、model、thinking_level、default_worker_backend、search_cli、cli_worker_timeout_ms、context_soft_cap、cache_ttl_ms、cold_cache_token_threshold、ui_lang、auth_token。数组段有 accounts、im_channels、mcp_servers、external_memories、external_skills。
 - WORKSPACE_MEMORY.md 和 spaces/<id>/MEMORY.md 保存记忆。会话见 sessions/*.jsonl，任务见 tasks/*.json，技能见 skills/<id>/SKILL.md。工作目录、附件和后台任务分别在 workspaces/、artifacts/、jobs/。
-- 浏览器配对默认关闭。配置 [remote] 的 enabled = true 和 signal_url = "wss://自建域名/v1/ws"，可选 stun_urls。节点持有 identity/ 与 devices.json，一起备份，勿复制私钥到其他在线节点。独立 HTTPS 配置见 README。
+- 首次运行 `loom init` 或 `loom serve` 会自动探测本机 CLI/API Key 生成最小配置并默认启用 `[remote]`（`signal_url = "wss://signal.loomd.dev/v1/ws"`，可改自建 `cf-signal/`，可选 `stun_urls`）。节点持有 `identity/` 与 `devices.json`，一起备份，勿复制私钥到其他在线节点。独立 HTTPS 配置见 README。
 
 ## 常用 CLI 与 IM 命令
 
 ```sh
-loom serve [--host 127.0.0.1] [--port 7420] [--auth-token <tok>] [--hmr --ui-dir ui]
+loom init [--provider <claude|codex|agy|pi|anthropic|openai>] [--force] [--yes] [--no-remote]
+loom serve [--host 127.0.0.1] [--port 7420] [--pair] [--no-init] [--auth-token <tok>] [--hmr --ui-dir ui]
 loom pair [cancel]  # 先启动服务。配对设备均可启动 Worker、修改设置和管理设备。仅给可信设备扫码，单次有效 5 分钟
 loom devices [list|revoke <完整设备 ID>]
 loom dev --source ~/code/loom [--host 127.0.0.1] [--port 7420] [--test-gate]
