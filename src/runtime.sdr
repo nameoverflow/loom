@@ -14,9 +14,9 @@ use std.conc.{
     atomicAdd, atomicLoad, atomicNew, atomicStore,
     chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn,
 }
-use std.control.{forEach}
+use std.control.{contains, forEach}
 use std.hash.{Hash}
-use std.list.{listAppend, listFold, listLen, listMap, listRev}
+use std.list.{listAny, listAppend, listFilter, listFold, listLen, listMap, listRev}
 use std.map.{Map, mapClear, mapContains, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove, mapValues}
 use std.str.{intToStr, strContains, strStartsWith, strTrim}
 use std.vec.{vecLen, vecNew, vecPush, vecToList}
@@ -28,7 +28,7 @@ use pi_bridge.{buildPiInputJson}
 use accounts.{AccountPool, newAccountPool}
 pub use types.{PersistentProtocol, ProtoAgyAcp, ProtoClaudeStream, ProtoPiRpc, ProtoCodexAppServer}
 use types.{normalizeSpaceId, routerSessionIdForSpace}
-use util.{compactTextWith}
+use util.{compactTextWith, sortBy}
 use shim.{
     ActiveTurnCtx, ShimCtx, ShimSteerEntry, UnixStream, mapActiveTurn, saveShimCtx, shimCancel,
     WriteFailure, WriteNotSent, shimStatus, shimWriteStdinChecked, unixClose, unixShutdown, writeFailureText,
@@ -53,10 +53,16 @@ pub data WakeNotice {
     originReplyTo: String,
 }
 
+/// Independent user message tracked within an active Router turn (preserving each message's own
+/// `seq` and original deterministic `topicIds` so in-flight steering never collapses distinct messages).
+pub data TurnUserMsg : Eq {
+    seq: Int,
+    topicIds: List String,
+}
+
 /// Live explicit deterministic Topic context for the active Router turn in a Space.
 /// Strictly reflects explicit user inputs (Topic filter view / quote inheritance) or triggering
-/// Task/Trigger reverse lookup for `system_wake` turns, and is immediately recomputed/cleared
-/// when an in-flight steer arrives.
+/// Task/Trigger reverse lookup for `system_wake` turns.
 pub data SpaceTurnTopicCtx : Eq {
     triggerSeq: Int,
     topicIds: List String,
@@ -430,6 +436,8 @@ data SpaceRuntimeState {
     wakeRunnerActive: Cell Bool,
     turnCtx: Cell (Option (String, Int)),
     turnTopicCtx: Cell (Option SpaceTurnTopicCtx),
+    turnUsers: Cell (List TurnUserMsg),
+    claimedUserSeqs: Cell (List Int),
 }
 
 data TaskRuntimeState {
@@ -529,6 +537,8 @@ def newSpaceRuntimeState(): SpaceRuntimeState = SpaceRuntimeState {
     wakeRunnerActive: cell false,
     turnCtx: cell None,
     turnTopicCtx: cell None,
+    turnUsers: cell Nil,
+    claimedUserSeqs: cell Nil,
 }
 
 def newTaskRuntimeState(): TaskRuntimeState = TaskRuntimeState {
@@ -2656,12 +2666,143 @@ pub def clearSpaceRouterTurnContext(hub: RuntimeHub, spaceId: String): Void = {
     })
 }
 
-/// Record the active turn's explicit deterministic Topic context for `spaceId`.
+def dedupTopicStringsLocal(xs: List String): List String = {
+    let accRev: Cell (List String) = cell Nil;
+    forEach(xs, (raw: String) -> {
+        let s = strTrim(raw);
+        if (s != "" && !contains(@accRev, s)) {
+            accRev <- Cons(s, @accRev)
+        }
+    });
+    listRev(@accRev)
+}
+
+def mergeTurnUsersSorted(existing: List TurnUserMsg, incoming: List TurnUserMsg, overwriteExisting: Bool): List TurnUserMsg = {
+    let bySeq: Map Int TurnUserMsg = mapNew();
+    forEach(existing, (u: TurnUserMsg) -> {
+        if (u.seq > 0) {
+            mapInsert(bySeq, u.seq, TurnUserMsg { seq: u.seq, topicIds: dedupTopicStringsLocal(u.topicIds) })
+        }
+    });
+    forEach(incoming, (u: TurnUserMsg) -> {
+        if (u.seq > 0) {
+            let shouldWrite = overwriteExisting || !mapContains(bySeq, u.seq);
+            if (shouldWrite) {
+                mapInsert(bySeq, u.seq, TurnUserMsg { seq: u.seq, topicIds: dedupTopicStringsLocal(u.topicIds) })
+            }
+        }
+    });
+    sortBy(vecToList(mapValues(bySeq)), (a: TurnUserMsg, b: TurnUserMsg) -> a.seq < b.seq)
+}
+
+def mergeClaimedSeqsSorted(existing: List Int, incoming: List Int): List Int = {
+    let accRev: Cell (List Int) = cell Nil;
+    let addSeq = (sq: Int) -> {
+        if (sq > 0 && !contains(@accRev, sq)) {
+            accRev <- Cons(sq, @accRev)
+        }
+    };
+    forEach(existing, addSeq);
+    forEach(incoming, addSeq);
+    sortBy(listRev(@accRev), (a: Int, b: Int) -> a < b)
+}
+
+/// Record the active turn's explicit deterministic Topic context for `spaceId`
+/// (resets claimed user seqs and seeds `turnUsers` for single-user triggers).
 pub def setSpaceRouterTurnTopicCtx(hub: RuntimeHub, spaceId: String, ctx: SpaceTurnTopicCtx): Void = {
+    let sid = normalizeSpaceId(spaceId);
+    let cleanTopics = dedupTopicStringsLocal(ctx.topicIds);
+    let cleanCtx = SpaceTurnTopicCtx { ..ctx, topicIds: cleanTopics };
+    let initUsers = if (!cleanCtx.isSystemWake && cleanCtx.triggerSeq > 0) {
+        [TurnUserMsg { seq: cleanCtx.triggerSeq, topicIds: cleanTopics }]
+    } else {
+        Nil
+    };
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        sp.turnTopicCtx <- Some(cleanCtx);
+        sp.turnUsers <- initUsers;
+        sp.claimedUserSeqs <- Nil
+    })
+}
+
+/// Initialize the full turn-scoped Topic & independent user-message state at Router turn start.
+pub def beginSpaceRouterTurnTopicState(
+    hub: RuntimeHub,
+    spaceId: String,
+    ctxOpt: Option SpaceTurnTopicCtx,
+    initialUsers: List TurnUserMsg
+): Void = {
+    let sid = normalizeSpaceId(spaceId);
+    let cleanCtxOpt = match ctxOpt {
+        Some(c) -> Some(SpaceTurnTopicCtx { ..c, topicIds: dedupTopicStringsLocal(c.topicIds) }),
+        None -> None,
+    };
+    let cleanUsers = mergeTurnUsersSorted(Nil, initialUsers, true);
+    actorAsk(hub.stateActor, (st: HubState) -> {
+        let sp = getOrCreateSpace(st, sid);
+        sp.turnTopicCtx <- cleanCtxOpt;
+        sp.turnUsers <- cleanUsers;
+        sp.claimedUserSeqs <- Nil
+    })
+}
+
+/// Record an in-flight steered user message into the active Router turn WITHOUT collapsing earlier
+/// turn user messages or erasing an active `system_wake` trigger.
+pub def recordSpaceRouterSteerUser(
+    hub: RuntimeHub,
+    spaceId: String,
+    userSeq: Int,
+    userTopicIds: List String
+): Void = {
+    if (userSeq > 0) {
+        let sid = normalizeSpaceId(spaceId);
+        let cleanTopics = dedupTopicStringsLocal(userTopicIds);
+        let steered = TurnUserMsg { seq: userSeq, topicIds: cleanTopics };
+        actorAsk(hub.stateActor, (st: HubState) -> {
+            let sp = getOrCreateSpace(st, sid);
+            sp.turnUsers <- mergeTurnUsersSorted(@(sp.turnUsers), [steered], true);
+            match @(sp.turnTopicCtx) {
+                Some(prev) if (prev.isSystemWake) -> (),
+                _ -> sp.turnTopicCtx <- Some(SpaceTurnTopicCtx {
+                    triggerSeq: userSeq,
+                    topicIds: cleanTopics,
+                    isSystemWake: false,
+                }),
+            }
+        })
+    }
+}
+
+/// Record user message seq(s) already claimed/replied to by a `send_message` call in this turn,
+/// optionally snapshotting any newly observed pending turn user messages without overwriting
+/// existing deterministic `topicIds`.
+pub def recordSpaceRouterClaimedUserSeqs(
+    hub: RuntimeHub,
+    spaceId: String,
+    snapshotUsers: List TurnUserMsg,
+    claimedSeqs: List Int
+): Void = {
     let sid = normalizeSpaceId(spaceId);
     actorAsk(hub.stateActor, (st: HubState) -> {
         let sp = getOrCreateSpace(st, sid);
-        sp.turnTopicCtx <- Some(ctx)
+        match snapshotUsers {
+            Nil -> (),
+            Cons(_, _) -> sp.turnUsers <- mergeTurnUsersSorted(@(sp.turnUsers), snapshotUsers, false),
+        };
+        match claimedSeqs {
+            Nil -> (),
+            Cons(_, _) -> sp.claimedUserSeqs <- mergeClaimedSeqsSorted(@(sp.claimedUserSeqs), claimedSeqs),
+        }
+    })
+}
+
+/// Read the full live turn-scoped Topic & user-message state for `spaceId`.
+pub def getSpaceRouterTurnTopicState(hub: RuntimeHub, spaceId: String): (Option SpaceTurnTopicCtx, List TurnUserMsg, List Int) = {
+    let sid = normalizeSpaceId(spaceId);
+    actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+        Some(sp) -> (@(sp.turnTopicCtx), @(sp.turnUsers), @(sp.claimedUserSeqs)),
+        None -> (None, Nil, Nil),
     })
 }
 
@@ -2674,11 +2815,15 @@ pub def getSpaceRouterTurnTopicCtx(hub: RuntimeHub, spaceId: String): Option Spa
     })
 }
 
-/// Clear the active turn's explicit deterministic Topic context for `spaceId`.
+/// Clear the active turn's explicit deterministic Topic & user-message tracking state for `spaceId`.
 pub def clearSpaceRouterTurnTopicCtx(hub: RuntimeHub, spaceId: String): Void = {
     let sid = normalizeSpaceId(spaceId);
     actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
-        Some(sp) -> sp.turnTopicCtx <- None,
+        Some(sp) -> {
+            sp.turnTopicCtx <- None;
+            sp.turnUsers <- Nil;
+            sp.claimedUserSeqs <- Nil
+        },
         None -> (),
     })
 }
