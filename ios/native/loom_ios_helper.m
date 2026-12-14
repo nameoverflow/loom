@@ -10,6 +10,7 @@
 #import <TargetConditionals.h>
 #import <Foundation/Foundation.h>
 #import <CoreText/CoreText.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <Network/Network.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
@@ -2515,6 +2516,197 @@ int32_t loom_apple_system_lang(uint8_t **out_buf, int32_t *out_len) {
         if (!lang || lang.length == 0) lang = @"en";
         loom_copy_nsstring_out(lang, out_buf, out_len);
         return 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Apple On-Demand CJK Font Cache Primitives (iOS & macOS)
+// ---------------------------------------------------------------------------
+
+static void loom_apple_mark_excluded_from_backup(NSURL *url) {
+    if (!url) return;
+    [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL];
+}
+
+int32_t loom_apple_font_cache_dir(uint8_t **out_buf, int32_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (!out_buf || !out_len) return -1;
+    @autoreleasepool {
+        NSArray<NSURL *> *dirs = [[NSFileManager defaultManager]
+            URLsForDirectory:NSApplicationSupportDirectory
+                   inDomains:NSUserDomainMask];
+        NSURL *base = dirs.firstObject;
+        if (!base) return -1;
+        NSURL *fontDir = [[base URLByAppendingPathComponent:@"Loom" isDirectory:YES]
+            URLByAppendingPathComponent:@"Fonts" isDirectory:YES];
+        NSError *err = nil;
+        if (![[NSFileManager defaultManager] createDirectoryAtURL:fontDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:&err]) {
+            return -1;
+        }
+        loom_apple_mark_excluded_from_backup(fontDir);
+        loom_copy_nsstring_out(fontDir.path ?: @"", out_buf, out_len);
+        return 0;
+    }
+}
+
+int32_t loom_apple_register_font_file(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    @autoreleasepool {
+        NSString *p = [NSString stringWithUTF8String:path];
+        if (!p || p.length == 0) return -1;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:p]) return -1;
+        NSURL *u = [NSURL fileURLWithPath:p];
+        CFErrorRef err = NULL;
+        BOOL ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)u, kCTFontManagerScopeProcess, &err);
+        if (ok) return 0;
+        if (err) {
+            CFIndex code = CFErrorGetCode(err);
+            CFRelease(err);
+            if (code == kCTFontManagerErrorAlreadyRegistered) return 0;
+        }
+        return -1;
+    }
+}
+
+int32_t loom_apple_unregister_font_file(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    @autoreleasepool {
+        NSString *p = [NSString stringWithUTF8String:path];
+        if (!p || p.length == 0) return -1;
+        NSURL *u = [NSURL fileURLWithPath:p];
+        CFErrorRef err = NULL;
+        BOOL ok = CTFontManagerUnregisterFontsForURL((__bridge CFURLRef)u, kCTFontManagerScopeProcess, &err);
+        if (ok) return 0;
+        if (err) {
+            CFIndex code = CFErrorGetCode(err);
+            CFRelease(err);
+            if (code == kCTFontManagerErrorNotRegistered) return 0;
+        }
+        return -1;
+    }
+}
+
+static NSString *loom_apple_compute_file_sha256(NSString *path) {
+    if (!path || path.length == 0) return nil;
+    FILE *fp = fopen(path.fileSystemRepresentation, "rb");
+    if (!fp) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t buf[65536];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    }
+    int ferr = ferror(fp);
+    fclose(fp);
+    if (ferr) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    static const char kHex[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        hex[i * 2] = kHex[(digest[i] >> 4) & 0xF];
+        hex[i * 2 + 1] = kHex[digest[i] & 0xF];
+    }
+    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+    return [NSString stringWithUTF8String:hex];
+}
+
+int32_t loom_apple_sha256_file(const char *path, uint8_t **out_buf, int32_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (!path || path[0] == '\0' || !out_buf || !out_len) return -1;
+    @autoreleasepool {
+        NSString *p = [NSString stringWithUTF8String:path];
+        NSString *hex = loom_apple_compute_file_sha256(p);
+        if (!hex || hex.length != 64) return -1;
+        loom_copy_nsstring_out(hex, out_buf, out_len);
+        return 0;
+    }
+}
+
+int64_t loom_apple_file_size(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    @autoreleasepool {
+        NSString *p = [NSString stringWithUTF8String:path];
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:p error:NULL];
+        if (!attrs) return -1;
+        NSNumber *sz = attrs[NSFileSize];
+        return sz ? (int64_t)sz.longLongValue : -1;
+    }
+}
+
+int32_t loom_apple_remove_file(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    @autoreleasepool {
+        NSString *p = [NSString stringWithUTF8String:path];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:p]) return 0;
+        return [[NSFileManager defaultManager] removeItemAtPath:p error:NULL] ? 0 : -1;
+    }
+}
+
+// Stream-download a font URL directly to a disk temp file, verify HTTP 200 and exact SHA-256,
+// atomically move to `dest_path_c`, and mark the cached file excluded from iCloud/iTunes backup.
+int32_t loom_apple_download_font_file(const char *url_c, const char *dest_path_c, const char *expected_sha_c) {
+    if (!url_c || url_c[0] == '\0' || !dest_path_c || dest_path_c[0] == '\0'
+        || !expected_sha_c || expected_sha_c[0] == '\0') {
+        return -1;
+    }
+    @autoreleasepool {
+        NSString *urlStr = [NSString stringWithUTF8String:url_c];
+        NSString *destPath = [NSString stringWithUTF8String:dest_path_c];
+        NSString *expectedSha = [[NSString stringWithUTF8String:expected_sha_c] lowercaseString];
+        NSURL *url = [NSURL URLWithString:urlStr];
+        if (!url || destPath.length == 0 || expectedSha.length != 64) return -1;
+
+        NSString *tmpPath = [destPath stringByAppendingString:@".tmp"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm removeItemAtPath:tmpPath error:NULL];
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 30.0;
+        cfg.timeoutIntervalForResource = 180.0;
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block int32_t rc = -1;
+        NSURLSessionDownloadTask *task = [session downloadTaskWithURL:url
+            completionHandler:^(NSURL * _Nullable location, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+                @autoreleasepool {
+                    if (!error && location && [response isKindOfClass:[NSHTTPURLResponse class]]) {
+                        NSInteger code = ((NSHTTPURLResponse *)response).statusCode;
+                        if (code == 200) {
+                            NSError *mvErr = nil;
+                            [fm removeItemAtPath:tmpPath error:NULL];
+                            if ([fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:tmpPath] error:&mvErr]) {
+                                NSString *gotSha = loom_apple_compute_file_sha256(tmpPath);
+                                if (gotSha && [gotSha isEqualToString:expectedSha]) {
+                                    NSURL *destURL = [NSURL fileURLWithPath:destPath];
+                                    NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+                                    [fm removeItemAtURL:destURL error:NULL];
+                                    if ([fm moveItemAtURL:tmpURL toURL:destURL error:&mvErr]) {
+                                        loom_apple_mark_excluded_from_backup(destURL);
+                                        rc = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (rc != 0) {
+                        [fm removeItemAtPath:tmpPath error:NULL];
+                    }
+                    dispatch_semaphore_signal(sem);
+                }
+            }];
+        [task resume];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        [session finishTasksAndInvalidate];
+        return rc;
     }
 }
 

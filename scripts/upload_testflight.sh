@@ -464,14 +464,21 @@ assert ent.get("keychain-access-groups") == [expected_aid], "keychain-access-gro
 print(f"    OK {bid} v{info['CFBundleShortVersionString']} (build {info['CFBundleVersion']}), Assets.car=OK, Privacy=OK, Entitlements=OK")
 PY
 
-# 9. Package .ipa
+# 9. Package .ipa (and preserve matching dSYM bundle alongside IPA for crash symbolication)
 if [[ -z "$OUTPUT_IPA" ]]; then
   OUTPUT_IPA="$IOS_DIR/build/Loom-${SHORT_VER}-build${BUILD_VER}-AppStore.ipa"
 fi
 mkdir -p "$(dirname "$OUTPUT_IPA")"
 rm -f "$OUTPUT_IPA"
+if [[ -d "${SRC_APP}.dSYM" ]]; then
+  OUT_DSYM="${OUTPUT_IPA%.ipa}.app.dSYM"
+  rm -rf "$OUT_DSYM"
+  cp -R "${SRC_APP}.dSYM" "$OUT_DSYM"
+  echo "==> Preserved dSYM bundle: $OUT_DSYM"
+fi
 (cd "$STAGE_ROOT" && zip -qry "$OUTPUT_IPA" Payload)
-echo "✓ App Store Distribution IPA ready: $OUTPUT_IPA"
+IPA_SIZE_HR="$(du -h "$OUTPUT_IPA" | awk '{print $1}')"
+echo "✓ App Store Distribution IPA ready: $OUTPUT_IPA ($IPA_SIZE_HR)"
 
 # 10. Validate and/or upload via xcrun altool
 if [[ "$DO_VALIDATE" -eq 1 || "$DO_UPLOAD" -eq 1 ]]; then

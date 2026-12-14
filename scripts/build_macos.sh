@@ -78,73 +78,17 @@ if [[ "$MINOS_GOT" != "$MIN_OS" ]]; then
   exit 1
 fi
 
-echo "==> Bundling LXGW WenKai Lite fonts (Regular + Medium) into $OUT_APP/Contents/Resources/Fonts..."
-FONT_CACHE_DIR="$SIGN_HOME/.cache/loom/fonts/lxgw-wenkai-lite-v1.530"
-mkdir -p "$FONT_CACHE_DIR" "$OUT_APP/Contents/Resources/Fonts"
-ensure_wenkai_font() {
-  local fname="$1"
-  local expected_sha="$2"
-  local url="https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/${fname}"
-  local cached="$FONT_CACHE_DIR/$fname"
-  if [[ -f "$cached" ]]; then
-    local got_sha
-    got_sha="$(shasum -a 256 "$cached" | awk '{print $1}')"
-    if [[ "$got_sha" != "$expected_sha" ]]; then
-      rm -f "$cached"
-    fi
-  fi
-  if [[ ! -f "$cached" ]]; then
-    echo "    Downloading $fname from official LxgwWenKai-Lite v1.530 release..."
-    curl -fsSL -o "${cached}.tmp" "$url"
-    local dl_sha
-    dl_sha="$(shasum -a 256 "${cached}.tmp" | awk '{print $1}')"
-    if [[ "$dl_sha" != "$expected_sha" ]]; then
-      rm -f "${cached}.tmp"
-      echo "ERROR: SHA-256 mismatch for $fname (got $dl_sha, expected $expected_sha)" >&2
-      exit 1
-    fi
-    mv "${cached}.tmp" "$cached"
-  fi
-  cp "$cached" "$OUT_APP/Contents/Resources/Fonts/$fname"
-}
-ensure_wenkai_font "LXGWWenKaiLite-Regular.ttf" "f799a538a3355877e597a0ae04050e897932c9ae7689eb9227c2953c5dd549ea"
-ensure_wenkai_font "LXGWWenKaiLite-Medium.ttf"  "9282063131640c9558a102560cf6d6f8ecc4bb441e74f2bcff032ce4786238d0"
+rm -rf "${OUT_APP}.dSYM"
+xcrun dsymutil "$BIN_PATH" -o "${OUT_APP}.dSYM" 2>/dev/null || true
+RAW_BIN_BYTES="$(stat -f%z "$BIN_PATH")"
+xcrun strip "$BIN_PATH"
+STRIPPED_BIN_BYTES="$(stat -f%z "$BIN_PATH")"
+echo "==> Stripped macOS Release executable: ${RAW_BIN_BYTES} -> ${STRIPPED_BIN_BYTES} bytes (dSYM at ${OUT_APP}.dSYM)"
 
-echo "==> Bundling Noto Serif SC fonts (Medium 500 + Bold 700) into $OUT_APP/Contents/Resources/Fonts..."
-SERIF_FONT_CACHE_DIR="$SIGN_HOME/.cache/loom/fonts/noto-serif-sc-2.003"
-mkdir -p "$SERIF_FONT_CACHE_DIR"
-ensure_noto_serif_font() {
-  local fname="$1"
-  local expected_sha="$2"
-  local url="https://github.com/notofonts/noto-cjk/raw/Serif2.003/Serif/SubsetOTF/SC/${fname}"
-  local cached="$SERIF_FONT_CACHE_DIR/$fname"
-  if [[ -f "$cached" ]]; then
-    local got_sha
-    got_sha="$(shasum -a 256 "$cached" | awk '{print $1}')"
-    if [[ "$got_sha" != "$expected_sha" ]]; then
-      rm -f "$cached"
-    fi
-  fi
-  if [[ ! -f "$cached" ]]; then
-    echo "    Downloading $fname from official noto-cjk Serif2.003 release..."
-    curl -fsSL -o "${cached}.tmp" "$url"
-    local dl_sha
-    dl_sha="$(shasum -a 256 "${cached}.tmp" | awk '{print $1}')"
-    if [[ "$dl_sha" != "$expected_sha" ]]; then
-      rm -f "${cached}.tmp"
-      echo "ERROR: SHA-256 mismatch for $fname (got $dl_sha, expected $expected_sha)" >&2
-      exit 1
-    fi
-    mv "${cached}.tmp" "$cached"
-  fi
-  cp "$cached" "$OUT_APP/Contents/Resources/Fonts/$fname"
-}
-ensure_noto_serif_font "NotoSerifSC-Medium.otf" "e4e9beb5aaeb951e101aa8f122e2a6801ea9e48ac9f9b6bdfeef2436b55bc8ee"
-ensure_noto_serif_font "NotoSerifSC-Bold.otf"   "24693d48bdb9152f0a06b02af625638a1097abd6de4010ebba027f6e82710527"
-
+# Large CJK fonts download on demand into Library/Application Support/Loom/Fonts; only Source Serif 4 (~818 KB) stays bundled.
 echo "==> Bundling Source Serif 4 fonts (Regular + Italic + Bold + BoldItalic) into $OUT_APP/Contents/Resources/Fonts..."
 LATIN_SERIF_FONT_CACHE_DIR="$SIGN_HOME/.cache/loom/fonts/source-serif-4-4.005R"
-mkdir -p "$LATIN_SERIF_FONT_CACHE_DIR"
+mkdir -p "$LATIN_SERIF_FONT_CACHE_DIR" "$OUT_APP/Contents/Resources/Fonts"
 ensure_source_serif_font() {
   local fname="$1"
   local expected_sha="$2"
