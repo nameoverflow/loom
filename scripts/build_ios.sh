@@ -79,6 +79,38 @@ ensure_wenkai_font() {
 ensure_wenkai_font "LXGWWenKaiLite-Regular.ttf" "f799a538a3355877e597a0ae04050e897932c9ae7689eb9227c2953c5dd549ea"
 ensure_wenkai_font "LXGWWenKaiLite-Medium.ttf"  "9282063131640c9558a102560cf6d6f8ecc4bb441e74f2bcff032ce4786238d0"
 
+echo "==> Bundling Noto Serif SC fonts (Regular + SemiBold) into $OUT_APP/Fonts..."
+SERIF_FONT_CACHE_DIR="$SIGN_HOME/.cache/loom/fonts/noto-serif-sc-2.003"
+mkdir -p "$SERIF_FONT_CACHE_DIR"
+ensure_noto_serif_font() {
+  local fname="$1"
+  local expected_sha="$2"
+  local url="https://github.com/notofonts/noto-cjk/raw/Serif2.003/Serif/SubsetOTF/SC/${fname}"
+  local cached="$SERIF_FONT_CACHE_DIR/$fname"
+  if [[ -f "$cached" ]]; then
+    local got_sha
+    got_sha="$(shasum -a 256 "$cached" | awk '{print $1}')"
+    if [[ "$got_sha" != "$expected_sha" ]]; then
+      rm -f "$cached"
+    fi
+  fi
+  if [[ ! -f "$cached" ]]; then
+    echo "    Downloading $fname from official noto-cjk Serif2.003 release..."
+    curl -fsSL -o "${cached}.tmp" "$url"
+    local dl_sha
+    dl_sha="$(shasum -a 256 "${cached}.tmp" | awk '{print $1}')"
+    if [[ "$dl_sha" != "$expected_sha" ]]; then
+      rm -f "${cached}.tmp"
+      echo "ERROR: SHA-256 mismatch for $fname (got $dl_sha, expected $expected_sha)" >&2
+      exit 1
+    fi
+    mv "${cached}.tmp" "$cached"
+  fi
+  cp "$cached" "$OUT_APP/Fonts/$fname"
+}
+ensure_noto_serif_font "NotoSerifSC-Regular.otf"  "e8f396decc1f0963a016a989c3d8852e863d1350996f573860a80767c83a1cd3"
+ensure_noto_serif_font "NotoSerifSC-SemiBold.otf" "517d9736136b3b4e9aea742a7e1acda1922aea91a4425bd8db79281934055bf5"
+
 echo "==> Compiling Assets.xcassets (Default / Dark / Tinted AppIcon)..."
 PARTIAL_PLIST="$IOS_DIR/build/partial-info.plist"
 DEVELOPER_DIR="$DEV_DIR" xcrun actool \
