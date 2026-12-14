@@ -604,7 +604,7 @@ int32_t loom_ios_http_get_binary(
     NSURLSessionConfiguration *cfg = loom_ephemeral_config();
     cfg.timeoutIntervalForRequest = 3600;
     NSOperationQueue *q = [[NSOperationQueue alloc] init];
-    q.name = @"com.hcyue.loom.sse";
+    q.name = @"dev.loomd.sse";
     q.maxConcurrentOperationCount = 1;
     _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:q];
 
@@ -946,7 +946,7 @@ static void loom_delete_cf_cookie_in_shared_storage(NSString *host) {
 
 #if TARGET_OS_IPHONE
 
-static NSString *const kLoomCfKeychainService = @"com.hcyue.loom.cf-access";
+static NSString *const kLoomCfKeychainService = @"dev.loomd.cf-access";
 
 static NSString *loom_keychain_load_cf_cookie(NSString *host) {
     if (!host || host.length == 0) {
@@ -1433,7 +1433,7 @@ int32_t loom_net_monitor_start(void) {
         return 0;
     }
     nw_path_monitor_t mon = nw_path_monitor_create();
-    dispatch_queue_t q = dispatch_queue_create("com.hcyue.loom.netmon", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t q = dispatch_queue_create("dev.loomd.netmon", DISPATCH_QUEUE_SERIAL);
     if (!mon || !q) {
         if (mon) {
             nw_path_monitor_cancel(mon);
@@ -1558,7 +1558,7 @@ int32_t loom_net_monitor_wait(int64_t last_gen, int32_t timeout_ms) {
 #import <Security/Security.h>
 static NSMutableDictionary *loom_device_query(const char *account) {
     return [@{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
-              (__bridge id)kSecAttrService:@"com.hcyue.loom.device.v1",
+              (__bridge id)kSecAttrService:@"dev.loomd.device.v1",
               (__bridge id)kSecAttrAccount:[NSString stringWithUTF8String:account],
               (__bridge id)kSecAttrSynchronizable:@NO} mutableCopy];
 }

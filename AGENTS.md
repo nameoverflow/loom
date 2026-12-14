@@ -78,7 +78,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl list de
   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
   MACOSX_DEPLOYMENT_TARGET=14.0 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./scripts/build_ios.sh --install --device 00008150-001A74C23A52401C
   codesign --verify --deep --strict ios/build/Loom.app
-  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl device info apps --device 00008150-001A74C23A52401C --bundle-id com.hcyue.loom
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl device info apps --device 00008150-001A74C23A52401C --bundle-id dev.loomd.app
 )
 
 # Re-embed starter skills (after skills/ changes)

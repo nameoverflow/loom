@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Build, compile AppIcon asset catalog, sign, and optionally install Loom.app on a connected iPhone.
+# Build, compile AppIcon asset catalog, sign with paid Apple Development profile,
+# and optionally install Loom.app (dev.loomd.app) on a paired iPhone.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IOS_DIR="$ROOT/ios"
 OUT_APP="${OUT_APP:-$IOS_DIR/build/Loom.app}"
 DEV_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-BUNDLE_ID="com.hcyue.loom"
+BUNDLE_ID="dev.loomd.app"
+TEAM_ID="${APPLE_TEAM_ID:-LBDWT733YM}"
+ALLOW_LOCAL_PROVISION="${ALLOW_LOCAL_PROVISION:-0}"
 INSTALL=0
+ADHOC=0
 DEVICE_UDID=""
 
 while [[ $# -gt 0 ]]; do
@@ -15,14 +19,28 @@ while [[ $# -gt 0 ]]; do
     --install) INSTALL=1; shift ;;
     --device) DEVICE_UDID="$2"; shift 2 ;;
     --out) OUT_APP="$2"; shift 2 ;;
+    --team) TEAM_ID="$2"; shift 2 ;;
+    --adhoc) ADHOC=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
+# Resolve the user's real macOS HOME when invoked inside a worker with an overridden HOME.
+SIGN_HOME="$HOME"
+if [[ ! -f "$SIGN_HOME/Library/Keychains/login.keychain-db" ]]; then
+  REAL_HOME="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+  if [[ -n "$REAL_HOME" && -f "$REAL_HOME/Library/Keychains/login.keychain-db" ]]; then
+    SIGN_HOME="$REAL_HOME"
+  fi
+fi
+if [[ -z "${SIDRA_HOME:-}" && ! -f "$HOME/.sidra/lib/libsidra_runtime_ios.a" && -f "$SIGN_HOME/.sidra/lib/libsidra_runtime_ios.a" ]]; then
+  export SIDRA_HOME="$SIGN_HOME/.sidra"
+fi
+
 mkdir -p "$(dirname "$OUT_APP")"
 rm -rf "$OUT_APP"
 
-echo "==> Building Loom iOS binary with Sidra..."
+echo "==> Building Loom iOS binary ($BUNDLE_ID) with Sidra..."
 (cd "$IOS_DIR" && MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target ios-app --release -o "$OUT_APP")
 
 echo "==> Compiling Assets.xcassets (Default / Dark / Tinted AppIcon)..."
@@ -38,74 +56,194 @@ DEVELOPER_DIR="$DEV_DIR" xcrun actool \
   --output-format human-readable-text \
   "$IOS_DIR/Assets.xcassets"
 
-# Locate matching provisioning profile for com.hcyue.loom
-PROFILE_PATH="${PROVISIONING_PROFILE:-}"
-if [[ -z "$PROFILE_PATH" ]]; then
-  for dir in \
-    "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" \
-    "$HOME/Library/MobileDevice/Provisioning Profiles"; do
-    [[ -d "$dir" ]] || continue
-    for f in "$dir"/*.mobileprovision; do
-      [[ -f "$f" ]] || continue
-      if security cms -D -i "$f" 2>/dev/null | grep -q "<string>.*\\.${BUNDLE_ID}</string>"; then
-        PROFILE_PATH="$f"
-        break 2
-      fi
-    done
-  done
-fi
+if [[ "$ADHOC" -eq 0 ]]; then
+  # Locate a valid, unexpired provisioning profile for ${TEAM_ID}.${BUNDLE_ID}.
+  # Prefers paid Apple Developer Program profiles (LocalProvision != true) and
+  # rejects 7-day free personal-team profiles unless ALLOW_LOCAL_PROVISION=1.
+  PROFILE_INFO="$(
+    HOME="$SIGN_HOME" python3 - "$BUNDLE_ID" "$TEAM_ID" "$ALLOW_LOCAL_PROVISION" "${PROVISIONING_PROFILE:-}" "$HOME" "$SIGN_HOME" <<'PY'
+import datetime, glob, hashlib, os, plistlib, subprocess, sys
 
-if [[ -n "$PROFILE_PATH" && -f "$PROFILE_PATH" ]]; then
-  echo "==> Embedding provisioning profile: $(basename "$PROFILE_PATH")"
-  cp "$PROFILE_PATH" "$OUT_APP/embedded.mobileprovision"
+bundle_id, team_id, allow_local, explicit, home1, home2 = sys.argv[1:7]
+allow_local = allow_local == "1"
+expected_app_id = f"{team_id}.{bundle_id}"
 
-  ENT_PLIST="$IOS_DIR/build/entitlements.plist"
-  PROF_PLIST="$IOS_DIR/build/profile.plist"
-  security cms -D -i "$PROFILE_PATH" > "$PROF_PLIST" 2>/dev/null
-  TEAM_ID="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PROF_PLIST")"
-  cat > "$ENT_PLIST" <<EOF
+candidates = []
+if explicit:
+    candidates = [explicit]
+else:
+    seen = set()
+    for base in (home1, home2):
+        for rel in (
+            "Library/Developer/Xcode/UserData/Provisioning Profiles",
+            "Library/MobileDevice/Provisioning Profiles",
+        ):
+            d = os.path.join(base, rel)
+            if not os.path.isdir(d):
+                continue
+            for p in sorted(glob.glob(os.path.join(d, "*.mobileprovision"))):
+                rp = os.path.realpath(p)
+                if rp not in seen:
+                    seen.add(rp)
+                    candidates.append(p)
+
+now = datetime.datetime.now(datetime.timezone.utc)
+matches = []
+rejected_local = []
+
+for path in candidates:
+    if not os.path.isfile(path):
+        continue
+    try:
+        raw = subprocess.check_output(
+            ["security", "cms", "-D", "-i", path], stderr=subprocess.DEVNULL
+        )
+        pl = plistlib.loads(raw)
+    except Exception:
+        continue
+    ent = pl.get("Entitlements") or {}
+    app_id = ent.get("application-identifier", "")
+    teams = pl.get("TeamIdentifier") or []
+    if team_id and team_id not in teams:
+        continue
+    # Support exact match (TEAM.dev.loomd.app) and paid wildcard profiles (TEAM.dev.loomd.* / TEAM.*)
+    if app_id == expected_app_id:
+        match_rank = 0  # exact match
+    elif app_id.endswith(".*") and expected_app_id.startswith(app_id[:-1]):
+        match_rank = 1000 - len(app_id)  # narrower wildcard preferred over TEAM.*
+    else:
+        continue
+    exp = pl.get("ExpirationDate")
+    if isinstance(exp, datetime.datetime):
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=datetime.timezone.utc)
+        if exp <= now:
+            continue
+    else:
+        continue
+    is_local = bool(pl.get("LocalProvision", False))
+    if is_local and not allow_local:
+        rejected_local.append((exp, path))
+        continue
+    cert_sha1s = [hashlib.sha1(c).hexdigest().upper() for c in (pl.get("DeveloperCertificates") or [])]
+    matches.append((
+        0 if not is_local else 1,
+        match_rank,
+        -exp.timestamp(),
+        path,
+        teams[0] if teams else team_id,
+        exp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "true" if is_local else "false",
+        pl.get("Name", ""),
+        ",".join(cert_sha1s),
+    ))
+
+if not matches:
+    if rejected_local:
+        sys.stderr.write(
+            f"ERROR: Only 7-day LocalProvision profile(s) found for {expected_app_id}. "
+            "Provision a 1-year paid profile or set ALLOW_LOCAL_PROVISION=1.\n"
+        )
+        sys.exit(3)
+    sys.exit(4)
+
+matches.sort()
+best = matches[0]
+print("\t".join(best[3:]))
+PY
+  )" || PROFILE_RC=$?
+  PROFILE_RC="${PROFILE_RC:-0}"
+
+  if [[ "$PROFILE_RC" -eq 0 && -n "$PROFILE_INFO" ]]; then
+    IFS=$'\t' read -r PROFILE_PATH PROF_TEAM PROF_EXP PROF_LOCAL PROF_NAME PROF_CERT_SHA1S <<< "$PROFILE_INFO"
+    echo "==> Embedding provisioning profile: $(basename "$PROFILE_PATH")"
+    echo "    Name: $PROF_NAME"
+    echo "    Team: $PROF_TEAM | Expires: $PROF_EXP | LocalProvision: $PROF_LOCAL"
+    cp "$PROFILE_PATH" "$OUT_APP/embedded.mobileprovision"
+
+    ENT_PLIST="$IOS_DIR/build/entitlements.plist"
+    cat > "$ENT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>application-identifier</key>
-  <string>${TEAM_ID}.${BUNDLE_ID}</string>
+  <string>${PROF_TEAM}.${BUNDLE_ID}</string>
   <key>com.apple.developer.team-identifier</key>
-  <string>${TEAM_ID}</string>
+  <string>${PROF_TEAM}</string>
   <key>get-task-allow</key>
   <true/>
   <key>keychain-access-groups</key>
   <array>
-    <string>${TEAM_ID}.${BUNDLE_ID}</string>
+    <string>${PROF_TEAM}.${BUNDLE_ID}</string>
   </array>
 </dict>
 </plist>
 EOF
 
-  SIGN_ID="${CODESIGN_IDENTITY:-}"
-  if [[ -z "$SIGN_ID" ]]; then
-    SIGN_ID="$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development:/ {print $2; exit}')"
+    SIGN_ID="${CODESIGN_IDENTITY:-}"
+    if [[ -z "$SIGN_ID" ]]; then
+      SIGN_ID="$(
+        HOME="$SIGN_HOME" python3 - "$PROF_CERT_SHA1S" "$PROF_TEAM" <<'PY'
+import re, subprocess, sys
+
+prof_sha1s = set(filter(None, sys.argv[1].split(",")))
+team_id = sys.argv[2]
+out = subprocess.check_output(
+    ["security", "find-identity", "-v", "-p", "codesigning"], text=True
+)
+identities = []
+for line in out.splitlines():
+    m = re.search(r"([0-9A-F]{40})\s+\"([^\"]+)\"", line)
+    if m:
+        identities.append((m.group(1).upper(), m.group(2)))
+
+# 1. Exact SHA-1 match against profile DeveloperCertificates (prefer Apple Development)
+for sha1, name in identities:
+    if sha1 in prof_sha1s and "Apple Development:" in name:
+        print(sha1)
+        sys.exit(0)
+for sha1, name in identities:
+    if sha1 in prof_sha1s:
+        print(sha1)
+        sys.exit(0)
+# 2. Fallback: Apple Development identity matching Team ID
+for sha1, name in identities:
+    if "Apple Development:" in name and team_id in name:
+        print(sha1)
+        sys.exit(0)
+for sha1, name in identities:
+    if "Apple Development:" in name:
+        print(sha1)
+        sys.exit(0)
+PY
+      )"
+    fi
+    if [[ -z "$SIGN_ID" ]]; then
+      echo "ERROR: No matching Apple Development signing identity found in $SIGN_HOME keychain." >&2
+      exit 1
+    fi
+    echo "==> Code signing with identity: $SIGN_ID"
+    HOME="$SIGN_HOME" codesign --force --sign "$SIGN_ID" --entitlements "$ENT_PLIST" --generate-entitlement-der "$OUT_APP"
+    codesign --verify --deep --strict --verbose=2 "$OUT_APP"
+  else
+    if [[ "$INSTALL" -eq 1 || "$PROFILE_RC" -eq 3 ]]; then
+      echo "ERROR: No valid paid provisioning profile found for ${TEAM_ID}.${BUNDLE_ID}." >&2
+      exit 1
+    fi
+    echo "WARN: No provisioning profile found for ${TEAM_ID}.${BUNDLE_ID}; keeping ad-hoc signature." >&2
   fi
-  if [[ -z "$SIGN_ID" ]]; then
-    echo "ERROR: No Apple Development signing identity found." >&2
-    exit 1
-  fi
-  echo "==> Code signing with: $SIGN_ID"
-  codesign --force --sign "$SIGN_ID" --entitlements "$ENT_PLIST" "$OUT_APP"
-  codesign --verify --deep --strict --verbose=2 "$OUT_APP"
-else
-  echo "WARN: No provisioning profile found for $BUNDLE_ID; keeping ad-hoc signature." >&2
 fi
 
 if [[ "$INSTALL" -eq 1 ]]; then
   if [[ -z "$DEVICE_UDID" ]]; then
-    DEVICE_UDID="$(DEVELOPER_DIR="$DEV_DIR" xcrun devicectl list devices | awk '/physical/ && /connected/ {for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) {print $i; exit}}')"
+    DEVICE_UDID="$(DEVELOPER_DIR="$DEV_DIR" xcrun devicectl list devices | awk '/physical/ && (/connected/ || /available \(paired\)/) {for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) {print $i; exit}}')"
   fi
   if [[ -z "$DEVICE_UDID" ]]; then
-    echo "ERROR: No connected physical iOS device found." >&2
+    echo "ERROR: No connected/paired physical iOS device found." >&2
     exit 1
   fi
-  echo "==> Installing $OUT_APP to device $DEVICE_UDID..."
+  echo "==> Installing $OUT_APP ($BUNDLE_ID) to device $DEVICE_UDID..."
   DEVELOPER_DIR="$DEV_DIR" xcrun devicectl device install app --device "$DEVICE_UDID" "$OUT_APP"
 fi
 

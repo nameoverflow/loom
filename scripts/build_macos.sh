@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Build, bundle non-system dylibs, formally sign (Developer ID Application +
+# Hardened Runtime + secure timestamp), and verify the macOS Loom.app bundle (dev.loomd.mac).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+IOS_DIR="$ROOT/ios"
+OUT_APP="${OUT_APP:-$IOS_DIR/build/macos/Loom.app}"
+BUNDLE_ID="dev.loomd.mac"
+TEAM_ID="${APPLE_TEAM_ID:-LBDWT733YM}"
+MIN_OS="14.0"
+ENT_PLIST="$IOS_DIR/MacEntitlements.plist"
+SIGN_ID="${CODESIGN_IDENTITY:-}"
+ADHOC=0
+INSTALL_DIR=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) OUT_APP="$2"; shift 2 ;;
+    --identity) SIGN_ID="$2"; shift 2 ;;
+    --team) TEAM_ID="$2"; shift 2 ;;
+    --adhoc) ADHOC=1; shift ;;
+    --install)
+      if [[ $# -ge 2 && "$2" != --* ]]; then
+        INSTALL_DIR="$2"; shift 2
+      else
+        INSTALL_DIR="/Applications"; shift
+      fi
+      ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+# Resolve the user's real macOS HOME when invoked inside a worker with an overridden HOME.
+SIGN_HOME="$HOME"
+if [[ ! -f "$SIGN_HOME/Library/Keychains/login.keychain-db" ]]; then
+  REAL_HOME="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+  if [[ -n "$REAL_HOME" && -f "$REAL_HOME/Library/Keychains/login.keychain-db" ]]; then
+    SIGN_HOME="$REAL_HOME"
+  fi
+fi
+if [[ -z "${SIDRA_HOME:-}" && ! -f "$HOME/.sidra/lib/libsidra_runtime.a" && -f "$SIGN_HOME/.sidra/lib/libsidra_runtime.a" ]]; then
+  export SIDRA_HOME="$SIGN_HOME/.sidra"
+fi
+
+mkdir -p "$(dirname "$OUT_APP")"
+rm -rf "$OUT_APP"
+
+echo "==> Building Loom macOS app ($BUNDLE_ID, minos $MIN_OS) with Sidra..."
+# Explicit MACOSX_DEPLOYMENT_TARGET=14.0 + arm64-apple-macosx14.0 (set by sidra target.macos min_os=14.0)
+# prevents macOS 27.2 CLT from stamping LC_BUILD_VERSION minos=28.0.
+(
+  cd "$IOS_DIR"
+  MACOSX_DEPLOYMENT_TARGET="$MIN_OS" \
+  CFLAGS="${CFLAGS:-} -target arm64-apple-macosx${MIN_OS}" \
+    sidra build --target macos-app --release -o "$OUT_APP"
+)
+
+BIN_PATH="$OUT_APP/Contents/MacOS/Loom"
+PLIST_PATH="$OUT_APP/Contents/Info.plist"
+FRAMEWORKS_DIR="$OUT_APP/Contents/Frameworks"
+
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "ERROR: Expected macOS executable not found at $BIN_PATH" >&2
+  exit 1
+fi
+
+ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST_PATH")"
+if [[ "$ACTUAL_BUNDLE_ID" != "$BUNDLE_ID" ]]; then
+  echo "ERROR: CFBundleIdentifier mismatch: got '$ACTUAL_BUNDLE_ID', expected '$BUNDLE_ID'" >&2
+  exit 1
+fi
+
+MINOS_GOT="$(otool -l "$BIN_PATH" | awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }')"
+echo "==> Verified Mach-O LC_BUILD_VERSION minos: ${MINOS_GOT:-unknown}"
+if [[ "$MINOS_GOT" != "$MIN_OS" ]]; then
+  echo "ERROR: Expected Mach-O minos=$MIN_OS (macOS 27.2 CLT bug produces 28.0); got '${MINOS_GOT:-missing}'" >&2
+  exit 1
+fi
+
+echo "==> Bundling non-system dylibs into Contents/Frameworks (for Hardened Runtime Library Validation)..."
+python3 - "$BIN_PATH" "$FRAMEWORKS_DIR" <<'PY'
+import collections, os, shutil, stat, subprocess, sys
+
+bin_path, fw_dir = sys.argv[1], sys.argv[2]
+
+def is_external(dep: str) -> bool:
+    return not dep.startswith((
+        "/System/Library/",
+        "/usr/lib/",
+        "@executable_path/",
+        "@loader_path/",
+        "@rpath/",
+    ))
+
+def list_deps(macho: str, skip_self_id: bool) -> list[str]:
+    out = subprocess.check_output(["otool", "-L", macho], text=True)
+    lines = out.splitlines()[1:]
+    if skip_self_id and lines:
+        lines = lines[1:]
+    deps = []
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        dep = s.split(" (", 1)[0]
+        deps.append(dep)
+    return deps
+
+bundled = {}  # basename -> dst path
+queue = collections.deque([(bin_path, False)])
+visited = set()
+
+while queue:
+    target, is_dylib = queue.popleft()
+    if target in visited:
+        continue
+    visited.add(target)
+    for dep in list_deps(target, skip_self_id=is_dylib):
+        if not is_external(dep):
+            continue
+        if not os.path.exists(dep):
+            sys.exit(f"ERROR: Referenced non-system dylib not found: {dep} (from {target})")
+        base = os.path.basename(dep)
+        new_ref = f"@executable_path/../Frameworks/{base}"
+        if base not in bundled:
+            os.makedirs(fw_dir, exist_ok=True)
+            dst = os.path.join(fw_dir, base)
+            shutil.copy2(os.path.realpath(dep), dst)
+            os.chmod(dst, os.stat(dst).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+            subprocess.check_call(["install_name_tool", "-id", new_ref, dst])
+            bundled[base] = dst
+            queue.append((dst, True))
+            print(f"    Bundled {base} <- {dep}")
+        subprocess.check_call(["install_name_tool", "-change", dep, new_ref, target])
+
+# Sanity check: ensure zero non-system external dylibs remain
+for check_target, is_dylib in [(bin_path, False)] + [(p, True) for p in bundled.values()]:
+    leftovers = [d for d in list_deps(check_target, skip_self_id=is_dylib) if is_external(d)]
+    if leftovers:
+        sys.exit(f"ERROR: Unbundled external dylibs remain in {check_target}: {leftovers}")
+PY
+
+if [[ "$ADHOC" -eq 1 ]]; then
+  echo "==> Ad-hoc signing $OUT_APP..."
+  if [[ -d "$FRAMEWORKS_DIR" ]]; then
+    for dylib in "$FRAMEWORKS_DIR"/*.dylib; do
+      [[ -f "$dylib" ]] || continue
+      codesign --force --sign - "$dylib"
+    done
+  fi
+  codesign --force --sign - --entitlements "$ENT_PLIST" "$OUT_APP"
+else
+  if [[ -z "$SIGN_ID" ]]; then
+    SIGN_ID="$(
+      HOME="$SIGN_HOME" security find-identity -v -p codesigning \
+        | awk -F'"' -v team="($TEAM_ID)" '/Developer ID Application:/ && index($2, team) > 0 {print $2; exit}'
+    )"
+  fi
+  if [[ -z "$SIGN_ID" ]]; then
+    echo "ERROR: No 'Developer ID Application' signing identity found for team $TEAM_ID in $SIGN_HOME keychain." >&2
+    exit 1
+  fi
+  echo "==> Code signing with: $SIGN_ID (Hardened Runtime + secure timestamp)"
+  if [[ -d "$FRAMEWORKS_DIR" ]]; then
+    for dylib in "$FRAMEWORKS_DIR"/*.dylib; do
+      [[ -f "$dylib" ]] || continue
+      echo "    Signing embedded dylib: $(basename "$dylib")"
+      HOME="$SIGN_HOME" codesign --force --sign "$SIGN_ID" --timestamp "$dylib"
+    done
+  fi
+  HOME="$SIGN_HOME" codesign --force \
+    --sign "$SIGN_ID" \
+    --options runtime \
+    --timestamp \
+    --entitlements "$ENT_PLIST" \
+    "$OUT_APP"
+fi
+
+echo "==> Verifying code signature..."
+codesign --verify --deep --strict --verbose=2 "$OUT_APP"
+codesign -dvv "$OUT_APP" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|CodeDirectory)' || true
+
+if [[ -n "$INSTALL_DIR" ]]; then
+  DEST_APP="$INSTALL_DIR/$(basename "$OUT_APP")"
+  echo "==> Installing $OUT_APP -> $DEST_APP..."
+  rm -rf "$DEST_APP"
+  ditto "$OUT_APP" "$DEST_APP"
+  codesign --verify --deep --strict "$DEST_APP"
+fi
+
+echo "==> Done: $OUT_APP"
