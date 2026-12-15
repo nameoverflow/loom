@@ -14,7 +14,11 @@
    - **Flat content** must stay frameless and shadow-free. Structure lists, metrics, charts and settings with whitespace, typography and subtle separators. Use solid fills and no gradients anywhere.
    - **Floating surfaces** (popovers, dropdowns, tooltips and modals) use restrained, soft diffuse shadows and a faint translucent hairline. Reuse Carafe’s `floatingSurface` or `drawFloatingSurface` for consistent light and dark themes.
    - Use clean sans-serif typography for non-code UI (status rows, tool execution history, metadata); avoid overusing bold monospace outside code/IDs.
-4. **Sidra Conventions**:
+4. **Framework-First Primitives, 120Hz Compositing & Transition Invariants**:
+   - Reuse or upstream reusable transitions, continuous gestures, page/overlay slides, and scroll-state primitives in Carafe (`~/code/carafe`); never hand-roll per-screen frame-by-frame animation state machines or reactive-signal drag translations in `ui/`.
+   - All continuous frame-driven interactions (scroll, drag, tab/page transitions, overlays) must run on Carafe's GPU compositor fast path (`DirtyComposite` / promoted layer transforms, demoting back to Base Layer 0 at rest) with zero per-frame Base/page `DirtyLayout`, `DirtyPaint`, or rebuilds.
+   - Any new or changed interactive transition must include `ui/` regression tests asserting zero per-frame Base/page repaint/relayout during motion as well as cross-transition state fidelity (scroll position preservation, zero blank first frame, preview-to-settled alignment).
+5. **Sidra Conventions**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Foo { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
    - Never hand-edit auto-generated `src/ui_assets.sdr` or `src/builtin_skill_assets.sdr`.
