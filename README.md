@@ -9,13 +9,15 @@ Single native binary, plain local files, no Docker or database.
 ## How it works
 
 - **One continuous thread, grouped by Topics.** Instead of juggling dozens of forgotten "New Chat" tabs, you talk to Loom in a single ongoing conversation that never blocks. Separate distinct domains into Spaces when needed, and let Topics organize related messages and tasks automatically.
-- **Background tasks with real CLI agents.** Loom runs the coding CLIs already on your machine (`claude`, `codex`, `agy`, `pi`) in parallel, each in its own isolated `git worktree` so edits never collide. Tasks stream live output, pause cleanly when they need a decision, and resume right where they left off. Add multiple accounts to pool quota and fail over automatically on rate limits.
+- **Background tasks with real CLI agents.** Loom runs the coding CLIs already on your machine (`claude`, `codex`, `agy`, `pi`) in parallel, each in its own isolated `git worktree` so edits never collide. Tasks stream live output, pause cleanly when they need a decision, and resume right where they left off. Bring your own subscriptions or configure an optional pay-per-use API fallback.
 - **Connect from anywhere, peer-to-peer.** Open the built-in WebUI locally, or pair [app.loomd.dev](https://app.loomd.dev) and the native iOS/macOS apps directly to your machine with `loom pair`. Traffic goes straight over WebRTC or QUIC — no public IP, port forwarding, or cloud relay.
 - **Chat apps & scheduled triggers.** Steer tasks from WeChat, Telegram, Slack, Feishu, or WeCom, including zero-token slash commands (`/status`, `/tasks`, `/cancel`, `/bind`). Schedule one-shot reminders, cron jobs, or shell-guarded watchers that run a local check at zero token cost and only wake an agent when output changes.
 
 ## Quick Start
 
 Requires at least one logged-in CLI agent (`claude`, `codex`, `agy`, or `pi`) or an API key.
+
+*Loom invokes your locally installed agent CLIs directly — generally aligned with standard CLI usage, though you use it at your own risk under each provider's terms of service.*
 
 1. **Install Loom** *(macOS Apple Silicon, Linux x86_64 / arm64)*
 
@@ -75,7 +77,7 @@ Scan the QR code or paste the invite code in [app.loomd.dev](https://app.loomd.d
 
 ## Configuration
 
-A minimal `~/.loom/loom.toml` with optional multi-account pooling, remote pairing, MCP tools, and chat channels:
+A minimal `~/.loom/loom.toml` with optional CLI profiles, API fallback, remote pairing, MCP tools, and chat channels:
 
 ```toml
 provider = "claude"                   # "claude" | "codex" | "agy" | "pi" | "openai" | "anthropic"
@@ -88,7 +90,7 @@ enabled = true
 signal_url = "wss://signal.loomd.dev/v1/ws"
 # stun_urls = ["stun:stun.example.org:3478"] # optional for IPv4 NAT traversal
 
-# Optional: pool multiple CLI accounts or add a pay-per-use API fallback
+# Optional: configure CLI profiles or add a pay-per-use API fallback
 [[accounts]]
 id = "claude_main"
 provider = "claude"
