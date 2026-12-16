@@ -7,12 +7,14 @@ use sys.fs.{removeDirAll, writeFile}
 use sys.time.{sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use types.*
-use store.{ensureLayout, loadBgJob, loadSession, loadTask, saveBgJob, saveTask}
-use runtime.{hasLiveJobChild, newStandaloneHub, shutdownHub}
+use store.{createPendingCardInSpace, ensureLayout, findCardById, loadBgJob, loadConfig, loadSession, loadTask, saveBgJob, saveTask}
+use runtime.{hasLiveJobChild, isTaskCancelledByRouter, newStandaloneHub, shutdownHub}
 use jobs.{
     checkRunningBgJobsWatchdog, detectRepeatedJobError, extractJobErrorSignature,
-    formatElapsedDuration, startBgJobEx, stopBgJob,
+    formatElapsedDuration, isTaskActiveForJobEvent, startBgJobEx, stopBgJob,
 }
+use daemon.{emitAsyncTaskCompletion}
+use router.{cancelTaskCoreWithHub}
 use worker_mcp.{workerMcpToolListValue, workerWaitCore}
 use webui.{dispatchWebEventLine, newWebState}
 use watch_ci.{
@@ -524,6 +526,121 @@ def testJobWatchdogRoutingAndMcpSchema(): Void = {
     printLn("PASS: testJobWatchdogRoutingAndMcpSchema")
 }
 
+def testBoundTaskJobEventRoutingAndRouterCancelNoDoubleWake(): Void = {
+    let dir = freshDir("job_event_and_cancel_routing");
+    let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
+    let st = newWebState(dir, false);
+    let cfg = loadConfig(dir);
+    let echoCmd = CliWorker("sh -c 'echo ok'");
+
+    // Pure predicate sanity
+    assert(isTaskActiveForJobEvent(TaskRunning));
+    assert(isTaskActiveForJobEvent(TaskWaiting("ci")));
+    assert(isTaskActiveForJobEvent(TaskNeedsInput("pick option")));
+    assert(!isTaskActiveForJobEvent(TaskDone));
+    assert(!isTaskActiveForJobEvent(TaskFailed("err")));
+    assert(!isTaskActiveForJobEvent(TaskCancelled));
+
+    // 1) Active Task (`TaskRunning`): `[job]` exit & `[job-notify]` deliver ONLY to Task, NEVER wake Router.
+    let tRun = newJobTask("t_job_run", "Running Owner", "build", echoCmd, dir, 1000);
+    let _ = saveTask(dir, tRun);
+    dispatchWebEventLine(st, "[job] job_10 (build) -> exited (exit=0) [task=t_job_run]: build green");
+    dispatchWebEventLine(st, "[job-notify] job_11 (ci) [task=t_job_run]: step 2 passed");
+    let runSess = loadSession(dir, "task_t_job_run");
+    assert(listAny(runSess.entries, (e: TranscriptEntry) ->
+        e.toolName == "job_event" && strContains(e.content, "[Job Event]") && strContains(e.content, "job_10")
+    ));
+    assert(listAny(runSess.entries, (e: TranscriptEntry) ->
+        e.toolName == "job_event" && strContains(e.content, "[Job Event]") && strContains(e.content, "job_11")
+    ));
+    assert(listLen(drainWakeNotices(st.hub)) == 0);
+
+    // 2) `TaskNeedsInput` owner with pending card: `[job]` wakes Task WITHOUT waking Router and WITHOUT closing the pending human card.
+    let tNeed = withTaskStatusAndResult(newJobTask("t_job_need", "Needs Input Owner", "wait", echoCmd, dir, 1100), TaskNeedsInput("Choose target"), "", 1150);
+    let _ = saveTask(dir, tNeed);
+    let card = match createPendingCardInSpace(dir, "main", "options", "Choose target", "", [CardOption { label: "A", detail: "", recommended: false, action: "" }], "t_job_need", 0, 1160) {
+        Ok(c) -> c,
+        Err(e) -> panic(e),
+    };
+    dispatchWebEventLine(st, "[job] job_12 (test) -> failed (exit=1) [task=t_job_need]: assertion failed");
+    let needSess = loadSession(dir, "task_t_job_need");
+    assert(listAny(needSess.entries, (e: TranscriptEntry) ->
+        e.toolName == "job_event" && strContains(e.content, "job_12")
+    ));
+    assert(listLen(drainWakeNotices(st.hub)) == 0);
+    match findCardById(dir, card.id) {
+        Some(cAfter) -> assert(cAfter.status == "pending"),
+        None -> panic("expected pending task card to remain pending"),
+    };
+
+    // 3) Terminal Task (`TaskDone` / `TaskFailed`): `[job]` DOES wake Router.
+    let tDone = withTaskStatusAndResult(newJobTask("t_job_done", "Done Owner", "done", echoCmd, dir, 1200), TaskDone, "ok", 1250);
+    let _ = saveTask(dir, tDone);
+    dispatchWebEventLine(st, "[job] job_13 (post-hook) -> exited (exit=0) [task=t_job_done]: deployed");
+    let doneWakes = drainWakeNotices(st.hub);
+    assert(listLen(doneWakes) == 1);
+    match doneWakes {
+        Cons(w, Nil) -> assert(strContains(w.notice, "[Job Event]") && strContains(w.notice, "job_13")),
+        _ -> panic("expected 1 Router wake for terminal owner task"),
+    };
+
+    // 4) Unowned Job (no `[task=...]`): `[job]` wakes Router.
+    dispatchWebEventLine(st, "[job] job_14 (router-bg) -> failed (exit=2): crashed");
+    let unownedWakes = drainWakeNotices(st.hub);
+    assert(listLen(unownedWakes) == 1);
+    match unownedWakes {
+        Cons(w, Nil) -> assert(strContains(w.notice, "[Job Event]") && strContains(w.notice, "job_14")),
+        _ -> panic("expected 1 Router wake for unowned job"),
+    };
+
+    // 5) Router-initiated `task_cancel` suppresses redundant `[bg] Task <id> -> cancelled` wake in BOTH
+    //    `emitAsyncTaskCompletion` (Ok(TaskCancelled) & Err(...)) and `dispatchWebEventLine`.
+    let evCh = chanUnbounded();
+    let tCan1 = newJobTask("t_rcan_1", "Router Cancelled Ok", "work", echoCmd, dir, 2000);
+    let _ = saveTask(dir, tCan1);
+    let c1 = match cancelTaskCoreWithHub(cfg, st.hub, "t_rcan_1", true, 2100) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    assert(c1.status == TaskCancelled && isTaskCancelledByRouter(st.hub, "t_rcan_1"));
+    emitAsyncTaskCompletion(dir, st.hub, "t_rcan_1", Ok(c1), evCh);
+    assert(chanTryRecv(evCh) == None);
+    assert(!isTaskCancelledByRouter(st.hub, "t_rcan_1"));
+
+    // Err branch after Router `task_cancel` (e.g. subprocess killed by SIGTERM) also suppresses wake
+    let tCan2 = newJobTask("t_rcan_2", "Router Cancelled Err", "work", echoCmd, dir, 2200);
+    let _ = saveTask(dir, tCan2);
+    let _ = match cancelTaskCoreWithHub(cfg, st.hub, "t_rcan_2", true, 2300) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    emitAsyncTaskCompletion(dir, st.hub, "t_rcan_2", Err("killed by signal 15"), evCh);
+    assert(chanTryRecv(evCh) == None);
+
+    // Defensive guard in `dispatchWebEventLine`: direct `[bg] Task <id> -> cancelled` after Router cancel does NOT wake Router
+    let tCan3 = newJobTask("t_rcan_3", "Router Cancelled Direct", "work", echoCmd, dir, 2400);
+    let _ = saveTask(dir, tCan3);
+    let _ = match cancelTaskCoreWithHub(cfg, st.hub, "t_rcan_3", true, 2500) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    dispatchWebEventLine(st, "[bg] Task t_rcan_3 -> cancelled: stopped");
+    assert(listLen(drainWakeNotices(st.hub)) == 0);
+
+    // Contrast: normal `TaskDone` completion still emits `[bg] Task ... -> done` on `evCh`
+    let tNormal = withTaskStatusAndResult(newJobTask("t_norm_done", "Normal Done", "work", echoCmd, dir, 2600), TaskDone, "all good", 2700);
+    let _ = saveTask(dir, tNormal);
+    emitAsyncTaskCompletion(dir, st.hub, "t_norm_done", Ok(tNormal), evCh);
+    match chanTryRecv(evCh) {
+        Some(line) -> assert(strContains(line, "[bg] Task t_norm_done -> done: all good")),
+        None -> panic("expected normal TaskDone completion event"),
+    };
+
+    shutdownHub(st.hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testBoundTaskJobEventRoutingAndRouterCancelNoDoubleWake")
+}
+
 def main(): Void = {
     testWatchCiArgsAndRemoteUrl();
     testWatchCiJsonDedupeAndEval();
@@ -531,5 +648,6 @@ def main(): Void = {
     testJobWatchdogElapsedAndNonKilling();
     testJobWatchdogRepeatedErrorsAndDedup();
     testJobWatchdogRoutingAndMcpSchema();
+    testBoundTaskJobEventRoutingAndRouterCancelNoDoubleWake();
     printLn("ALL WATCH_CI_WATCHDOG_TEST PASSED")
 }
