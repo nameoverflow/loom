@@ -1,0 +1,506 @@
+// Subscription-Level Incremental Delta Coalescer & Targeted Path/Seq State Patchers (`state.delta`).
+//
+// First-principles design:
+// - Coalesces high-frequency streaming text deltas, live phase ticks, and summary patches
+//   inside a fixed 50ms frame window (~20fps max UI state write rate) to avoid per-token
+//   list cloning, full-tree diffs, and redundant GPU repaints on mobile/web.
+// - Urgent/terminal/decision-card deltas (`done`, `cancelled`, `terminal`, `card`, `needs_input`,
+//   `urgent: true`, or `running: true -> false`) bypass the 50ms window and flush synchronously
+//   together with any preceding buffered deltas in a single atomic `batch(...)`.
+
+use std.option.{Option, Some, None}
+use std.list.{listAppend, listFold, listLen, listRev}
+use std.map.{Map, mapClear, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove}
+use std.str.{strTrim}
+use model.{
+    AnswerCardDto, EntryDto, RouterLiveDto, SpaceSummaryDto, SseDeltaEventDto,
+    TaskDto, TaskProgressDeltaDto, TopicDto
+}
+
+/// Fixed client-side coalescing window (~20fps max UI commit rate for non-urgent streaming updates).
+pub def deltaCoalesceWindowMs(): Int = 50
+
+/// Per-`seq` transcript delta operation folded inside the 50ms coalescing window.
+pub data EntryDeltaOp : Eq {
+    EntryAppendText { seq: Int, role: String, tsMs: Int, delta: String },
+    EntryReplace { entry: EntryDto },
+}
+
+/// Coalesced incremental delta accumulator embedded directly in `SyncStore`.
+pub data DeltaCoalescer {
+    hasPending: Cell Bool,
+    targetSpaceId: Cell String,
+    maxVersion: Cell Int,
+    routerLive: Cell (Option RouterLiveDto),
+    entryPatches: Map Int EntryDeltaOp,
+    taskProgressPatches: Map String TaskProgressDeltaDto,
+    taskPatches: Map String TaskDto,
+    cardPatches: Map String AnswerCardDto,
+    topicPatches: Map String TopicDto,
+    flushTimer: Cell Int,
+    bufferedEventCount: Cell Int,
+    commitCount: Cell Int,
+    urgentFlushCount: Cell Int,
+}
+
+pub def deltaCoalescerNew(): DeltaCoalescer = DeltaCoalescer {
+    hasPending: cell false,
+    targetSpaceId: cell "",
+    maxVersion: cell 0,
+    routerLive: cell None,
+    entryPatches: mapNew(),
+    taskProgressPatches: mapNew(),
+    taskPatches: mapNew(),
+    cardPatches: mapNew(),
+    topicPatches: mapNew(),
+    flushTimer: cell (-1),
+    bufferedEventCount: cell 0,
+    commitCount: cell 0,
+    urgentFlushCount: cell 0,
+}
+
+/// Reset all buffered delta patches (leaving lifetime counters intact).
+pub def clearPendingDelta(dc: DeltaCoalescer): Void = {
+    dc.hasPending <- false;
+    dc.targetSpaceId <- "";
+    dc.maxVersion <- 0;
+    dc.routerLive <- None;
+    mapClear(dc.entryPatches);
+    mapClear(dc.taskProgressPatches);
+    mapClear(dc.taskPatches);
+    mapClear(dc.cardPatches);
+    mapClear(dc.topicPatches)
+}
+
+/// Whether `ev` represents a critical/terminal/decision-card transition that MUST flush immediately (0ms).
+pub def isUrgentSseDelta(ev: SseDeltaEventDto, prevRouterRunning: Bool): Bool = {
+    let k = strTrim(ev.kind);
+    let kindUrgent = k == "done"
+        || k == "cancelled"
+        || k == "terminal"
+        || k == "card"
+        || k == "needs_input"
+        || k == "error"
+        || k == "resync";
+    let liveStopped = match ev.routerLive {
+        Some(rl) -> prevRouterRunning && !rl.running,
+        None -> false,
+    };
+    let hasCard = match ev.card {
+        Some(_) -> true,
+        None -> false,
+    };
+    let taskUrgent = match ev.task {
+        Some(t) -> t.status == "needs_input" || t.status == "done" || t.status == "failed" || t.status == "cancelled",
+        None -> false,
+    };
+    let progUrgent = match ev.taskProgress {
+        Some(tp) -> tp.phaseKind == "needs_input",
+        None -> false,
+    };
+    ev.urgent || kindUrgent || liveStopped || hasCard || taskUrgent || progUrgent
+}
+
+def foldEntryDeltaOp(prevOpt: Option EntryDeltaOp, nextOp: EntryDeltaOp): EntryDeltaOp =
+    match (prevOpt, nextOp) {
+        (Some(EntryAppendText { seq, role, tsMs, delta }), EntryAppendText { seq: _, role: nextRole, tsMs: nextTs, delta: nextDelta }) ->
+            EntryAppendText {
+                seq: seq,
+                role: if (strLen(role) > 0) role else nextRole,
+                tsMs: if (nextTs > tsMs) nextTs else tsMs,
+                delta: delta + nextDelta,
+            },
+        (Some(EntryReplace { entry }), EntryAppendText { seq: _, role: _, tsMs: nextTs, delta: nextDelta }) ->
+            EntryReplace {
+                entry: EntryDto {
+                    ..entry,
+                    tsMs: if (nextTs > entry.tsMs) nextTs else entry.tsMs,
+                    content: entry.content + nextDelta,
+                },
+            },
+        (_, op) -> op,
+    }
+
+/// Fold one `SseDeltaEventDto` into `dc` in O(1) without allocating or cloning any UI lists.
+pub def bufferSseDelta(dc: DeltaCoalescer, activeSpaceId: String, ev: SseDeltaEventDto): Bool = {
+    let evSpace = strTrim(ev.spaceId);
+    let normActive = if (strLen(strTrim(activeSpaceId)) > 0) strTrim(activeSpaceId) else "main";
+    let matchesActiveSpace = strLen(evSpace) == 0 || evSpace == normActive;
+    let touched = cell false;
+
+    if (ev.version > @(dc.maxVersion)) {
+        dc.maxVersion <- ev.version
+    };
+
+    if (matchesActiveSpace) {
+        if (strLen(@(dc.targetSpaceId)) == 0) {
+            dc.targetSpaceId <- normActive
+        };
+        match ev.routerLive {
+            Some(rl) -> {
+                dc.routerLive <- Some(rl);
+                touched <- true
+            },
+            None -> (),
+        };
+        match ev.entry {
+            Some(ent) if (ent.seq > 0) -> {
+                let folded = foldEntryDeltaOp(mapGet(dc.entryPatches, ent.seq), EntryReplace { entry: ent });
+                mapInsert(dc.entryPatches, ent.seq, folded);
+                touched <- true
+            },
+            _ -> (),
+        };
+        if (ev.seq > 0 && strLen(ev.textDelta) > 0) {
+            let effRole = if (strLen(strTrim(ev.role)) > 0) strTrim(ev.role) else "assistant";
+            let op = EntryAppendText {
+                seq: ev.seq,
+                role: effRole,
+                tsMs: ev.ts,
+                delta: ev.textDelta,
+            };
+            let folded = foldEntryDeltaOp(mapGet(dc.entryPatches, ev.seq), op);
+            mapInsert(dc.entryPatches, ev.seq, folded);
+            touched <- true
+        };
+        match ev.card {
+            Some(c) if (strLen(c.id) > 0) -> {
+                mapInsert(dc.cardPatches, c.id, c);
+                touched <- true
+            },
+            _ -> (),
+        };
+        match ev.topic {
+            Some(tp) if (strLen(tp.id) > 0) -> {
+                mapInsert(dc.topicPatches, tp.id, tp);
+                touched <- true
+            },
+            _ -> (),
+        }
+    };
+
+    // Task progress & task summaries are keyed by taskId (may belong to active space tasks list).
+    match ev.taskProgress {
+        Some(tp) if (strLen(tp.taskId) > 0) -> {
+            mapInsert(dc.taskProgressPatches, tp.taskId, tp);
+            touched <- true
+        },
+        _ -> (),
+    };
+    match ev.task {
+        Some(tk) if (strLen(tk.id) > 0) -> {
+            mapInsert(dc.taskPatches, tk.id, tk);
+            touched <- true
+        },
+        _ -> (),
+    };
+
+    if (@touched) {
+        dc.hasPending <- true;
+        dc.bufferedEventCount <- @(dc.bufferedEventCount) + 1
+    };
+    @touched
+}
+
+def makeSyntheticStreamEntry(seq: Int, role: String, tsMs: Int, content: String): EntryDto = EntryDto {
+    seq: seq,
+    tsMs: tsMs,
+    generation: 1,
+    role: if (strLen(role) > 0) role else "assistant",
+    content: content,
+    toolName: "",
+    toolCallId: "",
+    attachments: Nil,
+    topicIds: Nil,
+    ok: true,
+    durationMs: 0,
+    msgTo: "",
+    msgKind: "",
+    files: Nil,
+    proactive: false,
+    origin: "",
+}
+
+def entryFromDeltaOp(op: EntryDeltaOp): EntryDto = match op {
+    EntryReplace { entry } -> entry,
+    EntryAppendText { seq, role, tsMs, delta } -> makeSyntheticStreamEntry(seq, role, tsMs, delta),
+}
+
+def insertEntrySorted(xs: List EntryDto, item: EntryDto): List EntryDto = {
+    let outRev: Cell (List EntryDto) = cell Nil;
+    let cur = cell xs;
+    let inserted = cell false;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Cons(h, tl) -> {
+                if (!(@inserted)) {
+                    if (item.seq < h.seq) {
+                        outRev <- Cons(item, @outRev);
+                        outRev <- Cons(h, @outRev);
+                        inserted <- true
+                    } else if (item.seq == h.seq) {
+                        outRev <- Cons(item, @outRev);
+                        inserted <- true
+                    } else {
+                        outRev <- Cons(h, @outRev)
+                    }
+                } else {
+                    outRev <- Cons(h, @outRev)
+                };
+                cur <- tl
+            },
+            Nil -> (),
+        }
+    };
+    if (!(@inserted)) {
+        outRev <- Cons(item, @outRev)
+    };
+    listRev(@outRev)
+}
+
+/// Apply all coalesced `seq`-keyed entry deltas onto `base` in a single pass,
+/// preserving strict ascending `seq` order and zero duplicates.
+/// Returns `(nextEntries, didChange, maxPatchedSeq)`.
+pub def applyEntryPatchesBySeq(
+    base: List EntryDto,
+    patches: Map Int EntryDeltaOp
+): (List EntryDto, Bool, Int) = {
+    if (mapLen(patches) == 0) {
+        (base, false, 0)
+    } else {
+        let remaining: Map Int EntryDeltaOp = mapNew();
+        let maxSeq = cell 0;
+        for kv in mapEntries(patches) {
+            let (sq, op) = kv;
+            if (sq > 0) {
+                mapInsert(remaining, sq, op);
+                if (sq > @maxSeq) { maxSeq <- sq }
+            }
+        };
+        let outRev: Cell (List EntryDto) = cell Nil;
+        let changed = cell false;
+        let baseMaxSeq = cell 0;
+        for e in base {
+            if (e.seq > @baseMaxSeq) { baseMaxSeq <- e.seq };
+            match mapGet(remaining, e.seq) {
+                Some(op) -> {
+                    let _ = mapRemove(remaining, e.seq);
+                    let nextE = match op {
+                        EntryReplace { entry } -> entry,
+                        EntryAppendText { seq: _, role: _, tsMs, delta } -> EntryDto {
+                            ..e,
+                            tsMs: if (tsMs > e.tsMs) tsMs else e.tsMs,
+                            content: e.content + delta,
+                        },
+                    };
+                    if (nextE != e) { changed <- true };
+                    outRev <- Cons(nextE, @outRev)
+                },
+                None -> outRev <- Cons(e, @outRev),
+            }
+        };
+        let basePatched = listRev(@outRev);
+        if (mapLen(remaining) == 0) {
+            (if (@changed) basePatched else base, @changed, @maxSeq)
+        } else {
+            // Sort any newly created entries ascending by seq (usually 1-2 tail items).
+            let newSorted: Cell (List EntryDto) = cell Nil;
+            let minNewSeq = cell 0;
+            for kv in mapEntries(remaining) {
+                let (sq, op) = kv;
+                if (@minNewSeq == 0 || sq < @minNewSeq) { minNewSeq <- sq };
+                newSorted <- insertEntrySorted(@newSorted, entryFromDeltaOp(op))
+            };
+            let merged = if (@minNewSeq > @baseMaxSeq) {
+                listAppend(basePatched, @newSorted)
+            } else {
+                listFold(@newSorted, basePatched, (acc: List EntryDto, item: EntryDto) -> insertEntrySorted(acc, item))
+            };
+            (merged, true, @maxSeq)
+        }
+    }
+}
+
+/// Patch ONLY matching task progress fields by `taskId` in a single pass.
+/// Returns `(nextTasks, didChange)` — untouched list returned when nothing changed.
+pub def patchTaskProgressInList(
+    tasks: List TaskDto,
+    progressMap: Map String TaskProgressDeltaDto
+): (List TaskDto, Bool) = {
+    if (mapLen(progressMap) == 0) {
+        (tasks, false)
+    } else {
+        let outRev: Cell (List TaskDto) = cell Nil;
+        let changed = cell false;
+        for t in tasks {
+            match mapGet(progressMap, t.id) {
+                Some(tp) -> {
+                    let nextStarted = if (tp.startedAtMs > 0) tp.startedAtMs else t.startedAtMs;
+                    let nextPhaseSince = if (tp.phaseSinceMs > 0) tp.phaseSinceMs else t.phaseSinceMs;
+                    let nextLastAct = if (tp.lastActivityMs > 0) tp.lastActivityMs else t.lastActivityMs;
+                    let same = t.liveProgress == tp.liveProgress
+                        && t.phaseKind == tp.phaseKind
+                        && t.startedAtMs == nextStarted
+                        && t.phaseSinceMs == nextPhaseSince
+                        && t.lastActivityMs == nextLastAct;
+                    if (same) {
+                        outRev <- Cons(t, @outRev)
+                    } else {
+                        changed <- true;
+                        outRev <- Cons(TaskDto {
+                            ..t,
+                            liveProgress: tp.liveProgress,
+                            phaseKind: tp.phaseKind,
+                            startedAtMs: nextStarted,
+                            phaseSinceMs: nextPhaseSince,
+                            lastActivityMs: nextLastAct,
+                        }, @outRev)
+                    }
+                },
+                None -> outRev <- Cons(t, @outRev),
+            }
+        };
+        if (@changed) (listRev(@outRev), true) else (tasks, false)
+    }
+}
+
+/// Patch matching `TaskDto` summaries by `id` (prepending any newly created tasks).
+pub def patchTasksById(
+    tasks: List TaskDto,
+    taskMap: Map String TaskDto
+): (List TaskDto, Bool) = {
+    if (mapLen(taskMap) == 0) {
+        (tasks, false)
+    } else {
+        let remaining: Map String TaskDto = mapNew();
+        for kv in mapEntries(taskMap) {
+            let (id, tk) = kv;
+            mapInsert(remaining, id, tk)
+        };
+        let outRev: Cell (List TaskDto) = cell Nil;
+        let changed = cell false;
+        for t in tasks {
+            match mapGet(remaining, t.id) {
+                Some(nextT) -> {
+                    let _ = mapRemove(remaining, t.id);
+                    if (nextT != t) { changed <- true };
+                    outRev <- Cons(nextT, @outRev)
+                },
+                None -> outRev <- Cons(t, @outRev),
+            }
+        };
+        let patched = listRev(@outRev);
+        if (mapLen(remaining) == 0) {
+            (if (@changed) patched else tasks, @changed)
+        } else {
+            let extrasRev: Cell (List TaskDto) = cell Nil;
+            for kv in mapEntries(remaining) {
+                let (_, tk) = kv;
+                extrasRev <- Cons(tk, @extrasRev)
+            };
+            (listAppend(listRev(@extrasRev), patched), true)
+        }
+    }
+}
+
+/// Patch matching `AnswerCardDto` items by `id` (appending any newly created pending cards).
+pub def patchCardsById(
+    cards: List AnswerCardDto,
+    cardMap: Map String AnswerCardDto
+): (List AnswerCardDto, Bool) = {
+    if (mapLen(cardMap) == 0) {
+        (cards, false)
+    } else {
+        let remaining: Map String AnswerCardDto = mapNew();
+        for kv in mapEntries(cardMap) {
+            let (id, c) = kv;
+            mapInsert(remaining, id, c)
+        };
+        let outRev: Cell (List AnswerCardDto) = cell Nil;
+        let changed = cell false;
+        for c in cards {
+            match mapGet(remaining, c.id) {
+                Some(nextC) -> {
+                    let _ = mapRemove(remaining, c.id);
+                    if (nextC != c) { changed <- true };
+                    outRev <- Cons(nextC, @outRev)
+                },
+                None -> outRev <- Cons(c, @outRev),
+            }
+        };
+        let patched = listRev(@outRev);
+        if (mapLen(remaining) == 0) {
+            (if (@changed) patched else cards, @changed)
+        } else {
+            let extrasRev: Cell (List AnswerCardDto) = cell Nil;
+            for kv in mapEntries(remaining) {
+                let (_, c) = kv;
+                extrasRev <- Cons(c, @extrasRev)
+            };
+            (listAppend(patched, listRev(@extrasRev)), true)
+        }
+    }
+}
+
+/// Patch matching `TopicDto` summaries by `id` (prepending any newly created topics).
+pub def patchTopicsById(
+    topics: List TopicDto,
+    topicMap: Map String TopicDto
+): (List TopicDto, Bool) = {
+    if (mapLen(topicMap) == 0) {
+        (topics, false)
+    } else {
+        let remaining: Map String TopicDto = mapNew();
+        for kv in mapEntries(topicMap) {
+            let (id, tp) = kv;
+            mapInsert(remaining, id, tp)
+        };
+        let outRev: Cell (List TopicDto) = cell Nil;
+        let changed = cell false;
+        for tp in topics {
+            match mapGet(remaining, tp.id) {
+                Some(nextTp) -> {
+                    let _ = mapRemove(remaining, tp.id);
+                    if (nextTp != tp) { changed <- true };
+                    outRev <- Cons(nextTp, @outRev)
+                },
+                None -> outRev <- Cons(tp, @outRev),
+            }
+        };
+        let patched = listRev(@outRev);
+        if (mapLen(remaining) == 0) {
+            (if (@changed) patched else topics, @changed)
+        } else {
+            let extrasRev: Cell (List TopicDto) = cell Nil;
+            for kv in mapEntries(remaining) {
+                let (_, tp) = kv;
+                extrasRev <- Cons(tp, @extrasRev)
+            };
+            (listAppend(listRev(@extrasRev), patched), true)
+        }
+    }
+}
+
+/// Patch a single Space's live running/status fields in `spacesSig` without replacing untouched spaces.
+pub def patchSpaceLiveInList(
+    spaces: List SpaceSummaryDto,
+    spaceId: String,
+    rl: RouterLiveDto
+): (List SpaceSummaryDto, Bool) = {
+    let target = if (strLen(strTrim(spaceId)) > 0) strTrim(spaceId) else "main";
+    let outRev: Cell (List SpaceSummaryDto) = cell Nil;
+    let changed = cell false;
+    for sp in spaces {
+        if (sp.id == target) {
+            if (sp.running == rl.running && sp.status == rl.status) {
+                outRev <- Cons(sp, @outRev)
+            } else {
+                changed <- true;
+                outRev <- Cons(SpaceSummaryDto { ..sp, running: rl.running, status: rl.status }, @outRev)
+            }
+        } else {
+            outRev <- Cons(sp, @outRev)
+        }
+    };
+    if (@changed) (listRev(@outRev), true) else (spaces, false)
+}
