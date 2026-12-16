@@ -27,7 +27,7 @@ use std.path.{pathDirname, pathJoin}
 use std.str.{intToStr, parseInt, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use sys.env.{exePath, getEnv, hostOs}
 use sys.ffi.{
-    allocBytes, copyFromStr, offset, readI32Le, setByte, sliceToString,
+    allocBytes, copyFromStr, offset, readI32Le, readU16Le, setByte, sliceToString,
     withStack, writeI32Le, writeI64Le, writeU16Le,
 }
 use sys.fs.{
@@ -59,6 +59,7 @@ extern "accept" def c_accept(fd: Int32, addr: Option Ptr, addrLen: Option Ptr): 
 extern "connect" def c_connect(fd: Int32, addr: ScopedPtr, addrLen: Int32): Int32
 extern "read" def c_read(fd: Int32, buf: Ptr, count: Int): Int
 extern "read" def c_read_scoped(fd: Int32, buf: ScopedPtr, count: Int): Int
+extern "recv" def c_recv_scoped(fd: Int32, buf: ScopedPtr, count: Int, flags: Int32): Int
 extern "write" def c_write_scoped(fd: Int32, buf: ScopedPtr, count: Int): Int
 extern "send" def c_send_scoped(fd: Int32, buf: ScopedPtr, count: Int, flags: Int32): Int
 extern "lseek" def c_lseek(fd: Int32, offset: Int, whence: Int32): Int
@@ -69,6 +70,7 @@ extern "fcntl" def c_fcntl(fd: Int32, cmd: Int32, arg: Int32): Int32
 extern "poll" def c_poll(fds: ScopedPtr, nfds: Int32, timeoutMs: Int32): Int32
 extern "unlink" def c_unlink(path: String): Int32
 extern "getpid" def c_getpid(): Int32
+extern "setsid" def c_setsid(): Int32
 extern "kill" def c_kill(pid: Int32, sig: Int32): Int32
 extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fileno" def c_fileno(fp: Ptr): Int32
@@ -85,6 +87,8 @@ data PosixPlatform {
     soRcvBuf: Int32,
     soNoSigpipe: Int32,
     sendNoSigpipe: Int32,
+    msgDontWait: Int32,
+    eagainErrno: Int,
     maxUnixPathBytes: Int,
 }
 
@@ -99,6 +103,8 @@ def posixPlatform(): PosixPlatform =
             soRcvBuf: 4098i32,
             soNoSigpipe: 4130i32,
             sendNoSigpipe: 0i32,
+            msgDontWait: 128i32,
+            eagainErrno: 35,
             maxUnixPathBytes: 103,
         }
     } else {
@@ -111,6 +117,8 @@ def posixPlatform(): PosixPlatform =
             soRcvBuf: 8i32,
             soNoSigpipe: 0i32,
             sendNoSigpipe: 16384i32,
+            msgDontWait: 64i32,
+            eagainErrno: 11,
             maxUnixPathBytes: 107,
         }
     }
@@ -512,6 +520,43 @@ pub def unixClose(s: UnixStream): Void = match s {
     UnixStream(fd) -> {
         let _ = c_close(intToI32(fd));
         ()
+    },
+}
+
+/// Non-blocking check for whether the remote peer has closed `s` (EOF / `POLLHUP` / `POLLERR`).
+/// Used by `loom shim` to detect crashed or disconnected control planes even when the CLI child is silent.
+pub def unixIsPeerClosed(s: UnixStream): Bool = match s {
+    UnixStream(rawFd) -> {
+        let plat = posixPlatform();
+        let rev = withStack(16, (p: ScopedPtr) -> {
+            writeI32Le(p, 0, rawFd);
+            writeU16Le(p, 4, 1);
+            writeU16Le(p, 6, 0);
+            let rc = i32ToInt(c_poll(p, 1i32, 0i32));
+            if (rc > 0) readU16Le(p, 6) else 0
+        });
+        if (rev == 0) {
+            false
+        } else if ((rev & 56) != 0) {
+            // POLLERR (8) | POLLHUP (16) | POLLNVAL (32)
+            true
+        } else if ((rev & 1) != 0) {
+            let n = withStack(8, (buf: ScopedPtr) ->
+                c_recv_scoped(intToI32(rawFd), buf, 1, 2i32 | plat.msgDontWait)
+            );
+            if (n == 0) {
+                true
+            } else if (n > 0) {
+                false
+            } else if (plat.isMacOs) {
+                let err = lastErrno();
+                err != plat.eagainErrno && err != 4
+            } else {
+                false
+            }
+        } else {
+            false
+        }
     },
 }
 
@@ -1090,6 +1135,7 @@ data ShimServerState {
     signalAtom: AtomicInt,
     endedAtMsAtom: AtomicInt,
     lastActivityMsAtom: AtomicInt,
+    detachedSinceMonoMs: AtomicInt,
     ackedAtom: AtomicInt,
     childBox: MVar (Option Child),
     exitDoneBox: MVar Void,
@@ -1278,7 +1324,13 @@ def writeShimChildStdin(st: ShimServerState, payload: String): Result Void Strin
         Err("child stdin is closed")
     } else match mvarRead(st.stdinBox) {
         None -> Err("child stdin pipe unavailable"),
-        Some(p) -> pipeWrite(p, payload),
+        Some(p) -> match pipeWrite(p, payload) {
+            Ok(()) -> {
+                atomicStore(st.lastActivityMsAtom, nowMs());
+                Ok(())
+            },
+            Err(e) -> Err(e),
+        },
     };
     mvarPut(st.stdinLock, ());
     res
@@ -1351,7 +1403,8 @@ def startSubscriberWriter(st: ShimServerState, sub: ShimSubscriber): Void = {
         match mvarTake(st.activeSubBox) {
             Some(cur) if (cur.subId == sub.subId) -> {
                 chanClose(sub.txCh);
-                mvarPut(st.activeSubBox, None)
+                mvarPut(st.activeSubBox, None);
+                atomicStore(st.detachedSinceMonoMs, monotonicMs())
             },
             Some(other) -> mvarPut(st.activeSubBox, Some(other)),
             None -> mvarPut(st.activeSubBox, None),
@@ -1454,6 +1507,7 @@ def handleShimAttach(st: ShimServerState, client: UnixStream, fromOffset: Int): 
                 let sid = atomicAdd(st.nextSubIdAtom, 1) + 1;
                 let newSub = ShimSubscriber { subId: sid, stream: client, txCh: newTx };
                 mvarPut(st.activeSubBox, Some(newSub));
+                atomicStore(st.detachedSinceMonoMs, 0);
                 mvarPut(st.logLock, ());
                 startSubscriberWriter(st, newSub);
                 installed <- true
@@ -1609,12 +1663,17 @@ pub def runShimCommand(args: List String): Void = match parseShimArgs(args) {
         eprintLn("shim error: " + e);
         procExit(2)
     },
-    Ok(opts) -> match runShimServerWithProgress(opts, (stage: String) -> eprintLn("shim: " + stage)) {
-        Ok(()) -> (),
-        Err(e) -> {
-            eprintLn("shim server error: " + e);
-            procExit(1)
-        },
+    Ok(opts) -> {
+        // Detach into our own POSIX session and process group so `loomd` exit,
+        // terminal SIGHUP, or launchd job signals never tear down supervised workers.
+        let _ = c_setsid();
+        match runShimServerWithProgress(opts, (stage: String) -> eprintLn("shim: " + stage)) {
+            Ok(()) -> (),
+            Err(e) -> {
+                eprintLn("shim server error: " + e);
+                procExit(1)
+            },
+        }
     },
 }
 
@@ -1670,6 +1729,7 @@ def runShimServerWithProgress(opts: ShimServerOpts, stage: (String) -> Void): Re
         signalAtom: atomicNew(0),
         endedAtMsAtom: atomicNew(0),
         lastActivityMsAtom: atomicNew(startTs),
+        detachedSinceMonoMs: atomicNew(monotonicMs()),
         ackedAtom: atomicNew(0),
         childBox: mvarNew(None),
         exitDoneBox: exitDoneBox,
@@ -1761,10 +1821,30 @@ def runShimServerWithProgress(opts: ShimServerOpts, stage: (String) -> Void): Re
         if (atomicLoad(st.ackedAtom) != 0) {
             looping <- false
         } else {
+            // Detect crashed or closed control-plane subscribers even when the CLI child is silent.
+            let _ = mvarTake(st.logLock);
+            match mvarRead(st.activeSubBox) {
+                Some(sub) -> if (unixIsPeerClosed(sub.stream)) {
+                    chanClose(sub.txCh)
+                },
+                None -> (),
+            };
+            mvarPut(st.logLock, ());
+
             let isAlive = atomicLoad(st.aliveAtom) != 0;
             let endTs = atomicLoad(st.endedAtMsAtom);
-            let expired = opts.orphanTtlMs > 0 && !isAlive && endTs > 0 && (nowMs() - endTs) >= opts.orphanTtlMs;
-            if (expired) {
+            let deadExpired = opts.orphanTtlMs > 0 && !isAlive && endTs > 0 && (nowMs() - endTs) >= opts.orphanTtlMs;
+            let detSince = atomicLoad(st.detachedSinceMonoMs);
+            let lastActMs = atomicLoad(st.lastActivityMsAtom);
+            let liveExpired = opts.orphanTtlMs > 0
+                && isAlive
+                && detSince > 0
+                && (monotonicMs() - detSince) >= opts.orphanTtlMs
+                && (nowMs() - lastActMs) >= opts.orphanTtlMs;
+            if (deadExpired) {
+                looping <- false
+            } else if (liveExpired) {
+                let _ = cancelShimChild(st);
                 looping <- false
             } else {
                 match unixPollAccept(listener, 200) {
@@ -2073,6 +2153,51 @@ pub def cleanupStaleRunnersExcluding(dataDir: String, skipIds: List String): Int
     }
 }
 
+pub def shimLogHasExitEvent(logPath: String): Bool =
+    if (!fileExists(logPath)) {
+        false
+    } else match readFile(logPath) {
+        Err(_) -> false,
+        Ok(raw) -> {
+            let found = cell false;
+            forEach(strSplitChar(raw, '\n'), (ln: String) -> {
+                if (!@found) {
+                    match parseShimEventLine(ln) {
+                        Some(ShimEvExit { offset: _, tsMs: _, exitCode: _, signal: _ }) -> found <- true,
+                        _ -> (),
+                    }
+                }
+            });
+            @found
+        },
+    }
+
+/// Cancel and clean up any persisted shim runners on disk associated with `taskId`.
+/// Defense-in-depth for `task_cancel` when a runner is idle, custom, or not registered in-memory.
+pub def cancelAndCleanupTaskRunners(dataDir: String, taskId: String): Int = {
+    let tid = strTrim(taskId);
+    if (tid == "") {
+        0
+    } else {
+        let cleaned = cell 0;
+        forEach(listRunnerIds(dataDir), (rid: String) -> {
+            match loadShimCtx(runnerCtxPath(dataDir, rid)) {
+                Some(ctx) if ((ctx.kind == ShimWorker || ctx.kind == ShimCustom) && ctx.taskId == tid) -> {
+                    let sockP = match loadShimMeta(runnerMetaPath(dataDir, rid)) {
+                        Some(m) if (strTrim(m.sockPath) != "") -> strTrim(m.sockPath),
+                        _ -> runnerSockPath(dataDir, rid),
+                    };
+                    let _ = shimCancel(sockP, true);
+                    removeRunnerFiles(dataDir, rid);
+                    cleaned <- @cleaned + 1
+                },
+                _ -> (),
+            }
+        });
+        @cleaned
+    }
+}
+
 pub def cleanupStaleRunners(dataDir: String): Int =
     cleanupStaleRunnersExcluding(dataDir, Nil)
 
@@ -2221,8 +2346,11 @@ pub def spawnShimWrappedCommand(
         cwdArgs
     );
     let fullArgs = listAppend(headArgs, listAppend(["--", childCmd.program], childCmd.args));
+    // Leave `ownGroup` false here so `runShimCommand`'s `setsid()` succeeds and places
+    // `loom-shim` in its own detached POSIX session and process group; `loom-shim` itself
+    // spawns the real CLI child with `cmdOwnGroup(..., true)` for clean group cancellation.
     let baseShim = stripSidraThreadEnv(cmdStdio(
-        cmdOwnGroup(cmdEnvMode(command(shimBin, fullArgs), childCmd.env), true),
+        cmdOwnGroup(cmdEnvMode(command(shimBin, fullArgs), childCmd.env), false),
         Null,
         Null,
         Piped
