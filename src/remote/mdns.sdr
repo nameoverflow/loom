@@ -1,0 +1,238 @@
+/// Lightweight, zero-leak mDNS / Bonjour LAN advertiser for `loomd`.
+///
+/// Advertises `_loom._tcp.local.` with strictly public, non-sensitive metadata
+/// (`v=1`, `node=<ln1_...>`, `fp=<64hex>`, `port=<udp_port>`, `proto=quic`) so
+/// already-paired LAN devices can discover the active QUIC UDP port and ephemeral
+/// TLS certificate fingerprint without touching public `cf-signal`.
+///
+/// Process hygiene:
+/// - macOS uses `/usr/bin/dns-sd -R`; Linux uses `avahi-publish-service` when available.
+/// - Child process runs in its own process group (`cmdOwnGroup(true)`), tracked via
+///   `MVar (Option Child)` and `<dataDir>/runtime/mdns.pid`.
+/// - `stopAdvertiser` is idempotent, sends `SIGTERM` (escalating to `SIGKILL` after
+///   500ms), reaps the child synchronously, and removes `mdns.pid`.
+/// - On startup, any stale `dns-sd` / `avahi-publish` PID left behind by an abrupt
+///   `SIGKILL` of a prior daemon is verified via `ps` before cleanup.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.conc.{AtomicInt, MVar, atomicCas, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use std.list.{listAppend}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strTrim}
+use sys.env.{getEnv, hostOs}
+use sys.fs.{fileExists, mkdirAll, readFile, removeFile, writeFileAtomicMode}
+use sys.io.{eprintLn}
+use sys.proc.{
+    Child, Null, Output, SigKill, SigTerm,
+    childPid, childSignal, childWaitTimeout, cmdOwnGroup, cmdStdio, command, runTimeout,
+    spawn as procSpawn,
+}
+use sys.time.{monotonicMs, sleepMs}
+use loom_apple.mdns.{
+    MdnsAnnouncement, buildMdnsAnnouncement, encodeTxtPairs, mdnsServiceType,
+}
+use shim.{isOsPidAlive}
+use util.{stripSidraThreadEnv, toLowerAscii}
+
+extern "kill" def c_mdns_kill(pid: Int32, sig: Int32): Int32
+
+pub opaque data Advertiser {
+    stopped: AtomicInt,
+    child: MVar (Option Child),
+    pidFile: String,
+    announcement: MdnsAnnouncement,
+}
+
+pub def mdnsDisabledByEnv(): Bool = match getEnv("LOOM_DISABLE_MDNS") {
+    Some(v) -> {
+        let s = toLowerAscii(strTrim(v));
+        s == "1" || s == "true" || s == "yes"
+    },
+    None -> false,
+}
+
+/// Build the platform-specific advertiser command and arguments for `ann`.
+pub def buildAdvertiserCommand(ann: MdnsAnnouncement): Result (String, List String) String = {
+    let txt = encodeTxtPairs(ann.nodeId, ann.port, ann.fp)?;
+    if (hostOs() == "macos") {
+        Ok((
+            "/usr/bin/dns-sd",
+            listAppend(["-R", ann.instanceName, mdnsServiceType(), "local", intToStr(ann.port)], txt),
+        ))
+    } else {
+        Ok((
+            "avahi-publish-service",
+            listAppend([ann.instanceName, mdnsServiceType(), intToStr(ann.port)], txt),
+        ))
+    }
+}
+
+def mdnsPidFilePath(dataDir: String): String =
+    if (strTrim(dataDir) == "") "" else pathJoin(pathJoin(dataDir, "runtime"), "mdns.pid")
+
+def pidLooksLikeMdnsAdvertiser(pid: Int): Bool =
+    if (pid <= 1 || !isOsPidAlive(pid)) false
+    else {
+        let cmd = stripSidraThreadEnv(cmdOwnGroup(command("ps", ["-p", intToStr(pid), "-o", "comm="]), true));
+        match runTimeout(cmd, 500) {
+            Ok(Some(out)) -> {
+                let comm = toLowerAscii(strTrim(out.stdout));
+                strContains(comm, "dns-sd") || strContains(comm, "avahi-publish")
+            },
+            _ -> false,
+        }
+    }
+
+/// Clean up an orphaned `dns-sd` / `avahi-publish` process left behind if a previous
+/// `loomd` instance was terminated abruptly via `SIGKILL`.
+pub def cleanupStaleMdnsPid(dataDir: String): Void = {
+    let pf = mdnsPidFilePath(dataDir);
+    if (pf != "" && fileExists(pf)) {
+        match readFile(pf) {
+            Ok(raw) -> match parseInt(strTrim(raw)) {
+                Ok(pid) if (pidLooksLikeMdnsAdvertiser(pid)) -> {
+                    let _ = c_mdns_kill(intToI32(pid), 15i32);
+                    let until = monotonicMs() + 300;
+                    while (isOsPidAlive(pid) && monotonicMs() < until) { sleepMs(20) };
+                    if (isOsPidAlive(pid)) {
+                        let _ = c_mdns_kill(intToI32(pid), 9i32);
+                        ()
+                    }
+                },
+                _ -> (),
+            },
+            Err(_) -> (),
+        };
+        let _ = removeFile(pf);
+        ()
+    }
+}
+
+def writeMdnsPidFile(pf: String, pid: Int): Void = {
+    if (pf != "" && pid > 0) {
+        let _ = writeFileAtomicMode(pf, intToStr(pid), 0o600);
+        ()
+    }
+}
+
+def spawnAdvertiserChild(prog: String, args: List String): Result Child String = {
+    let cmd = stripSidraThreadEnv(cmdStdio(cmdOwnGroup(command(prog, args), true), Null, Null, Null));
+    procSpawn(cmd)
+}
+
+def terminateChild(ch: Child): Void = {
+    let _ = childSignal(ch, SigTerm);
+    match childWaitTimeout(ch, 500) {
+        Ok(Some(_)) -> (),
+        _ -> {
+            let _ = childSignal(ch, SigKill);
+            let _ = childWaitTimeout(ch, 500);
+            ()
+        },
+    }
+}
+
+def sleepStoppable(stopped: AtomicInt, ms: Int): Void = {
+    let until = monotonicMs() + ms;
+    while (atomicLoad(stopped) == 0 && monotonicMs() < until) {
+        let rem = until - monotonicMs();
+        sleepMs(if (rem > 50) 50 else if (rem < 1) 1 else rem)
+    }
+}
+
+/// Start advertising `_loom._tcp.local.` for a live QUIC listener.
+pub def startAdvertiser(dataDir: String, nodeId: String, port: Int, fp: String): Result Advertiser String = {
+    let ann = buildMdnsAnnouncement(nodeId, port, fp)?;
+    let (prog, args) = buildAdvertiserCommand(ann)?;
+    let pf = mdnsPidFilePath(dataDir);
+    if (strTrim(dataDir) != "") {
+        let _ = mkdirAll(pathJoin(dataDir, "runtime"));
+        cleanupStaleMdnsPid(dataDir)
+    };
+    let ch = spawnAdvertiserChild(prog, args)?;
+    writeMdnsPidFile(pf, childPid(ch));
+    let adv = Advertiser {
+        stopped: atomicNew(0),
+        child: mvarNew(Some(ch)),
+        pidFile: pf,
+        announcement: ann,
+    };
+    eprintLn("[remote.mdns] advertising " + mdnsServiceType() + ".local. name=" + ann.instanceName + " port=" + intToStr(ann.port));
+    let _ = spawn(() -> {
+        let backoffMs = cell 1000;
+        while (atomicLoad(adv.stopped) == 0) {
+            sleepStoppable(adv.stopped, 500);
+            if (atomicLoad(adv.stopped) != 0) break;
+            let cur = mvarTake(adv.child);
+            if (atomicLoad(adv.stopped) != 0) {
+                mvarPut(adv.child, cur);
+                break
+            };
+            let needRestart = match cur {
+                None -> true,
+                Some(liveCh) -> match childWaitTimeout(liveCh, 1) {
+                    Ok(None) -> {
+                        mvarPut(adv.child, Some(liveCh));
+                        backoffMs <- 1000;
+                        false
+                    },
+                    _ -> true,
+                },
+            };
+            if (needRestart) {
+                if (atomicLoad(adv.stopped) != 0) {
+                    mvarPut(adv.child, None);
+                    break
+                };
+                mvarPut(adv.child, None);
+                sleepStoppable(adv.stopped, @backoffMs);
+                if (atomicLoad(adv.stopped) != 0) break;
+                let slot = mvarTake(adv.child);
+                if (atomicLoad(adv.stopped) != 0) {
+                    mvarPut(adv.child, slot);
+                    break
+                };
+                match spawnAdvertiserChild(prog, args) {
+                    Ok(fresh) -> {
+                        writeMdnsPidFile(pf, childPid(fresh));
+                        mvarPut(adv.child, Some(fresh));
+                        backoffMs <- 1000
+                    },
+                    Err(_) -> {
+                        mvarPut(adv.child, None);
+                        let next = @backoffMs * 2;
+                        backoffMs <- if (next > 15000) 15000 else next
+                    },
+                }
+            }
+        }
+    });
+    Ok(adv)
+}
+
+/// Return the active child OS PID if the advertiser is currently running.
+pub def advertiserPid(adv: Advertiser): Option Int = match mvarRead(adv.child) {
+    Some(ch) -> Some(childPid(ch)),
+    None -> None,
+}
+
+/// Return the active validated announcement metadata.
+pub def advertiserAnnouncement(adv: Advertiser): MdnsAnnouncement = adv.announcement
+
+/// Stop advertising immediately, terminating and reaping the child process cleanly.
+/// Safe to call multiple times from shutdown and listener exit paths.
+pub def stopAdvertiser(adv: Advertiser): Void = {
+    if (atomicCas(adv.stopped, 0, 1)) {
+        let cur = mvarTake(adv.child);
+        mvarPut(adv.child, None);
+        match cur {
+            Some(ch) -> terminateChild(ch),
+            None -> (),
+        };
+        if (adv.pidFile != "" && fileExists(adv.pidFile)) {
+            let _ = removeFile(adv.pidFile);
+            ()
+        }
+    }
+}

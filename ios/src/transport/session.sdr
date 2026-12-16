@@ -4,17 +4,18 @@
 /// Carafe store, drafts, and outbox stay mounted.
 ///
 /// Three-tier routing for paired nodes:
-///   1. LAN direct (0-signal cached QUIC when not on cellular)
+///   1. LAN direct (0-signal mDNS `_loom._tcp.local.` + cached QUIC when not on cellular)
 ///   2. P2P hole-punching (WSS signal + dual-stack QUIC; tight budget when `fallback_url` is set)
 ///   3. Optional `fallback_url` (Ed25519 paired HTTPS + SSE behind Cloudflare Tunnel / HTTPS proxy)
 use std.conc.*
 use std.rand.{fromEntropy, nextInt}
-use std.list.{listFilter, listFold, listLen}
+use std.list.{listAny, listFilter, listFold, listLen, listMap}
 use std.str.{strContains, strTrim}
 use sys.time.{sleepMs, monotonicMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use loom_apple.session.{Link, usable, close, connectWithPathBudgetCancelable, connectWithPathCancelable, renew, resumeDirectCancelable}
 use loom_apple.candidates.{Candidate, candidate, isLanOnlyIp}
+use loom_apple.mdns.{MdnsLanTarget, mergeLanTargets}
 use loom_apple.identity.{record, field, number, seconds, require, nonce}
 use loom_apple.fallback.{buildFallbackChallenge, verifyFallbackWelcome, verifyFallbackGrant, buildFallbackSignedHeaders}
 use loom_apple.locale.tr
@@ -29,6 +30,11 @@ use loom_apple.pair.Profile
 use transport.pair.loadDevice
 use transport.signal.appleWss
 use transport.network.{isCellularPath, refreshNetworkMonitor}
+use transport.mdns.{
+    ensureMdnsBrowserStarted, refreshMdnsBrowser, pauseMdnsBrowser,
+    readMdnsSnapshot, waitMdnsGeneration, discoveredTargetsForNode,
+    waitMdnsTargetsForNode, mdnsTargetsSignature
+}
 use transport.cf_auth.{
     nativeHttpRequest, resetNativeHttpPool, cfChallengeSentinelStatus,
     cfCookieLoad, cfCookieClear, resolveCfAccessChallengeWithProfile, resetCfAuthCooldown
@@ -294,22 +300,23 @@ def remember(profile: NodeProfile, l: Link): Void = {
     }
 }
 
-def cachedCancelable(profile: NodeProfile, keys: Profile, cellular: Bool, cancelled: () ->[Send] Bool): Result Link String = {
+/// Race ordered direct LAN targets `(Candidate, fp)` with an 80ms head-start for the primary target
+/// so home Wi-Fi wins in ~15ms while away Wi-Fi or multi-homed hosts don't pay serial timeouts.
+pub def raceLanTargetsCancelable(
+    targets: List MdnsLanTarget,
+    cancelled: () ->[Send] Bool,
+    dialTarget: (MdnsLanTarget, () ->[Send] Bool) ->[Send] Result Link String
+): Result Link String = {
     require(!cancelled(), "cancelled")?;
-    let raw = readFile(profileDir(profile) + "/endpoint.json")?;
-    let (targets, fp) = selectCachedEndpoints(raw, seconds(), cellular)?;
     match targets {
-        Nil -> Err("cached direct failed"),
-        Cons(only, Nil) -> resumeDirectCancelable(keys, only, fp, cancelled),
+        Nil -> Err("no lan target"),
+        Cons(only, Nil) -> dialTarget(only, cancelled),
         _ -> {
-            // Race multiple cached endpoints (e.g. [LAN, WAN] on Wi-Fi) with an 80ms head-start
-            // for the primary LAN target so home Wi-Fi wins in ~15ms while away Wi-Fi doesn't
-            // pay two serial timeouts.
             let total = listLen(targets);
             let out: Chan (Result Link String) = chanNew(total + 2);
             let won = atomicNew(0);
             let idx = cell 0;
-            for c in targets {
+            for t in targets {
                 let myIdx = @idx;
                 idx <- myIdx + 1;
                 let stagger = if (myIdx == 0) 0 else 80;
@@ -319,14 +326,14 @@ def cachedCancelable(profile: NodeProfile, keys: Profile, cellular: Bool, cancel
                         while (atomicLoad(won) == 0 && !cancelled() && monotonicMs() < until) { sleepMs(10) }
                     };
                     let res = if (atomicLoad(won) != 0 || cancelled()) Err("cancelled")
-                        else resumeDirectCancelable(keys, c, fp, () -> cancelled() || atomicLoad(won) != 0);
+                        else dialTarget(t, () -> cancelled() || atomicLoad(won) != 0);
                     if (!chanSend(out, res)) {
                         match res { Ok(l) -> close(l), Err(_) -> () }
                     }
                 });
                 ()
             };
-            let result: Cell (Result Link String) = cell Err("cached direct failed");
+            let result: Cell (Result Link String) = cell Err("direct lan failed");
             let seen = cell 0;
             let done = cell false;
             while (!@done && @seen < total) {
@@ -363,6 +370,128 @@ def cachedCancelable(profile: NodeProfile, keys: Profile, cellular: Bool, cancel
             };
             @result
         },
+    }
+}
+
+def sameExactLanTarget(a: MdnsLanTarget, b: MdnsLanTarget): Bool =
+    a.candidate.ip == b.candidate.ip && a.candidate.port == b.candidate.port && a.fp == b.fp
+
+/// Unified zero-signal LAN direct dialer combining live mDNS discovery with `endpoint.json` cache:
+/// - If mDNS already resolved matching targets, prioritizes them ahead of cached endpoints with 0ms wait.
+/// - If mDNS is still warming up while cached endpoints exist, races cached endpoints at t=0 in parallel
+///   with bounded mDNS discovery so unchanged daemons still connect in ~15ms while restarted daemons
+///   (new UDP port / new QUIC TLS fingerprint) connect immediately as soon as mDNS resolves.
+/// - If neither is cached yet, waits up to `mdnsWaitMs` for mDNS before falling back to P2P / HTTPS.
+pub def lanDirectWithDiscoveryCancelable(
+    cachedTargets: List MdnsLanTarget,
+    initialMdnsTargets: List MdnsLanTarget,
+    waitMdns: (Int, () ->[Send] Bool) ->[Send] List MdnsLanTarget,
+    mdnsWaitMs: Int,
+    cancelled: () ->[Send] Bool,
+    dialTarget: (MdnsLanTarget, () ->[Send] Bool) ->[Send] Result Link String
+): Result Link String = {
+    require(!cancelled(), "cancelled")?;
+    match initialMdnsTargets {
+        Cons(_, _) -> {
+            let merged = mergeLanTargets(initialMdnsTargets, cachedTargets);
+            raceLanTargetsCancelable(merged, cancelled, dialTarget)
+        },
+        Nil -> match cachedTargets {
+            Nil -> {
+                let discovered = waitMdns(mdnsWaitMs, cancelled);
+                match discovered {
+                    Nil -> Err("no lan target"),
+                    _ -> raceLanTargetsCancelable(discovered, cancelled, dialTarget),
+                }
+            },
+            _ -> {
+                let out: Chan (Result Link String) = chanNew(4);
+                let won = atomicNew(0);
+                let _ = spawn(() -> {
+                    let res = raceLanTargetsCancelable(cachedTargets, () -> cancelled() || atomicLoad(won) != 0, dialTarget);
+                    if (!chanSend(out, res)) {
+                        match res { Ok(l) -> close(l), Err(_) -> () }
+                    }
+                });
+                let _ = spawn(() -> {
+                    let discovered = waitMdns(mdnsWaitMs, () -> cancelled() || atomicLoad(won) != 0);
+                    let freshOnly = listFilter(discovered, (t: MdnsLanTarget) ->
+                        !listAny(cachedTargets, (c: MdnsLanTarget) -> sameExactLanTarget(c, t)));
+                    let res = if (atomicLoad(won) != 0 || cancelled()) Err("cancelled")
+                        else match freshOnly {
+                            Nil -> Err("no fresh mdns target"),
+                            _ -> raceLanTargetsCancelable(freshOnly, () -> cancelled() || atomicLoad(won) != 0, dialTarget),
+                        };
+                    if (!chanSend(out, res)) {
+                        match res { Ok(l) -> close(l), Err(_) -> () }
+                    }
+                });
+                let result: Cell (Result Link String) = cell Err("direct lan failed");
+                let seen = cell 0;
+                let done = cell false;
+                while (!@done && @seen < 2) {
+                    match chanRecv(out) {
+                        Some(Ok(l)) -> {
+                            if (atomicCas(won, 0, 1)) {
+                                result <- Ok(l);
+                                done <- true
+                            } else {
+                                close(l)
+                            }
+                        },
+                        Some(Err(e)) -> {
+                            seen <- @seen + 1;
+                            if (e == "REVOKED" || (e == "cancelled" && cancelled())) {
+                                let _ = atomicCas(won, 0, 1);
+                                result <- Err(e);
+                                done <- true
+                            } else if (e != "no fresh mdns target" && e != "cancelled") {
+                                result <- Err(e)
+                            }
+                        },
+                        None -> done <- true,
+                    }
+                };
+                let _ = atomicCas(won, 0, 1);
+                chanClose(out);
+                while (true) {
+                    match chanTryRecv(out) {
+                        Some(Ok(extra)) -> close(extra),
+                        Some(Err(_)) -> (),
+                        None -> break,
+                    }
+                };
+                @result
+            },
+        },
+    }
+}
+
+def loadCachedLanTargets(profile: NodeProfile, cellular: Bool): List MdnsLanTarget =
+    match readFile(profileDir(profile) + "/endpoint.json") {
+        Err(_) -> Nil,
+        Ok(raw) -> match selectCachedEndpoints(raw, seconds(), cellular) {
+            Err(_) -> Nil,
+            Ok((targets, fp)) -> listMap(targets, (c: Candidate) -> MdnsLanTarget { candidate: c, fp: fp }),
+        },
+    }
+
+def lanDirectCancelable(profile: NodeProfile, keys: Profile, cellular: Bool, cancelled: () ->[Send] Bool): Result Link String = {
+    require(!cancelled(), "cancelled")?;
+    let cached = loadCachedLanTargets(profile, cellular);
+    if (cellular) {
+        raceLanTargetsCancelable(cached, cancelled, (t, cancel) -> resumeDirectCancelable(keys, t.candidate, t.fp, cancel))
+    } else {
+        ensureMdnsBrowserStarted();
+        let initialMdns = discoveredTargetsForNode(profile.nodeId);
+        lanDirectWithDiscoveryCancelable(
+            cached,
+            initialMdns,
+            (ms, cancel) -> waitMdnsTargetsForNode(profile.nodeId, ms, cancel),
+            320,
+            cancelled,
+            (t, cancel) -> resumeDirectCancelable(keys, t.candidate, t.fp, cancel)
+        )
     }
 }
 
@@ -671,7 +800,7 @@ pub def redialActiveWhenCancelable(
         hasFallback,
         staggerMs,
         isCancelled,
-        cancel -> match cachedCancelable(profile, keys, false, cancel) {
+        cancel -> match lanDirectCancelable(profile, keys, false, cancel) {
             Ok(l) -> Ok(QuicActive(l)),
             Err(e) -> Err(e),
         },
@@ -694,7 +823,7 @@ pub def redialWhenCancelable(profile: NodeProfile, cellular: Bool, allowed: () -
     let isCancelled = () -> cancelled() || !allowed();
     require(!isCancelled(), "paused")?;
     let keys = loadDevice(profile.nodeId, profile.deviceId)?;
-    match cachedCancelable(profile, keys, cellular, isCancelled) {
+    match lanDirectCancelable(profile, keys, cellular, isCancelled) {
         Ok(l) -> Ok(l),
         Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
         _ -> {
@@ -727,11 +856,13 @@ pub def foreground(p: Paired, visible: Bool): Void = {
     if (!visible) {
         if (atomicCas(p.foreground, 1, 0)) {
             atomicStore(p.backgroundedAtSec, seconds());
+            pauseMdnsBrowser();
             wakeSupervisor(p)
         }
     } else if (atomicCas(p.foreground, 0, 1)) {
-        // Force fresh OS path evaluation and flush stale/half-open HTTP keep-alive sockets.
+        // Force fresh OS path evaluation, refresh mDNS on non-cellular, and flush stale HTTP sockets.
         refreshNetworkMonitor();
+        if (!isCellularPath()) refreshMdnsBrowser(false);
         resetNativeHttpPool(false);
         let bgAt = atomicLoad(p.backgroundedAtSec);
         let awaySec = if (bgAt > 0) seconds() - bgAt else 0;
@@ -776,11 +907,58 @@ def spawnLanUpgradeProbe(p: Paired, g: Int): Void = {
     let _ = spawn(() -> {
         let cancelled = () -> !active(p, g) || isCellularPath();
         match loadDevice(p.profile.nodeId, p.profile.deviceId) {
-            Ok(keys) -> match cachedCancelable(p.profile, keys, false, cancelled) {
-                Ok(lanLink) -> install(p, g, QuicActive(lanLink)),
+            Ok(keys) -> match lanDirectCancelable(p.profile, keys, false, cancelled) {
+                Ok(lanLink) -> match currentActive(p) {
+                    Some(QuicActive(cur)) if (cur.path == "lan-quic") -> close(lanLink),
+                    _ -> install(p, g, QuicActive(lanLink)),
+                },
                 Err(_) -> (),
             },
             Err(_) -> (),
+        }
+    });
+    ()
+}
+
+/// React to live mDNS `_loom._tcp.local.` announcements for `p.profile.nodeId`:
+/// - If disconnected / backing off on Wi-Fi, immediately clears backoff and wakes the supervisor.
+/// - If on `fallback-https` or non-LAN P2P QUIC, runs a non-destructive direct LAN upgrade probe
+///   so returning home or waking the Mac upgrades to `lan-quic` with zero drop.
+def spawnMdnsObserver(p: Paired): Void = {
+    let _ = spawn(() -> {
+        let (initGen, _) = readMdnsSnapshot();
+        let lastGen = cell initGen;
+        let lastSig = cell mdnsTargetsSignature(discoveredTargetsForNode(p.profile.nodeId));
+        while (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
+            if (atomicLoad(p.foreground) == 0) {
+                sleepMs(200)
+            } else {
+                let rc = waitMdnsGeneration(@lastGen, 500);
+                if (atomicLoad(p.alive) == 0 || atomicLoad(p.revoked) != 0) break;
+                if (rc < 0) {
+                    sleepMs(250)
+                } else if (rc > 0) {
+                    let (nextGen, _) = readMdnsSnapshot();
+                    if (nextGen != @lastGen) lastGen <- nextGen;
+                    let targets = discoveredTargetsForNode(p.profile.nodeId);
+                    let sig = mdnsTargetsSignature(targets);
+                    if (sig != @lastSig) {
+                        lastSig <- sig;
+                        if (sig != "" && atomicLoad(p.foreground) == 1 && atomicLoad(p.online) == 1 && !isCellularPath()) {
+                            let g = atomicLoad(p.epoch);
+                            match currentActive(p) {
+                                None -> {
+                                    resetBackoffForEpoch(p, g);
+                                    wakeSupervisor(p)
+                                },
+                                Some(FallbackActive(_)) -> spawnLanUpgradeProbe(p, g),
+                                Some(QuicActive(l)) if (l.path != "lan-quic") -> spawnLanUpgradeProbe(p, g),
+                                _ -> (),
+                            }
+                        }
+                    }
+                }
+            }
         }
     });
     ()
@@ -791,6 +969,7 @@ pub def wakeNow(p: Paired): Void = {
         let fbUrl = normalizeFallbackUrl(p.profile.fallbackUrl);
         if (fbUrl != "") resetCfAuthCooldown(fbUrl);
         refreshNetworkMonitor();
+        if (!isCellularPath()) refreshMdnsBrowser(false);
         resetNativeHttpPool(false);
         atomicStore(p.online, 1);
         atomicStore(p.foreground, 1);
@@ -838,8 +1017,11 @@ pub def pathUpdate(p: Paired, online: Bool): Void = {
 /// from `fallback-https` back to Wi-Fi so LAN direct is preferred immediately), and cancels old dials.
 pub def interfaceSwitched(p: Paired, online: Bool, cellular: Bool): Void = {
     resetNativeHttpPool(true);
-    if (!online) pathUpdate(p, false)
-    else {
+    if (!online) {
+        pauseMdnsBrowser();
+        pathUpdate(p, false)
+    } else {
+        if (cellular) pauseMdnsBrowser() else refreshMdnsBrowser(true);
         let g = atomicLoad(p.epoch);
         atomicStore(p.online, 1);
         wakeSupervisor(p);
@@ -1065,6 +1247,7 @@ pub def startPairedActiveCancelable(
             generation: 1, path: linkPath(initial), rtt: linkRtt(initial), boot: linkBoot(initial), error: ""
         }),
     };
+    spawnMdnsObserver(p);
     let _ = spawn(() -> {
         match initial { QuicActive(l) -> remember(profile, l), FallbackActive(_) -> () };
         superviseCancelable(p, dial)
@@ -1118,6 +1301,7 @@ pub def startPairedActiveOfflineWithTiming(
         }),
     };
     armOfflineGrace(p, 1, p.graceMs);
+    spawnMdnsObserver(p);
     let _ = spawn(() -> superviseCancelable(p, dial));
     p
 }

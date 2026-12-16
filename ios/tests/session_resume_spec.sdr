@@ -18,6 +18,19 @@ use std.codec.{Value, VObj, VArr, VInt, VStr}
 use loom_wire.node_protocol.{NodeProfile, canonical, fallbackUrlValid, normalizeFallbackUrl}
 use profiles.{decodeProfiles, encodeProfiles}
 use loom_apple.candidates.{Candidate, candidate}
+use loom_apple.mdns.{
+    MdnsLanTarget, compactFingerprint, expandFingerprint, encodeTxtPairs,
+    instanceNameForNode, parseMdnsSnapshot, matchDiscoveredPeersForNode, mergeLanTargets
+}
+use sys.env.{hostOs}
+use sys.proc.{
+    Null, SigKill, SigTerm, childSignal, childWaitTimeout, cmdOwnGroup, cmdStdio, command,
+    spawn as procSpawn
+}
+use transport.mdns.{
+    ensureMdnsBrowserStarted, refreshMdnsBrowser, pauseMdnsBrowser, stopMdnsBrowser,
+    readMdnsSnapshot, waitMdnsGeneration
+}
 use loom_apple.identity.{Identity, identity, b64, seconds, nonce, sign, digest, field, plus}
 use loom_apple.pair.{Profile, newDevice, parseInvite}
 use loom_apple.locale.{setAppleLocaleZh}
@@ -31,6 +44,7 @@ use transport.state.{
 }
 use transport.session.{
     ActiveLink, QuicActive, FallbackActive, FallbackLink, linkPath, routeThreeTier, routeThreeTierRaceWithDelay,
+    raceLanTargetsCancelable, lanDirectWithDiscoveryCancelable,
     startPairedActiveCancelable, startPairedCancelable, startPairedOfflineWithTiming,
     current, currentActive, snapshot, foreground, simulateBackgroundAgeForTest,
     wakeNow, interfaceSwitched, encodeEndpointCache, selectCachedEndpoints
@@ -879,10 +893,197 @@ def main(): Void = {
     testCellularColdStartSwitchAndSkipLanTargets();
     testThreeTierRoutingAndWifiUpgradeFromFallback(srv);
     testHappyEyeballsRaceAndBackgroundGraceInvariant(srv);
+    testMdnsLanDiscoveryAndFallbackRouting(srv);
+    testNativeNwBrowserMdnsRoundtrip();
 
     let _ = mvarTake(stopBox);
     mvarPut(stopBox, true);
     sleepMs(80);
     quicServerClose(srv);
-    printLn("PASS: loom_ios epoch isolation, background/LAN resume, endpoint cache, Happy Eyeballs, and negotiation timeouts")
+    printLn("PASS: loom_ios epoch isolation, background/LAN resume, endpoint cache, mDNS discovery, Happy Eyeballs, and negotiation timeouts")
+}
+
+/// 11. mDNS zero-signal LAN discovery racing, stale cache override, fast cache win,
+/// empty-cache rescue, and rogue-LAN fallback to cf-signal / fallback-https.
+def testMdnsLanDiscoveryAndFallbackRouting(srv: QuicServer): Void = {
+    let oldFp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let freshFp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+    let staleTarget = MdnsLanTarget {
+        candidate: match candidate("host", "192.168.2.10", 41111) { Ok(c) -> c, Err(e) -> panic(e) },
+        fp: oldFp,
+    };
+    let freshTarget = MdnsLanTarget {
+        candidate: match candidate("host", "192.168.2.10", 42222) { Ok(c) -> c, Err(e) -> panic(e) },
+        fp: freshFp,
+    };
+
+    // A. Restarted loomd: stale endpoint.json fails immediately, parallel mDNS discovers new port/fp and wins!
+    let tOverride = monotonicMs();
+    let resOverride = lanDirectWithDiscoveryCancelable(
+        [staleTarget],
+        Nil,
+        (_, cancel) -> {
+            let dl = monotonicMs() + 30;
+            while (!cancel() && monotonicMs() < dl) { sleepMs(5) };
+            if (cancel()) Nil else [freshTarget]
+        },
+        300,
+        () -> false,
+        (target, _) ->
+            if (target.candidate.port == 42222 && target.fp == freshFp) {
+                Ok(makeMockLink(srv, "sid-mdns-fresh", "boot-mdns-fresh"))
+            } else {
+                Err("direct timeout")
+            }
+    );
+    match resOverride {
+        Ok(l) -> {
+            assert(l.boot == "boot-mdns-fresh");
+            assert(monotonicMs() - tOverride < 400);
+            close(l)
+        },
+        Err(e) -> panic("expected fresh mDNS target to rescue stale cache, got: " + e),
+    };
+
+    // B. Unchanged loomd: cached endpoint wins in ~10ms and cancels slow mDNS wait immediately!
+    let mdnsCancelled = atomicNew(0);
+    let tFastCache = monotonicMs();
+    let resFastCache = lanDirectWithDiscoveryCancelable(
+        [freshTarget],
+        Nil,
+        (ms, cancel) -> {
+            let dl = monotonicMs() + ms;
+            while (!cancel() && monotonicMs() < dl) { sleepMs(5) };
+            if (cancel()) atomicStore(mdnsCancelled, 1);
+            Nil
+        },
+        500,
+        () -> false,
+        (target, _) ->
+            if (target.candidate.port == 42222) Ok(makeMockLink(srv, "sid-cache-fast", "boot-cache-fast"))
+            else Err("wrong target")
+    );
+    match resFastCache {
+        Ok(l) -> {
+            assert(l.boot == "boot-cache-fast");
+            assert(monotonicMs() - tFastCache < 200);
+            close(l)
+        },
+        Err(e) -> panic("expected cached endpoint to win fast, got: " + e),
+    };
+    sleepMs(30);
+    assert(atomicLoad(mdnsCancelled) == 1);
+
+    // C. First time on LAN after 5G pairing (empty endpoint.json): mDNS wins with ZERO cf-signal!
+    let p2pCalls = atomicNew(0);
+    let resEmptyCache = routeThreeTierRaceWithDelay(
+        false,
+        true,
+        200,
+        () -> false,
+        cancel -> match lanDirectWithDiscoveryCancelable(
+            Nil,
+            [freshTarget],
+            (_, _) -> Nil,
+            100,
+            cancel,
+            (target, _) ->
+                if (target.candidate.port == 42222 && target.fp == freshFp) {
+                    Ok(makeMockLink(srv, "sid-mdns-zero-sig", "boot-zero-sig"))
+                } else Err("bad target")
+        ) {
+            Ok(l) -> Ok(QuicActive(l)),
+            Err(e) -> Err(e),
+        },
+        (_, _) -> {
+            let _ = atomicAdd(p2pCalls, 1);
+            Err("signal offline")
+        },
+        _ -> Err("fallback offline")
+    );
+    match resEmptyCache {
+        Ok(QuicActive(l)) -> {
+            assert(l.boot == "boot-zero-sig");
+            close(l)
+        },
+        _ -> panic("expected mDNS LAN to succeed while cf-signal and fallback are offline"),
+    };
+    assert(atomicLoad(p2pCalls) == 0);
+
+    // D. Rogue/untrusted mDNS peer failing signature/fingerprint verification seamlessly falls back to cf-signal P2P!
+    let resRogueFallback = routeThreeTierRaceWithDelay(
+        false,
+        true,
+        400,
+        () -> false,
+        cancel -> match lanDirectWithDiscoveryCancelable(
+            Nil,
+            [freshTarget],
+            (_, _) -> Nil,
+            100,
+            cancel,
+            (_, _) -> Err("invalid signature")
+        ) {
+            Ok(l) -> Ok(QuicActive(l)),
+            Err(e) -> Err(e),
+        },
+        (_, _) -> Ok(QuicActive(makeMockLink(srv, "sid-p2p-rescue", "boot-p2p-rescue"))),
+        _ -> Err("unused")
+    );
+    match resRogueFallback {
+        Ok(QuicActive(l)) -> {
+            assert(l.boot == "boot-p2p-rescue");
+            close(l)
+        },
+        _ -> panic("expected rogue mDNS signature failure to seamlessly fall back to P2P"),
+    }
+}
+
+/// 12. Live native `NWBrowser` + `DNSServiceResolve` + `DNSServiceGetAddrInfo` discovery roundtrip on macOS.
+def testNativeNwBrowserMdnsRoundtrip(): Void = {
+    if (hostOs() == "macos") {
+        let testNode = "ln1_234567abcdefghijklmnopqrstuvwxyz234567abcdefghijklmn";
+        let testFp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+        let inst = match instanceNameForNode(testNode) { Ok(v) -> v, Err(e) -> panic(e) };
+        let txt = match encodeTxtPairs(testNode, 54399, testFp) { Ok(v) -> v, Err(e) -> panic(e) };
+        let args = std.list.listAppend(["-R", inst, "_loom._tcp", "local", "54399"], txt);
+        let cmd = cmdStdio(cmdOwnGroup(command("/usr/bin/dns-sd", args), true), Null, Null, Null);
+        let ch = match procSpawn(cmd) {
+            Ok(c) -> c,
+            Err(e) -> panic("failed to spawn dns-sd for NWBrowser test: " + e),
+        };
+
+        ensureMdnsBrowserStarted();
+        refreshMdnsBrowser(true);
+
+        let foundPeer = cell false;
+        let deadline = monotonicMs() + 3000;
+        let lastGen = cell 0;
+        while (!@foundPeer && monotonicMs() < deadline) {
+            let (g, peers) = readMdnsSnapshot();
+            lastGen <- g;
+            for peer in peers {
+                if (peer.nodeId == testNode && peer.port == 54399 && peer.fp == testFp && listLen(peer.addrs) > 0) {
+                    foundPeer <- true
+                }
+            };
+            if (!@foundPeer) {
+                let _ = waitMdnsGeneration(@lastGen, 100);
+                ()
+            }
+        };
+
+        let _ = childSignal(ch, SigTerm);
+        match childWaitTimeout(ch, 500) {
+            Ok(Some(_)) -> (),
+            _ -> {
+                let _ = childSignal(ch, SigKill);
+                let _ = childWaitTimeout(ch, 500);
+                ()
+            },
+        };
+        pauseMdnsBrowser();
+        stopMdnsBrowser();
+        assert(@foundPeer)
+    }
 }

@@ -6,6 +6,7 @@
 //    and native iOS `WKWebView` sign-in modal (`loom_ios_cf_auth_present`, `loom_ios_cf_cookie_*`)
 // 4. Lightweight file mtime touch for disk LRU cache (`loom_ios_touch_file`)
 // 5. Thread-safe Network.framework path monitor (`loom_net_monitor_*`)
+// 6. Thread-safe Network.framework Bonjour/mDNS LAN browser + resolver (`loom_mdns_browser_*`)
 
 #import <TargetConditionals.h>
 #import <Foundation/Foundation.h>
@@ -22,6 +23,9 @@
 #import <LinkPresentation/LinkPresentation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #endif
+#include <arpa/inet.h>
+#include <dns_sd.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2165,6 +2169,526 @@ int32_t loom_net_monitor_wait(int64_t last_gen, int32_t timeout_ms) {
     }
     int32_t changed = (!g_net_started) ? -1 : ((g_net_generation != last_gen) ? 1 : 0);
     pthread_mutex_unlock(&g_net_mu);
+    return changed;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Thread-Safe Network.framework Bonjour/mDNS Browser (`loom_mdns_browser_*`)
+// ---------------------------------------------------------------------------
+
+@interface LoomMdnsPeer : NSObject
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic, copy) NSString *regtype;
+@property(nonatomic, copy) NSString *domain;
+@property(nonatomic, assign) uint16_t port;
+@property(nonatomic, copy) NSString *hostTarget;
+@property(nonatomic, strong) NSMutableOrderedSet<NSString *> *addrs;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *txt;
+@property(nonatomic, assign) DNSServiceRef resolveRef;
+@property(nonatomic, assign) DNSServiceRef addrRef;
+@property(nonatomic, assign) uint64_t sessionId;
+@property(nonatomic, assign) uint64_t resolveSeq;
+- (void)cancelResolveRef;
+- (void)cancelAddrRef;
+- (void)cancelRefs;
+@end
+
+@implementation LoomMdnsPeer
+- (instancetype)initWithName:(NSString *)name regtype:(NSString *)regtype domain:(NSString *)domain sessionId:(uint64_t)sessionId {
+    self = [super init];
+    if (!self) return nil;
+    _name = [name copy];
+    _regtype = [regtype copy];
+    _domain = [domain copy];
+    _port = 0;
+    _hostTarget = @"";
+    _addrs = [NSMutableOrderedSet orderedSet];
+    _txt = [NSMutableDictionary dictionary];
+    _resolveRef = NULL;
+    _addrRef = NULL;
+    _sessionId = sessionId;
+    _resolveSeq = 0;
+    return self;
+}
+- (void)cancelResolveRef {
+    if (_resolveRef != NULL) {
+        DNSServiceRefDeallocate(_resolveRef);
+        _resolveRef = NULL;
+    }
+}
+- (void)cancelAddrRef {
+    if (_addrRef != NULL) {
+        DNSServiceRefDeallocate(_addrRef);
+        _addrRef = NULL;
+    }
+}
+- (void)cancelRefs {
+    [self cancelResolveRef];
+    [self cancelAddrRef];
+}
+- (void)dealloc {
+    [self cancelRefs];
+}
+@end
+
+static pthread_mutex_t g_mdns_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_mdns_cond = PTHREAD_COND_INITIALIZER;
+static dispatch_queue_t g_mdns_queue = nil;
+static nw_browser_t g_mdns_browser = nil;
+static NSMutableDictionary<NSString *, LoomMdnsPeer *> *g_mdns_peers = nil;
+static NSString *g_mdns_snapshot_json = nil;
+static int32_t g_mdns_started = 0;
+static int64_t g_mdns_generation = 0;
+static uint64_t g_mdns_session_id = 0;
+
+static dispatch_queue_t loom_mdns_queue(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_mdns_queue = dispatch_queue_create("dev.loomd.mdns", DISPATCH_QUEUE_SERIAL);
+    });
+    return g_mdns_queue;
+}
+
+static void loom_mdns_publish_snapshot_on_queue(void) {
+    NSMutableArray *peerArray = [NSMutableArray array];
+    for (NSString *key in g_mdns_peers) {
+        LoomMdnsPeer *p = g_mdns_peers[key];
+        if (!p) continue;
+        [peerArray addObject:@{
+            @"name": p.name ?: @"",
+            @"port": @((NSInteger)p.port),
+            @"addrs": p.addrs.array ?: @[],
+            @"txt": [p.txt copy] ?: @{},
+        }];
+    }
+    pthread_mutex_lock(&g_mdns_mu);
+    g_mdns_generation += 1;
+    int64_t gen = g_mdns_generation;
+    NSDictionary *root = @{
+        @"generation": @(gen),
+        @"peers": peerArray,
+    };
+    NSError *jsonErr = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:&jsonErr];
+    if (data && !jsonErr) {
+        g_mdns_snapshot_json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    } else {
+        g_mdns_snapshot_json = [NSString stringWithFormat:@"{\"generation\":%lld,\"peers\":[]}", (long long)gen];
+    }
+    pthread_cond_broadcast(&g_mdns_cond);
+    pthread_mutex_unlock(&g_mdns_mu);
+}
+
+static void loom_mdns_parse_raw_txt(const unsigned char *txtRecord, uint16_t txtLen, NSMutableDictionary<NSString *, NSString *> *dst) {
+    if (!txtRecord || txtLen == 0 || !dst) return;
+    uint16_t count = TXTRecordGetCount(txtLen, txtRecord);
+    for (uint16_t i = 0; i < count; i++) {
+        char keyBuf[256];
+        uint8_t valLen = 0;
+        const void *valPtr = NULL;
+        if (TXTRecordGetItemAtIndex(txtLen, txtRecord, i, sizeof(keyBuf), keyBuf, &valLen, &valPtr) == kDNSServiceErr_NoError) {
+            NSString *k = [NSString stringWithUTF8String:keyBuf];
+            if (!k || k.length == 0) continue;
+            NSString *v = @"";
+            if (valPtr && valLen > 0) {
+                NSString *decoded = [[NSString alloc] initWithBytes:valPtr length:valLen encoding:NSUTF8StringEncoding];
+                if (decoded) v = decoded;
+            }
+            dst[k] = v;
+        }
+    }
+}
+
+static void DNSSD_API loom_mdns_addr_cb(
+    DNSServiceRef sdRef,
+    DNSServiceFlags flags,
+    uint32_t interfaceIndex,
+    DNSServiceErrorType errorCode,
+    const char *hostname,
+    const struct sockaddr *address,
+    uint32_t ttl,
+    void *context
+) {
+    (void)sdRef;
+    (void)interfaceIndex;
+    (void)hostname;
+    (void)ttl;
+    LoomMdnsPeer *peer = (__bridge LoomMdnsPeer *)context;
+    if (!peer || peer.sessionId != g_mdns_session_id) return;
+    if (g_mdns_peers[peer.name] != peer) return;
+
+    BOOL changed = NO;
+    if (errorCode == kDNSServiceErr_NoError && address != NULL) {
+        char buf[INET6_ADDRSTRLEN];
+        buf[0] = '\0';
+        if (address->sa_family == AF_INET) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)address;
+            inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
+        } else if (address->sa_family == AF_INET6) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)address;
+            inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf));
+        }
+        if (buf[0] != '\0') {
+            NSString *ip = [NSString stringWithUTF8String:buf];
+            if (ip.length > 0) {
+                if ((flags & kDNSServiceFlagsAdd) != 0) {
+                    if (![peer.addrs containsObject:ip]) {
+                        [peer.addrs addObject:ip];
+                        changed = YES;
+                    }
+                } else {
+                    if ([peer.addrs containsObject:ip]) {
+                        [peer.addrs removeObject:ip];
+                        changed = YES;
+                    }
+                }
+            }
+        }
+    }
+    if (changed) {
+        loom_mdns_publish_snapshot_on_queue();
+    }
+}
+
+static void DNSSD_API loom_mdns_resolve_cb(
+    DNSServiceRef sdRef,
+    DNSServiceFlags flags,
+    uint32_t interfaceIndex,
+    DNSServiceErrorType errorCode,
+    const char *fullname,
+    const char *hosttarget,
+    uint16_t port_net,
+    uint16_t txtLen,
+    const unsigned char *txtRecord,
+    void *context
+) {
+    (void)sdRef;
+    (void)flags;
+    (void)interfaceIndex;
+    (void)fullname;
+    LoomMdnsPeer *peer = (__bridge LoomMdnsPeer *)context;
+    if (!peer || peer.sessionId != g_mdns_session_id) return;
+    if (g_mdns_peers[peer.name] != peer) return;
+
+    [peer cancelResolveRef];
+    if (errorCode != kDNSServiceErr_NoError || !hosttarget || hosttarget[0] == '\0') {
+        return;
+    }
+
+    uint16_t hostPort = ntohs(port_net);
+    peer.port = hostPort;
+    peer.hostTarget = [NSString stringWithUTF8String:hosttarget] ?: @"";
+    if (txtRecord && txtLen > 0) {
+        NSMutableDictionary<NSString *, NSString *> *parsed = [NSMutableDictionary dictionary];
+        loom_mdns_parse_raw_txt(txtRecord, txtLen, parsed);
+        if (parsed.count > 0) {
+            peer.txt = parsed;
+        }
+    }
+
+    [peer cancelAddrRef];
+    DNSServiceRef addrRef = NULL;
+    DNSServiceErrorType err = DNSServiceGetAddrInfo(
+        &addrRef,
+        0,
+        kDNSServiceInterfaceIndexAny,
+        kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6,
+        hosttarget,
+        loom_mdns_addr_cb,
+        (__bridge void *)peer
+    );
+    if (err == kDNSServiceErr_NoError && addrRef != NULL) {
+        if (DNSServiceSetDispatchQueue(addrRef, loom_mdns_queue()) == kDNSServiceErr_NoError) {
+            peer.addrRef = addrRef;
+            uint64_t expectedSession = peer.sessionId;
+            uint64_t expectedSeq = peer.resolveSeq;
+            NSString *peerName = [peer.name copy];
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)),
+                loom_mdns_queue(),
+                ^{
+                    if (g_mdns_session_id != expectedSession) return;
+                    LoomMdnsPeer *cur = g_mdns_peers[peerName];
+                    if (cur == peer && cur.resolveSeq == expectedSeq) {
+                        [cur cancelAddrRef];
+                    }
+                }
+            );
+        } else {
+            DNSServiceRefDeallocate(addrRef);
+        }
+    }
+    loom_mdns_publish_snapshot_on_queue();
+}
+
+static void loom_mdns_trigger_resolve_on_queue(LoomMdnsPeer *peer) {
+    if (!peer || peer.name.length == 0) return;
+    [peer cancelRefs];
+    peer.resolveSeq += 1;
+    uint64_t expectedSession = peer.sessionId;
+    uint64_t expectedSeq = peer.resolveSeq;
+    NSString *peerName = [peer.name copy];
+
+    DNSServiceRef resolveRef = NULL;
+    DNSServiceErrorType err = DNSServiceResolve(
+        &resolveRef,
+        0,
+        kDNSServiceInterfaceIndexAny,
+        peer.name.UTF8String,
+        peer.regtype.UTF8String,
+        peer.domain.UTF8String,
+        loom_mdns_resolve_cb,
+        (__bridge void *)peer
+    );
+    if (err == kDNSServiceErr_NoError && resolveRef != NULL) {
+        if (DNSServiceSetDispatchQueue(resolveRef, loom_mdns_queue()) == kDNSServiceErr_NoError) {
+            peer.resolveRef = resolveRef;
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
+                loom_mdns_queue(),
+                ^{
+                    if (g_mdns_session_id != expectedSession) return;
+                    LoomMdnsPeer *cur = g_mdns_peers[peerName];
+                    if (cur == peer && cur.resolveSeq == expectedSeq) {
+                        [cur cancelResolveRef];
+                    }
+                }
+            );
+        } else {
+            DNSServiceRefDeallocate(resolveRef);
+        }
+    }
+}
+
+static void loom_mdns_apply_nw_txt(nw_browse_result_t result, NSMutableDictionary<NSString *, NSString *> *dst) {
+    if (!result || !dst) return;
+    nw_txt_record_t txtObj = nw_browse_result_copy_txt_record_object(result);
+    if (!txtObj) return;
+    nw_txt_record_apply(txtObj, ^bool(const char *key, nw_txt_record_find_key_t found, const uint8_t *value, size_t value_len) {
+        if (!key || key[0] == '\0') return true;
+        if (found == nw_txt_record_find_key_non_empty_value && value && value_len > 0) {
+            NSString *k = [NSString stringWithUTF8String:key];
+            NSString *v = [[NSString alloc] initWithBytes:value length:value_len encoding:NSUTF8StringEncoding];
+            if (k && v) {
+                dst[k] = v;
+            }
+        } else if (found == nw_txt_record_find_key_empty_value || found == nw_txt_record_find_key_no_value) {
+            NSString *k = [NSString stringWithUTF8String:key];
+            if (k) dst[k] = @"";
+        }
+        return true;
+    });
+}
+
+static void loom_mdns_cancel_all_peers_refs_on_queue(BOOL removePeers) {
+    for (NSString *key in g_mdns_peers) {
+        LoomMdnsPeer *p = g_mdns_peers[key];
+        [p cancelRefs];
+    }
+    if (removePeers) {
+        [g_mdns_peers removeAllObjects];
+    }
+}
+
+static void loom_mdns_start_browser_on_queue(uint64_t sessionId) {
+    nw_browse_descriptor_t desc = nw_browse_descriptor_create_bonjour_service("_loom._tcp", "local.");
+    if (!desc) return;
+    nw_browse_descriptor_set_include_txt_record(desc, true);
+    nw_parameters_t params = nw_parameters_create();
+    nw_parameters_set_include_peer_to_peer(params, false);
+    nw_browser_t browser = nw_browser_create(desc, params);
+    if (!browser) return;
+
+    g_mdns_browser = browser;
+    nw_browser_set_queue(browser, loom_mdns_queue());
+    nw_browser_set_state_changed_handler(browser, ^(nw_browser_state_t state, nw_error_t error) {
+        (void)state;
+        (void)error;
+        // Policy denial or offline LAN degrades gracefully to cf-signal / fallback HTTPS.
+    });
+    nw_browser_set_browse_results_changed_handler(browser, ^(nw_browse_result_t old_result, nw_browse_result_t new_result, bool batch_complete) {
+        (void)batch_complete;
+        if (g_mdns_session_id != sessionId) return;
+        nw_browse_result_change_t changes = nw_browse_result_get_changes(old_result, new_result);
+
+        if ((changes & nw_browse_result_change_result_removed) != 0 && old_result != nil) {
+            nw_endpoint_t ep = nw_browse_result_copy_endpoint(old_result);
+            if (ep && nw_endpoint_get_type(ep) == nw_endpoint_type_bonjour_service) {
+                const char *nameC = nw_endpoint_get_bonjour_service_name(ep);
+                if (nameC && nameC[0] != '\0') {
+                    NSString *name = [NSString stringWithUTF8String:nameC];
+                    LoomMdnsPeer *existing = g_mdns_peers[name];
+                    if (existing) {
+                        [existing cancelRefs];
+                        [g_mdns_peers removeObjectForKey:name];
+                        loom_mdns_publish_snapshot_on_queue();
+                    }
+                }
+            }
+            return;
+        }
+
+        if (new_result == nil) return;
+        nw_endpoint_t ep = nw_browse_result_copy_endpoint(new_result);
+        if (!ep || nw_endpoint_get_type(ep) != nw_endpoint_type_bonjour_service) return;
+        const char *nameC = nw_endpoint_get_bonjour_service_name(ep);
+        const char *typeC = nw_endpoint_get_bonjour_service_type(ep);
+        const char *domC = nw_endpoint_get_bonjour_service_domain(ep);
+        if (!nameC || nameC[0] == '\0') return;
+
+        NSString *name = [NSString stringWithUTF8String:nameC];
+        NSString *regtype = (typeC && typeC[0] != '\0') ? [NSString stringWithUTF8String:typeC] : @"_loom._tcp";
+        NSString *domain = (domC && domC[0] != '\0') ? [NSString stringWithUTF8String:domC] : @"local.";
+
+        LoomMdnsPeer *peer = g_mdns_peers[name];
+        BOOL needResolve = NO;
+        if (!peer || peer.sessionId != sessionId) {
+            if (peer) [peer cancelRefs];
+            peer = [[LoomMdnsPeer alloc] initWithName:name regtype:regtype domain:domain sessionId:sessionId];
+            g_mdns_peers[name] = peer;
+            needResolve = YES;
+        } else if ((changes & (nw_browse_result_change_result_added |
+                               nw_browse_result_change_txt_record_changed |
+                               nw_browse_result_change_interface_added)) != 0) {
+            needResolve = YES;
+        }
+
+        NSMutableDictionary<NSString *, NSString *> *freshTxt = [NSMutableDictionary dictionary];
+        loom_mdns_apply_nw_txt(new_result, freshTxt);
+        if (freshTxt.count > 0) {
+            peer.txt = freshTxt;
+        }
+        if (needResolve) {
+            loom_mdns_trigger_resolve_on_queue(peer);
+        }
+        loom_mdns_publish_snapshot_on_queue();
+    });
+    nw_browser_start(browser);
+}
+
+int32_t loom_mdns_browser_start(void) {
+    pthread_mutex_lock(&g_mdns_mu);
+    if (g_mdns_started) {
+        pthread_mutex_unlock(&g_mdns_mu);
+        return 0;
+    }
+    g_mdns_started = 1;
+    pthread_mutex_unlock(&g_mdns_mu);
+
+    dispatch_async(loom_mdns_queue(), ^{
+        if (!g_mdns_peers) {
+            g_mdns_peers = [NSMutableDictionary dictionary];
+        }
+        if (g_mdns_browser) {
+            nw_browser_cancel(g_mdns_browser);
+            g_mdns_browser = nil;
+        }
+        g_mdns_session_id += 1;
+        loom_mdns_start_browser_on_queue(g_mdns_session_id);
+    });
+    return 0;
+}
+
+int32_t loom_mdns_browser_refresh(int32_t clear_cache) {
+    pthread_mutex_lock(&g_mdns_mu);
+    g_mdns_started = 1;
+    pthread_mutex_unlock(&g_mdns_mu);
+
+    dispatch_async(loom_mdns_queue(), ^{
+        if (!g_mdns_peers) {
+            g_mdns_peers = [NSMutableDictionary dictionary];
+        }
+        if (g_mdns_browser) {
+            nw_browser_cancel(g_mdns_browser);
+            g_mdns_browser = nil;
+        }
+        g_mdns_session_id += 1;
+        loom_mdns_cancel_all_peers_refs_on_queue(clear_cache != 0);
+        if (clear_cache != 0) {
+            loom_mdns_publish_snapshot_on_queue();
+        }
+        loom_mdns_start_browser_on_queue(g_mdns_session_id);
+    });
+    return 0;
+}
+
+void loom_mdns_browser_pause(void) {
+    pthread_mutex_lock(&g_mdns_mu);
+    g_mdns_started = 0;
+    pthread_cond_broadcast(&g_mdns_cond);
+    pthread_mutex_unlock(&g_mdns_mu);
+
+    dispatch_async(loom_mdns_queue(), ^{
+        if (g_mdns_browser) {
+            nw_browser_cancel(g_mdns_browser);
+            g_mdns_browser = nil;
+        }
+        g_mdns_session_id += 1;
+        loom_mdns_cancel_all_peers_refs_on_queue(NO);
+    });
+}
+
+void loom_mdns_browser_stop(void) {
+    pthread_mutex_lock(&g_mdns_mu);
+    g_mdns_started = 0;
+    g_mdns_generation += 1;
+    g_mdns_snapshot_json = [NSString stringWithFormat:@"{\"generation\":%lld,\"peers\":[]}", (long long)g_mdns_generation];
+    pthread_cond_broadcast(&g_mdns_cond);
+    pthread_mutex_unlock(&g_mdns_mu);
+
+    dispatch_sync(loom_mdns_queue(), ^{
+        if (g_mdns_browser) {
+            nw_browser_cancel(g_mdns_browser);
+            g_mdns_browser = nil;
+        }
+        g_mdns_session_id += 1;
+        if (g_mdns_peers) {
+            loom_mdns_cancel_all_peers_refs_on_queue(YES);
+        }
+    });
+}
+
+int32_t loom_mdns_browser_snapshot(uint8_t **out_buf, int32_t *out_len) {
+    if (!out_buf || !out_len) return -1;
+    *out_buf = NULL;
+    *out_len = 0;
+
+    @autoreleasepool {
+        pthread_mutex_lock(&g_mdns_mu);
+        NSString *snap = g_mdns_snapshot_json;
+        int64_t gen = g_mdns_generation;
+        pthread_mutex_unlock(&g_mdns_mu);
+
+        if (!snap) {
+            char tmp[64];
+            int n = snprintf(tmp, sizeof(tmp), "{\"generation\":%lld,\"peers\":[]}", (long long)gen);
+            if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
+            return loom_copy_bytes_out(tmp, (size_t)n, out_buf, out_len);
+        }
+        NSData *utf8 = [snap dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8) return -1;
+        return loom_copy_bytes_out(utf8.bytes, utf8.length, out_buf, out_len);
+    }
+}
+
+int32_t loom_mdns_browser_wait(int64_t last_gen, int32_t timeout_ms) {
+    pthread_mutex_lock(&g_mdns_mu);
+    if (!g_mdns_started) {
+        pthread_mutex_unlock(&g_mdns_mu);
+        return -1;
+    }
+    if (g_mdns_generation != last_gen) {
+        pthread_mutex_unlock(&g_mdns_mu);
+        return 1;
+    }
+    if (timeout_ms > 0) {
+        struct timespec ts;
+        ts.tv_sec = (time_t)(timeout_ms / 1000);
+        ts.tv_nsec = (long)((timeout_ms % 1000) * 1000000LL);
+        pthread_cond_timedwait_relative_np(&g_mdns_cond, &g_mdns_mu, &ts);
+    }
+    int32_t changed = (!g_mdns_started) ? -1 : ((g_mdns_generation != last_gen) ? 1 : 0);
+    pthread_mutex_unlock(&g_mdns_mu);
     return changed;
 }
 
