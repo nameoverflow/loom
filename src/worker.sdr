@@ -6,12 +6,20 @@ use sys.fs.{isDir, readFile}
 use sys.proc.{Exited, Output, Signaled, cmdCwd, cmdOwnGroup, command, runTimeout}
 use types.*
 use util.{stripSidraThreadEnv}
-use store.{appendSessionEntry, findSpace, loadConfig, loadSession, loadTask, saveTask, truncateOrSpill}
+use store.{
+    addTopicTask, allocateSemanticTaskIdInRepo, appendSessionEntry, ensureTaskWorkspace,
+    findConflictingRunningWorkdir, findSpace, loadConfig, loadSession, loadTask, loadTopic,
+    markPendingTaskCardsReplied, saveTask, saveTopic, truncateOrSpill,
+}
 use handover.{nextSeq}
 use skills.{officeDocsScriptPath}
-use runtime.{RuntimeHub, bumpHubVersion, clearTaskWorkerLive, isHubDraining, markTaskWorkerLive, withTaskLock, withTaskSessionLock}
+use runtime.{
+    RuntimeHub, bumpHubVersion, clearTaskWorkerLive, hasLiveTaskWorker, isHubDraining,
+    isTaskActorActive, markTaskWorkerLive, withCardsLock, withIdLock, withTaskLock,
+    withTaskSessionLock, withTopicsLock,
+}
 use media.{isImagePath, isOfficeDocPath}
-use dev_tools.{listDirSummary}
+use dev_tools.{createGitWorktree, listDirSummary}
 use cli_worker.{runCliWorkerWithSeq}
 
 /// Extract readable structured text from an Office/WPS document via bundled `office_doc.py`.
@@ -126,72 +134,365 @@ pub def runTaskByIdKeepingLiveWithSeq(
     runTaskWorkerCoreWithSeq(cfg, hub, task, inputMessage, nowMs, preloggedUserSeq, false)
 }
 
-/// Evaluate one tick of a unified `TriggerTask`:
-/// - When `guardCmd == ""`: fires unconditionally on its schedule (`at` / `cron` / `every`) so Router wakes directly.
-/// - When `guardCmd != ""`: runs the zero-token shell guard first; only fires (and runs its Worker if `workdir != ""`
-///   or custom backend is set, else returns the sentinel output to wake Router) when stdout digest changes.
-/// - Auto-pauses into `TaskNeedsInput` after 3 consecutive guard failures.
+/// Structured outcome of evaluating one Trigger tick.
+pub data TriggerTickOutcome {
+    updatedTrigger: TaskRecord,
+    wakeRouter: Bool,
+    dispatchedWorkerTaskId: String,
+    skippedBusyWorkerTaskId: String,
+    runCount: Int,
+}
+
+data TriggerTickAction {
+    TickDone(TriggerTickOutcome),
+    TickRunRouterGuard { fired: TaskRecord, wakePrompt: String, loggedSeq: Int, runCount: Int },
+    TickDispatchWorker { outcome: TriggerTickOutcome, workerTask: TaskRecord, wakePrompt: String, loggedSeq: Int },
+}
+
+def buildWorkerTriggerWakePrompt(task: TaskRecord, tr: TriggerSpec, runNum: Int, guardOutOpt: Option String): String = {
+    let base = "[Scheduled Trigger: " + task.id + " — " + task.title + " (run #" + intToStr(runNum) + ")]\n"
+        + task.content
+        + (if (strTrim(tr.until) != "") "\nStop condition (`until`): " + strTrim(tr.until) else "");
+    match guardOutOpt {
+        Some(out) -> base + "\nGuard output:\n" + out,
+        None -> base,
+    }
+}
+
+def prepareWorkerTargetTickAction(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    liveTask: TaskRecord,
+    tr: TriggerSpec,
+    nextDigest: String,
+    guardOutOpt: Option String,
+    nowMs: Int
+): Result TriggerTickAction String = {
+    let existingOpt: Option TaskRecord = if (strTrim(tr.targetTaskId) != "") {
+        match loadTask(cfg.dataDir, strTrim(tr.targetTaskId)) {
+            Ok(tt) -> match (tt.kind, tt.status) {
+                (JobTask, TaskCancelled) -> None,
+                (JobTask, _) -> Some(tt),
+                _ -> None,
+            },
+            Err(_) -> None,
+        }
+    } else {
+        None
+    };
+    match existingOpt {
+        Some(targetTask) -> {
+            let isBusy = hasLiveTaskWorker(hub, targetTask.id)
+                || isTaskActorActive(hub, targetTask.id)
+                || (match targetTask.status {
+                    TaskRunning -> true,
+                    TaskWaiting(_) -> true,
+                    _ -> false,
+                });
+            if (isBusy) {
+                // Anti-reentry: skip this tick safely without stacking concurrent runs.
+                // Advances lastTickAtMs while preserving lastDigest and runCount.
+                let checked = recordTriggerChecked(liveTask, tr.lastDigest, nowMs);
+                let _ = saveTask(cfg.dataDir, checked)?;
+                Ok(TickDone(TriggerTickOutcome {
+                    updatedTrigger: checked,
+                    wakeRouter: false,
+                    dispatchedWorkerTaskId: "",
+                    skippedBusyWorkerTaskId: targetTask.id,
+                    runCount: tr.runCount,
+                }))
+            } else {
+                let runNum = tr.runCount + 1;
+                let wakePrompt = buildWorkerTriggerWakePrompt(liveTask, tr, runNum, guardOutOpt);
+                let summary = "Dispatched to worker " + targetTask.id + " (run #" + intToStr(runNum) + ")";
+                let fired = recordTriggerFired(liveTask, nextDigest, summary, nowMs);
+                let _ = saveTask(cfg.dataDir, fired)?;
+                withCardsLock(hub, () -> markPendingTaskCardsReplied(cfg.dataDir, targetTask.id, nowMs));
+                let resumed = acceptTaskFollowup(targetTask, nowMs)?;
+                let _ = saveTask(cfg.dataDir, resumed)?;
+                let loggedSeq = withTaskSessionLock(hub, resumed.id, () -> {
+                    let sess = loadSession(cfg.dataDir, "task_" + resumed.id);
+                    let seq = nextSeq(sess.entries);
+                    let entry = plainEntry(seq, nowMs, sess.generation, RoleUser, wakePrompt, "trigger_event", liveTask.id);
+                    match appendSessionEntry(cfg.dataDir, sess, entry) {
+                        Ok(_) -> seq,
+                        Err(_) -> 0,
+                    }
+                });
+                let _ = bumpHubVersion(hub);
+                Ok(TickDispatchWorker {
+                    outcome: TriggerTickOutcome {
+                        updatedTrigger: fired,
+                        wakeRouter: false,
+                        dispatchedWorkerTaskId: resumed.id,
+                        skippedBusyWorkerTaskId: "",
+                        runCount: runNum,
+                    },
+                    workerTask: resumed,
+                    wakePrompt: wakePrompt,
+                    loggedSeq: loggedSeq,
+                })
+            }
+        },
+        None -> {
+            // Lazy-create a persistent Worker JobTask and bind its ID back onto this Trigger.
+            let runNum = tr.runCount + 1;
+            let wakePrompt = buildWorkerTriggerWakePrompt(liveTask, tr, runNum, guardOutOpt);
+            let newWorker = withIdLock(hub, () -> {
+                let sid = normalizeSpaceId(liveTask.spaceId);
+                let sp = findSpace(cfg.dataDir, sid);
+                let rawWorkdir = if (strTrim(liveTask.workdir) != "" && strTrim(liveTask.workdir) != strTrim(liveTask.workspaceDir)) {
+                    strTrim(liveTask.workdir)
+                } else {
+                    strTrim(sp.workdir)
+                };
+                let workerSlug = liveTask.id + "-worker";
+                let wid = allocateSemanticTaskIdInRepo(cfg.dataDir, rawWorkdir, liveTask.title, workerSlug, nowMs);
+                let wsDir = ensureTaskWorkspace(cfg.dataDir, wid)?;
+                let base0 = newJobTask(wid, liveTask.title, liveTask.content, liveTask.backend, rawWorkdir, nowMs);
+                let baseS = withTaskSpace(base0, sid, nowMs);
+                let base1 = withTaskMeta(baseS, liveTask.project, liveTask.tags, nowMs);
+                let base2 = withTaskModelOptions(base1, liveTask.model, liveTask.thinkingLevel, nowMs);
+                let inheritedOrigin = TaskOrigin { ..liveTask.origin, repoDir: "" };
+                let base3 = withTaskOriginRecord(base2, inheritedOrigin, nowMs);
+                let baseWs = withTaskWorkspace(base3, wsDir, nowMs);
+                let conflictOpt = if (!tr.targetIsolateBranch && strTrim(rawWorkdir) != "") {
+                    findConflictingRunningWorkdir(cfg.dataDir, rawWorkdir)
+                } else {
+                    None
+                };
+                let finalWorker = if (tr.targetIsolateBranch) {
+                    match createGitWorktree(cfg.dataDir, wid, rawWorkdir) {
+                        Ok((wtPath, wtBranch)) -> withTaskWorktree(baseWs, wtPath, wtBranch, nowMs),
+                        Err(_) -> baseWs,
+                    }
+                } else match conflictOpt {
+                    Some(_) -> match createGitWorktree(cfg.dataDir, wid, rawWorkdir) {
+                        Ok((wtPath, wtBranch)) -> withTaskWorktree(baseWs, wtPath, wtBranch, nowMs),
+                        Err(_) -> baseWs,
+                    },
+                    None -> baseWs,
+                };
+                let _ = saveTask(cfg.dataDir, finalWorker)?;
+                Ok(finalWorker)
+            })?;
+            if (strTrim(tr.targetTopicId) != "") {
+                let sid = normalizeSpaceId(liveTask.spaceId);
+                let _ = withTopicsLock(hub, () -> match loadTopic(cfg.dataDir, strTrim(tr.targetTopicId)) {
+                    Ok(tp) if (normalizeSpaceId(tp.spaceId) == sid) -> {
+                        let _ = saveTopic(cfg.dataDir, addTopicTask(tp, newWorker.id, nowMs));
+                        ()
+                    },
+                    _ -> (),
+                });
+                ()
+            };
+            let summary = "Dispatched to worker " + newWorker.id + " (run #" + intToStr(runNum) + ")";
+            let fired0 = recordTriggerFired(liveTask, nextDigest, summary, nowMs);
+            let fired = withTriggerTargetTaskId(fired0, newWorker.id, nowMs);
+            let _ = saveTask(cfg.dataDir, fired)?;
+            let loggedSeq = withTaskSessionLock(hub, newWorker.id, () -> {
+                let sess = loadSession(cfg.dataDir, "task_" + newWorker.id);
+                let seq = nextSeq(sess.entries);
+                let entry = plainEntry(seq, nowMs, sess.generation, RoleUser, wakePrompt, "trigger_event", liveTask.id);
+                match appendSessionEntry(cfg.dataDir, sess, entry) {
+                    Ok(_) -> seq,
+                    Err(_) -> 0,
+                }
+            });
+            let _ = bumpHubVersion(hub);
+            Ok(TickDispatchWorker {
+                outcome: TriggerTickOutcome {
+                    updatedTrigger: fired,
+                    wakeRouter: false,
+                    dispatchedWorkerTaskId: newWorker.id,
+                    skippedBusyWorkerTaskId: "",
+                    runCount: runNum,
+                },
+                workerTask: newWorker,
+                wakePrompt: wakePrompt,
+                loggedSeq: loggedSeq,
+            })
+        },
+    }
+}
+
+/// Evaluate one tick of a unified `TriggerTask` with a pluggable Worker dispatcher (`async` in `loomd`, `sync` in tests/CLI):
+/// - `target == "router"` (default):
+///   - When `guardCmd == ""`: fires unconditionally on schedule and returns `wakeRouter = true`.
+///   - When `guardCmd != ""`: runs zero-token shell guard; wakes only when stdout digest changes (or auto-pauses after 3 fails).
+/// - `target == "worker"`:
+///   - Directly wakes/reuses the bound persistent Worker Task (`targetTaskId`) via `--resume`, or lazily creates and binds one
+///     on first fire (and recreates if cancelled/missing), WITHOUT waking Router.
+///   - Safely skips the tick (anti-reentry) if the bound Worker Task is already running/waiting.
+///   - When `guardCmd != ""`: runs the zero-token guard first; only dispatches to the Worker on digest change, and only wakes
+///     Router if 3 consecutive guard failures auto-pause the Trigger into `TaskNeedsInput`.
+pub def runTriggerTickWithDispatch(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    task: TaskRecord,
+    nowMs: Int,
+    dispatchWorker: (TaskRecord, String, Int) -> Result Void String
+): Result TriggerTickOutcome String = {
+    let action = withTaskLock(hub, task.id, () -> {
+        let liveTask = match loadTask(cfg.dataDir, task.id) {
+            Ok(t) -> t,
+            Err(_) -> task,
+        };
+        if (!isTriggerDue(liveTask, nowMs)) {
+            Ok(TickDone(TriggerTickOutcome {
+                updatedTrigger: liveTask,
+                wakeRouter: false,
+                dispatchedWorkerTaskId: "",
+                skippedBusyWorkerTaskId: "",
+                runCount: match liveTask.kind { TriggerTask(tr) -> tr.runCount, JobTask -> 0 },
+            }))
+        } else match liveTask.kind {
+            JobTask -> Ok(TickDone(TriggerTickOutcome {
+                updatedTrigger: liveTask,
+                wakeRouter: false,
+                dispatchedWorkerTaskId: "",
+                skippedBusyWorkerTaskId: "",
+                runCount: 0,
+            })),
+            TriggerTask(tr) ->
+                if (isWorkerTargetTrigger(tr)) {
+                    if (strTrim(tr.guardCmd) == "") {
+                        prepareWorkerTargetTickAction(cfg, hub, liveTask, tr, tr.lastDigest, None, nowMs)
+                    } else {
+                        match runGuardCmd(tr.guardCmd, liveTask.workdir, 15000) {
+                            Err(errMsg) -> {
+                                let (failedTrig, didPause) = recordTriggerFailure(liveTask, errMsg, nowMs);
+                                let _ = saveTask(cfg.dataDir, failedTrig)?;
+                                Ok(TickDone(TriggerTickOutcome {
+                                    updatedTrigger: failedTrig,
+                                    wakeRouter: didPause,
+                                    dispatchedWorkerTaskId: "",
+                                    skippedBusyWorkerTaskId: "",
+                                    runCount: tr.runCount,
+                                }))
+                            },
+                            Ok(checkOut) -> {
+                                let digest = intToStr(hash(checkOut));
+                                if (digest == tr.lastDigest) {
+                                    let checked = recordTriggerChecked(liveTask, digest, nowMs);
+                                    let _ = saveTask(cfg.dataDir, checked)?;
+                                    Ok(TickDone(TriggerTickOutcome {
+                                        updatedTrigger: checked,
+                                        wakeRouter: false,
+                                        dispatchedWorkerTaskId: "",
+                                        skippedBusyWorkerTaskId: "",
+                                        runCount: tr.runCount,
+                                    }))
+                                } else {
+                                    prepareWorkerTargetTickAction(cfg, hub, liveTask, tr, digest, Some(checkOut), nowMs)
+                                }
+                            },
+                        }
+                    }
+                } else if (strTrim(tr.guardCmd) == "") {
+                    let runNum = tr.runCount + 1;
+                    let summary = "Triggered (" + intToStr(runNum) + "): " + liveTask.content;
+                    let fired = recordTriggerFired(liveTask, tr.lastDigest, summary, nowMs);
+                    let _ = saveTask(cfg.dataDir, fired)?;
+                    Ok(TickDone(TriggerTickOutcome {
+                        updatedTrigger: fired,
+                        wakeRouter: true,
+                        dispatchedWorkerTaskId: "",
+                        skippedBusyWorkerTaskId: "",
+                        runCount: runNum,
+                    }))
+                } else {
+                    match runGuardCmd(tr.guardCmd, liveTask.workdir, 15000) {
+                        Err(errMsg) -> {
+                            let (failedTrig, didPause) = recordTriggerFailure(liveTask, errMsg, nowMs);
+                            let _ = saveTask(cfg.dataDir, failedTrig)?;
+                            Ok(TickDone(TriggerTickOutcome {
+                                updatedTrigger: failedTrig,
+                                wakeRouter: didPause,
+                                dispatchedWorkerTaskId: "",
+                                skippedBusyWorkerTaskId: "",
+                                runCount: tr.runCount,
+                            }))
+                        },
+                        Ok(checkOut) -> {
+                            let digest = intToStr(hash(checkOut));
+                            if (digest == tr.lastDigest) {
+                                let checked = recordTriggerChecked(liveTask, digest, nowMs);
+                                let _ = saveTask(cfg.dataDir, checked)?;
+                                Ok(TickDone(TriggerTickOutcome {
+                                    updatedTrigger: checked,
+                                    wakeRouter: false,
+                                    dispatchedWorkerTaskId: "",
+                                    skippedBusyWorkerTaskId: "",
+                                    runCount: tr.runCount,
+                                }))
+                            } else {
+                                let runNum = tr.runCount + 1;
+                                let fired0 = recordTriggerFired(liveTask, digest, strTrim(checkOut), nowMs);
+                                // Keep status `TaskRunning` while the CLI worker executes; `completeWorkerRun` finalizes `maxRuns`.
+                                let fired = match fired0.status {
+                                    TaskDone -> match acceptTaskFollowup(fired0, nowMs) {
+                                        Ok(r) -> r,
+                                        Err(_) -> fired0,
+                                    },
+                                    _ -> fired0,
+                                };
+                                let _ = saveTask(cfg.dataDir, fired)?;
+                                let wakePrompt = "Trigger event (" + liveTask.title + ").\nInstructions: " + liveTask.content
+                                    + (if (tr.until != "") "\nStop condition (`until`): " + tr.until else "")
+                                    + "\nGuard output:\n" + checkOut;
+                                let loggedSeq = withTaskSessionLock(hub, fired.id, () -> {
+                                    let sess = loadSession(cfg.dataDir, "task_" + fired.id);
+                                    let seq = nextSeq(sess.entries);
+                                    let entry = plainEntry(seq, nowMs, sess.generation, RoleUser, wakePrompt, "trigger_event", "");
+                                    match appendSessionEntry(cfg.dataDir, sess, entry) {
+                                        Ok(_) -> seq,
+                                        Err(_) -> 0,
+                                    }
+                                });
+                                let _ = bumpHubVersion(hub);
+                                Ok(TickRunRouterGuard {
+                                    fired: fired,
+                                    wakePrompt: wakePrompt,
+                                    loggedSeq: loggedSeq,
+                                    runCount: runNum,
+                                })
+                            }
+                        },
+                    }
+                },
+        }
+    })?;
+    match action {
+        TickDone(outcome) -> Ok(outcome),
+        TickRunRouterGuard { fired, wakePrompt, loggedSeq, runCount } -> {
+            let afterWorker = runTaskWorkerWithSeq(cfg, hub, fired, wakePrompt, nowMs, loggedSeq)?;
+            Ok(TriggerTickOutcome {
+                updatedTrigger: afterWorker,
+                wakeRouter: !isHubDraining(hub),
+                dispatchedWorkerTaskId: "",
+                skippedBusyWorkerTaskId: "",
+                runCount: runCount,
+            })
+        },
+        TickDispatchWorker { outcome, workerTask, wakePrompt, loggedSeq } -> {
+            let _ = dispatchWorker(workerTask, wakePrompt, loggedSeq)?;
+            Ok(outcome)
+        },
+    }
+}
+
+/// Evaluate one tick of a unified `TriggerTask` (synchronous Worker dispatch for CLI / unit tests).
 pub def runTriggerTickEx(
     cfg: LoomConfig,
     hub: RuntimeHub,
     task: TaskRecord,
     nowMs: Int
-): Result (TaskRecord, Bool) String =
-    if (!isTriggerDue(task, nowMs)) {
-        Ok((task, false))
-    } else match task.kind {
-        JobTask -> Ok((task, false)),
-        TriggerTask(tr) ->
-            if (strTrim(tr.guardCmd) == "") {
-                let summary = "Triggered (" + intToStr(tr.runCount + 1) + "): " + task.content;
-                let fired = recordTriggerFired(task, tr.lastDigest, summary, nowMs);
-                let _ = saveTask(cfg.dataDir, fired)?;
-                Ok((fired, true))
-            } else {
-                match runGuardCmd(tr.guardCmd, task.workdir, 15000) {
-                    Err(errMsg) -> {
-                        let (failedTrig, didPause) = recordTriggerFailure(task, errMsg, nowMs);
-                        let _ = saveTask(cfg.dataDir, failedTrig)?;
-                        Ok((failedTrig, didPause))
-                    },
-                    Ok(checkOut) -> {
-                        let digest = intToStr(hash(checkOut));
-                        if (digest == tr.lastDigest) {
-                            let checked = recordTriggerChecked(task, digest, nowMs);
-                            let _ = saveTask(cfg.dataDir, checked)?;
-                            Ok((checked, false))
-                        } else {
-                            let fired0 = recordTriggerFired(task, digest, strTrim(checkOut), nowMs);
-                            // Keep status `TaskRunning` while the CLI worker executes; `completeWorkerRun` finalizes `maxRuns`.
-                            let fired = match fired0.status {
-                                TaskDone -> match acceptTaskFollowup(fired0, nowMs) {
-                                    Ok(r) -> r,
-                                    Err(_) -> fired0,
-                                },
-                                _ -> fired0,
-                            };
-                            let _ = saveTask(cfg.dataDir, fired)?;
-                            let wakePrompt = "Trigger event (" + task.title + ").\nInstructions: " + task.content
-                                + (if (tr.until != "") "\nStop condition (`until`): " + tr.until else "")
-                                + "\nGuard output:\n" + checkOut;
-                            let loggedSeq = withTaskSessionLock(hub, fired.id, () -> {
-                                let sess = loadSession(cfg.dataDir, "task_" + fired.id);
-                                let seq = nextSeq(sess.entries);
-                                let entry = plainEntry(seq, nowMs, sess.generation, RoleUser, wakePrompt, "trigger_event", "");
-                                match appendSessionEntry(cfg.dataDir, sess, entry) {
-                                    Ok(_) -> seq,
-                                    Err(_) -> 0,
-                                }
-                            });
-                            let _ = bumpHubVersion(hub);
-                            let afterWorker = runTaskWorkerWithSeq(cfg, hub, fired, wakePrompt, nowMs, loggedSeq)?;
-                            if (isHubDraining(hub)) {
-                                Ok((afterWorker, false))
-                            } else {
-                                Ok((afterWorker, true))
-                            }
-                        }
-                    },
-                }
-            },
-    }
+): Result (TaskRecord, Bool) String = {
+    let outcome = runTriggerTickWithDispatch(cfg, hub, task, nowMs, (workerTask: TaskRecord, wakePrompt: String, loggedSeq: Int) -> {
+        let _ = runTaskWorkerWithSeq(cfg, hub, workerTask, wakePrompt, nowMs, loggedSeq)?;
+        Ok(())
+    })?;
+    Ok((outcome.updatedTrigger, outcome.wakeRouter))
+}
