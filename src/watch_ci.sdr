@@ -1,0 +1,887 @@
+/// Built-in GitHub PR/commit CI watcher (`loom watch-ci`):
+/// - Zero external script/python/jq dependencies and zero shell quoting hazards
+/// - Deduplicates re-run check-runs by name (keeping the latest attempt)
+/// - Correctly distinguishes `success` / `skipped` / `neutral` vs failures (`failure`, `timed_out`, `cancelled`, ...)
+/// - Tolerates transient network/API errors up to `--max-errors` (exit 2), fast-fails on red checks (exit 1)
+///   unless `--wait-all` is passed, exits 0 on all-green, and exits 124 on `--timeout`.
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{Value, VArr, VInt, VNull, VObj, VStr}
+use std.map.{Map, mapGet, mapInsert, mapNew, mapValues}
+use std.vec.{vecToList}
+use std.control.{findMap, forEach}
+use std.list.{listAppend, listFold, listLen, listRev}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strIndexOfByte, strJoin, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use sys.io.{eprintLn}
+use sys.proc.{Exited, Output, Signaled, cmdOwnGroup, command, runTimeout}
+use sys.time.{nowMs, sleepMs}
+use json_sdr.{parse as jsonParse}
+use util.{compactText, findSubstrIdx, sortBy, strCompare, stripSidraThreadEnv, toLowerAscii}
+
+pub data WatchCiOpts : Eq {
+    repo: String,
+    pr: Int,
+    sha: String,
+    intervalSec: Int,
+    timeoutSec: Int,
+    maxErrors: Int,
+    waitAll: Bool,
+    help: Bool,
+}
+
+pub data CiCheckRun : Eq {
+    id: Int,
+    name: String,
+    status: String,
+    conclusion: String,
+    url: String,
+}
+
+pub data CiCheckBucket : Eq {
+    CiSuccess,
+    CiSkipped,
+    CiNeutral,
+    CiPending,
+    CiFailed,
+}
+
+pub data CiEvalState : Eq {
+    CiEvalPending,
+    CiEvalPassed,
+    CiEvalFailed,
+}
+
+pub data CiEvalSummary : Eq {
+    state: CiEvalState,
+    total: Int,
+    successCount: Int,
+    skippedCount: Int,
+    neutralCount: Int,
+    pendingCount: Int,
+    failedCount: Int,
+    failedNames: List String,
+    pendingNames: List String,
+}
+
+pub data WatchCiResult : Eq {
+    exitCode: Int,
+    message: String,
+    polls: Int,
+    consecutiveErrors: Int,
+}
+
+pub def defaultWatchCiOpts(): WatchCiOpts = WatchCiOpts {
+    repo: "",
+    pr: 0,
+    sha: "",
+    intervalSec: 30,
+    timeoutSec: 1800,
+    maxErrors: 8,
+    waitAll: false,
+    help: false,
+}
+
+pub def watchCiUsage(): String =
+    "Usage: loom watch-ci [--repo <owner/repo>] (--pr <N> | --sha <SHA>) [--interval <sec>] [--timeout <sec>] [--max-errors <N>] [--wait-all]\n"
+    + "\n"
+    + "Options:\n"
+    + "  --repo <owner/repo>  GitHub repository (default: inferred from current git remote)\n"
+    + "  --pr <N>             Pull request number (resolves PR head SHA when --sha is omitted)\n"
+    + "  --sha <SHA>          Commit SHA to watch\n"
+    + "  --interval <sec>     Polling interval in seconds (default: 30)\n"
+    + "  --timeout <sec>      Max wait duration in seconds before exit 124 (default: 1800)\n"
+    + "  --max-errors <N>     Max consecutive API/network errors before exit 2 (default: 8)\n"
+    + "  --wait-all           Wait for all checks to finish instead of failing fast on first red check\n"
+    + "\n"
+    + "Exit codes: 0 = all green (success/skipped/neutral), 1 = check failed, 2 = error/max-errors, 124 = timeout."
+
+def parsePositiveIntArg(flag: String, raw: String): Result Int String = {
+    let trimmed = strTrim(raw);
+    let cleaned = if (flag == "--pr" && strStartsWith(trimmed, "#")) {
+        strSlice(trimmed, 1, strLen(trimmed))
+    } else {
+        trimmed
+    };
+    match parseInt(cleaned) {
+        Ok(n) if (n > 0) -> Ok(n),
+        _ -> Err("invalid positive integer for " + flag + ": " + raw),
+    }
+}
+
+/// Parse CLI arguments for `loom watch-ci`.
+pub def parseWatchCiArgs(rawArgs: List String): Result WatchCiOpts String = {
+    let repo = cell "";
+    let pr = cell 0;
+    let sha = cell "";
+    let intervalSec = cell 30;
+    let timeoutSec = cell 1800;
+    let maxErrors = cell 8;
+    let waitAll = cell false;
+    let help = cell false;
+    let errMsg = cell "";
+    let cur = cell rawArgs;
+    let done = cell false;
+    while (!@done && @errMsg == "") {
+        match @cur {
+            Nil -> done <- true,
+            Cons("--help", rest) -> {
+                help <- true;
+                cur <- rest
+            },
+            Cons("-h", rest) -> {
+                help <- true;
+                cur <- rest
+            },
+            Cons("--wait-all", rest) -> {
+                waitAll <- true;
+                cur <- rest
+            },
+            Cons("--repo", Cons(v, rest)) -> {
+                repo <- strTrim(v);
+                cur <- rest
+            },
+            Cons("--repo", Nil) -> errMsg <- "missing value for --repo",
+            Cons("--pr", Cons(v, rest)) -> {
+                match parsePositiveIntArg("--pr", v) {
+                    Ok(n) -> {
+                        pr <- n;
+                        cur <- rest
+                    },
+                    Err(e) -> errMsg <- e,
+                }
+            },
+            Cons("--pr", Nil) -> errMsg <- "missing value for --pr",
+            Cons("--sha", Cons(v, rest)) -> {
+                sha <- strTrim(v);
+                cur <- rest
+            },
+            Cons("--sha", Nil) -> errMsg <- "missing value for --sha",
+            Cons("--interval", Cons(v, rest)) -> {
+                match parsePositiveIntArg("--interval", v) {
+                    Ok(n) -> {
+                        intervalSec <- n;
+                        cur <- rest
+                    },
+                    Err(e) -> errMsg <- e,
+                }
+            },
+            Cons("--interval", Nil) -> errMsg <- "missing value for --interval",
+            Cons("--timeout", Cons(v, rest)) -> {
+                match parsePositiveIntArg("--timeout", v) {
+                    Ok(n) -> {
+                        timeoutSec <- n;
+                        cur <- rest
+                    },
+                    Err(e) -> errMsg <- e,
+                }
+            },
+            Cons("--timeout", Nil) -> errMsg <- "missing value for --timeout",
+            Cons("--max-errors", Cons(v, rest)) -> {
+                match parsePositiveIntArg("--max-errors", v) {
+                    Ok(n) -> {
+                        maxErrors <- n;
+                        cur <- rest
+                    },
+                    Err(e) -> errMsg <- e,
+                }
+            },
+            Cons("--max-errors", Nil) -> errMsg <- "missing value for --max-errors",
+            Cons(arg, rest) -> {
+                if (strStartsWith(arg, "--repo=")) {
+                    repo <- strTrim(strSlice(arg, 7, strLen(arg)));
+                    cur <- rest
+                } else if (strStartsWith(arg, "--pr=")) {
+                    match parsePositiveIntArg("--pr", strSlice(arg, 5, strLen(arg))) {
+                        Ok(n) -> {
+                            pr <- n;
+                            cur <- rest
+                        },
+                        Err(e) -> errMsg <- e,
+                    }
+                } else if (strStartsWith(arg, "--sha=")) {
+                    sha <- strTrim(strSlice(arg, 6, strLen(arg)));
+                    cur <- rest
+                } else if (strStartsWith(arg, "--interval=")) {
+                    match parsePositiveIntArg("--interval", strSlice(arg, 11, strLen(arg))) {
+                        Ok(n) -> {
+                            intervalSec <- n;
+                            cur <- rest
+                        },
+                        Err(e) -> errMsg <- e,
+                    }
+                } else if (strStartsWith(arg, "--timeout=")) {
+                    match parsePositiveIntArg("--timeout", strSlice(arg, 10, strLen(arg))) {
+                        Ok(n) -> {
+                            timeoutSec <- n;
+                            cur <- rest
+                        },
+                        Err(e) -> errMsg <- e,
+                    }
+                } else if (strStartsWith(arg, "--max-errors=")) {
+                    match parsePositiveIntArg("--max-errors", strSlice(arg, 13, strLen(arg))) {
+                        Ok(n) -> {
+                            maxErrors <- n;
+                            cur <- rest
+                        },
+                        Err(e) -> errMsg <- e,
+                    }
+                } else {
+                    errMsg <- "unknown option: " + arg
+                }
+            },
+        }
+    };
+    if (@errMsg != "") {
+        Err(@errMsg)
+    } else {
+        Ok(WatchCiOpts {
+            repo: @repo,
+            pr: @pr,
+            sha: @sha,
+            intervalSec: @intervalSec,
+            timeoutSec: @timeoutSec,
+            maxErrors: @maxErrors,
+            waitAll: @waitAll,
+            help: @help,
+        })
+    }
+}
+
+/// Validate a GitHub `owner/repo` slug.
+pub def isValidGithubRepo(repoRaw: String): Bool = {
+    let r = strTrim(repoRaw);
+    if (r == "" || strContains(r, " ") || strContains(r, "\t") || strContains(r, "\n") || strContains(r, "..")) {
+        false
+    } else {
+        match strSplitChar(r, '/') {
+            Cons(owner, Cons(name, Nil)) -> strTrim(owner) != "" && strTrim(name) != "",
+            _ -> false,
+        }
+    }
+}
+
+/// Parse `owner/repo` from a GitHub HTTPS or SSH git remote URL.
+pub def parseGithubRepoFromRemoteUrl(rawUrl: String): Option String = {
+    let trimmed = strTrim(rawUrl);
+    if (trimmed == "") {
+        None
+    } else {
+        let lower = toLowerAscii(trimmed);
+        let ghIdx = findSubstrIdx(lower, "github.com");
+        if (ghIdx < 0) {
+            None
+        } else {
+            let afterHost = strSlice(trimmed, ghIdx + 10, strLen(trimmed));
+            let path0 = if (strStartsWith(afterHost, ":") || strStartsWith(afterHost, "/")) {
+                strSlice(afterHost, 1, strLen(afterHost))
+            } else {
+                ""
+            };
+            // Trim trailing slashes
+            let path1 = cell path0;
+            while (strEndsWith(@path1, "/")) {
+                path1 <- strSlice(@path1, 0, strLen(@path1) - 1)
+            };
+            let path2 = if (strEndsWith(toLowerAscii(@path1), ".git")) {
+                strSlice(@path1, 0, strLen(@path1) - 4)
+            } else {
+                @path1
+            };
+            if (isValidGithubRepo(path2)) Some(path2) else None
+        }
+    }
+}
+
+/// Classify a GitHub check-run / commit-status into pass/pending/fail buckets.
+pub def classifyCiCheck(c: CiCheckRun): CiCheckBucket = {
+    let st = toLowerAscii(strTrim(c.status));
+    let concl = toLowerAscii(strTrim(c.conclusion));
+    if (st != "completed") {
+        CiPending
+    } else if (concl == "success") {
+        CiSuccess
+    } else if (concl == "skipped") {
+        CiSkipped
+    } else if (concl == "neutral" || concl == "stale") {
+        CiNeutral
+    } else if (concl == "") {
+        CiPending
+    } else {
+        CiFailed
+    }
+}
+
+/// Deduplicate checks by name, keeping the latest attempt (highest `id`, or later entry on tie),
+/// and return them sorted deterministically by name.
+pub def dedupeCiChecks(items: List CiCheckRun): List CiCheckRun = {
+    let byName: Map String CiCheckRun = mapNew();
+    forEach(items, (c: CiCheckRun) -> {
+        let nm = strTrim(c.name);
+        if (nm != "") {
+            let norm = CiCheckRun { ..c, name: nm };
+            match mapGet(byName, nm) {
+                None -> mapInsert(byName, nm, norm),
+                Some(prev) -> {
+                    if (norm.id >= prev.id) {
+                        mapInsert(byName, nm, norm)
+                    }
+                },
+            }
+        }
+    });
+    let uniq = vecToList(mapValues(byName));
+    sortBy(uniq, (a: CiCheckRun, b: CiCheckRun) -> strCompare(a.name, b.name) < 0)
+}
+
+/// Evaluate deduplicated CI checks under fast-fail (`waitAll == false`) or wait-all (`waitAll == true`).
+pub def evaluateCiChecks(items: List CiCheckRun, waitAll: Bool): CiEvalSummary = {
+    let checks = dedupeCiChecks(items);
+    let successCount = cell 0;
+    let skippedCount = cell 0;
+    let neutralCount = cell 0;
+    let pendingCount = cell 0;
+    let failedCount = cell 0;
+    let failedNamesRev: Cell (List String) = cell Nil;
+    let pendingNamesRev: Cell (List String) = cell Nil;
+    forEach(checks, (c: CiCheckRun) -> match classifyCiCheck(c) {
+        CiSuccess -> successCount <- @successCount + 1,
+        CiSkipped -> skippedCount <- @skippedCount + 1,
+        CiNeutral -> neutralCount <- @neutralCount + 1,
+        CiPending -> {
+            pendingCount <- @pendingCount + 1;
+            let stTag = if (strTrim(c.status) != "") strTrim(c.status) else "pending";
+            pendingNamesRev <- Cons(c.name + " (" + stTag + ")", @pendingNamesRev)
+        },
+        CiFailed -> {
+            failedCount <- @failedCount + 1;
+            let reason = if (strTrim(c.conclusion) != "") strTrim(c.conclusion) else "failure";
+            failedNamesRev <- Cons(c.name + " (" + reason + ")", @failedNamesRev)
+        },
+    });
+    let total = listLen(checks);
+    let state = if (total == 0) {
+        CiEvalPending
+    } else if (@failedCount > 0 && !waitAll) {
+        CiEvalFailed
+    } else if (@pendingCount > 0) {
+        CiEvalPending
+    } else if (@failedCount > 0) {
+        CiEvalFailed
+    } else {
+        CiEvalPassed
+    };
+    CiEvalSummary {
+        state: state,
+        total: total,
+        successCount: @successCount,
+        skippedCount: @skippedCount,
+        neutralCount: @neutralCount,
+        pendingCount: @pendingCount,
+        failedCount: @failedCount,
+        failedNames: listRev(@failedNamesRev),
+        pendingNames: listRev(@pendingNamesRev),
+    }
+}
+
+def shortSha(sha: String): String =
+    if (strLen(sha) > 10) strSlice(sha, 0, 10) else sha
+
+/// Format a concise single-line summary of current check counts.
+pub def formatCiEvalCounts(ev: CiEvalSummary): String =
+    if (ev.total == 0) {
+        "0 checks registered yet"
+    } else {
+        let parts: Cell (List String) = cell Nil;
+        if (ev.failedCount > 0) { parts <- Cons(intToStr(ev.failedCount) + " failed", @parts) };
+        if (ev.pendingCount > 0) { parts <- Cons(intToStr(ev.pendingCount) + " pending", @parts) };
+        if (ev.successCount > 0) { parts <- Cons(intToStr(ev.successCount) + " success", @parts) };
+        if (ev.skippedCount > 0) { parts <- Cons(intToStr(ev.skippedCount) + " skipped", @parts) };
+        if (ev.neutralCount > 0) { parts <- Cons(intToStr(ev.neutralCount) + " neutral", @parts) };
+        intToStr(ev.total) + " checks (" + strJoin(listRev(@parts), ", ") + ")"
+    }
+
+def jsonObjField(v: Value, key: String): Option Value = match v {
+    VObj(fs) -> findMap(fs, (pair: (String, Value)) -> match pair {
+        (k, val) if (k == key) -> Some(val),
+        _ -> None,
+    }),
+    _ -> None,
+}
+
+def jsonFieldStr(v: Value, key: String): String = match jsonObjField(v, key) {
+    Some(VStr(s)) -> s,
+    _ -> "",
+}
+
+def jsonFieldInt(v: Value, key: String): Int = match jsonObjField(v, key) {
+    Some(VInt(n)) -> n,
+    _ -> 0,
+}
+
+/// Parse GitHub `/commits/{sha}/check-runs` JSON response into `(checkRuns, totalCount)`.
+pub def parseCheckRunsJson(raw: String): Result (List CiCheckRun, Int) String = {
+    let v = jsonParse(raw)?;
+    let totalCount = jsonFieldInt(v, "total_count");
+    match jsonObjField(v, "check_runs") {
+        Some(VArr(items)) -> {
+            let acc: Cell (List CiCheckRun) = cell Nil;
+            forEach(items, (item: Value) -> {
+                let name = strTrim(jsonFieldStr(item, "name"));
+                if (name != "") {
+                    let concl = match jsonObjField(item, "conclusion") {
+                        Some(VStr(s)) -> s,
+                        Some(VNull) -> "",
+                        _ -> "",
+                    };
+                    acc <- Cons(CiCheckRun {
+                        id: jsonFieldInt(item, "id"),
+                        name: name,
+                        status: jsonFieldStr(item, "status"),
+                        conclusion: concl,
+                        url: jsonFieldStr(item, "html_url"),
+                    }, @acc)
+                }
+            });
+            Ok((listRev(@acc), totalCount))
+        },
+        _ -> Err("missing check_runs array in GitHub API response"),
+    }
+}
+
+/// Parse GitHub `/commits/{sha}/status` (legacy commit statuses) JSON response.
+pub def parseCommitStatusJson(raw: String): Result (List CiCheckRun) String = {
+    let v = jsonParse(raw)?;
+    match jsonObjField(v, "statuses") {
+        Some(VArr(items)) -> {
+            let acc: Cell (List CiCheckRun) = cell Nil;
+            forEach(items, (item: Value) -> {
+                let ctx = strTrim(jsonFieldStr(item, "context"));
+                if (ctx != "") {
+                    let stRaw = toLowerAscii(strTrim(jsonFieldStr(item, "state")));
+                    let (status, conclusion) = if (stRaw == "success") {
+                        ("completed", "success")
+                    } else if (stRaw == "failure") {
+                        ("completed", "failure")
+                    } else if (stRaw == "error") {
+                        ("completed", "error")
+                    } else {
+                        ("in_progress", "")
+                    };
+                    acc <- Cons(CiCheckRun {
+                        id: jsonFieldInt(item, "id"),
+                        name: ctx,
+                        status: status,
+                        conclusion: conclusion,
+                        url: jsonFieldStr(item, "target_url"),
+                    }, @acc)
+                }
+            });
+            Ok(listRev(@acc))
+        },
+        _ -> Err("missing statuses array in GitHub commit status response"),
+    }
+}
+
+/// Parse PR `head.sha` from GitHub `/repos/{owner}/{repo}/pulls/{pr}` JSON response.
+pub def parsePrHeadShaJson(raw: String): Result String String = {
+    let v = jsonParse(raw)?;
+    match jsonObjField(v, "head") {
+        Some(headObj) -> {
+            let sha = strTrim(jsonFieldStr(headObj, "sha"));
+            if (sha != "") Ok(sha) else Err("missing head.sha in PR response")
+        },
+        None -> Err("missing head object in PR response"),
+    }
+}
+
+/// Core testable polling state machine for `loom watch-ci`.
+pub def runWatchCiLoop(
+    opts: WatchCiOpts,
+    targetLabel: String,
+    fetchFn: () -> Result (List CiCheckRun) String,
+    nowMsFn: () -> Int,
+    sleepFn: (Int) -> Void,
+    logFn: (String) -> Void
+): WatchCiResult = {
+    let startMs = nowMsFn();
+    let timeoutMs = opts.timeoutSec * 1000;
+    let deadlineMs = startMs + timeoutMs;
+    let intervalMs = opts.intervalSec * 1000;
+    let polls = cell 0;
+    let consecutiveErrors = cell 0;
+    let lastStatusKey = cell "";
+    let resultOpt: Cell (Option WatchCiResult) = cell None;
+    while (match @resultOpt { None -> true, Some(_) -> false }) {
+        polls <- @polls + 1;
+        let now = nowMsFn();
+        let elapsedSec = if (now >= startMs) (now - startMs) / 1000 else 0;
+        match fetchFn() {
+            Ok(checks) -> {
+                consecutiveErrors <- 0;
+                let ev = evaluateCiChecks(checks, opts.waitAll);
+                let countsStr = formatCiEvalCounts(ev);
+                match ev.state {
+                    CiEvalPassed -> {
+                        let msg = "[watch-ci] PASS (" + intToStr(elapsedSec) + "s) " + targetLabel + ": " + countsStr;
+                        logFn(msg);
+                        resultOpt <- Some(WatchCiResult {
+                            exitCode: 0,
+                            message: msg,
+                            polls: @polls,
+                            consecutiveErrors: 0,
+                        })
+                    },
+                    CiEvalFailed -> {
+                        let failedStr = strJoin(ev.failedNames, ", ");
+                        let msg = "[watch-ci] FAIL (" + intToStr(elapsedSec) + "s) " + targetLabel + ": "
+                            + failedStr + " | " + countsStr;
+                        logFn(msg);
+                        resultOpt <- Some(WatchCiResult {
+                            exitCode: 1,
+                            message: msg,
+                            polls: @polls,
+                            consecutiveErrors: 0,
+                        })
+                    },
+                    CiEvalPending -> {
+                        let statusKey = countsStr + "|" + strJoin(ev.pendingNames, ",") + "|" + strJoin(ev.failedNames, ",");
+                        if (statusKey != @lastStatusKey) {
+                            lastStatusKey <- statusKey;
+                            let pendingNote = match ev.pendingNames {
+                                Nil -> "",
+                                Cons(_, _) -> " | pending: " + strJoin(ev.pendingNames, ", "),
+                            };
+                            logFn("[watch-ci] (" + intToStr(elapsedSec) + "s) " + targetLabel + ": " + countsStr + pendingNote)
+                        };
+                        let afterPoll = nowMsFn();
+                        if (afterPoll >= deadlineMs) {
+                            let pendingNote = match ev.pendingNames {
+                                Nil -> "",
+                                Cons(_, _) -> " | pending: " + strJoin(ev.pendingNames, ", "),
+                            };
+                            let failedNote = match ev.failedNames {
+                                Nil -> "",
+                                Cons(_, _) -> " | failed: " + strJoin(ev.failedNames, ", "),
+                            };
+                            let msg = "[watch-ci] TIMEOUT (" + intToStr(opts.timeoutSec) + "s) " + targetLabel + ": "
+                                + countsStr + pendingNote + failedNote;
+                            logFn(msg);
+                            resultOpt <- Some(WatchCiResult {
+                                exitCode: 124,
+                                message: msg,
+                                polls: @polls,
+                                consecutiveErrors: 0,
+                            })
+                        } else {
+                            let rem = deadlineMs - afterPoll;
+                            sleepFn(if (rem < intervalMs) rem else intervalMs)
+                        }
+                    },
+                }
+            },
+            Err(err) -> {
+                consecutiveErrors <- @consecutiveErrors + 1;
+                let errCompact = compactText(err, 220);
+                logFn("[watch-ci] transient error (" + intToStr(@consecutiveErrors) + "/" + intToStr(opts.maxErrors) + ") " + targetLabel + ": " + errCompact);
+                if (@consecutiveErrors >= opts.maxErrors) {
+                    let msg = "[watch-ci] ERROR " + targetLabel + ": " + intToStr(@consecutiveErrors)
+                        + " consecutive fetch errors (last: " + errCompact + ")";
+                    logFn(msg);
+                    resultOpt <- Some(WatchCiResult {
+                        exitCode: 2,
+                        message: msg,
+                        polls: @polls,
+                        consecutiveErrors: @consecutiveErrors,
+                    })
+                } else {
+                    let afterErr = nowMsFn();
+                    if (afterErr >= deadlineMs) {
+                        let msg = "[watch-ci] TIMEOUT (" + intToStr(opts.timeoutSec) + "s) " + targetLabel
+                            + " after transient error: " + errCompact;
+                        logFn(msg);
+                        resultOpt <- Some(WatchCiResult {
+                            exitCode: 124,
+                            message: msg,
+                            polls: @polls,
+                            consecutiveErrors: @consecutiveErrors,
+                        })
+                    } else {
+                        let rem = deadlineMs - afterErr;
+                        sleepFn(if (rem < intervalMs) rem else intervalMs)
+                    }
+                }
+            },
+        }
+    };
+    match @resultOpt {
+        Some(r) -> r,
+        None -> WatchCiResult { exitCode: 2, message: "[watch-ci] unexpected exit", polls: @polls, consecutiveErrors: @consecutiveErrors },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real Git / GitHub API I/O adapter
+// ---------------------------------------------------------------------------
+
+def inferRepoFromGit(): Option String = {
+    let tryRemote = (remoteName: String) -> {
+        let cmd = stripSidraThreadEnv(cmdOwnGroup(command("git", ["remote", "get-url", remoteName]), true));
+        match runTimeout(cmd, 5000) {
+            Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> parseGithubRepoFromRemoteUrl(stdout),
+            _ -> None,
+        }
+    };
+    match tryRemote("origin") {
+        Some(r) -> Some(r),
+        None -> {
+            let listCmd = stripSidraThreadEnv(cmdOwnGroup(command("git", ["remote"]), true));
+            match runTimeout(listCmd, 5000) {
+                Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+                    let remotes = strSplitChar(strTrim(stdout), '\n');
+                    findMap(remotes, (rName: String) -> {
+                        let trimmed = strTrim(rName);
+                        if (trimmed != "") tryRemote(trimmed) else None
+                    })
+                },
+                _ -> None,
+            }
+        },
+    }
+}
+
+def resolveGithubToken(): String = {
+    let fromGhEnv = match getEnv("GH_TOKEN") { Some(t) -> strTrim(t), None -> "" };
+    if (fromGhEnv != "") {
+        fromGhEnv
+    } else {
+        let fromGithubEnv = match getEnv("GITHUB_TOKEN") { Some(t) -> strTrim(t), None -> "" };
+        if (fromGithubEnv != "") {
+            fromGithubEnv
+        } else {
+            let cmd = stripSidraThreadEnv(cmdOwnGroup(command("gh", ["auth", "token"]), true));
+            match runTimeout(cmd, 5000) {
+                Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> strTrim(stdout),
+                _ -> "",
+            }
+        }
+    }
+}
+
+def extractHttpStatusAndBody(raw: String): Result (Int, String) String = {
+    let n = strLen(raw);
+    let lastNl = cell (-1);
+    let i = cell (n - 1);
+    while (@i >= 0 && @lastNl < 0) {
+        if (strByteAt(raw, @i) == 10) {
+            lastNl <- @i
+        };
+        i <- @i - 1
+    };
+    if (@lastNl < 0) {
+        match parseInt(strTrim(raw)) {
+            Ok(code) -> Ok((code, "")),
+            Err(_) -> Err("malformed HTTP response"),
+        }
+    } else {
+        let codeStr = strTrim(strSlice(raw, @lastNl + 1, n));
+        let body = strSlice(raw, 0, @lastNl);
+        match parseInt(codeStr) {
+            Ok(code) -> Ok((code, body)),
+            Err(_) -> Err("invalid HTTP status line: " + codeStr),
+        }
+    }
+}
+
+def fetchGithubApiJson(url: String, token: String, timeoutMs: Int): Result String String = {
+    let maxSecs = intToStr((timeoutMs + 999) / 1000);
+    let baseArgs = [
+        "-sS",
+        "-L",
+        "--max-redirs", "5",
+        "--max-time", maxSecs,
+        "-w", "\n%{http_code}",
+        "-H", "Accept: application/vnd.github+json",
+        "-H", "X-GitHub-Api-Version: 2022-11-28",
+        "-H", "User-Agent: loom-watch-ci",
+    ];
+    let withAuth = if (token != "") {
+        listAppend(baseArgs, ["-H", "Authorization: Bearer " + token])
+    } else {
+        baseArgs
+    };
+    let fullArgs = listAppend(withAuth, ["--", url]);
+    let cmd = stripSidraThreadEnv(cmdOwnGroup(command("curl", fullArgs), true));
+    match runTimeout(cmd, timeoutMs + 3000) {
+        Err(e) -> Err("curl launch failed: " + e),
+        Ok(None) -> Err("HTTP request timed out after " + maxSecs + "s"),
+        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+            let (code, body) = extractHttpStatusAndBody(stdout)?;
+            if (code >= 200 && code < 300) {
+                Ok(body)
+            } else {
+                let errDetail = match jsonParse(body) {
+                    Ok(v) -> {
+                        let m = strTrim(jsonFieldStr(v, "message"));
+                        if (m != "") m else compactText(body, 180)
+                    },
+                    Err(_) -> compactText(body, 180),
+                };
+                Err("GitHub API HTTP " + intToStr(code) + (if (errDetail != "") ": " + errDetail else ""))
+            }
+        },
+        Ok(Some(Output { status: Exited(code), stdout, stderr })) -> {
+            let msg = strTrim(stderr);
+            if (msg != "") Err("curl exit=" + intToStr(code) + ": " + msg)
+            else Err("curl exit=" + intToStr(code) + ": " + compactText(stdout, 180))
+        },
+        Ok(Some(Output { status: Signaled(sig), stdout: _, stderr: _ })) ->
+            Err("curl killed by signal " + intToStr(sig)),
+    }
+}
+
+def fetchChecksForSha(repo: String, sha: String, token: String): Result (List CiCheckRun) String = {
+    let allRuns: Cell (List CiCheckRun) = cell Nil;
+    let page = cell 1;
+    let done = cell false;
+    let errOpt: Cell (Option String) = cell None;
+    while (!@done && match @errOpt { None -> true, Some(_) -> false }) {
+        let url = "https://api.github.com/repos/" + repo + "/commits/" + sha
+            + "/check-runs?per_page=100&page=" + intToStr(@page);
+        match fetchGithubApiJson(url, token, 20000) {
+            Err(e) -> errOpt <- Some(e),
+            Ok(body) -> match parseCheckRunsJson(body) {
+                Err(e) -> errOpt <- Some(e),
+                Ok((runs, totalCount)) -> {
+                    allRuns <- listAppend(@allRuns, runs);
+                    if (listLen(runs) < 100 || listLen(@allRuns) >= totalCount || @page >= 10) {
+                        done <- true
+                    } else {
+                        page <- @page + 1
+                    }
+                },
+            },
+        }
+    };
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> {
+            let statusUrl = "https://api.github.com/repos/" + repo + "/commits/" + sha + "/status";
+            let statusBody = fetchGithubApiJson(statusUrl, token, 20000)?;
+            let statusRuns = parseCommitStatusJson(statusBody)?;
+            Ok(listAppend(@allRuns, statusRuns))
+        },
+    }
+}
+
+def resolvePrHeadShaWithRetry(
+    repo: String,
+    pr: Int,
+    token: String,
+    opts: WatchCiOpts
+): Result String (Int, String) = {
+    let startMs = nowMs();
+    let deadlineMs = startMs + opts.timeoutSec * 1000;
+    let intervalMs = opts.intervalSec * 1000;
+    let url = "https://api.github.com/repos/" + repo + "/pulls/" + intToStr(pr);
+    let errs = cell 0;
+    let resolved: Cell (Option (Result String (Int, String))) = cell None;
+    while (match @resolved { None -> true, Some(_) -> false }) {
+        match fetchGithubApiJson(url, token, 20000) {
+            Ok(body) -> match parsePrHeadShaJson(body) {
+                Ok(sha) -> resolved <- Some(Ok(sha)),
+                Err(e) -> {
+                    errs <- @errs + 1;
+                    printLn("[watch-ci] transient error resolving PR #" + intToStr(pr) + " (" + intToStr(@errs) + "/" + intToStr(opts.maxErrors) + "): " + e);
+                    if (@errs >= opts.maxErrors) {
+                        resolved <- Some(Err((2, "[watch-ci] ERROR: failed to resolve PR #" + intToStr(pr) + " head SHA: " + e)))
+                    } else if (nowMs() >= deadlineMs) {
+                        resolved <- Some(Err((124, "[watch-ci] TIMEOUT resolving PR #" + intToStr(pr) + " head SHA: " + e)))
+                    } else {
+                        let rem = deadlineMs - nowMs();
+                        sleepMs(if (rem < intervalMs) rem else intervalMs)
+                    }
+                },
+            },
+            Err(e) -> {
+                errs <- @errs + 1;
+                printLn("[watch-ci] transient error resolving PR #" + intToStr(pr) + " (" + intToStr(@errs) + "/" + intToStr(opts.maxErrors) + "): " + compactText(e, 200));
+                if (@errs >= opts.maxErrors) {
+                    resolved <- Some(Err((2, "[watch-ci] ERROR: failed to resolve PR #" + intToStr(pr) + " head SHA after " + intToStr(@errs) + " errors (last: " + compactText(e, 200) + ")")))
+                } else if (nowMs() >= deadlineMs) {
+                    resolved <- Some(Err((124, "[watch-ci] TIMEOUT resolving PR #" + intToStr(pr) + " head SHA (last: " + compactText(e, 200) + ")")))
+                } else {
+                    let rem = deadlineMs - nowMs();
+                    sleepMs(if (rem < intervalMs) rem else intervalMs)
+                }
+            },
+        }
+    };
+    match @resolved {
+        Some(r) -> r,
+        None -> Err((2, "[watch-ci] failed to resolve PR head SHA")),
+    }
+}
+
+/// CLI entrypoint for `loom watch-ci`. Returns POSIX exit code (`0`, `1`, `2`, `124`).
+pub def runWatchCiCommand(rawArgs: List String): Int = {
+    match parseWatchCiArgs(rawArgs) {
+        Err(e) -> {
+            eprintLn("watch-ci error: " + e);
+            eprintLn("");
+            eprintLn(watchCiUsage());
+            2
+        },
+        Ok(opts) if (opts.help) -> {
+            printLn(watchCiUsage());
+            0
+        },
+        Ok(opts) -> {
+            let repoOpt = if (opts.repo != "") {
+                if (isValidGithubRepo(opts.repo)) Some(opts.repo) else None
+            } else {
+                inferRepoFromGit()
+            };
+            match repoOpt {
+                None -> {
+                    eprintLn("watch-ci error: could not determine GitHub repository (pass --repo <owner/repo> or run inside a GitHub git repo)");
+                    2
+                },
+                Some(repo) -> {
+                    if (opts.pr <= 0 && opts.sha == "") {
+                        eprintLn("watch-ci error: either --pr <N> or --sha <SHA> is required");
+                        eprintLn("");
+                        eprintLn(watchCiUsage());
+                        2
+                    } else {
+                        let token = resolveGithubToken();
+                        let shaRes: Result String (Int, String) = if (opts.sha != "") {
+                            Ok(opts.sha)
+                        } else {
+                            resolvePrHeadShaWithRetry(repo, opts.pr, token, opts)
+                        };
+                        match shaRes {
+                            Err((code, msg)) -> {
+                                eprintLn(msg);
+                                code
+                            },
+                            Ok(sha) -> {
+                                let prTag = if (opts.pr > 0) " PR #" + intToStr(opts.pr) else "";
+                                let label = repo + prTag + " @" + shortSha(sha);
+                                let res = runWatchCiLoop(
+                                    opts,
+                                    label,
+                                    () -> fetchChecksForSha(repo, sha, token),
+                                    nowMs,
+                                    sleepMs,
+                                    (line: String) -> printLn(line)
+                                );
+                                res.exitCode
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    }
+}

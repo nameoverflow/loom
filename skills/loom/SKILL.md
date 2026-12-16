@@ -23,6 +23,7 @@ loom service install [--dev --source ~/code/loom --test-gate] | status | uninsta
 loom chat [message...] | tasks | search <q> | show <tid> | send <tid> <msg>
 loom accounts [--refresh | --probe-pi] | account-login <id> | wechat-login [name] [--space <space_id>]
 loom jobs | job notify "<msg>" | job log <jid> | job stop <jid>
+loom watch-ci [--repo <owner/repo>] (--pr <N> | --sha <SHA>) [--interval 30] [--timeout 1800] [--max-errors 8] [--wait-all]
 loom handover [note] | skills | memory | trigger-tick
 ```
 

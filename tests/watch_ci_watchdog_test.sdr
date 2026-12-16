@@ -1,0 +1,535 @@
+use std.codec.{Value, VArr, VObj, VStr}
+use std.conc.{chanTryRecv, chanUnbounded}
+use std.list.{listAny, listLen}
+use std.path.{pathJoin}
+use std.str.{strContains, strJoin}
+use sys.fs.{removeDirAll, writeFile}
+use sys.time.{sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use types.*
+use store.{ensureLayout, loadBgJob, loadSession, loadTask, saveBgJob, saveTask}
+use runtime.{hasLiveJobChild, newStandaloneHub, shutdownHub}
+use jobs.{
+    checkRunningBgJobsWatchdog, detectRepeatedJobError, extractJobErrorSignature,
+    formatElapsedDuration, startBgJobEx, stopBgJob,
+}
+use worker_mcp.{workerMcpToolListValue, workerWaitCore}
+use webui.{dispatchWebEventLine, newWebState}
+use watch_ci.{
+    CiCheckRun, CiEvalFailed, CiEvalPassed, CiEvalPending, WatchCiOpts,
+    dedupeCiChecks, defaultWatchCiOpts, evaluateCiChecks, parseCheckRunsJson,
+    parseCommitStatusJson, parseGithubRepoFromRemoteUrl, parsePrHeadShaJson,
+    parseWatchCiArgs, runWatchCiLoop,
+}
+use test_support.{drainWakeNotices, freshDir}
+
+def testWatchCiArgsAndRemoteUrl(): Void = {
+    let o1 = match parseWatchCiArgs([
+        "--repo", "sidra-lang/sidra.sdr",
+        "--pr", "#42",
+        "--interval", "15",
+        "--timeout", "900",
+        "--max-errors", "5",
+        "--wait-all",
+    ]) {
+        Ok(o) -> o,
+        Err(e) -> panic("parseWatchCiArgs failed: " + e),
+    };
+    assert(o1.repo == "sidra-lang/sidra.sdr");
+    assert(o1.pr == 42);
+    assert(o1.sha == "");
+    assert(o1.intervalSec == 15);
+    assert(o1.timeoutSec == 900);
+    assert(o1.maxErrors == 5);
+    assert(o1.waitAll);
+    assert(!o1.help);
+
+    let o2 = match parseWatchCiArgs([
+        "--repo=nameoverflow/loom",
+        "--sha=deadbeef1234",
+        "--interval=10",
+        "--timeout=600",
+        "--max-errors=3",
+    ]) {
+        Ok(o) -> o,
+        Err(e) -> panic("parseWatchCiArgs (= form) failed: " + e),
+    };
+    assert(o2.repo == "nameoverflow/loom");
+    assert(o2.pr == 0);
+    assert(o2.sha == "deadbeef1234");
+    assert(o2.intervalSec == 10);
+    assert(o2.timeoutSec == 600);
+    assert(o2.maxErrors == 3);
+    assert(!o2.waitAll);
+
+    // Defaults
+    let oDef = match parseWatchCiArgs(["--pr", "7"]) {
+        Ok(o) -> o,
+        Err(e) -> panic(e),
+    };
+    assert(oDef.intervalSec == 30);
+    assert(oDef.timeoutSec == 1800);
+    assert(oDef.maxErrors == 8);
+    assert(!oDef.waitAll);
+
+    // Error cases
+    assert(match parseWatchCiArgs(["--unknown"]) { Err(_) -> true, Ok(_) -> false });
+    assert(match parseWatchCiArgs(["--pr", "0"]) { Err(_) -> true, Ok(_) -> false });
+    assert(match parseWatchCiArgs(["--interval", "abc"]) { Err(_) -> true, Ok(_) -> false });
+    assert(match parseWatchCiArgs(["--repo"]) { Err(_) -> true, Ok(_) -> false });
+
+    // Remote URL parsing
+    assert(parseGithubRepoFromRemoteUrl("https://github.com/nameoverflow/loom.git") == Some("nameoverflow/loom"));
+    assert(parseGithubRepoFromRemoteUrl("https://github.com/nameoverflow/loom/") == Some("nameoverflow/loom"));
+    assert(parseGithubRepoFromRemoteUrl("https://x-access-token:tok@github.com/sidra-lang/net.sdr.git") == Some("sidra-lang/net.sdr"));
+    assert(parseGithubRepoFromRemoteUrl("git@github.com:nameoverflow/loom.git") == Some("nameoverflow/loom"));
+    assert(parseGithubRepoFromRemoteUrl("ssh://git@github.com/sidra-lang/carafe.git") == Some("sidra-lang/carafe"));
+    assert(parseGithubRepoFromRemoteUrl("https://gitlab.com/foo/bar.git") == None);
+    printLn("PASS: testWatchCiArgsAndRemoteUrl")
+}
+
+def testWatchCiJsonDedupeAndEval(): Void = {
+    let checkJson = "{\"total_count\":4,\"check_runs\":["
+        + "{\"id\":101,\"name\":\"linux-x86_64\",\"status\":\"completed\",\"conclusion\":\"failure\",\"html_url\":\"https://example/1\"},"
+        + "{\"id\":205,\"name\":\"linux-x86_64\",\"status\":\"completed\",\"conclusion\":\"success\",\"html_url\":\"https://example/2\"},"
+        + "{\"id\":206,\"name\":\"darwin-arm64\",\"status\":\"completed\",\"conclusion\":\"skipped\",\"html_url\":\"https://example/3\"},"
+        + "{\"id\":207,\"name\":\"docs-note\",\"status\":\"completed\",\"conclusion\":\"neutral\",\"html_url\":\"https://example/4\"}"
+        + "]}";
+    let (runs, total) = match parseCheckRunsJson(checkJson) {
+        Ok(p) -> p,
+        Err(e) -> panic("parseCheckRunsJson failed: " + e),
+    };
+    assert(total == 4);
+    assert(listLen(runs) == 4);
+
+    // Dedupe must keep id=205 (success) over stale id=101 (failure) for linux-x86_64
+    let deduped = dedupeCiChecks(runs);
+    assert(listLen(deduped) == 3);
+    let evPass = evaluateCiChecks(runs, false);
+    assert(evPass.state == CiEvalPassed);
+    assert(evPass.total == 3);
+    assert(evPass.successCount == 1);
+    assert(evPass.skippedCount == 1);
+    assert(evPass.neutralCount == 1);
+    assert(evPass.failedCount == 0);
+    assert(evPass.pendingCount == 0);
+
+    // Legacy commit status parsing
+    let statusJson = "{\"state\":\"failure\",\"statuses\":[{\"id\":9,\"context\":\"vercel/preview\",\"state\":\"error\",\"target_url\":\"\"}]}";
+    let stRuns = match parseCommitStatusJson(statusJson) {
+        Ok(xs) -> xs,
+        Err(e) -> panic("parseCommitStatusJson failed: " + e),
+    };
+    assert(listLen(stRuns) == 1);
+
+    // PR head SHA parsing
+    let prJson = "{\"number\":55,\"head\":{\"sha\":\"abcdef1234567890\"}}";
+    assert(parsePrHeadShaJson(prJson) == Ok("abcdef1234567890"));
+
+    // Fast-fail vs --wait-all with 1 failure + 1 pending
+    let mixed = [
+        CiCheckRun { id: 1, name: "unit-tests", status: "completed", conclusion: "timed_out", url: "" },
+        CiCheckRun { id: 2, name: "e2e", status: "in_progress", conclusion: "", url: "" },
+    ];
+    let evFast = evaluateCiChecks(mixed, false);
+    assert(evFast.state == CiEvalFailed);
+    assert(evFast.failedCount == 1);
+    assert(listAny(evFast.failedNames, (s: String) -> strContains(s, "unit-tests") && strContains(s, "timed_out")));
+
+    let evWaitAll = evaluateCiChecks(mixed, true);
+    assert(evWaitAll.state == CiEvalPending);
+    assert(evWaitAll.failedCount == 1);
+    assert(evWaitAll.pendingCount == 1);
+
+    // Empty check list must stay pending (never falsely pass right after push)
+    let evEmpty = evaluateCiChecks(Nil, false);
+    assert(evEmpty.state == CiEvalPending);
+    assert(evEmpty.total == 0);
+    printLn("PASS: testWatchCiJsonDedupeAndEval")
+}
+
+def testWatchCiLoopStateMachine(): Void = {
+    let baseOpts = WatchCiOpts {
+        ..defaultWatchCiOpts(),
+        repo: "nameoverflow/loom",
+        sha: "abc123456789",
+        intervalSec: 10,
+        timeoutSec: 120,
+        maxErrors: 3,
+    };
+
+    // 1) Pending -> 2 transient errors -> recovery (resets error counter) -> 2 more errors -> PASS (exit 0)
+    let clk1 = cell 1000000;
+    let step1 = cell 0;
+    let logs1: Cell (List String) = cell Nil;
+    let res1 = runWatchCiLoop(
+        baseOpts,
+        "nameoverflow/loom @abc1234567",
+        () -> {
+            step1 <- @step1 + 1;
+            if (@step1 == 1) {
+                Ok([CiCheckRun { id: 1, name: "build", status: "in_progress", conclusion: "", url: "" }])
+            } else if (@step1 == 2 || @step1 == 3) {
+                Err("curl exit=56: unexpected EOF")
+            } else if (@step1 == 4) {
+                // Recovery resets consecutive error counter!
+                Ok([CiCheckRun { id: 1, name: "build", status: "in_progress", conclusion: "", url: "" }])
+            } else if (@step1 == 5 || @step1 == 6) {
+                Err("GitHub API HTTP 502: Bad Gateway")
+            } else {
+                Ok([
+                    CiCheckRun { id: 1, name: "build", status: "completed", conclusion: "success", url: "" },
+                    CiCheckRun { id: 2, name: "macos", status: "completed", conclusion: "skipped", url: "" },
+                    CiCheckRun { id: 3, name: "lint", status: "completed", conclusion: "neutral", url: "" },
+                ])
+            }
+        },
+        () -> @clk1,
+        (ms: Int) -> clk1 <- @clk1 + ms,
+        (ln: String) -> logs1 <- Cons(ln, @logs1)
+    );
+    assert(res1.exitCode == 0);
+    assert(res1.polls == 7);
+    assert(res1.consecutiveErrors == 0);
+    assert(strContains(res1.message, "1 success") && strContains(res1.message, "1 skipped") && strContains(res1.message, "1 neutral"));
+
+    // 2) Fast-fail on cancelled check -> exit 1 immediately on poll 1
+    let clk2 = cell 2000000;
+    let res2 = runWatchCiLoop(
+        baseOpts,
+        "nameoverflow/loom @abc1234567",
+        () -> Ok([
+            CiCheckRun { id: 1, name: "linux-ci", status: "completed", conclusion: "cancelled", url: "" },
+            CiCheckRun { id: 2, name: "slow-ci", status: "queued", conclusion: "", url: "" },
+        ]),
+        () -> @clk2,
+        (ms: Int) -> clk2 <- @clk2 + ms,
+        (_: String) -> ()
+    );
+    assert(res2.exitCode == 1);
+    assert(res2.polls == 1);
+    assert(strContains(res2.message, "linux-ci (cancelled)"));
+
+    // 3) --wait-all waits until slow-ci completes, then exits 1
+    let clk3 = cell 3000000;
+    let step3 = cell 0;
+    let res3 = runWatchCiLoop(
+        WatchCiOpts { ..baseOpts, waitAll: true },
+        "nameoverflow/loom @abc1234567",
+        () -> {
+            step3 <- @step3 + 1;
+            if (@step3 == 1) {
+                Ok([
+                    CiCheckRun { id: 1, name: "linux-ci", status: "completed", conclusion: "failure", url: "" },
+                    CiCheckRun { id: 2, name: "slow-ci", status: "in_progress", conclusion: "", url: "" },
+                ])
+            } else {
+                Ok([
+                    CiCheckRun { id: 1, name: "linux-ci", status: "completed", conclusion: "failure", url: "" },
+                    CiCheckRun { id: 2, name: "slow-ci", status: "completed", conclusion: "success", url: "" },
+                ])
+            }
+        },
+        () -> @clk3,
+        (ms: Int) -> clk3 <- @clk3 + ms,
+        (_: String) -> ()
+    );
+    assert(res3.exitCode == 1);
+    assert(res3.polls == 2);
+    assert(strContains(res3.message, "linux-ci (failure)"));
+
+    // 4) Consecutive fetch errors reaching --max-errors -> exit 2 (never infinite loop!)
+    let clk4 = cell 4000000;
+    let res4 = runWatchCiLoop(
+        baseOpts,
+        "nameoverflow/loom @abc1234567",
+        () -> Err("curl exit=35: TLS EOF"),
+        () -> @clk4,
+        (ms: Int) -> clk4 <- @clk4 + ms,
+        (_: String) -> ()
+    );
+    assert(res4.exitCode == 2);
+    assert(res4.polls == 3);
+    assert(res4.consecutiveErrors == 3);
+
+    // 5) Timeout while still pending -> exit 124 with pending check name printed
+    let clk5 = cell 5000000;
+    let res5 = runWatchCiLoop(
+        WatchCiOpts { ..baseOpts, intervalSec: 15, timeoutSec: 30 },
+        "nameoverflow/loom @abc1234567",
+        () -> Ok([
+            CiCheckRun { id: 1, name: "darwin-arm64", status: "in_progress", conclusion: "", url: "" },
+            CiCheckRun { id: 2, name: "linux-x86_64", status: "completed", conclusion: "success", url: "" },
+        ]),
+        () -> @clk5,
+        (ms: Int) -> clk5 <- @clk5 + ms,
+        (_: String) -> ()
+    );
+    assert(res5.exitCode == 124);
+    assert(res5.polls == 3);
+    assert(strContains(res5.message, "TIMEOUT") && strContains(res5.message, "darwin-arm64"));
+    printLn("PASS: testWatchCiLoopStateMachine")
+}
+
+def testJobWatchdogElapsedAndNonKilling(): Void = {
+    assert(resolveJobCheckAfterSec(true, None) == 1800);
+    assert(resolveJobCheckAfterSec(false, None) == 0);
+    assert(resolveJobCheckAfterSec(true, Some(0)) == 0);
+    assert(resolveJobCheckAfterSec(true, Some(-10)) == 0);
+    assert(resolveJobCheckAfterSec(false, Some(120)) == 120);
+    assert(formatElapsedDuration(45) == "45s");
+    assert(formatElapsedDuration(90) == "1m30s");
+    assert(formatElapsedDuration(1800) == "30m");
+    assert(formatElapsedDuration(3900) == "1h05m");
+
+    let dir = freshDir("job_watchdog_elapsed");
+    let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
+    let hub = newStandaloneHub();
+    let evCh = chanUnbounded();
+
+    let t0 = newJobTask("t_wd_1", "Watch CI", "Wait for CI", CliWorker("agy"), dir, 1000);
+    let _ = saveTask(dir, t0);
+
+    // Start live watch job with explicit check_after_sec = 60
+    let j1 = match startBgJobEx(dir, hub, "t_wd_1", "ci-poller", "echo step_one_running; sleep 30", dir, true, Some(60), Some(evCh), 100000) {
+        Ok(j) -> j,
+        Err(e) -> panic("startBgJobEx failed: " + e),
+    };
+    assert(j1.checkAfterSec == 60);
+    assert(hasLiveJobChild(hub, j1.id));
+
+    // Also start a watch job with check_after_sec = 0 (disabled) and default watch job (1800s)
+    let jDisabled = match startBgJobEx(dir, hub, "t_wd_1", "long-train", "echo training_ok; sleep 30", dir, true, Some(0), Some(evCh), 100000) {
+        Ok(j) -> j,
+        Err(e) -> panic(e),
+    };
+    assert(jDisabled.checkAfterSec == 0);
+    let jDefaultWatch = match startBgJobEx(dir, hub, "t_wd_1", "default-watch", "echo watch_ok; sleep 30", dir, true, None, Some(evCh), 100000) {
+        Ok(j) -> j,
+        Err(e) -> panic(e),
+    };
+    assert(jDefaultWatch.checkAfterSec == 1800);
+
+    sleepMs(200);
+
+    // Before 60s elapsed -> 0 watchdog reminders
+    let evsEarly = checkRunningBgJobsWatchdog(dir, hub, 145000, Some(evCh));
+    assert(listLen(evsEarly) == 0);
+    assert(chanTryRecv(evCh) == None);
+
+    // At 60s elapsed -> 1 soft reminder for j1 ONLY (NOT jDisabled, NOT jDefaultWatch)
+    let evsFirst = checkRunningBgJobsWatchdog(dir, hub, 160000, Some(evCh));
+    assert(listLen(evsFirst) == 1);
+    match evsFirst {
+        Cons(EvtJobWatchdog { jobId, jobName: _, taskId, reason }, Nil) -> {
+            assert(jobId == j1.id);
+            assert(taskId == "t_wd_1");
+            assert(strContains(reason, "1m"))
+        },
+        _ -> panic("expected single EvtJobWatchdog for j1"),
+    };
+    match chanTryRecv(evCh) {
+        Some(line) -> {
+            assert(strContains(line, "[job-watchdog]"));
+            assert(strContains(line, j1.id));
+            assert(strContains(line, "[task=t_wd_1]"));
+            assert(strContains(line, "process NOT killed"));
+            assert(strContains(line, "step_one_running"))
+        },
+        None -> panic("expected [job-watchdog] line on eventCh"),
+    };
+
+    // CRITICAL INVARIANT: process MUST NOT be killed!
+    assert(hasLiveJobChild(hub, j1.id));
+    assert(match loadBgJob(dir, j1.id) { Ok(j) -> j.status == "running", Err(_) -> false });
+
+    // Between 60s and 120s -> NO spam
+    let evsMid = checkRunningBgJobsWatchdog(dir, hub, 190000, Some(evCh));
+    assert(listLen(evsMid) == 0);
+    assert(chanTryRecv(evCh) == None);
+
+    // At 120s -> 2nd periodic reminder fires cleanly
+    let evsRepeat = checkRunningBgJobsWatchdog(dir, hub, 220000, Some(evCh));
+    assert(listLen(evsRepeat) == 1);
+    match chanTryRecv(evCh) {
+        Some(line) -> assert(strContains(line, "2m") && strContains(line, j1.id)),
+        None -> panic("expected 2nd periodic [job-watchdog] line"),
+    };
+    assert(hasLiveJobChild(hub, j1.id));
+
+    // Cleanly stop all test jobs
+    let _ = stopBgJob(dir, hub, j1.id, 225000);
+    let _ = stopBgJob(dir, hub, jDisabled.id, 225000);
+    let _ = stopBgJob(dir, hub, jDefaultWatch.id, 225000);
+    shutdownHub(hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testJobWatchdogElapsedAndNonKilling")
+}
+
+def testJobWatchdogRepeatedErrorsAndDedup(): Void = {
+    // 1) Pure signature extraction & detection tests
+    // Python SyntaxError repeated 3x with interleaved `File "<string>"` context (job_66 pattern)
+    let pySyntaxLog = strJoin([
+        "  File \"<string>\", line 1",
+        "    print('unterminated)",
+        "          ^",
+        "SyntaxError: unterminated string literal (detected at line 1)",
+        "  File \"<string>\", line 1",
+        "    print('unterminated)",
+        "          ^",
+        "SyntaxError: unterminated string literal (detected at line 1)",
+        "  File \"<string>\", line 1",
+        "    print('unterminated)",
+        "          ^",
+        "SyntaxError: unterminated string literal (detected at line 1)",
+    ], "\n");
+    match detectRepeatedJobError(pySyntaxLog, 3) {
+        Some((sig, cnt)) -> {
+            assert(cnt == 3);
+            assert(strContains(sig, "SyntaxError: unterminated string literal"))
+        },
+        None -> panic("expected repeated SyntaxError detection"),
+    };
+
+    // Shell `command not found` with changing line numbers normalizes identically
+    let shCmdLog = strJoin([
+        "[2026-12-16 08:30:01] /bin/sh: line 1: python99: command not found",
+        "[2026-12-16 08:30:05] /bin/sh: line 2: python99: command not found",
+        "[2026-12-16 08:30:10] /bin/sh: line 3: python99: command not found",
+    ], "\n");
+    match detectRepeatedJobError(shCmdLog, 3) {
+        Some((sig, cnt)) -> {
+            assert(cnt == 3);
+            assert(sig == "python99: command not found")
+        },
+        None -> panic("expected normalized command not found detection"),
+    };
+
+    // Two-line alternating Traceback + KeyError repeated 3x
+    let pyTracebackLog = strJoin([
+        "Traceback (most recent call last):",
+        "  File \"poll.py\", line 9, in <module>",
+        "KeyError: 'check_runs'",
+        "Traceback (most recent call last):",
+        "  File \"poll.py\", line 9, in <module>",
+        "KeyError: 'check_runs'",
+        "Traceback (most recent call last):",
+        "  File \"poll.py\", line 9, in <module>",
+        "KeyError: 'check_runs'",
+    ], "\n");
+    match detectRepeatedJobError(pyTracebackLog, 3) {
+        Some((sig, cnt)) -> {
+            assert(cnt == 3);
+            assert(sig == "KeyError: 'check_runs'")
+        },
+        None -> panic("expected alternating Traceback + KeyError detection"),
+    };
+
+    // Only 2 repeats -> must NOT trigger
+    let twoOnly = "SyntaxError: bad\nSyntaxError: bad\n";
+    assert(detectRepeatedJobError(twoOnly, 3) == None);
+
+    // Recovered job (3 errors early, then 20 normal lines) -> must NOT trigger
+    let recoveredLog = "SyntaxError: bad\nSyntaxError: bad\nSyntaxError: bad\n"
+        + "step 1\nstep 2\nstep 3\nstep 4\nstep 5\nstep 6\nstep 7\nstep 8\nstep 9\nstep 10\n"
+        + "step 11\nstep 12\nstep 13\nstep 14\nstep 15\nstep 16\nstep 17\nstep 18\n";
+    assert(detectRepeatedJobError(recoveredLog, 3) == None);
+
+    // Normal training logs must never match an error signature
+    assert(extractJobErrorSignature("epoch 3/100 val_loss=0.0421 error_rate=0.01") == None);
+
+    // 2) Live job integration test: SyntaxError loop caught within 15s (long before 1800s check_after_sec),
+    // deduplicated on next tick, and process is NEVER killed!
+    let dir = freshDir("job_watchdog_rep_err");
+    let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
+    let hub = newStandaloneHub();
+    let evCh = chanUnbounded();
+    let t0 = newJobTask("t_wd_err", "Watch Buggy Script", "Watch", CliWorker("agy"), dir, 1000);
+    let _ = saveTask(dir, t0);
+
+    let jBad = match startBgJobEx(dir, hub, "t_wd_err", "bad-poller", "sleep 30", dir, true, Some(1800), Some(evCh), 500000) {
+        Ok(j) -> j,
+        Err(e) -> panic(e),
+    };
+    let _ = writeFile(jBad.logPath, pySyntaxLog + "\n");
+
+    // Tick just 15 seconds after start (way before 1800s!) -> fires early repeated-error soft reminder
+    let evs1 = checkRunningBgJobsWatchdog(dir, hub, 515000, Some(evCh));
+    assert(listLen(evs1) == 1);
+    match chanTryRecv(evCh) {
+        Some(line) -> {
+            assert(strContains(line, "[job-watchdog]"));
+            assert(strContains(line, "repeated error (3x:"));
+            assert(strContains(line, "SyntaxError: unterminated string literal"));
+            assert(strContains(line, "process NOT killed"))
+        },
+        None -> panic("expected repeated-error [job-watchdog] line"),
+    };
+    // Process is still running and NOT killed!
+    assert(hasLiveJobChild(hub, jBad.id));
+    assert(match loadBgJob(dir, jBad.id) { Ok(j) -> j.status == "running", Err(_) -> false });
+
+    // Next tick with same error -> deduplicated (0 spam!)
+    let evs2 = checkRunningBgJobsWatchdog(dir, hub, 530000, Some(evCh));
+    assert(listLen(evs2) == 0);
+    assert(chanTryRecv(evCh) == None);
+
+    let _ = stopBgJob(dir, hub, jBad.id, 535000);
+    shutdownHub(hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testJobWatchdogRepeatedErrorsAndDedup")
+}
+
+def testJobWatchdogRoutingAndMcpSchema(): Void = {
+    let dir = freshDir("job_watchdog_routing");
+    let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
+    let st = newWebState(dir, false);
+    // Keep worker quick & offline-safe via echo cli command
+    let echoCmd = CliWorker("sh -c 'echo watchdog_ack'");
+    let tOwner = newJobTask("t_wd_owner", "Owner Task", "Watch PR", echoCmd, dir, 1000);
+    let _ = saveTask(dir, tOwner);
+    let _ = match workerWaitCore(dir, Some(st.hub), "t_wd_owner", "Watching PR CI", true, 1100) {
+        Ok(x) -> x,
+        Err(e) -> panic(e),
+    };
+    assert(match loadTask(dir, "t_wd_owner") { Ok(t) -> match t.status { TaskWaiting(_) -> true, _ -> false }, Err(_) -> false });
+
+    // 1) Task-owned `[job-watchdog]` event wakes owning Task directly and does NOT wake Router
+    let taskLine = "[job-watchdog] job_66 (watch-pr) repeated error (3x: SyntaxError: bad) while running for 1m [task=t_wd_owner] — process NOT killed";
+    dispatchWebEventLine(st, taskLine);
+    let sess = loadSession(dir, "task_t_wd_owner");
+    assert(listAny(sess.entries, (e: TranscriptEntry) ->
+        e.toolName == "job_watchdog" && strContains(e.content, "[Job Watchdog]") && strContains(e.content, "job_66")
+    ));
+    assert(listLen(drainWakeNotices(st.hub)) == 0);
+
+    // 2) Router-owned `[job-watchdog]` event (no `[task=...]`) enqueues a Router wake notice!
+    let routerLine = "[job-watchdog] job_77 (router-watch) still running after 30m — process NOT killed";
+    dispatchWebEventLine(st, routerLine);
+    let routerWakes = drainWakeNotices(st.hub);
+    assert(listLen(routerWakes) == 1);
+    match routerWakes {
+        Cons(w, Nil) -> assert(strContains(w.notice, "[Job Watchdog]") && strContains(w.notice, "job_77")),
+        _ -> panic("expected 1 Router wake notice for router-owned job"),
+    };
+
+    // 3) Verify Worker MCP `loom_job_start` schema exposes `check_after_sec` and mentions `loom watch-ci`
+    let toolsJson = jsonStringify(workerMcpToolListValue());
+    assert(strContains(toolsJson, "loom_job_start"));
+    assert(strContains(toolsJson, "check_after_sec"));
+    assert(strContains(toolsJson, "loom watch-ci"));
+
+    shutdownHub(st.hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testJobWatchdogRoutingAndMcpSchema")
+}
+
+def main(): Void = {
+    testWatchCiArgsAndRemoteUrl();
+    testWatchCiJsonDedupeAndEval();
+    testWatchCiLoopStateMachine();
+    testJobWatchdogElapsedAndNonKilling();
+    testJobWatchdogRepeatedErrorsAndDedup();
+    testJobWatchdogRoutingAndMcpSchema();
+    printLn("ALL WATCH_CI_WATCHDOG_TEST PASSED")
+}
