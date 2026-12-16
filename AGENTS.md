@@ -39,9 +39,10 @@
    - Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` on macOS (macOS 27 / Darwin 26 CommandLineTools otherwise tags Mach-O `minos` as `28.0`).
 2. **Re-embed WebUI after `ui/` or `carafe.js` changes**:
    - Whenever you modify `ui/` or sync `~/code/carafe/host/web/carafe.js` into `ui/build/web/host.js` (along with `ui/web/*`), rebuild `ui/build/web/loom_ui.wasm` and run `python3 scripts/embed_ui.py` so `src/ui_assets.sdr` stays in sync.
-3. **Keep `skills/loom/SKILL.md` lean and ops-focused**:
-   - `skills/loom/SKILL.md` is a concise usage/ops cheat sheet (~2–3 KB), not an architecture wiki or changelog. Update it **only** when CLI commands, top-level `loom.toml` sections, `~/.loom` layout, IM slash commands, or troubleshooting steps change — do not add internal implementation details, UI feature lists, or duplicates of `AGENTS.md` / MCP tool schemas. When updated, run `python3 scripts/embed_skills.py` to regenerate `src/builtin_skill_assets.sdr`.
-   - Note: runtime `ensureStarterSkills` never overwrites an existing `~/.loom/skills/loom/SKILL.md`; after updating `skills/loom/SKILL.md`, copy it to `~/.loom/skills/loom/SKILL.md` as needed to keep your local copy current.
+3. **SSOT boundary & `skills/loom/SKILL.md` hygiene**:
+   - Internal architecture details stay in `AGENTS.md` (single source of truth); `skills/loom/SKILL.md` stays a concise usage/ops cheat sheet (~2–3 KB) containing only stable operational entry points, config/layout pointers, and troubleshooting steps — never architecture wikis, changelogs, UI feature lists, or duplicates of `AGENTS.md` / MCP tool schemas.
+   - Whenever CLI commands, top-level `loom.toml` sections, `~/.loom` layout, IM slash commands, or core runtime behavior (e.g. reload, recovery, runner semantics) change, update `skills/loom/SKILL.md` in the **same PR/commit** and run `python3 scripts/embed_skills.py` to regenerate `src/builtin_skill_assets.sdr` (byte-for-byte parity is enforced by `sidra test`).
+   - Runtime `ensureStarterSkills` tracks per-file SHA-256 digests in `~/.loom/skills/.starter_hashes.json` and automatically upgrades unmodified starter skills on `loomd` startup/hot-reload while preserving user-modified files untouched.
 4. **Unset inherited `LOOM_*` env vars when running backend tests inside a Worker**:
    - Running `sidra test` inside a Loom Worker inherits `LOOM_TASK_ID`, `LOOM_WORKSPACE`, `LOOM_API_URL`, and `LOOM_API_TOKEN`, which can interfere with offline MCP/config tests. Always wrap backend `sidra test` with `env -u ...` as shown below.
 5. **Reinstall Loom on the paired iPhone after pushing to `main`**
