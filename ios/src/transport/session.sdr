@@ -9,7 +9,7 @@
 ///   3. Optional `fallback_url` (Ed25519 paired HTTPS + SSE behind Cloudflare Tunnel / HTTPS proxy)
 use std.conc.*
 use std.rand.{fromEntropy, nextInt}
-use std.list.{listFilter, listFold}
+use std.list.{listFilter, listFold, listLen}
 use std.str.{strContains, strTrim}
 use sys.time.{sleepMs, monotonicMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
@@ -28,9 +28,9 @@ use loom_apple.signal.Resume
 use loom_apple.pair.Profile
 use transport.pair.loadDevice
 use transport.signal.appleWss
-use transport.network.isCellularPath
+use transport.network.{isCellularPath, refreshNetworkMonitor}
 use transport.cf_auth.{
-    nativeHttpRequest, cfChallengeSentinelStatus,
+    nativeHttpRequest, resetNativeHttpPool, cfChallengeSentinelStatus,
     cfCookieLoad, cfCookieClear, resolveCfAccessChallengeWithProfile, resetCfAuthCooldown
 }
 use transport.state.{
@@ -112,6 +112,8 @@ pub data Paired {
     probe: AtomicInt,
     probeFast: AtomicInt,
     wake: AtomicInt,
+    wakeGate: AtomicInt,
+    wakeBox: MVar Void,
     dialEpoch: AtomicInt,
     retryState: MVar (Int, Int, Int), // (epoch, failures, backoffUntilMs)
     graceMs: Int,
@@ -119,6 +121,24 @@ pub data Paired {
     alive: AtomicInt,
     core: TransportCore,
     status: MVar Status,
+}
+
+def wakeSupervisor(p: Paired): Void = {
+    let _ = atomicAdd(p.wake, 1);
+    if (atomicCas(p.wakeGate, 0, 1)) {
+        mvarPut(p.wakeBox, ())
+    }
+}
+
+def sleepWakeable(p: Paired, lastWake: Int, maxMs: Int): Void = {
+    let deadline = monotonicMs() + maxMs;
+    while (atomicLoad(p.wake) == lastWake
+        && atomicLoad(p.alive) == 1
+        && atomicLoad(p.revoked) == 0
+        && monotonicMs() < deadline) {
+        let rem = deadline - monotonicMs();
+        sleepMs(if (rem > 10) 10 else if (rem < 1) 1 else rem)
+    }
 }
 
 pub def snapshot(p: Paired): Status = mvarRead(p.status)
@@ -149,13 +169,22 @@ def armOfflineGrace(p: Paired, g: Int, graceMs: Int): Void = {
     let effGrace = if (graceMs < 50) 50 else graceMs;
     let _ = spawn(() -> {
         let deadline = monotonicMs() + effGrace;
-        while (atomicLoad(p.epoch) == g && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0 && monotonicMs() < deadline) {
+        while (atomicLoad(p.epoch) == g
+            && atomicLoad(p.alive) == 1
+            && atomicLoad(p.revoked) == 0
+            && atomicLoad(p.foreground) == 1
+            && monotonicMs() < deadline) {
             let rem = deadline - monotonicMs();
-            sleepMs(if (rem > 100) 100 else if (rem < 5) 5 else rem)
+            sleepMs(if (rem > 50) 50 else if (rem < 5) 5 else rem)
         };
-        if (atomicLoad(p.epoch) == g && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
+        // Never flip status to "offline" while suspended in background; returning to foreground
+        // bumps the epoch and arms a fresh foreground grace timer.
+        if (atomicLoad(p.epoch) == g
+            && atomicLoad(p.alive) == 1
+            && atomicLoad(p.revoked) == 0
+            && atomicLoad(p.foreground) == 1) {
             let link = mvarTake(p.link);
-            if (atomicLoad(p.epoch) == g && match link { None -> true, _ -> false }) {
+            if (atomicLoad(p.epoch) == g && atomicLoad(p.foreground) == 1 && match link { None -> true, _ -> false }) {
                 publish(p, g, "offline", "", -1, "")
             };
             mvarPut(p.link, link)
@@ -172,7 +201,7 @@ pub def invalidate(p: Paired, g: Int, online: Bool): Void = {
         atomicStore(p.probe, 0);
         atomicStore(p.probeFast, 0);
         resetBackoffForEpoch(p, nextG);
-        let _ = atomicAdd(p.wake, 1);
+        wakeSupervisor(p);
         publish(p, nextG, "connecting", "", -1, "");
         mvarPut(p.link, None);
         armOfflineGrace(p, nextG, p.graceMs);
@@ -269,23 +298,72 @@ def cachedCancelable(profile: NodeProfile, keys: Profile, cellular: Bool, cancel
     require(!cancelled(), "cancelled")?;
     let raw = readFile(profileDir(profile) + "/endpoint.json")?;
     let (targets, fp) = selectCachedEndpoints(raw, seconds(), cellular)?;
-    let out: Cell (Result Link String) = cell Err("cached direct failed");
-    let stop = cell false;
-    for c in targets {
-        if (!@stop) {
-            if (cancelled()) {
-                out <- Err("cancelled");
-                stop <- true
-            } else {
-                match resumeDirectCancelable(keys, c, fp, cancelled) {
-                    Ok(l) -> { out <- Ok(l); stop <- true },
-                    Err(e) if (e == "REVOKED" || e == "cancelled") -> { out <- Err(e); stop <- true },
-                    Err(e) -> out <- Err(e),
+    match targets {
+        Nil -> Err("cached direct failed"),
+        Cons(only, Nil) -> resumeDirectCancelable(keys, only, fp, cancelled),
+        _ -> {
+            // Race multiple cached endpoints (e.g. [LAN, WAN] on Wi-Fi) with an 80ms head-start
+            // for the primary LAN target so home Wi-Fi wins in ~15ms while away Wi-Fi doesn't
+            // pay two serial timeouts.
+            let total = listLen(targets);
+            let out: Chan (Result Link String) = chanNew(total + 2);
+            let won = atomicNew(0);
+            let idx = cell 0;
+            for c in targets {
+                let myIdx = @idx;
+                idx <- myIdx + 1;
+                let stagger = if (myIdx == 0) 0 else 80;
+                let _ = spawn(() -> {
+                    if (stagger > 0) {
+                        let until = monotonicMs() + stagger;
+                        while (atomicLoad(won) == 0 && !cancelled() && monotonicMs() < until) { sleepMs(10) }
+                    };
+                    let res = if (atomicLoad(won) != 0 || cancelled()) Err("cancelled")
+                        else resumeDirectCancelable(keys, c, fp, () -> cancelled() || atomicLoad(won) != 0);
+                    if (!chanSend(out, res)) {
+                        match res { Ok(l) -> close(l), Err(_) -> () }
+                    }
+                });
+                ()
+            };
+            let result: Cell (Result Link String) = cell Err("cached direct failed");
+            let seen = cell 0;
+            let done = cell false;
+            while (!@done && @seen < total) {
+                match chanRecv(out) {
+                    Some(Ok(l)) -> {
+                        if (atomicCas(won, 0, 1)) {
+                            result <- Ok(l);
+                            done <- true
+                        } else {
+                            close(l)
+                        }
+                    },
+                    Some(Err(e)) -> {
+                        seen <- @seen + 1;
+                        if (e == "REVOKED" || e == "cancelled") {
+                            let _ = atomicCas(won, 0, 1);
+                            result <- Err(e);
+                            done <- true
+                        } else {
+                            result <- Err(e)
+                        }
+                    },
+                    None -> done <- true,
                 }
-            }
-        }
-    };
-    @out
+            };
+            let _ = atomicCas(won, 0, 1);
+            chanClose(out);
+            while (true) {
+                match chanTryRecv(out) {
+                    Some(Ok(extra)) -> close(extra),
+                    Some(Err(_)) -> (),
+                    None -> break,
+                }
+            };
+            @result
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +530,128 @@ pub def routeThreeTier(
     }
 }
 
+/// Happy Eyeballs (RFC 8305) staggered three-tier router for paired nodes:
+///   1. LAN direct (`!cellular`, ~10–25ms at home, bounded <=450ms when away)
+///   2. P2P hole-punching (`tryP2p`) starts immediately at t=0
+///   3. When `hasFallback` is true, `tryFallback` starts in parallel after `staggerMs`
+///      (or immediately if `tryP2p` fails early!), racing P2P so symmetric-NAT/5G
+///      resumes complete in ~0.9–1.3s instead of waiting 5s+ for P2P timeout.
+///      First winner cancels the loser; `REVOKED` aborts both immediately.
+pub def routeThreeTierRaceWithDelay(
+    cellular: Bool,
+    hasFallback: Bool,
+    staggerMs: Int,
+    cancelled: () ->[Send] Bool,
+    tryLan: (() ->[Send] Bool) ->[Send] Result ActiveLink String,
+    tryP2p: (Bool, () ->[Send] Bool) ->[Send] Result ActiveLink String,
+    tryFallback: (() ->[Send] Bool) ->[Send] Result ActiveLink String
+): Result ActiveLink String = {
+    require(!cancelled(), "cancelled")?;
+    let lanRes = if (!cellular) tryLan(cancelled) else Err("cellular");
+    match lanRes {
+        Ok(al) -> Ok(al),
+        Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
+        _ -> {
+            require(!cancelled(), "cancelled")?;
+            if (!hasFallback) {
+                tryP2p(false, cancelled)
+            } else {
+                let out: Chan (Int, Result ActiveLink String) = chanNew(4);
+                let won = atomicNew(0);
+                let p2pDone = atomicNew(0);
+                let p2pRevoked = atomicNew(0);
+                let effStagger = if (staggerMs < 0) 0 else staggerMs;
+
+                let _ = spawn(() -> {
+                    let res = tryP2p(true, () -> cancelled() || atomicLoad(won) != 0);
+                    match res {
+                        Err(e) if (e == "REVOKED") -> atomicStore(p2pRevoked, 1),
+                        _ -> (),
+                    };
+                    atomicStore(p2pDone, 1);
+                    if (!chanSend(out, (0, res))) {
+                        match res { Ok(al) -> closeActiveLink(al), Err(_) -> () }
+                    }
+                });
+
+                let _ = spawn(() -> {
+                    let until = monotonicMs() + effStagger;
+                    while (atomicLoad(won) == 0
+                        && atomicLoad(p2pDone) == 0
+                        && atomicLoad(p2pRevoked) == 0
+                        && !cancelled()
+                        && monotonicMs() < until) {
+                        let rem = until - monotonicMs();
+                        sleepMs(if (rem > 15) 15 else if (rem < 1) 1 else rem)
+                    };
+                    let res = if (atomicLoad(won) != 0 || atomicLoad(p2pRevoked) != 0 || cancelled()) {
+                        Err("skipped")
+                    } else {
+                        tryFallback(() -> cancelled() || atomicLoad(won) != 0 || atomicLoad(p2pRevoked) != 0)
+                    };
+                    if (!chanSend(out, (1, res))) {
+                        match res { Ok(al) -> closeActiveLink(al), Err(_) -> () }
+                    }
+                });
+
+                let result: Cell (Result ActiveLink String) = cell Err("connection failed");
+                let p2pErr = cell "";
+                let fbErr = cell "";
+                let completed = cell 0;
+                let done = cell false;
+                while (!@done && @completed < 2) {
+                    match chanRecv(out) {
+                        Some((_, Ok(al))) -> {
+                            if (atomicCas(won, 0, 1)) {
+                                result <- Ok(al);
+                                done <- true
+                            } else {
+                                closeActiveLink(al)
+                            }
+                        },
+                        Some((src, Err(e))) -> {
+                            completed <- @completed + 1;
+                            if (e == "REVOKED") {
+                                atomicStore(p2pRevoked, 1);
+                                let _ = atomicCas(won, 0, 1);
+                                result <- Err("REVOKED");
+                                done <- true
+                            } else if (e == "cancelled" && cancelled()) {
+                                let _ = atomicCas(won, 0, 1);
+                                result <- Err("cancelled");
+                                done <- true
+                            } else if (src == 0) {
+                                p2pErr <- e
+                            } else if (e != "skipped") {
+                                fbErr <- e
+                            }
+                        },
+                        None -> done <- true,
+                    }
+                };
+                let _ = atomicCas(won, 0, 1);
+                chanClose(out);
+                while (true) {
+                    match chanTryRecv(out) {
+                        Some((_, Ok(extra))) -> closeActiveLink(extra),
+                        Some((_, Err(_))) -> (),
+                        None -> break,
+                    }
+                };
+                match @result {
+                    Ok(al) -> Ok(al),
+                    Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
+                    Err(_) ->
+                        if (cancelled()) Err("cancelled")
+                        else if (@fbErr != "") Err(@fbErr)
+                        else if (@p2pErr != "") Err(@p2pErr)
+                        else Err("connection failed"),
+                }
+            }
+        },
+    }
+}
+
 pub def redialActiveWhenCancelable(
     profile: NodeProfile,
     cellular: Bool,
@@ -465,9 +665,11 @@ pub def redialActiveWhenCancelable(
     let keys = loadDevice(profile.nodeId, profile.deviceId)?;
     let fbUrl = normalizeFallbackUrl(profile.fallbackUrl);
     let hasFallback = fallbackUrlValid(fbUrl);
-    routeThreeTier(
+    let staggerMs = if (cellular) 700 else 900;
+    routeThreeTierRaceWithDelay(
         cellular,
         hasFallback,
+        staggerMs,
         isCancelled,
         cancel -> match cachedCancelable(profile, keys, false, cancel) {
             Ok(l) -> Ok(QuicActive(l)),
@@ -508,7 +710,10 @@ pub def redialWhen(profile: NodeProfile, cellular: Bool, allowed: () ->[Send] Bo
 pub def redial(profile: NodeProfile): Result Link String = redialWhen(profile, isCellularPath(), () -> true)
 
 pub def suspect(p: Paired, g: Int): Void = {
-    if (atomicLoad(p.epoch) == g) atomicStore(p.probe, 1)
+    if (atomicLoad(p.epoch) == g) {
+        atomicStore(p.probe, 1);
+        wakeSupervisor(p)
+    }
 }
 
 /// Test helper to simulate elapsed wall-clock time spent suspended in background.
@@ -521,36 +726,39 @@ pub def simulateBackgroundAgeForTest(p: Paired, awaySec: Int): Void = {
 pub def foreground(p: Paired, visible: Bool): Void = {
     if (!visible) {
         if (atomicCas(p.foreground, 1, 0)) {
-            atomicStore(p.backgroundedAtSec, seconds())
+            atomicStore(p.backgroundedAtSec, seconds());
+            wakeSupervisor(p)
         }
     } else if (atomicCas(p.foreground, 0, 1)) {
+        // Force fresh OS path evaluation and flush stale/half-open HTTP keep-alive sockets.
+        refreshNetworkMonitor();
+        resetNativeHttpPool(false);
         let bgAt = atomicLoad(p.backgroundedAtSec);
         let awaySec = if (bgAt > 0) seconds() - bgAt else 0;
         atomicStore(p.backgroundedAtSec, 0);
         let g = atomicLoad(p.epoch);
         match currentActive(p) {
             Some(QuicActive(l)) ->
-                if (!usable(l) || awaySec >= 15) {
-                    // Long suspend or expired lease: iOS likely reclaimed the UDP socket or server
+                if (!usable(l) || awaySec >= 8) {
+                    // Long suspend (>= 8s) or expired lease: iOS likely reclaimed the UDP socket or server
                     // hit QUIC idle timeout. Immediately invalidate so UI pauses sync instead of
                     // stalling on a zombie socket, and LAN cached direct resumes in ~10-20ms.
                     invalidate(p, g, atomicLoad(p.online) == 1)
                 } else {
-                    // Brief background peek (< 15s): verify liveness with a single fast probe.
+                    // Brief background peek (< 8s): verify liveness immediately with a single 700ms probe.
                     atomicStore(p.probeFast, 1);
                     atomicStore(p.probe, 1);
-                    let _ = atomicAdd(p.wake, 1);
-                    ()
+                    wakeSupervisor(p)
                 },
             Some(FallbackActive(fb)) ->
                 if (!fallbackUsable(fb)) {
                     invalidate(p, g, atomicLoad(p.online) == 1)
                 } else {
-                    // On Wi-Fi after resume while on fallback, probe LAN direct non-destructively
-                    // (and verify fallback liveness) so returning home upgrades to LAN with zero drop.
+                    // HTTP pool was already flushed above so the fast probe tests a clean fresh socket;
+                    // on Wi-Fi, also probe LAN direct non-destructively to upgrade with zero drop.
                     atomicStore(p.probeFast, 1);
                     atomicStore(p.probe, 1);
-                    let _ = atomicAdd(p.wake, 1);
+                    wakeSupervisor(p);
                     if (!isCellularPath() && atomicLoad(p.online) == 1) {
                         spawnLanUpgradeProbe(p, g)
                     }
@@ -582,6 +790,8 @@ pub def wakeNow(p: Paired): Void = {
     if (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
         let fbUrl = normalizeFallbackUrl(p.profile.fallbackUrl);
         if (fbUrl != "") resetCfAuthCooldown(fbUrl);
+        refreshNetworkMonitor();
+        resetNativeHttpPool(false);
         atomicStore(p.online, 1);
         atomicStore(p.foreground, 1);
         atomicStore(p.backgroundedAtSec, 0);
@@ -593,14 +803,12 @@ pub def wakeNow(p: Paired): Void = {
                 else {
                     atomicStore(p.probeFast, 1);
                     atomicStore(p.probe, 1);
-                    let _ = atomicAdd(p.wake, 1);
-                    ()
+                    wakeSupervisor(p)
                 },
             Some(QuicActive(_)) -> {
                 atomicStore(p.probeFast, 1);
                 atomicStore(p.probe, 1);
-                let _ = atomicAdd(p.wake, 1);
-                ()
+                wakeSupervisor(p)
             },
         }
     }
@@ -609,7 +817,7 @@ pub def wakeNow(p: Paired): Void = {
 pub def pathUpdate(p: Paired, online: Bool): Void = {
     let g = atomicLoad(p.epoch);
     atomicStore(p.online, if (online) 1 else 0);
-    let _ = atomicAdd(p.wake, 1);
+    wakeSupervisor(p);
     if (online) {
         match currentActive(p) {
             Some(_) -> suspect(p, g),
@@ -626,14 +834,15 @@ pub def pathUpdate(p: Paired, online: Bool): Void = {
 }
 
 /// React to a genuine interface switch (e.g. Wi-Fi <-> 5G cellular, or offline -> Wi-Fi).
-/// Immediately invalidates incompatible links (including switching from `fallback-https`
-/// back to Wi-Fi so LAN direct is preferred immediately) and cancels old in-flight dials.
+/// Immediately flushes stale HTTP sockets, invalidates incompatible links (including switching
+/// from `fallback-https` back to Wi-Fi so LAN direct is preferred immediately), and cancels old dials.
 pub def interfaceSwitched(p: Paired, online: Bool, cellular: Bool): Void = {
+    resetNativeHttpPool(true);
     if (!online) pathUpdate(p, false)
     else {
         let g = atomicLoad(p.epoch);
         atomicStore(p.online, 1);
-        let _ = atomicAdd(p.wake, 1);
+        wakeSupervisor(p);
         match currentActive(p) {
             None -> invalidate(p, g, true),
             Some(QuicActive(l)) ->
@@ -642,7 +851,7 @@ pub def interfaceSwitched(p: Paired, online: Bool, cellular: Bool): Void = {
                 } else {
                     atomicStore(p.probeFast, 1);
                     atomicStore(p.probe, 1);
-                    ()
+                    wakeSupervisor(p)
                 },
             Some(FallbackActive(_)) ->
                 if (!cellular) {
@@ -651,7 +860,7 @@ pub def interfaceSwitched(p: Paired, online: Bool, cellular: Bool): Void = {
                 } else {
                     atomicStore(p.probeFast, 1);
                     atomicStore(p.probe, 1);
-                    ()
+                    wakeSupervisor(p)
                 },
         }
     }
@@ -755,9 +964,19 @@ def launchDialForEpoch(p: Paired, g: Int, dial: (NodeProfile, () ->[Send] Bool) 
 
 def superviseCancelable(p: Paired, dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result ActiveLink String): Void = {
     while (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
+        let w = atomicLoad(p.wake);
         let g = atomicLoad(p.epoch);
         if (!active(p, g)) {
-            sleepMs(if (atomicLoad(p.foreground) == 1) 80 else 250);
+            if (atomicLoad(p.foreground) == 0
+                && atomicLoad(p.alive) == 1
+                && atomicLoad(p.revoked) == 0
+                && atomicLoad(p.wake) == w) {
+                // Zero-CPU background park; unblocks in <1ms when `wakeSupervisor` fires.
+                let _ = mvarTake(p.wakeBox);
+                atomicStore(p.wakeGate, 0)
+            } else {
+                sleepWakeable(p, w, 60)
+            };
             continue
         };
         match mvarRead(p.link) {
@@ -766,9 +985,9 @@ def superviseCancelable(p: Paired, dial: (NodeProfile, () ->[Send] Bool) ->[Send
                 else if (atomicCas(p.probe, 1, 0)) {
                     let fast = atomicCas(p.probeFast, 1, 0);
                     let ok = if (fast) {
-                        responsiveWithin(p, g, al, 1200)
+                        responsiveWithin(p, g, al, 700)
                     } else {
-                        responsiveWithin(p, g, al, 2000) || (active(p, g) && responsiveWithin(p, g, al, 2000))
+                        responsiveWithin(p, g, al, 1500) || (active(p, g) && responsiveWithin(p, g, al, 1500))
                     };
                     if (!ok && active(p, g)) invalidate(p, g, true)
                 } else match al {
@@ -799,17 +1018,17 @@ def superviseCancelable(p: Paired, dial: (NodeProfile, () ->[Send] Bool) ->[Send
                             }
                         },
                 };
-                sleepMs(150)
+                sleepWakeable(p, w, 150)
             },
             None -> {
                 let curDial = atomicLoad(p.dialEpoch);
                 if (curDial == g) {
-                    sleepMs(30)
+                    sleepWakeable(p, w, 30)
                 } else if (shouldWaitBackoff(p, g)) {
-                    sleepMs(40)
+                    sleepWakeable(p, w, 40)
                 } else if (atomicCas(p.dialEpoch, curDial, g)) {
                     launchDialForEpoch(p, g, dial);
-                    sleepMs(30)
+                    sleepWakeable(p, w, 30)
                 }
             },
         }
@@ -834,9 +1053,11 @@ pub def startPairedActiveCancelable(
         probe: atomicNew(0),
         probeFast: atomicNew(0),
         wake: atomicNew(0),
+        wakeGate: atomicNew(0),
+        wakeBox: mvarEmpty(),
         dialEpoch: atomicNew(0),
         retryState: mvarNew((1, 0, 0)),
-        graceMs: 12000,
+        graceMs: 6000,
         dialTimeoutMs: 15000,
         epoch: atomicNew(1),
         link: mvarNew(Some(initial)),
@@ -884,6 +1105,8 @@ pub def startPairedActiveOfflineWithTiming(
         probe: atomicNew(0),
         probeFast: atomicNew(0),
         wake: atomicNew(0),
+        wakeGate: atomicNew(0),
+        wakeBox: mvarEmpty(),
         dialEpoch: atomicNew(0),
         retryState: mvarNew((1, 0, 0)),
         graceMs: if (graceMs < 50) 50 else graceMs,
@@ -906,7 +1129,7 @@ pub def startPairedActiveOfflineCancelable(
     initialOnline: Bool,
     dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result ActiveLink String
 ): Paired =
-    startPairedActiveOfflineWithTiming(profile, core, alive, initialOnline, 12000, 15000, dial)
+    startPairedActiveOfflineWithTiming(profile, core, alive, initialOnline, 6000, 15000, dial)
 
 /// Start a paired session without an initial live link so the UI can immediately
 /// display local snapshot cache while `superviseCancelable` reconnects silently in the background.
@@ -929,7 +1152,7 @@ pub def startPairedOfflineCancelable(
     initialOnline: Bool,
     dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result Link String
 ): Paired =
-    startPairedOfflineWithTiming(profile, core, alive, initialOnline, 12000, 15000, dial)
+    startPairedOfflineWithTiming(profile, core, alive, initialOnline, 6000, 15000, dial)
 
 pub def startPairedOffline(profile: NodeProfile, core: TransportCore, alive: AtomicInt, dial: NodeProfile ->[Send] Result Link String): Paired =
     startPairedOfflineCancelable(profile, core, alive, true, (prof, _) -> dial(prof))

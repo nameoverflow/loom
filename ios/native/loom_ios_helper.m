@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <zlib.h>
 
 static const int32_t LOOM_HTTP_CF_CHALLENGE = -401;
@@ -320,6 +321,7 @@ static NSURLSessionConfiguration *loom_ephemeral_config(void) {
     cfg.HTTPCookieStorage = nil;
     cfg.URLCache = nil;
     cfg.URLCredentialStorage = nil;
+    cfg.HTTPMaximumConnectionsPerHost = 6;
     return cfg;
 }
 
@@ -373,6 +375,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
 static NSMutableDictionary<NSNumber *, NSURLSessionDataTask *> *g_loom_active_http_tasks = nil;
 static NSMutableSet<NSNumber *> *g_loom_aborted_http_ids = nil;
+static NSURLSession *g_loom_http_session = nil;
+static LoomCfRedirectDelegate *g_loom_http_redirects = nil;
 static pthread_mutex_t g_loom_http_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void loom_ensure_http_session(void) {
@@ -383,6 +387,47 @@ static void loom_ensure_http_session(void) {
     });
 }
 
+/// Reset the pooled ephemeral HTTP session so foreground wake, interface switch,
+/// or profile change immediately drops stale/half-open TCP/HTTP2 connections
+/// and never shares connection state across profiles.
+void loom_ios_http_reset_pool(int32_t cancel_inflight) {
+    @autoreleasepool {
+        loom_ensure_http_session();
+        NSURLSession *oldSession = nil;
+        pthread_mutex_lock(&g_loom_http_mu);
+        oldSession = g_loom_http_session;
+        g_loom_http_session = nil;
+        g_loom_http_redirects = nil;
+        if (cancel_inflight) {
+            [g_loom_active_http_tasks removeAllObjects];
+        }
+        if (g_loom_aborted_http_ids.count > 1024) {
+            [g_loom_aborted_http_ids removeAllObjects];
+        }
+        pthread_mutex_unlock(&g_loom_http_mu);
+        if (oldSession) {
+            if (cancel_inflight) {
+                [oldSession invalidateAndCancel];
+            } else {
+                [oldSession finishTasksAndInvalidate];
+            }
+        }
+    }
+}
+
+static void loom_acquire_http_session(NSURLSession **outSession, LoomCfRedirectDelegate **outRedirects) {
+    pthread_mutex_lock(&g_loom_http_mu);
+    if (!g_loom_http_session || !g_loom_http_redirects) {
+        g_loom_http_redirects = [[LoomCfRedirectDelegate alloc] init];
+        g_loom_http_session = [NSURLSession sessionWithConfiguration:loom_ephemeral_config()
+                                                            delegate:g_loom_http_redirects
+                                                       delegateQueue:nil];
+    }
+    *outSession = g_loom_http_session;
+    *outRedirects = g_loom_http_redirects;
+    pthread_mutex_unlock(&g_loom_http_mu);
+}
+
 void loom_ios_http_abort(int32_t req_id) {
     if (req_id <= 0) {
         return;
@@ -391,6 +436,9 @@ void loom_ios_http_abort(int32_t req_id) {
         loom_ensure_http_session();
         NSURLSessionDataTask *task = nil;
         pthread_mutex_lock(&g_loom_http_mu);
+        if (g_loom_aborted_http_ids.count > 1024) {
+            [g_loom_aborted_http_ids removeAllObjects];
+        }
         [g_loom_aborted_http_ids addObject:@(req_id)];
         task = g_loom_active_http_tasks[@(req_id)];
         [g_loom_active_http_tasks removeObjectForKey:@(req_id)];
@@ -486,11 +534,12 @@ int32_t loom_ios_http_request(
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
         __block NSUInteger taskIdent = 0;
-        // Even two profiles on the same host must never share an auth
-        // challenge, cookie jar, cache or redirect delegate.
-        LoomCfRedirectDelegate *redirects = [[LoomCfRedirectDelegate alloc] init];
-        NSURLSession *session = [NSURLSession sessionWithConfiguration:loom_ephemeral_config()
-                                                             delegate:redirects delegateQueue:nil];
+        // Reuse an ephemeral URLSession (zero cookies/cache/credentials, per-task redirect map)
+        // for HTTP/2 multiplexing & TLS 1.3 session resumption within the active mount;
+        // `loom_ios_http_reset_pool` flushes it on foreground resume, interface switch, and unmount.
+        NSURLSession *session = nil;
+        LoomCfRedirectDelegate *redirects = nil;
+        loom_acquire_http_session(&session, &redirects);
         NSURLSessionDataTask *task = [session dataTaskWithRequest:req
             completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
                 NSURL *blocked = [redirects takeBlockedRedirectForTaskId:taskIdent];
@@ -533,7 +582,7 @@ int32_t loom_ios_http_request(
             if ([g_loom_aborted_http_ids containsObject:@(req_id)]) {
                 [g_loom_aborted_http_ids removeObject:@(req_id)];
                 pthread_mutex_unlock(&g_loom_http_mu);
-                [session invalidateAndCancel];
+                [task cancel];
                 return LOOM_HTTP_ABORTED;
             }
             g_loom_active_http_tasks[@(req_id)] = task;
@@ -541,7 +590,6 @@ int32_t loom_ios_http_request(
         }
 
         [task resume];
-        [session finishTasksAndInvalidate];
         dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeoutSec + 2.0) * (double)NSEC_PER_SEC));
         if (dispatch_semaphore_wait(sem, dl) != 0) {
             [task cancel];
@@ -745,8 +793,8 @@ didReceiveResponse:(NSURLResponse *)response
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    (void)session;
     (void)task;
+    NSURLSession *toInvalidate = nil;
     pthread_mutex_lock(&_mu);
     if (!_closed && !_cfChallenge) {
         if (error && error.code != NSURLErrorCancelled) {
@@ -756,8 +804,16 @@ didReceiveResponse:(NSURLResponse *)response
         }
     }
     _finished = YES;
+    if (_session == session) {
+        toInvalidate = _session;
+        _session = nil;
+        _task = nil;
+    }
     pthread_cond_broadcast(&_cond);
     pthread_mutex_unlock(&_mu);
+    if (toInvalidate) {
+        [toInvalidate finishTasksAndInvalidate];
+    }
 }
 
 - (int32_t)readChunkWithTimeoutMs:(int32_t)timeoutMs outBuf:(uint8_t **)outBuf outLen:(int32_t *)outLen {
@@ -767,12 +823,28 @@ didReceiveResponse:(NSURLResponse *)response
     *outBuf = NULL;
     *outLen = 0;
 
+    uint64_t deadlineNs = (timeoutMs > 0)
+        ? (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)timeoutMs * 1000000ULL)
+        : 0ULL;
+
     pthread_mutex_lock(&_mu);
-    if (_chunks.count == 0 && !_finished && !_closed && timeoutMs > 0) {
+    while (_chunks.count == 0 && !_finished && !_closed && timeoutMs > 0) {
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (nowNs >= deadlineNs) {
+            break;
+        }
+        uint64_t remNs = deadlineNs - nowNs;
         struct timespec ts;
-        ts.tv_sec = (time_t)(timeoutMs / 1000);
-        ts.tv_nsec = (long)((timeoutMs % 1000) * 1000000LL);
+        ts.tv_sec = (time_t)(remNs / 1000000000ULL);
+        ts.tv_nsec = (long)(remNs % 1000000000ULL);
         pthread_cond_timedwait_relative_np(&_cond, &_mu, &ts);
+    }
+
+    if (_closed) {
+        NSString *err = _errorMsg ?: @"sse closed";
+        pthread_mutex_unlock(&_mu);
+        loom_copy_nsstring_out(err, outBuf, outLen);
+        return -1;
     }
 
     if (_chunks.count > 0) {
@@ -792,7 +864,7 @@ didReceiveResponse:(NSURLResponse *)response
         return LOOM_HTTP_CF_CHALLENGE;
     }
 
-    if (_closed || _finished) {
+    if (_finished) {
         NSString *err = _errorMsg ?: @"sse closed";
         pthread_mutex_unlock(&_mu);
         loom_copy_nsstring_out(err, outBuf, outLen);
@@ -1938,25 +2010,7 @@ static char g_net_kind[16] = "other";
 static int32_t g_net_expensive = 0;
 static int32_t g_net_constrained = 0;
 
-int32_t loom_net_monitor_start(void) {
-    pthread_mutex_lock(&g_net_mu);
-    if (g_net_started) {
-        pthread_mutex_unlock(&g_net_mu);
-        return 0;
-    }
-    nw_path_monitor_t mon = nw_path_monitor_create();
-    dispatch_queue_t q = dispatch_queue_create("dev.loomd.netmon", DISPATCH_QUEUE_SERIAL);
-    if (!mon || !q) {
-        if (mon) {
-            nw_path_monitor_cancel(mon);
-        }
-        pthread_mutex_unlock(&g_net_mu);
-        return -1;
-    }
-    g_net_monitor = mon;
-    g_net_queue = q;
-    g_net_started = 1;
-
+static void loom_net_monitor_attach_locked(nw_path_monitor_t mon, dispatch_queue_t q) {
     nw_path_monitor_set_update_handler(mon, ^(nw_path_t path) {
         nw_path_status_t st = nw_path_get_status(path);
         int32_t sat = (st == nw_path_status_satisfied) ? 1 : 0;
@@ -1988,7 +2042,56 @@ int32_t loom_net_monitor_start(void) {
     });
     nw_path_monitor_set_queue(mon, q);
     nw_path_monitor_start(mon);
+}
+
+int32_t loom_net_monitor_start(void) {
+    pthread_mutex_lock(&g_net_mu);
+    if (g_net_started) {
+        pthread_mutex_unlock(&g_net_mu);
+        return 0;
+    }
+    nw_path_monitor_t mon = nw_path_monitor_create();
+    dispatch_queue_t q = dispatch_queue_create("dev.loomd.netmon", DISPATCH_QUEUE_SERIAL);
+    if (!mon || !q) {
+        if (mon) {
+            nw_path_monitor_cancel(mon);
+        }
+        pthread_mutex_unlock(&g_net_mu);
+        return -1;
+    }
+    g_net_monitor = mon;
+    g_net_queue = q;
+    g_net_started = 1;
+    loom_net_monitor_attach_locked(mon, q);
     pthread_mutex_unlock(&g_net_mu);
+    return 0;
+}
+
+/// Force Network.framework to re-evaluate the active path (e.g. immediately on foreground wake)
+/// without resetting `g_net_generation` so active observers continue monotonically.
+int32_t loom_net_monitor_refresh(void) {
+    pthread_mutex_lock(&g_net_mu);
+    if (!g_net_started) {
+        pthread_mutex_unlock(&g_net_mu);
+        return loom_net_monitor_start();
+    }
+    nw_path_monitor_t fresh = nw_path_monitor_create();
+    if (!fresh) {
+        pthread_mutex_unlock(&g_net_mu);
+        return -1;
+    }
+    nw_path_monitor_t prev = g_net_monitor;
+    dispatch_queue_t q = g_net_queue;
+    if (!q) {
+        q = dispatch_queue_create("dev.loomd.netmon", DISPATCH_QUEUE_SERIAL);
+        g_net_queue = q;
+    }
+    g_net_monitor = fresh;
+    loom_net_monitor_attach_locked(fresh, q);
+    pthread_mutex_unlock(&g_net_mu);
+    if (prev) {
+        nw_path_monitor_cancel(prev);
+    }
     return 0;
 }
 
@@ -2109,6 +2212,7 @@ int32_t loom_device_delete(const char *account) {
     pthread_cond_t _cond;
     BOOL _aborted;
     BOOL _stepDone;
+    uint64_t _stepGen;
     NSString *_stepReply;
 }
 @property(nonatomic,strong) NSURLSession *session;
@@ -2173,11 +2277,14 @@ int32_t loom_device_delete(const char *account) {
     *len = 0;
 
     NSURLSessionWebSocketTask *sock = nil;
+    uint64_t curGen = 0;
     pthread_mutex_lock(&_mu);
     if (_aborted || !_socket) {
         pthread_mutex_unlock(&_mu);
         return -1;
     }
+    _stepGen += 1;
+    curGen = _stepGen;
     _stepDone = NO;
     _stepReply = nil;
     sock = _socket;
@@ -2188,7 +2295,7 @@ int32_t loom_device_delete(const char *account) {
         LoomRendezvous *strong = weakSelf;
         if (!strong) return;
         pthread_mutex_lock(&strong->_mu);
-        if (!strong->_stepDone) {
+        if (strong->_stepGen == curGen && !strong->_stepDone) {
             if (!strong->_aborted) strong->_stepReply = reply;
             strong->_stepDone = YES;
             pthread_cond_broadcast(&strong->_cond);
@@ -2218,11 +2325,17 @@ int32_t loom_device_delete(const char *account) {
     NSString *reply = nil;
     BOOL wasAborted = NO;
     BOOL wasTimeout = NO;
+    uint64_t deadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 5000000000ULL;
     pthread_mutex_lock(&_mu);
-    if (!_stepDone && !_aborted) {
+    while (!_stepDone && !_aborted) {
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (nowNs >= deadlineNs) {
+            break;
+        }
+        uint64_t remNs = deadlineNs - nowNs;
         struct timespec ts;
-        ts.tv_sec = 5;
-        ts.tv_nsec = 0;
+        ts.tv_sec = (time_t)(remNs / 1000000000ULL);
+        ts.tv_nsec = (long)(remNs % 1000000000ULL);
         pthread_cond_timedwait_relative_np(&_cond, &_mu, &ts);
     }
     wasAborted = _aborted;
@@ -2238,7 +2351,10 @@ int32_t loom_device_delete(const char *account) {
     pthread_mutex_unlock(&_mu);
 
     if (wasAborted) return -3;
-    if (wasTimeout) return -2;
+    if (wasTimeout) {
+        [self abortAndClose];
+        return -2;
+    }
     if (!reply) return -1;
     NSData *data = [reply dataUsingEncoding:NSUTF8StringEncoding];
     return loom_copy_bytes_out(data.bytes, data.length, out, len);
