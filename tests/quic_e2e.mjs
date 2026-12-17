@@ -15,8 +15,8 @@ test("Apple QUIC against local WSS and real node", { timeout: 180000 }, async (t
   try {
     for (let i = 0; i < 144; ++i) await file.writeFile(randomBytes(524288));
   } finally { await file.close(); }
-  const app = spawn("sidra", ["test", "--timeout", "150000", "tests/native_probe.sdr"], {
-    cwd: "ios", env: { ...env, MACOSX_DEPLOYMENT_TARGET: "14.0", PROBE_DIR: dir },
+  const app = spawn("sidra", ["test"], {
+    cwd: "ios", env: { ...env, MACOSX_DEPLOYMENT_TARGET: "14.0", PROBE_DIR: dir, LOOM_TEST_FILTER: "native_probe" },
     stdio: ["pipe", "inherit", "inherit"],
   });
   const result = once(app, "exit");

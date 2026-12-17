@@ -38,15 +38,25 @@
 
 1. **macOS deployment target (required)**:
    - Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` on macOS (macOS 27 / Darwin 26 CommandLineTools otherwise tags Mach-O `minos` as `28.0`).
-2. **Re-embed WebUI after `ui/` or `carafe.js` changes**:
+2. **Scoped verification matrix (avoid redundant cross-layer rebuilds)**:
+   - Verify strictly according to changed paths so parallel Workers do not waste CPU on unrelated targets:
+     - **Backend-only changes** (`src/`, `tests/`, `skills/` — no `wire/`, `ui/`, `ios/` edits): run backend `sidra check` + backend `sidra test` (use `LOOM_TEST_FILTER=<suite>` during iteration, full backend `sidra test` before pushing). Skip `ui/` tests, `ios/` tests, `embed_ui.py --build`, and iPhone reinstall.
+     - **iOS-only changes** (`ios/` — no `ui/`, `src/` edits): run `(cd ios && sidra check)` + `(cd ios && sidra test)` (use `LOOM_TEST_FILTER=<suite>` during iteration). Skip WebUI tests, backend tests, and `embed_ui.py --build`.
+     - **UI / Carafe changes** (`ui/`, `carafe.js`): iterate on a single spec via `./scripts/test_ui_spec.sh <spec>` (compiles only that spec, leaving `ui/sidra.toml` untouched) or `LOOM_TEST_FILTER=<suite>` on warm cache; before pushing, run full `(cd ui && sidra test)` + `python3 scripts/embed_ui.py --build` + backend `sidra check` (plus `(cd ios && sidra check)` if shared UI exports/signatures changed).
+     - **Shared protocol/library changes** (`wire/`, `apple/`, `lib/*`): run `sidra check` and `sidra test` for each affected package (and `embed_ui.py --build` if `ui/` is affected).
+3. **Unified single-compile test runners (do not split back into N targets)**:
+   - `sidra.toml` (`tests/all_tests.sdr`), `ui/sidra.toml` (`tests/all_specs.sdr`), and `ios/sidra.toml` (`tests/all_ios_specs.sdr`) each compile the package graph **once** and execute matching suites in isolated parallel subprocesses (`--suite <name>`).
+   - Filter suites with `LOOM_TEST_FILTER=<substr[,substr...]>` (case-insensitive substring match; e.g. `LOOM_TEST_FILTER=router` or `LOOM_TEST_FILTER=store,webui`), cap parallelism with `LOOM_TEST_JOBS=<n>`, or list suites with `--list`.
+   - When adding a new `*_test.sdr` or `*_spec.sdr` suite, export `pub def main()` and register it in `all_tests.sdr` / `all_specs.sdr` / `all_ios_specs.sdr` — never append extra targets to `tests = [...]` in `sidra.toml` (which reintroduces N× redundant serial compilation).
+4. **Re-embed WebUI after `ui/` or `carafe.js` changes**:
    - Whenever you modify `ui/` or sync `~/code/carafe/host/web/carafe.js` into `ui/build/web/host.js` (along with `ui/web/*`), rebuild `ui/build/web/loom_ui.wasm` and run `python3 scripts/embed_ui.py` so `src/ui_assets.sdr` stays in sync.
-3. **SSOT boundary & `skills/loom/SKILL.md` hygiene**:
+5. **SSOT boundary & `skills/loom/SKILL.md` hygiene**:
    - Internal architecture details stay in `AGENTS.md` (single source of truth); `skills/loom/SKILL.md` stays a concise usage/ops cheat sheet (~2–3 KB) containing only stable operational entry points, config/layout pointers, and troubleshooting steps — never architecture wikis, changelogs, UI feature lists, or duplicates of `AGENTS.md` / MCP tool schemas.
    - Whenever CLI commands, top-level `loom.toml` sections, `~/.loom` layout, IM slash commands, or core runtime behavior (e.g. reload, recovery, runner semantics) change, update `skills/loom/SKILL.md` in the **same PR/commit** and run `python3 scripts/embed_skills.py` to regenerate `src/builtin_skill_assets.sdr` (byte-for-byte parity is enforced by `sidra test`).
    - Runtime `ensureStarterSkills` tracks per-file SHA-256 digests in `~/.loom/skills/.starter_hashes.json` and automatically upgrades unmodified starter skills on `loomd` startup/hot-reload while preserving user-modified files untouched.
-4. **Unset inherited `LOOM_*` env vars when running backend tests inside a Worker**:
+6. **Unset inherited `LOOM_*` env vars when running backend tests inside a Worker**:
    - Running `sidra test` inside a Loom Worker inherits `LOOM_TASK_ID`, `LOOM_WORKSPACE`, `LOOM_API_URL`, and `LOOM_API_TOKEN`, which can interfere with offline MCP/config tests. Always wrap backend `sidra test` with `env -u ...` as shown below.
-5. **Reinstall Loom on the paired iPhone after pushing to `main`**
+7. **Reinstall Loom on the paired iPhone after pushing to `main`**
    - After each push to `main` that changes `ui/` or `ios/` or syncs Carafe, hot-reload the local WebUI and run `xcrun devicectl list devices`.
    - If hcyue’s iPhone (`00008150-001A74C23A52401C`) is online and paired (`available (paired)` or `connected`), fast-forward the clean `~/code/loom` checkout to the latest `origin/main`. Rebuild and install from there, verify the signature and confirm the app appears on the device.
    - If the phone is offline or unpaired, report the skipped install and continue delivery.
@@ -54,17 +64,27 @@
 ## Verification Commands
 
 ```sh
-# Backend typecheck
+# Backend typecheck & tests (safe inside Loom Workers)
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
-
-# Backend test suite (safe inside Loom Workers)
 env -u LOOM_TASK_ID -u LOOM_WORKSPACE -u LOOM_API_URL -u LOOM_API_TOKEN \
   MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 
-# Frontend Carafe UI regression tests
+# Fast single-suite backend iteration (comma-separated substrings supported)
+LOOM_TEST_FILTER=store env -u LOOM_TASK_ID -u LOOM_WORKSPACE -u LOOM_API_URL -u LOOM_API_TOKEN \
+  MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+
+# Frontend Carafe UI regression tests (unified single-compile runner)
 (cd ui && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test)
 
-# Rebuild & embed WebUI (after ui/ or carafe.js changes)
+# Fast single-spec UI iteration (warm filter OR isolated single-spec compile)
+(cd ui && LOOM_TEST_FILTER=tasks MACOSX_DEPLOYMENT_TARGET=14.0 sidra test)
+./scripts/test_ui_spec.sh tasks_execution_spec
+
+# iOS typecheck & tests (unified single-compile runner; supports LOOM_TEST_FILTER=...)
+(cd ios && MACOSX_DEPLOYMENT_TARGET=14.0 sidra check)
+(cd ios && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test)
+
+# Rebuild & embed WebUI (only after ui/ or carafe.js changes)
 MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build
 
 # The dev watcher and CF deployment use --build --shell-only. Do not copy the
