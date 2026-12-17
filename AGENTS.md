@@ -8,7 +8,7 @@
    - Backend (`src/*.sdr`) serves HTTP/SSE (`webui.sdr`, `webui/`), manages Router/Spaces/Tasks/Triggers/Jobs/IM, and embeds the compiled WebUI in `src/ui_assets.sdr` and starter skills in `src/builtin_skill_assets.sdr`.
    - Frontend (`ui/src/*.sdr`, `ui/web/*`) builds to WasmGC (`ui/build/web/loom_ui.wasm`) using Carafe (`~/code/carafe`).
 2. **Flat Plain-File Persistence (`~/.loom`)**:
-   - No database or external daemon required: `loom.toml`, `WORKSPACE_MEMORY.md`, `spaces.json`, `spaces/<id>/MEMORY.md`, `sessions/*.jsonl`, `tasks/*.json`, `skills/<id>/SKILL.md`, `artifacts/`, `workspaces/`, `worktrees/`, and `jobs/`.
+   - No database or external daemon required: `loom.toml`, `WORKSPACE_MEMORY.md`, `spaces.json`, `spaces/<id>/MEMORY.md`, `sessions/*.jsonl`, `tasks/*.json`, `skills/<id>/SKILL.md`, `artifacts/`, `workspaces/`, and `jobs/`.
    - CLI Workers do **not** use dedicated Memory/Skill MCP tools — they read and edit plain Markdown files directly when needed.
 3. **Flat Content, Floating Surfaces & Clean Typography**:
    - **Flat content** must stay frameless and shadow-free. Structure lists, metrics, charts and settings with whitespace, typography and subtle separators. Use solid fills and no gradients anywhere.
@@ -26,7 +26,7 @@
 ## Concurrent Worktree & Main Merge Workflow
 
 1. **Isolate concurrent edits with `git worktree`**:
-   - Keep `~/code/loom` clean on `main`. Do not edit directly in the main checkout when concurrent tasks may be running; work in an isolated `git worktree` (e.g. Loom's auto-created worktree or `git -C ~/code/loom worktree add -b <branch> <dir> origin/main`).
+   - Keep `~/code/loom` clean on `main`. Do not edit directly in the main checkout when concurrent tasks may be running; work in an isolated `git worktree` (e.g. `git -C ~/code/loom worktree add -b <branch> <dir> origin/main`).
 2. **Rebase before landing**:
    - Always run `git fetch origin main && git rebase origin/main` before merging/pushing.
    - Do not clobber concurrent `src/ui_assets.sdr` updates: if your change did not touch `ui/`, leave `src/ui_assets.sdr` untouched; if you touched `ui/`, rebuild `loom_ui.wasm` and re-run `python3 scripts/embed_ui.py` after rebasing.

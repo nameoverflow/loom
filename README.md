@@ -9,7 +9,7 @@ Single native binary, plain local files, no Docker or database.
 ## How it works
 
 - **One continuous thread, grouped by Topics.** Instead of juggling dozens of forgotten "New Chat" tabs, you talk to Loom in a single ongoing conversation that never blocks. Separate distinct domains into Spaces when needed, and let Topics organize related messages and tasks automatically.
-- **Background tasks with real CLI agents.** Loom runs the coding CLIs already on your machine (`claude`, `codex`, `agy`, `pi`) in parallel, each in its own isolated `git worktree` so edits never collide. Tasks stream live output, pause cleanly when they need a decision, and resume right where they left off. Bring your own subscriptions or configure an optional pay-per-use API fallback.
+- **Background tasks with real CLI agents.** Loom runs the coding CLIs already on your machine (`claude`, `codex`, `agy`, `pi`) in parallel, each with its own workspace (`~/.loom/workspaces/<tid>`) or an explicit working directory. Tasks stream live output, pause cleanly when they need a decision, and resume right where they left off. Bring your own subscriptions or configure an optional pay-per-use API fallback.
 - **Connect from anywhere, peer-to-peer.** Open the built-in WebUI locally, or pair [app.loomd.dev](https://app.loomd.dev) and the native iOS/macOS apps directly to your machine with `loom pair`. Traffic goes straight over WebRTC or QUIC — no public IP, port forwarding, or cloud relay.
 - **Chat apps & scheduled triggers.** Steer tasks from WeChat, Telegram, Slack, Feishu, or WeCom, including zero-token slash commands (`/status`, `/tasks`, `/cancel`, `/bind`). Schedule one-shot reminders, cron jobs, or shell-guarded watchers that run a local check at zero token cost and only wake an agent when output changes.
 
@@ -143,8 +143,7 @@ Everything lives as plain files under `~/.loom` (override with `loom --data <dir
 ├── sessions/*.jsonl       # Append-only conversation and task transcripts
 ├── tasks/*.json           # Task state, metadata, and trigger schedules
 ├── skills/<id>/SKILL.md   # Local Markdown skills (hot-reloaded every turn)
-├── workspaces/            # Per-task scratch directories
-├── worktrees/             # Isolated git worktrees for parallel coding tasks
+├── workspaces/            # Per-task neutral working directories
 ├── artifacts/             # Attachments and oversized tool outputs
 └── jobs/                  # Persistent background shell job logs
 ```
