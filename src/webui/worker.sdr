@@ -1,23 +1,23 @@
 /// WebUI Accounts, IM, Worker MCP HTTP, P2P/QUIC P2P, Dev Supervisor, Dev HMR, and Shim reattach (`webui.worker`).
 
 use std.codec.{Value, VArr, VBool, VInt, VNull, VObj, VStr}
-use std.conc.{MVar, atomicAdd, atomicNew, atomicStore, chanSend, mvarNew, mvarPut, mvarTake, spawn}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanSend, mvarNew, mvarPut, mvarTake, spawn}
 use std.control.{findMap, forEach}
 use std.list.{listAppend, listLen, listMap, listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, strStartsWith, strTrim}
-use sys.fs.{fileExists, fileMtimeMs, fileSize, mkdirAll, writeFile}
+use sys.fs.{fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, writeFile}
 use sys.time.{nowMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use loom_wire.*
 use web_sdr.core.{ApiError, BadRequest, BodyBytes, BodyStream, BodyText, Forbidden, Get, Head, Internal, Layer, NotFound, Path, Post, Request, Response, Router, State, headersGet, headersHas, headersSet, immBytesToString, responseJsonRaw, responseSetHeader, sseEvent, stringToImmBytes}
-use web_sdr.hmr.{HmrConfig, HmrHub, hmrConfig, hmrHubConfig, hmrHubVersion}
+use web_sdr.hmr.{HmrBuildErr, HmrBuildOk, HmrConfig, HmrHub, hmrConfig, hmrHubConfig, hmrHubNew, hmrHubVersion, hmrStart, hmrStop, hmrTriggerBuild}
 use types.*
 use codec.{optOr}
 use store.{AccountUpsertPatch, appendNotification, deleteAccountFromConfig, ensureLayout, findSpace, loadConfig, loadImBindings, loadTask, parseCardOptionsList, removeImBinding, upsertAccountInConfig, upsertImBinding, upsertImSpaceBinding, valBool, valField, valInt, valStr, valStrList}
 use runtime.{RuntimeHub, advanceSpaceRouterSeenUserSeq, bumpHubVersion, claimSpaceRouterActorAt, consumeTaskCancelledByRouter, detachHubOnDrain, endPendingEventDispatch, enqueueOrClaimTaskActorWithSeq, finishOrContinueSpaceRouterActor, getSpaceRouterTurnContext, hubAccountPool, hubDevBusySnapshot, hubVersion, isHubDraining, markSpaceRouterShimHosted, markTaskShimHosted, markTaskWorkerLiveAt, setTaskProgress, withSpaceChatLock, withTaskLock}
 use shim.{ShimCustom, ShimMeta, ShimRouter, ShimWorker, cleanupStaleRunnersExcluding, isOsPidAlive, listRunnerIds, loadShimCtx, loadShimMeta, runnerCtxPath, runnerMetaPath, shimLogHasExitEvent, shimStatus}
-use dev_supervisor.{requestForceReload}
+use dev_supervisor.{isUiBuildFresh, requestForceReload, scanUiSources}
 use accounts.{clearAccountRuntimeCache, inspectAccounts, refreshAllAccounts, refreshOneAccount, removeAccountFromPool, resetAccountCooldown}
 use im_send.{findImChannel, mergeSavedWeChatChannels, safeWeChatChannelName, sendImOutboundWithFiles, updateImChannelDefaultSpace, wechatCredsToChannelConfig}
 use im.{FeishuChallenge, FeishuIgnore, FeishuMessage, FeishuUnauthorized, ImDeduped, ImDenied, ImDispatched, ImEmpty, ImInboundMsg, WeChatLoginPoll, WeChatQrStart, handleImInbound, lookupTaskImRoute, notifyImTaskLine, parseFeishuEvent, resolveImChannelDefaultSpace, startChannelWorkerIfNeeded, wechatPollLoginWithSpace, wechatStartLogin}
@@ -853,6 +853,107 @@ pub def seedDevStaticShellIfMissing(uiDir: String): Void = {
     seedFileIfMissing(pathJoin(staticDir, "pair.mjs"), uiPairMjs());
     seedFileIfMissing(pathJoin(staticDir, "nodes.mjs"), uiNodesMjs());
     seedFileIfMissing(pathJoin(staticDir, "p2p.js"), uiP2pJs())
+}
+
+
+/// Non-blocking HMR startup handle prepared before binding HTTP.
+/// Initial WasmGC builds run asynchronously AFTER the HTTP listener is ready so
+/// `/api/health` is never delayed by slow UI compilation under load.
+pub data PreparedHmr {
+    PreparedHmr {
+        hub: HmrHub,
+        uiDir: String,
+        needsInitialBuild: Bool,
+        lifecycleLock: MVar Bool,
+    }
+}
+
+
+/// Prepare an `HmrHub` for `rawDir` without executing any blocking UI build.
+/// Seeds missing dev static shell files from embedded assets and checks freshness only.
+pub def prepareHmrHubForUiDir(rawDir: String): Result PreparedHmr String = {
+    let uiDir = if (strTrim(rawDir) != "") strTrim(rawDir) else "ui";
+    if (!isDir(uiDir) || !fileExists(pathJoin(uiDir, "sidra.toml"))) {
+        Err("HMR mode requires a Loom UI directory containing sidra.toml (pass --ui-dir <path>): " + uiDir)
+    } else {
+        seedDevStaticShellIfMissing(uiDir);
+        let hmrCfg = loomUiHmrConfig(uiDir);
+        let hub = hmrHubNew(hmrCfg);
+        let needsBuild = !isUiBuildFresh(uiDir);
+        Ok(PreparedHmr {
+            hub: hub,
+            uiDir: uiDir,
+            needsInitialBuild: needsBuild,
+            lifecycleLock: mvarNew(false),
+        })
+    }
+}
+
+
+def startHmrWatcherIfNotStopped(hub: HmrHub, lifecycleLock: MVar Bool, shutdownFlag: AtomicInt): Void = {
+    let stopped = mvarTake(lifecycleLock);
+    if (!stopped && atomicLoad(shutdownFlag) == 0) {
+        hmrStart(hub)
+    };
+    mvarPut(lifecycleLock, stopped)
+}
+
+
+/// Start the HMR watcher immediately when the disk UI build is fresh, or run the initial
+/// build asynchronously in the background (re-checking UI source fingerprints for mid-build
+/// edits) before starting the steady-state watcher. Never blocks the caller.
+pub def startHmrHubWithAsyncInitialBuild(
+    hub: HmrHub,
+    uiDir: String,
+    needsInitialBuild: Bool,
+    lifecycleLock: MVar Bool,
+    shutdownFlag: AtomicInt,
+): Void = {
+    if (!needsInitialBuild) {
+        printLn("Loom HMR: reusing fresh Carafe WasmGC UI build in " + uiDir);
+        startHmrWatcherIfNotStopped(hub, lifecycleLock, shutdownFlag)
+    } else {
+        printLn("Loom HMR: serving existing/embedded UI immediately; rebuilding Carafe WasmGC UI in background from " + uiDir + " ...");
+        let _ = spawn(() -> {
+            let keepGoing = cell true;
+            let attempt = cell 0;
+            while (@keepGoing && atomicLoad(shutdownFlag) == 0) {
+                let preFp = scanUiSources(uiDir);
+                attempt <- @attempt + 1;
+                match hmrTriggerBuild(hub, [], false) {
+                    HmrBuildOk { version, durationMs, fullReload: _ } ->
+                        printLn("Loom HMR: background UI build ready (v" + intToStr(version) + ", " + intToStr(durationMs) + "ms)"),
+                    HmrBuildErr { version: _, durationMs, message } ->
+                        printLn("Loom HMR: background UI build failed (" + intToStr(durationMs) + "ms) — serving error overlay until fixed:\n" + message),
+                };
+                if (atomicLoad(shutdownFlag) != 0) {
+                    keepGoing <- false
+                } else {
+                    let postFp = scanUiSources(uiDir);
+                    if (postFp != preFp && @attempt < 3) {
+                        printLn("Loom HMR: UI sources changed during initial build — rebuilding...")
+                    } else {
+                        keepGoing <- false
+                    }
+                }
+            };
+            startHmrWatcherIfNotStopped(hub, lifecycleLock, shutdownFlag)
+        });
+        ()
+    }
+}
+
+
+pub def startPreparedHmrAsync(prep: PreparedHmr, shutdownFlag: AtomicInt): Void =
+    startHmrHubWithAsyncInitialBuild(prep.hub, prep.uiDir, prep.needsInitialBuild, prep.lifecycleLock, shutdownFlag)
+
+
+/// Stop an HMR hub serialized against async watcher startup so a late background build can
+/// never revive the watcher after shutdown has begun.
+pub def stopPreparedHmr(prep: PreparedHmr): Void = {
+    let _ = mvarTake(prep.lifecycleLock);
+    hmrStop(prep.hub);
+    mvarPut(prep.lifecycleLock, true)
 }
 
 
