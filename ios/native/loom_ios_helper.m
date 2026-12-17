@@ -3159,6 +3159,12 @@ int32_t loom_apple_system_lang(uint8_t **out_buf, int32_t *out_len) {
     }
 }
 
+int32_t loom_apple_tz_offset_min(void) {
+    @autoreleasepool {
+        return (int32_t)([[NSTimeZone localTimeZone] secondsFromGMT] / 60);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5b. Apple On-Demand CJK Font Cache Primitives (iOS & macOS)
 // ---------------------------------------------------------------------------
