@@ -1,0 +1,675 @@
+/// Deterministic regression tests for iOS Node Picker keepalive & session lifecycle:
+/// - Opening picker (`ShowPicker(false)`) keeps active `DirectRuntime`, QUIC/P2P/Fallback link, and UI alive.
+/// - Closing picker (`onClose`) or tapping the healthy active node resumes immediately with zero redial/probe.
+/// - Tapping another node, cancelling mid-dial, and returning preserves the original live session.
+/// - Real node switch (`OpenPaired` / `OpenNode` / `OpenOffline` for another node), explicit logout (`ShowPicker(true)`),
+///   and deleting the active node (`onRemove`) properly tear down the old mount and hide Back.
+/// - Editing active node alias / `fallbackUrl` updates `activeProfile`, `returnProfile`, and live `Paired.profile`.
+/// - Foreground/background lifecycle events while picker overlay is open keep the active session healthy.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listLen, listFilter, listMap}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use sys.time.{monotonicMs, sleepMs}
+use net.quic.{
+    QuicServer, quicServerBind, quicServerAcceptConn, quicServerLocalPort, quicServerFingerprint, quicServerClose,
+    quicConnect, quicConnOpenStream, quicConnAcceptStream, quicConnClose,
+    quicStreamRead, quicStreamWrite, quicStreamConclude, quicStreamClose
+}
+use carafe.{peek, (:=)}
+use loom_wire.node_protocol.{NodeProfile, NodeScope, normalizeFallbackUrl}
+use loom_apple.candidates.{Candidate}
+use loom_apple.identity.{Identity, seconds}
+use loom_apple.pair.{Profile}
+use loom_apple.signal.{Negotiated}
+use loom_apple.session.{Link, usable, close}
+use loom_ui.views.nodes.{NodePickerState, NodePickerCallbacks}
+use transport.state.{newTransportCore, loadLoomIosConfig}
+use transport.session.{
+    ActiveLink, QuicActive, FallbackActive, FallbackLink,
+    startPairedActiveCancelable, startPairedActiveOfflineWithTiming,
+    currentActive, snapshot, foreground, pairedProfile, updatePairedProfile, closeActiveLink
+}
+use transport.direct.{DirectRuntime, closeDirect}
+use picker_session.{
+    MountCommand, ShowPicker, OpenNode, OpenPaired, OpenOffline,
+    PickerRowTapAction, ResumeActiveSession, DialSelectedNode,
+    PickerOfflineTapAction, ResumeActiveOffline, MountTargetOffline,
+    PickerCloseAction, DismissPickerOverlay, FallbackOpenOffline, IgnoreClose,
+    MountCommandPlan, PlanKeepAliveOverlay, PlanTeardownToStandalonePicker, PlanReplaceMount,
+    PickerSessionState, PickerMountOps, pickerSessionNew,
+    isActiveRuntimeHealthy, decideNodeTap, decideOpenOffline, decidePickerClose, planMountCommand,
+    buildPickerUi, executeMountCommand
+}
+
+def profA(): NodeProfile = NodeProfile {
+    nodeId: "ln1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    deviceId: "ld1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    alias: "Studio Mac",
+    origin: "wss://signal.loomd.dev/v1/ws",
+    fallbackUrl: "",
+}
+
+def profB(): NodeProfile = NodeProfile {
+    nodeId: "ln1_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    deviceId: "ld1_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    alias: "Office Mini",
+    origin: "wss://signal.loomd.dev/v1/ws",
+    fallbackUrl: "",
+}
+
+def profLegacy(): NodeProfile = NodeProfile {
+    nodeId: "legacy_0123456789abcdef0123456789abcdef",
+    deviceId: "fedcba9876543210fedcba9876543210",
+    alias: "Home LAN",
+    origin: "https://loom.home.arpa:7420",
+    fallbackUrl: "",
+}
+
+def dummyAppleProfile(nodeId: String, devId: String): Profile = Profile {
+    node: nodeId,
+    url: "wss://signal.loomd.dev/v1/ws",
+    ed: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+    box: "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+    epoch: 1,
+    stuns: Nil,
+    device: Identity {
+        id: devId,
+        ed: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        box: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        signing: "0123456789abcdef0123456789abcdef",
+        decrypt: "0123456789abcdef0123456789abcdef",
+    },
+}
+
+def startVersionQuicServer(): (QuicServer, MVar Bool) = {
+    let srv = match quicServerBind("127.0.0.1", 0, "loom-quic/2") {
+        Ok(s) -> s,
+        Err(e) -> panic("quicServerBind failed: " + e),
+    };
+    let stopBox = mvarNew(false);
+    let _ = spawn(() -> {
+        while (!mvarRead(stopBox)) {
+            match quicServerAcceptConn(srv, 40) {
+                Ok(Some(conn)) -> {
+                    let _ = spawn(() -> {
+                        let done = cell false;
+                        while (!@done && !mvarRead(stopBox)) {
+                            match quicConnAcceptStream(conn, 40) {
+                                Ok(Some(st)) -> {
+                                    let _ = spawn(() -> {
+                                        let _ = quicStreamRead(st, 4096);
+                                        let body = "{\"version\":1}";
+                                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n" + body;
+                                        let _ = quicStreamWrite(st, resp);
+                                        let _ = quicStreamConclude(st);
+                                        quicStreamClose(st)
+                                    });
+                                    ()
+                                },
+                                Ok(None) -> (),
+                                Err(_) -> done <- true,
+                            }
+                        };
+                        quicConnClose(conn)
+                    });
+                    ()
+                },
+                _ -> (),
+            }
+        }
+    });
+    (srv, stopBox)
+}
+
+def makeMockLink(srv: QuicServer, p: NodeProfile, sid: String): Link = {
+    let port = quicServerLocalPort(srv);
+    let fp = quicServerFingerprint(srv);
+    let conn = match quicConnect("127.0.0.1", port, "loom-quic/2", fp, 2000) {
+        Ok(c) -> c,
+        Err(e) -> panic("quicConnect failed: " + e),
+    };
+    let st = match quicConnOpenStream(conn) {
+        Ok(s) -> s,
+        Err(e) -> panic("quicConnOpenStream failed: " + e),
+    };
+    let ep = Candidate { kind: "host", ip: "192.168.2.144", port: port, delay: 0 };
+    Link {
+        endpoint: ep,
+        conn: conn,
+        stream: st,
+        negotiated: Negotiated {
+            profile: dummyAppleProfile(p.nodeId, p.deviceId),
+            sid: sid,
+            c: "cccccccccccccccccccccc",
+            s: "ssssssssssssssssssssss",
+            prev: "",
+            pairing: false,
+            fp: fp,
+            targets: [ep],
+        },
+        boot: "boot-live",
+        path: "lan-quic",
+        fallbackUrl: "",
+        rtt: 4,
+        previous: mvarNew(""),
+        renewed: atomicNew(monotonicMs()),
+        renewedSec: atomicNew(seconds()),
+        closed: atomicNew(0),
+    }
+}
+
+def makeMockFallbackLink(p: NodeProfile, origin: String): FallbackLink = FallbackLink {
+    origin: origin,
+    sid: mvarNew("sid_fb"),
+    boot: "boot-fb",
+    rtt: 35,
+    profile: dummyAppleProfile(p.nodeId, p.deviceId),
+    cfClientId: "",
+    cfClientSecret: "",
+    cfCookie: mvarNew(""),
+    renewed: atomicNew(monotonicMs()),
+    renewedSec: atomicNew(seconds()),
+    closed: atomicNew(0),
+}
+
+def makeLivePairedRuntime(p: NodeProfile, link: ActiveLink): DirectRuntime = {
+    let core = newTransportCore(loadLoomIosConfig());
+    let alive = atomicNew(1);
+    let sess = startPairedActiveCancelable(p, link, core, alive, (_, _) -> Err("no redial expected"));
+    DirectRuntime {
+        session: Some(sess),
+        scope: NodeScope { nodeId: p.nodeId, deviceId: p.deviceId, alias: p.alias, epoch: 1, embedded: false },
+        core: core,
+        alive: alive,
+        downloads: cell Nil,
+        mediaCallbacks: cell Nil,
+        textures: cell Nil,
+        pickRequests: cell Nil,
+        inFlightImages: mvarNew(Nil),
+    }
+}
+
+def makeOfflinePairedRuntime(p: NodeProfile): DirectRuntime = {
+    let core = newTransportCore(loadLoomIosConfig());
+    let alive = atomicNew(1);
+    let sess = startPairedActiveOfflineWithTiming(p, core, alive, false, 6000, 6000, (_, _) -> Err("offline"));
+    DirectRuntime {
+        session: Some(sess),
+        scope: NodeScope { nodeId: p.nodeId, deviceId: p.deviceId, alias: p.alias, epoch: 1, embedded: false },
+        core: core,
+        alive: alive,
+        downloads: cell Nil,
+        mediaCallbacks: cell Nil,
+        textures: cell Nil,
+        pickRequests: cell Nil,
+        inFlightImages: mvarNew(Nil),
+    }
+}
+
+def makeLegacyRuntime(p: NodeProfile): DirectRuntime = DirectRuntime {
+    session: None,
+    scope: NodeScope { nodeId: p.nodeId, deviceId: p.deviceId, alias: p.alias, epoch: 1, embedded: false },
+    core: newTransportCore(loadLoomIosConfig()),
+    alive: atomicNew(1),
+    downloads: cell Nil,
+    mediaCallbacks: cell Nil,
+    textures: cell Nil,
+    pickRequests: cell Nil,
+    inFlightImages: mvarNew(Nil),
+}
+
+data Harness {
+    coord: PickerSessionState,
+    activeRt: Cell (Option DirectRuntime),
+    hasStore: Cell Bool,
+    storeHealthy: Cell Bool,
+    persistOk: Cell Bool,
+    rows: Cell (List NodeProfile),
+    overlayOpen: Cell Bool,
+    overlayUi: Cell (Option (NodePickerState, NodePickerCallbacks)),
+    standaloneUi: Cell (Option (NodePickerState, NodePickerCallbacks)),
+    persistCount: Cell Int,
+    stopCount: Cell Int,
+    disposeCount: Cell Int,
+    blurCount: Cell Int,
+    standaloneCount: Cell Int,
+    resetOverlayCount: Cell Int,
+    pairedDialCount: Cell Int,
+    lastDialTargetId: Cell String,
+    legacyProbeCount: Cell Int,
+    cancelCount: Cell Int,
+    closedLinkCount: Cell Int,
+    removedCredId: Cell String,
+    clearLastActiveCount: Cell Int,
+    mutatedProfiles: Cell (List NodeProfile),
+    scheduledCmd: Cell (Option MountCommand),
+    mountedCmd: Cell (Option MountCommand),
+}
+
+def makeHarness(initialRt: Option DirectRuntime, initialProfile: Option NodeProfile, initialRows: List NodeProfile): (Harness, PickerMountOps) = {
+    let coord = pickerSessionNew();
+    coord.activeProfile <- initialProfile;
+    coord.returnProfile <- initialProfile;
+    let h = Harness {
+        coord: coord,
+        activeRt: cell initialRt,
+        hasStore: cell (match initialRt { Some(_) -> true, None -> false }),
+        storeHealthy: cell true,
+        persistOk: cell true,
+        rows: cell initialRows,
+        overlayOpen: cell false,
+        overlayUi: cell None,
+        standaloneUi: cell None,
+        persistCount: cell 0,
+        stopCount: cell 0,
+        disposeCount: cell 0,
+        blurCount: cell 0,
+        standaloneCount: cell 0,
+        resetOverlayCount: cell 0,
+        pairedDialCount: cell 0,
+        lastDialTargetId: cell "",
+        legacyProbeCount: cell 0,
+        cancelCount: cell 0,
+        closedLinkCount: cell 0,
+        removedCredId: cell "",
+        clearLastActiveCount: cell 0,
+        mutatedProfiles: cell Nil,
+        scheduledCmd: cell None,
+        mountedCmd: cell None,
+    };
+    let ops = PickerMountOps {
+        hasActiveMount: () -> match @h.activeRt { Some(_) -> true, None -> false },
+        hasActiveStore: () -> @h.hasStore,
+        isActiveHealthy: () -> match @h.activeRt {
+            Some(rt) -> isActiveRuntimeHealthy(rt, @h.storeHealthy),
+            None -> false,
+        },
+        activeNodeId: () -> match @h.activeRt {
+            Some(rt) -> rt.scope.nodeId,
+            None -> "",
+        },
+        persistActive: () -> {
+            h.persistCount <- @h.persistCount + 1;
+            @h.persistOk
+        },
+        stopActiveMount: () -> {
+            h.stopCount <- @h.stopCount + 1;
+            match @h.activeRt {
+                Some(rt) -> closeDirect(rt),
+                None -> (),
+            };
+            h.activeRt <- None
+        },
+        disposeActiveUi: () -> {
+            h.disposeCount <- @h.disposeCount + 1;
+            h.hasStore <- false
+        },
+        blurUi: () -> { h.blurCount <- @h.blurCount + 1 },
+        openOverlay: (st, cb) -> {
+            h.overlayOpen <- true;
+            h.overlayUi <- Some((st, cb))
+        },
+        closeOverlay: () -> {
+            h.overlayOpen <- false
+        },
+        resetOverlay: () -> {
+            h.resetOverlayCount <- @h.resetOverlayCount + 1;
+            h.overlayOpen <- false;
+            h.overlayUi <- None
+        },
+        isOverlayOpen: () -> @h.overlayOpen,
+        showStandalone: (st, cb) -> {
+            h.standaloneCount <- @h.standaloneCount + 1;
+            h.standaloneUi <- Some((st, cb))
+        },
+        mountNode: cmd -> {
+            h.mountedCmd <- Some(cmd)
+        },
+        closePendingLink: al -> {
+            h.closedLinkCount <- @h.closedLinkCount + 1;
+            closeActiveLink(al)
+        },
+        removeCredentials: nid -> { h.removedCredId <- nid },
+        clearLastActiveNode: () -> { h.clearLastActiveCount <- @h.clearLastActiveCount + 1 },
+        onActiveProfileMutated: updated -> {
+            h.mutatedProfiles <- Cons(updated, @h.mutatedProfiles);
+            match @h.activeRt {
+                Some(rt) -> match rt.session {
+                    Some(sess) -> updatePairedProfile(sess, updated),
+                    None -> (),
+                },
+                None -> (),
+            }
+        },
+        loadRows: () -> Ok(@h.rows),
+        renameRow: (p, newAlias) -> {
+            let next = listMap(@h.rows, (r: NodeProfile) -> if (r.nodeId == p.nodeId) NodeProfile { ..r, alias: newAlias } else r);
+            h.rows <- next;
+            Ok(next)
+        },
+        updateFallbackRow: (p, rawFb) -> {
+            let norm = normalizeFallbackUrl(rawFb);
+            let next = listMap(@h.rows, (r: NodeProfile) -> if (r.nodeId == p.nodeId) NodeProfile { ..r, fallbackUrl: norm } else r);
+            h.rows <- next;
+            Ok(next)
+        },
+        forgetRow: (p, curRows) -> {
+            h.rows <- listFilter(curRows, (r: NodeProfile) -> r.nodeId != p.nodeId);
+            Ok(())
+        },
+        startPairedDial: (sel, _, _, _, _, st) -> {
+            h.pairedDialCount <- @h.pairedDialCount + 1;
+            h.lastDialTargetId <- match sel { Some(p) -> p.nodeId, None -> "" };
+            st.busy := true;
+            st.connectingId := @h.lastDialTargetId
+        },
+        startLegacyProbe: (p, _, st) -> {
+            h.legacyProbeCount <- @h.legacyProbeCount + 1;
+            h.lastDialTargetId <- p.nodeId;
+            st.busy := true;
+            st.connectingId := p.nodeId
+        },
+        startLegacyConnect: (_, _, _, _, _) -> (),
+        cancelDials: () -> { h.cancelCount <- @h.cancelCount + 1 },
+        scheduleCmd: cmd -> { h.scheduledCmd <- Some(cmd) },
+        getCredential: _ -> "tok",
+        isPairedProfile: p -> p.nodeId != profLegacy().nodeId,
+    };
+    (h, ops)
+}
+
+def testPureDecisions(): Void = {
+    let a = profA();
+    let b = profB();
+    assert(planMountCommand(true, true, true, false) == PlanKeepAliveOverlay);
+    assert(planMountCommand(true, true, true, true) == PlanTeardownToStandalonePicker);
+    assert(planMountCommand(false, false, true, false) == PlanTeardownToStandalonePicker);
+    assert(planMountCommand(true, false, true, false) == PlanTeardownToStandalonePicker);
+    assert(planMountCommand(true, true, false, false) == PlanReplaceMount);
+
+    assert(decideNodeTap(Some(a), true, a) == ResumeActiveSession);
+    assert(decideNodeTap(Some(a), false, a) == DialSelectedNode);
+    assert(decideNodeTap(Some(a), true, b) == DialSelectedNode);
+    assert(decideNodeTap(None, false, a) == DialSelectedNode);
+
+    assert(decideOpenOffline(Some(a), true, a) == ResumeActiveOffline);
+    assert(decideOpenOffline(Some(a), true, b) == MountTargetOffline);
+    assert(decideOpenOffline(Some(a), false, a) == MountTargetOffline);
+
+    assert(decidePickerClose(true, Some(a)) == DismissPickerOverlay);
+    assert(decidePickerClose(false, Some(a)) == FallbackOpenOffline(a));
+    assert(decidePickerClose(false, None) == IgnoreClose)
+}
+
+/// 1. Opening picker (`ShowPicker(false)`) keeps active QUIC/P2P session & link alive,
+///    and closing via Back (`onClose`) or tapping the healthy same node resumes with zero redial.
+def testKeepAliveEnterCloseAndSameNodeTap(srv: QuicServer): Void = {
+    let a = profA();
+    let b = profB();
+    let link = makeMockLink(srv, a, "sid-keepalive-a");
+    let rt = makeLivePairedRuntime(a, QuicActive(link));
+    let (h, ops) = makeHarness(Some(rt), Some(a), [a, b]);
+
+    // ShowPicker(false) opens overlay while keeping rt, link, and UI alive
+    executeMountCommand(h.coord, ops, ShowPicker(false));
+    assert(@h.overlayOpen);
+    assert(@h.stopCount == 0);
+    assert(@h.disposeCount == 0);
+    assert(@h.standaloneCount == 0);
+    assert(@h.persistCount == 1);
+    assert(atomicLoad(rt.alive) == 1);
+    assert(usable(link));
+    assert(match rt.session { Some(s) -> match currentActive(s) { Some(_) -> true, None -> false }, None -> false });
+
+    // Back button (`onClose`) dismisses overlay without stopMount / redial / OpenOffline
+    let (st1, cb1) = match @h.overlayUi { Some(pair) -> pair, None -> panic("expected overlayUi") };
+    assert(peek(st1.activeId) == a.nodeId);
+    match cb1.onClose {
+        Some(closeFn) -> closeFn(),
+        None -> panic("expected onClose to be Some for active mount"),
+    };
+    assert(!(@h.overlayOpen));
+    assert(@h.stopCount == 0);
+    assert(@h.pairedDialCount == 0);
+    assert(@h.legacyProbeCount == 0);
+    assert(match @h.scheduledCmd { None -> true, Some(_) -> false });
+    assert(atomicLoad(rt.alive) == 1 && usable(link));
+
+    // Re-open picker and tap the SAME healthy node -> resumes immediately with zero redial
+    executeMountCommand(h.coord, ops, ShowPicker(false));
+    assert(@h.overlayOpen);
+    let (_, cb2) = match @h.overlayUi { Some(pair) -> pair, None -> panic("expected overlayUi 2") };
+    (cb2.onOpen)(a);
+    assert(!(@h.overlayOpen));
+    assert(@h.stopCount == 0);
+    assert(@h.pairedDialCount == 0);
+    assert(@h.legacyProbeCount == 0);
+    assert(atomicLoad(rt.alive) == 1 && usable(link));
+
+    // Tapping another node, cancelling mid-dial, and tapping Back preserves node A intact!
+    executeMountCommand(h.coord, ops, ShowPicker(false));
+    let (st3, cb3) = match @h.overlayUi { Some(pair) -> pair, None -> panic("expected overlayUi 3") };
+    (cb3.onOpen)(b);
+    assert(@h.pairedDialCount == 1);
+    assert(@h.lastDialTargetId == b.nodeId);
+    assert(peek(st3.busy));
+    assert(@h.stopCount == 0 && atomicLoad(rt.alive) == 1 && usable(link));
+    (cb3.onCancelConnect)();
+    assert(!peek(st3.busy));
+    assert(peek(st3.connectingId) == "");
+    match cb3.onClose { Some(fn) -> fn(), None -> panic("expected onClose") };
+    assert(!(@h.overlayOpen));
+    assert(@h.stopCount == 0 && atomicLoad(rt.alive) == 1 && usable(link));
+
+    closeDirect(rt)
+}
+
+/// 2. Health checks across Fallback HTTPS, offline paired, revoked paired, and legacy nodes.
+def testHealthChecksAndOfflineSameNodeResume(): Void = {
+    let a = profA();
+    let leg = profLegacy();
+
+    // A. Healthy FallbackActive paired node -> tapping same node resumes with zero redial
+    let fb = makeMockFallbackLink(a, "https://loom.example.com");
+    let rtFb = makeLivePairedRuntime(a, FallbackActive(fb));
+    assert(isActiveRuntimeHealthy(rtFb, true));
+    let (hFb, opsFb) = makeHarness(Some(rtFb), Some(a), [a]);
+    executeMountCommand(hFb.coord, opsFb, ShowPicker(false));
+    let (_, cbFb) = match @hFb.overlayUi { Some(pair) -> pair, None -> panic("expected fb overlay") };
+    (cbFb.onOpen)(a);
+    assert(!(@hFb.overlayOpen));
+    assert(@hFb.pairedDialCount == 0);
+    assert(@hFb.stopCount == 0);
+    closeDirect(rtFb);
+
+    // B. Offline paired node (`currentActive == None`) -> tapping same node DOES redial;
+    //    clicking "View cached offline" for the same active node resumes without teardown!
+    let rtOff = makeOfflinePairedRuntime(a);
+    assert(!isActiveRuntimeHealthy(rtOff, true));
+    let (hOff, opsOff) = makeHarness(Some(rtOff), Some(a), [a]);
+    executeMountCommand(hOff.coord, opsOff, ShowPicker(false));
+    let (_, cbOff) = match @hOff.overlayUi { Some(pair) -> pair, None -> panic("expected off overlay") };
+    (cbOff.onOpen)(a);
+    assert(@hOff.pairedDialCount == 1);
+    (cbOff.onOpenOffline)(a);
+    assert(!(@hOff.overlayOpen));
+    assert(match @hOff.scheduledCmd { None -> true, Some(_) -> false });
+    assert(@hOff.stopCount == 0);
+    closeDirect(rtOff);
+
+    // C. Legacy healthy vs unhealthy (connErr / auth required)
+    let rtLeg = makeLegacyRuntime(leg);
+    assert(isActiveRuntimeHealthy(rtLeg, true));
+    assert(!isActiveRuntimeHealthy(rtLeg, false));
+    let (hLeg, opsLeg) = makeHarness(Some(rtLeg), Some(leg), [leg]);
+    executeMountCommand(hLeg.coord, opsLeg, ShowPicker(false));
+    let (_, cbLeg1) = match @hLeg.overlayUi { Some(pair) -> pair, None -> panic("expected leg overlay") };
+    (cbLeg1.onOpen)(leg);
+    assert(!(@hLeg.overlayOpen));
+    assert(@hLeg.legacyProbeCount == 0);
+
+    hLeg.storeHealthy <- false;
+    executeMountCommand(hLeg.coord, opsLeg, ShowPicker(false));
+    let (_, cbLeg2) = match @hLeg.overlayUi { Some(pair) -> pair, None -> panic("expected leg overlay 2") };
+    (cbLeg2.onOpen)(leg);
+    assert(@hLeg.legacyProbeCount == 1);
+    closeDirect(rtLeg)
+}
+
+/// 3. Real switch (`OpenPaired`), persist-fail link leak protection, explicit logout (`ShowPicker(true)`),
+///    and deleting active vs non-active node.
+def testSwitchLogoutAndDeleteTeardown(srv: QuicServer): Void = {
+    let a = profA();
+    let b = profB();
+
+    // A. Switching to node B stops old mount and disposes old UI; persist failure closes incoming link without stopping old mount
+    let linkA = makeMockLink(srv, a, "sid-switch-a");
+    let rtA = makeLivePairedRuntime(a, QuicActive(linkA));
+    let (hSw, opsSw) = makeHarness(Some(rtA), Some(a), [a, b]);
+    executeMountCommand(hSw.coord, opsSw, ShowPicker(false));
+
+    let linkBLeak = makeMockLink(srv, b, "sid-switch-b-abort");
+    hSw.persistOk <- false;
+    executeMountCommand(hSw.coord, opsSw, OpenPaired(b, QuicActive(linkBLeak)));
+    assert(@hSw.stopCount == 0);
+    assert(@hSw.closedLinkCount == 1);
+    assert(!usable(linkBLeak));
+    assert(usable(linkA));
+
+    let linkB = makeMockLink(srv, b, "sid-switch-b-ok");
+    hSw.persistOk <- true;
+    executeMountCommand(hSw.coord, opsSw, OpenPaired(b, QuicActive(linkB)));
+    assert(@hSw.stopCount == 1);
+    assert(@hSw.disposeCount == 1);
+    assert(@hSw.resetOverlayCount == 1);
+    assert(atomicLoad(rtA.alive) == 0);
+    assert(match @hSw.mountedCmd { Some(OpenPaired(p, _)) -> p.nodeId == b.nodeId, _ -> false });
+    close(linkB);
+
+    // B. Explicit logout (`ShowPicker(true)`) tears down mount, clears creds & lastActive, mounts standalone picker with onClose == None
+    let linkLog = makeMockLink(srv, a, "sid-logout-a");
+    let rtLog = makeLivePairedRuntime(a, QuicActive(linkLog));
+    let (hLog, opsLog) = makeHarness(Some(rtLog), Some(a), [a, b]);
+    executeMountCommand(hLog.coord, opsLog, ShowPicker(true));
+    assert(@hLog.stopCount == 1);
+    assert(@hLog.disposeCount == 1);
+    assert(@hLog.removedCredId == a.nodeId);
+    assert(@hLog.clearLastActiveCount == 1);
+    assert(@hLog.standaloneCount == 1);
+    assert(match @hLog.coord.activeProfile { None -> true, Some(_) -> false });
+    assert(match @hLog.coord.returnProfile { None -> true, Some(_) -> false });
+    match @hLog.standaloneUi {
+        Some((st, cb)) -> {
+            assert(peek(st.activeId) == "");
+            assert(match cb.onClose { None -> true, Some(_) -> false })
+        },
+        None -> panic("expected standaloneUi after logout"),
+    };
+
+    // C. Deleting non-active node B keeps active node A alive; deleting active node A immediately stops mount & hides Back
+    let linkDel = makeMockLink(srv, a, "sid-del-a");
+    let rtDel = makeLivePairedRuntime(a, QuicActive(linkDel));
+    let (hDel, opsDel) = makeHarness(Some(rtDel), Some(a), [a, b]);
+    executeMountCommand(hDel.coord, opsDel, ShowPicker(false));
+    let (stDel, cbDel) = match @hDel.overlayUi { Some(pair) -> pair, None -> panic("expected del overlay") };
+
+    // Remove non-active node B
+    (cbDel.onRemove)(b);
+    assert(@hDel.stopCount == 0);
+    assert(listLen(peek(stDel.rows)) == 1);
+    assert(peek(stDel.activeId) == a.nodeId);
+    assert(atomicLoad(rtDel.alive) == 1 && usable(linkDel));
+
+    // Remove active node A -> immediate stopMount + clear active/return/activeId + schedule standalone ShowPicker(true)
+    (cbDel.onRemove)(a);
+    assert(@hDel.stopCount == 1);
+    assert(@hDel.clearLastActiveCount == 1);
+    assert(atomicLoad(rtDel.alive) == 0);
+    assert(peek(stDel.activeId) == "");
+    assert(match @hDel.coord.activeProfile { None -> true, Some(_) -> false });
+    assert(match @hDel.coord.returnProfile { None -> true, Some(_) -> false });
+    let nextCmd = match @hDel.scheduledCmd {
+        Some(ShowPicker(true)) -> ShowPicker(true),
+        _ -> panic("expected scheduled ShowPicker(true) after deleting active node"),
+    };
+    hDel.scheduledCmd <- None;
+    executeMountCommand(hDel.coord, opsDel, nextCmd);
+    assert(@hDel.disposeCount == 1);
+    assert(@hDel.standaloneCount == 1);
+    match @hDel.standaloneUi {
+        Some((stSolo, cbSolo)) -> {
+            assert(peek(stSolo.activeId) == "");
+            assert(match cbSolo.onClose { None -> true, Some(_) -> false })
+        },
+        None -> panic("expected standalone picker after active delete"),
+    }
+}
+
+/// 4. Editing active node alias/fallbackUrl syncs activeProfile, returnProfile, and live Paired.profile,
+///    and foreground/background transitions while picker overlay is open preserve the live session.
+def testProfileEditSyncAndLifecycleWhilePickerOpen(srv: QuicServer): Void = {
+    let a = profA();
+    let link = makeMockLink(srv, a, "sid-edit-a");
+    let rt = makeLivePairedRuntime(a, QuicActive(link));
+    let sess = match rt.session { Some(s) -> s, None -> panic("expected session") };
+    let (h, ops) = makeHarness(Some(rt), Some(a), [a]);
+
+    executeMountCommand(h.coord, ops, ShowPicker(false));
+    let (_, cb) = match @h.overlayUi { Some(pair) -> pair, None -> panic("expected overlay") };
+
+    // Rename active node
+    assert(match (cb.onRename)(a, "Studio M4") { Ok(()) -> true, Err(_) -> false });
+    assert(match @h.coord.activeProfile { Some(p) -> p.alias == "Studio M4", None -> false });
+    assert(match @h.coord.returnProfile { Some(p) -> p.alias == "Studio M4", None -> false });
+    assert(pairedProfile(sess).alias == "Studio M4");
+
+    // Update fallbackUrl on active node
+    let renamed = NodeProfile { ..a, alias: "Studio M4" };
+    assert(match (cb.onUpdateFallback)(renamed, " https://loom.example.com/ ") { Ok(()) -> true, Err(_) -> false });
+    assert(match @h.coord.activeProfile { Some(p) -> p.fallbackUrl == "https://loom.example.com" && p.alias == "Studio M4", None -> false });
+    assert(match @h.coord.returnProfile { Some(p) -> p.fallbackUrl == "https://loom.example.com", None -> false });
+    assert(pairedProfile(sess).fallbackUrl == "https://loom.example.com");
+
+    // Brief background -> foreground while picker overlay is still open keeps live QUIC link healthy
+    assert(@h.overlayOpen);
+    foreground(sess, false);
+    sleepMs(30);
+    foreground(sess, true);
+    sleepMs(200);
+    assert(snapshot(sess).generation == 1);
+    assert(usable(link));
+    assert(isActiveRuntimeHealthy(rt, true));
+
+    // Closing picker returns to healthy live session with zero teardown
+    match cb.onClose { Some(fn) -> fn(), None -> panic("expected onClose") };
+    assert(!(@h.overlayOpen));
+    assert(@h.stopCount == 0 && usable(link));
+    closeDirect(rt)
+}
+
+/// 5. Cold start with no active node (`returnOpt == None`) mounts standalone picker without Back button.
+def testColdStartNoActiveNode(): Void = {
+    let a = profA();
+    let (h, ops) = makeHarness(None, None, [a]);
+    let (st, cb) = buildPickerUi(h.coord, ops, None);
+    assert(peek(st.activeId) == "");
+    assert(match cb.onClose { None -> true, Some(_) -> false });
+    assert(listLen(peek(st.rows)) == 1)
+}
+
+pub def main(): Void = {
+    let (srv, stopBox) = startVersionQuicServer();
+    testPureDecisions();
+    testKeepAliveEnterCloseAndSameNodeTap(srv);
+    testHealthChecksAndOfflineSameNodeResume();
+    testSwitchLogoutAndDeleteTeardown(srv);
+    testProfileEditSyncAndLifecycleWhilePickerOpen(srv);
+    testColdStartNoActiveNode();
+    let _ = mvarTake(stopBox);
+    mvarPut(stopBox, true);
+    sleepMs(60);
+    quicServerClose(srv);
+    printLn("PASS: picker_keepalive_spec")
+}
