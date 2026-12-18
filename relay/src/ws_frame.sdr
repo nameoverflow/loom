@@ -1,0 +1,407 @@
+/// Pure-Sidra binary-safe RFC 6455 WebSocket & HTTP upgrade framing over `TcpStream` or `TlsStream`.
+/// Supports BOTH Text (opcode 1) and Binary (opcode 2) frames, enforces `maxFrameBytes`
+/// BEFORE allocating/reading payload bytes, and uses buffered reads so pipelined frames
+/// immediately following HTTP 101 upgrade headers are never lost.
+use std.bytes.{
+    Bytes, bytesFromString, bytesGet, bytesNew, bytesPushByte, bytesPushSlice,
+    bytesPushStr, bytesSet, bytesSliceToString, bytesToString, bytesWithCap, bytesZeroed,
+}
+use std.conc.{MVar, mvarNew, mvarPut, mvarTake}
+use std.str.{intToStr, strSplitChar, strStartsWith, strTrim}
+use sys.net.{
+    TcpStream, tcpClose, tcpConnectTimeout, tcpReadBytes, tcpSetNoDelay, tcpWriteBytes,
+}
+use sys.poll.{
+    AfterMs, Level, PollEvents, PollToken, Poller, interestRead, interestWithMode,
+    pollEventsNew, pollWait, pollerClose, pollerNew, pollerRegister,
+}
+use net_sdr.tls.{
+    TlsStream, tlsClose, tlsConnectWithTimeout, tlsPollRead, tlsReadBytes, tlsWriteBytes,
+}
+use net_sdr.ws.{
+    wsAcceptKey, wsBuildAcceptResponse, wsBuildUpgradeRequest, wsDecodeExtendedLen16,
+    wsDecodeExtendedLen64, wsDecodeHeader2, wsEncodeFrameHeader,
+}
+use net_sdr.http.{parseUrl}
+use crypto_box.{randomBytes}
+use crypto_sdr.{base64Encode}
+
+pub data RelayTransport {
+    PlainTcp { stream: TcpStream, poller: Poller },
+    SecureTls(TlsStream),
+}
+
+pub data RelayWs {
+    transport: RelayTransport,
+    writeLock: MVar Void,
+    rxBuf: MVar (String, Int), // (buffered bytes, read offset)
+}
+
+pub data RelayWsFrame : Eq {
+    RWsText(String),
+    RWsBinary(String),
+    RWsPing(String),
+    RWsPong(String),
+    RWsClose(Int, String),
+}
+
+pub def newRelayWsTcp(stream: TcpStream): Result RelayWs String = {
+    let _ = tcpSetNoDelay(stream, true);
+    let poller = match pollerNew() {
+        Ok(p) -> Ok(p),
+        Err(_) -> Err("failed to create poller"),
+    }?;
+    match pollerRegister(poller, stream, PollToken(1), interestWithMode(interestRead(), Level)) {
+        Ok(()) -> Ok(RelayWs {
+            transport: PlainTcp { stream: stream, poller: poller },
+            writeLock: mvarNew(()),
+            rxBuf: mvarNew(("", 0)),
+        }),
+        Err(_) -> {
+            pollerClose(poller);
+            Err("failed to register tcp socket with poller")
+        },
+    }
+}
+
+pub def newRelayWsTls(stream: TlsStream): RelayWs = RelayWs {
+    transport: SecureTls(stream),
+    writeLock: mvarNew(()),
+    rxBuf: mvarNew(("", 0)),
+}
+
+pub def relayWsClose(ws: RelayWs): Void = match ws.transport {
+    PlainTcp { stream, poller } -> {
+        pollerClose(poller);
+        tcpClose(stream)
+    },
+    SecureTls(stream) -> tlsClose(stream),
+}
+
+def rawReadChunk(ws: RelayWs, maxLen: Int): Result String String = {
+    let cap = if (maxLen <= 0) 1 else if (maxLen > 65536) 65536 else maxLen;
+    let buf = bytesZeroed(cap);
+    let n = match ws.transport {
+        PlainTcp { stream, poller: _ } -> tcpReadBytes(stream, buf, cap)?,
+        SecureTls(stream) -> tlsReadBytes(stream, buf, cap)?,
+    };
+    if (n <= 0) Ok("") else Ok(bytesSliceToString(buf, 0, n))
+}
+
+pub def relayWsWriteRaw(ws: RelayWs, payload: String): Result Void String = {
+    let n = strLen(payload);
+    if (n == 0) {
+        Ok(())
+    } else {
+        let buf = bytesFromString(payload);
+        let _ = mvarTake(ws.writeLock);
+        let res = match ws.transport {
+            PlainTcp { stream, poller: _ } -> tcpWriteBytes(stream, buf, n),
+            SecureTls(stream) -> tlsWriteBytes(stream, buf, n),
+        };
+        mvarPut(ws.writeLock, ());
+        res
+    }
+}
+
+/// Non-blocking poll for incoming bytes (returns `Ok(true)` immediately if buffered bytes exist).
+pub def relayWsPollRead(ws: RelayWs, timeoutMs: Int): Result Bool String = {
+    let (buf, pos) = mvarTake(ws.rxBuf);
+    let hasBuffered = pos < strLen(buf);
+    mvarPut(ws.rxBuf, (buf, pos));
+    if (hasBuffered) {
+        Ok(true)
+    } else {
+        match ws.transport {
+            PlainTcp { stream: _, poller } -> {
+                let evs = pollEventsNew(4);
+                let ms = if (timeoutMs < 0) 0 else timeoutMs;
+                match pollWait(poller, evs, AfterMs(ms)) {
+                    Ok(n) -> Ok(n > 0),
+                    Err(_) -> Err("poll error"),
+                }
+            },
+            SecureTls(stream) -> tlsPollRead(stream, if (timeoutMs < 0) 0 else timeoutMs),
+        }
+    }
+}
+
+def readExact(ws: RelayWs, count: Int): Result String String = {
+    if (count <= 0) {
+        Ok("")
+    } else {
+        let out = bytesWithCap(count);
+        let need = cell count;
+        let (initBuf, initPos) = mvarTake(ws.rxBuf);
+        let initAvail = strLen(initBuf) - initPos;
+        if (initAvail > 0) {
+            let take = if (initAvail >= @need) @need else initAvail;
+            bytesPushStr(out, strSlice(initBuf, initPos, initPos + take));
+            need <- @need - take;
+            let nextPos = initPos + take;
+            if (nextPos >= strLen(initBuf)) mvarPut(ws.rxBuf, ("", 0))
+            else mvarPut(ws.rxBuf, (initBuf, nextPos))
+        } else {
+            mvarPut(ws.rxBuf, ("", 0))
+        };
+        while (@need > 0) {
+            let chunk = rawReadChunk(ws, if (@need > 16384) 16384 else @need)?;
+            let got = strLen(chunk);
+            if (got == 0) Err("unexpected EOF")?;
+            if (got <= @need) {
+                bytesPushStr(out, chunk);
+                need <- @need - got
+            } else {
+                bytesPushStr(out, strSlice(chunk, 0, @need));
+                let rem = strSlice(chunk, @need, got);
+                let _ = mvarTake(ws.rxBuf);
+                mvarPut(ws.rxBuf, (rem, 0));
+                need <- 0
+            }
+        };
+        Ok(bytesToString(out))
+    }
+}
+
+/// Read an HTTP/1.1 header block up to `\r\n\r\n`, preserving any trailing bytes in `ws.rxBuf`.
+pub def readHttpHeaderBlock(ws: RelayWs, maxBytes: Int): Result String String = {
+    let limit = if (maxBytes > 0) maxBytes else 16384;
+    let acc = cell "";
+    let foundIdx = cell -1;
+    let (initBuf, initPos) = mvarTake(ws.rxBuf);
+    if (initPos < strLen(initBuf)) {
+        acc <- strSlice(initBuf, initPos, strLen(initBuf))
+    };
+    mvarPut(ws.rxBuf, ("", 0));
+    while (@foundIdx < 0 && strLen(@acc) <= limit) {
+        let cur = @acc;
+        let n = strLen(cur);
+        let i = cell 0;
+        while (@i + 3 < n && @foundIdx < 0) {
+            if (strByteAt(cur, @i) == 13 && strByteAt(cur, @i + 1) == 10
+                && strByteAt(cur, @i + 2) == 13 && strByteAt(cur, @i + 3) == 10) {
+                foundIdx <- @i + 4
+            };
+            i <- @i + 1
+        };
+        if (@foundIdx < 0) {
+            let chunk = rawReadChunk(ws, 4096)?;
+            if (strLen(chunk) == 0) Err("connection closed during HTTP handshake")?;
+            acc <- cur + chunk
+        }
+    };
+    if (@foundIdx < 0) {
+        Err("HTTP header exceeded limit")
+    } else {
+        let full = @acc;
+        let head = strSlice(full, 0, @foundIdx);
+        if (@foundIdx < strLen(full)) {
+            let tail = strSlice(full, @foundIdx, strLen(full));
+            let _ = mvarTake(ws.rxBuf);
+            mvarPut(ws.rxBuf, (tail, 0))
+        };
+        Ok(head)
+    }
+}
+
+def asciiLower(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i);
+        bytesPushByte(b, if (c >= 65 && c <= 90) c + 32 else c);
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+pub def findHttpHeader(rawHeaders: String, targetLower: String): Option String = {
+    let lines = strSplitChar(rawHeaders, '\n');
+    let found: Cell (Option String) = cell None;
+    for line in lines {
+        if (match @found { None -> true, Some(_) -> false }) {
+            let n = strLen(line);
+            let colon = cell -1;
+            let i = cell 0;
+            while (@i < n && @colon < 0) {
+                if (strByteAt(line, @i) == 58) colon <- @i;
+                i <- @i + 1
+            };
+            if (@colon > 0) {
+                let name = asciiLower(strTrim(strSlice(line, 0, @colon)));
+                if (name == targetLower) {
+                    found <- Some(strTrim(strSlice(line, @colon + 1, n)))
+                }
+            }
+        }
+    };
+    @found
+}
+
+/// Extract `(method, path)` from an HTTP request line (`GET /v1/relay HTTP/1.1`).
+pub def parseHttpRequestLine(rawHeaders: String): Option (String, String) = {
+    let firstLine = match strSplitChar(rawHeaders, '\n') {
+        Cons(line, _) -> strTrim(line),
+        Nil -> "",
+    };
+    match strSplitChar(firstLine, ' ') {
+        Cons(method, Cons(target, _)) if (method != "" && target != "") -> Some((method, target)),
+        _ -> None,
+    }
+}
+
+/// Complete server-side RFC 6455 WebSocket upgrade given already-read HTTP headers.
+pub def relayWsServerCompleteUpgrade(ws: RelayWs, rawHeaders: String): Result Void String =
+    match findHttpHeader(rawHeaders, "sec-websocket-key") {
+        None -> Err("missing Sec-WebSocket-Key"),
+        Some(key) -> {
+            let accept = wsAcceptKey(key);
+            relayWsWriteRaw(ws, wsBuildAcceptResponse(accept))
+        },
+    }
+
+/// Open a client WebSocket connection (`wss://...` or `ws://...`) to a relay server.
+pub def relayWsConnect(url: String, timeoutMs: Int): Result RelayWs String = {
+    let isWss = strStartsWith(url, "wss://");
+    let isWs = strStartsWith(url, "ws://");
+    if (!isWss && !isWs) {
+        Err("relay URL must use wss:// or ws://")
+    } else {
+        let httpUrl = if (isWss) "https" + strSlice(url, 3, strLen(url))
+            else "http" + strSlice(url, 2, strLen(url));
+        let u = parseUrl(httpUrl)?;
+        let hostHdr = if ((isWss && u.port == 443) || (isWs && u.port == 80)) u.host
+            else u.host + ":" + intToStr(u.port);
+        let effTimeout = if (timeoutMs > 0) timeoutMs else 8000;
+        let ws = if (isWss) {
+            let tls = tlsConnectWithTimeout(u.host, u.port, effTimeout)?;
+            newRelayWsTls(tls)
+        } else {
+            let tcp = tcpConnectTimeout(u.host, u.port, effTimeout)?;
+            match newRelayWsTcp(tcp) {
+                Ok(w) -> Ok(w),
+                Err(e) -> { tcpClose(tcp); Err(e) },
+            }?
+        };
+        let key = base64Encode(randomBytes(16)?);
+        let req = wsBuildUpgradeRequest(hostHdr, u.path, key, "");
+        match relayWsWriteRaw(ws, req) {
+            Err(e) -> { relayWsClose(ws); Err(e) },
+            Ok(()) -> match readHttpHeaderBlock(ws, 16384) {
+                Err(e) -> { relayWsClose(ws); Err(e) },
+                Ok(resp) -> {
+                    let expected = wsAcceptKey(key);
+                    match findHttpHeader(resp, "sec-websocket-accept") {
+                        Some(got) if (got == expected && strStartsWith(resp, "HTTP/1.1 101 ")) -> Ok(ws),
+                        _ -> {
+                            relayWsClose(ws);
+                            Err("relay WebSocket upgrade rejected")
+                        },
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Encode and send an RFC 6455 frame (Text=1, Binary=2, Close=8, Ping=9, Pong=10).
+pub def relayWsSendFrame(ws: RelayWs, opcode: Int, payload: String, masked: Bool): Result Void String = {
+    let n = strLen(payload);
+    let (m0, m1, m2, m3) = if (masked) {
+        let mask = randomBytes(4)?;
+        (strByteAt(mask, 0) & 255, strByteAt(mask, 1) & 255, strByteAt(mask, 2) & 255, strByteAt(mask, 3) & 255)
+    } else (0, 0, 0, 0);
+    let hdr = wsEncodeFrameHeader(opcode, n, masked, m0, m1, m2, m3);
+    let hdrLen = arrayLen(hdr);
+    let out = bytesWithCap(hdrLen + n);
+    let hi = cell 0;
+    while (@hi < hdrLen) {
+        bytesPushByte(out, arrayGet(hdr, @hi));
+        hi <- @hi + 1
+    };
+    if (masked) {
+        let i = cell 0;
+        while (@i < n) {
+            let b = strByteAt(payload, @i) & 255;
+            let lane = @i & 3;
+            let mk = if (lane == 0) m0 else if (lane == 1) m1 else if (lane == 2) m2 else m3;
+            bytesPushByte(out, b ^ mk);
+            i <- @i + 1
+        }
+    } else {
+        if (n > 0) bytesPushStr(out, payload)
+    };
+    relayWsWriteRaw(ws, bytesToString(out))
+}
+
+pub def relayWsSendText(ws: RelayWs, text: String, masked: Bool): Result Void String =
+    relayWsSendFrame(ws, 1, text, masked)
+
+pub def relayWsSendBinary(ws: RelayWs, payload: String, masked: Bool): Result Void String =
+    relayWsSendFrame(ws, 2, payload, masked)
+
+pub def relayWsSendPong(ws: RelayWs, payload: String, masked: Bool): Result Void String =
+    relayWsSendFrame(ws, 10, payload, masked)
+
+pub def relayWsSendClose(ws: RelayWs, code: Int, reason: String, masked: Bool): Result Void String = {
+    let b = bytesNew();
+    bytesPushByte(b, (code >>> 8) & 255);
+    bytesPushByte(b, code & 255);
+    if (strLen(reason) > 0) bytesPushStr(b, reason);
+    relayWsSendFrame(ws, 8, bytesToString(b), masked)
+}
+
+/// Receive one RFC 6455 frame, strictly enforcing `maxFrameBytes` BEFORE allocating payload.
+pub def relayWsRecvBounded(ws: RelayWs, maxFrameBytes: Int): Result RelayWsFrame String = {
+    let h2 = readExact(ws, 2)?;
+    let (opcode, masked, len7) = wsDecodeHeader2(strByteAt(h2, 0), strByteAt(h2, 1));
+    let payloadLen = if (len7 < 126) {
+        len7
+    } else if (len7 == 126) {
+        let ext2 = readExact(ws, 2)?;
+        wsDecodeExtendedLen16(strByteAt(ext2, 0), strByteAt(ext2, 1))
+    } else {
+        let ext8 = readExact(ws, 8)?;
+        wsDecodeExtendedLen64(
+            strByteAt(ext8, 0), strByteAt(ext8, 1), strByteAt(ext8, 2), strByteAt(ext8, 3),
+            strByteAt(ext8, 4), strByteAt(ext8, 5), strByteAt(ext8, 6), strByteAt(ext8, 7)
+        )
+    };
+    if (payloadLen < 0 || payloadLen > maxFrameBytes || payloadLen > 16777216) {
+        Err("frame too large")
+    } else {
+        let maskKey = if (masked) readExact(ws, 4)? else "";
+        let rawPayload = if (payloadLen > 0) readExact(ws, payloadLen)? else "";
+        let payload = if (masked && payloadLen > 0) {
+            let m0 = strByteAt(maskKey, 0) & 255;
+            let m1 = strByteAt(maskKey, 1) & 255;
+            let m2 = strByteAt(maskKey, 2) & 255;
+            let m3 = strByteAt(maskKey, 3) & 255;
+            let out = bytesWithCap(payloadLen);
+            let i = cell 0;
+            while (@i < payloadLen) {
+                let b = strByteAt(rawPayload, @i) & 255;
+                let lane = @i & 3;
+                let mk = if (lane == 0) m0 else if (lane == 1) m1 else if (lane == 2) m2 else m3;
+                bytesPushByte(out, b ^ mk);
+                i <- @i + 1
+            };
+            bytesToString(out)
+        } else rawPayload;
+        if (opcode == 1) Ok(RWsText(payload))
+        else if (opcode == 2) Ok(RWsBinary(payload))
+        else if (opcode == 9) Ok(RWsPing(payload))
+        else if (opcode == 10) Ok(RWsPong(payload))
+        else if (opcode == 8) {
+            if (payloadLen >= 2) {
+                let code = wsDecodeExtendedLen16(strByteAt(payload, 0), strByteAt(payload, 1));
+                Ok(RWsClose(code, strSlice(payload, 2, payloadLen)))
+            } else {
+                Ok(RWsClose(1000, ""))
+            }
+        } else {
+            Err("unsupported websocket opcode")
+        }
+    }
+}

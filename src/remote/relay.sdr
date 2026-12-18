@@ -1,0 +1,327 @@
+/// Loom Daemon Encrypted Relay Transport (`remote.relay`).
+///
+/// Handles `path == "relay"` offers received via signaling:
+/// - Verifies device ACL + `remote.relay_enabled`.
+/// - Obtains a short-lived signed Ticket either from:
+///     1. Self-hosted `[remote] relay_url` + `relay_secret` (local HS256 minting, `tier = "self_hosted"`), OR
+///     2. Public `signal.loomd.dev/relay/ticket` (node Ed25519 signed request; non-whitelisted -> `RELAY_NOT_WHITELISTED`).
+/// - Performs ephemeral X25519 ECDH with the client's `relay_x` inside the HPKE-encrypted
+///   signaling envelope to derive directional AES-128-GCM E2EE session keys (`RelayCipher`).
+/// - Opens outbound WSS to `relay_url` (`role = "dst"`), authenticates with Ticket, and runs
+///   the exact shared `loom-rpc/1` engine (`remote.rpc`) over encrypted binary frames!
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{Value, VBool, VInt, VObj, VStr}
+use std.conc.{AtomicInt, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use std.list.{listFilter}
+use std.str.{intToStr, strContains, strIndexOfByte, strStartsWith, strTrim}
+use sys.io.{eprintLn}
+use sys.time.{monotonicMs, sleepMs}
+use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
+use net_sdr.http.{parseUrl}
+use net_sdr.tls.{tlsClose, tlsConnectWithTimeout, tlsRead, tlsWrite}
+use crypto_box.{randomBytes, xPublic}
+use loom_wire.node_protocol.{canonical, normalizeRelayUrl, relayMaxTransferBytesDefault, relayUrlValid}
+use loom_relay.ticket.{
+    AlgHs256, RelayTicket, TierSelfHosted, signTicketHs256,
+}
+use loom_relay.crypto.{RelayCipher, newRelayCipherFromDh, relayOpenFrame, relaySealFrame}
+use loom_relay.ws_frame.{
+    RWsBinary, RWsClose, RWsPing, RWsPong, RWsText, RelayWs, relayWsClose, relayWsConnect,
+    relayWsPollRead, relayWsRecvBounded, relayWsSendBinary, relayWsSendClose, relayWsSendPong,
+    relayWsSendText,
+}
+use types.{RemoteConfig}
+use remote.identity.*
+use remote.session.*
+use remote.rpc.*
+use webui.static.{WebState}
+
+pub data AcquiredTicket {
+    ticket: String,
+    relayUrl: String,
+    isPublic: Bool,
+    maxTransferBytes: Int,
+}
+
+/// Build the node-signed request body for `POST <signal-origin>/relay/ticket`.
+pub def buildSignalTicketRequestBody(root: Identity, srcDeviceId: String, sid: String): Result String String = {
+    let base = VObj([
+        ("dst_node_id", VStr(root.id)),
+        ("ed", VStr(root.ed)),
+        ("sid", VStr(sid)),
+        ("signer", VStr("dst")),
+        ("src_node_id", VStr(srcDeviceId)),
+        ("ts", VInt(seconds())),
+        ("ttl_s", VInt(480)),
+        ("v", VInt(1)),
+    ]);
+    let signed = sign(root, "loom/relay/1/ticket_req", base)?;
+    canonical(signed)
+}
+
+def extractHttpStatusAndBody(raw: String): Result (Int, String) String = {
+    let n = strLen(raw);
+    let sep = cell -1;
+    let i = cell 0;
+    while (@i + 3 < n && @sep < 0) {
+        if (strByteAt(raw, @i) == 13 && strByteAt(raw, @i + 1) == 10
+            && strByteAt(raw, @i + 2) == 13 && strByteAt(raw, @i + 3) == 10) {
+            sep <- @i
+        };
+        i <- @i + 1
+    };
+    require(@sep > 12, "malformed HTTP response from signal")?;
+    let head = strSlice(raw, 0, @sep);
+    let body = strSlice(raw, @sep + 4, n);
+    let sp1 = match strIndexOfByte(head, 32, 0) { Some(idx) -> idx, None -> -1 };
+    require(sp1 > 0 && sp1 + 4 <= strLen(head), "malformed HTTP status line")?;
+    let codeStr = strSlice(head, sp1 + 1, sp1 + 4);
+    let code = match std.str.parseInt(codeStr) { Ok(c) -> Ok(c), Err(_) -> Err("invalid HTTP status code") }?;
+    Ok((code, body))
+}
+
+/// Request a short-lived whitelist Relay Ticket from `signal.loomd.dev` (`POST /relay/ticket`).
+pub def fetchSignalRelayTicket(
+    signalUrl: String,
+    root: Identity,
+    srcDeviceId: String,
+    sid: String,
+    maxTransferBytes: Int
+): Result AcquiredTicket String = {
+    require(strStartsWith(signalUrl, "wss://"), "signal_url must be wss://")?;
+    let httpUrl = "https" + strSlice(signalUrl, 3, strLen(signalUrl));
+    let u = parseUrl(httpUrl)?;
+    let hostHdr = if (u.port == 443) u.host else u.host + ":" + intToStr(u.port);
+    let reqBody = buildSignalTicketRequestBody(root, srcDeviceId, sid)?;
+    let httpReq = "POST /relay/ticket HTTP/1.1\r\n"
+        + "Host: " + hostHdr + "\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Content-Length: " + intToStr(strLen(reqBody)) + "\r\n"
+        + "Connection: close\r\n\r\n" + reqBody;
+    let tls = tlsConnectWithTimeout(u.host, u.port, 5000)?;
+    let respRaw = match tlsWrite(tls, httpReq) {
+        Err(e) -> { tlsClose(tls); Err(e) },
+        Ok(()) -> {
+            let acc = bytesNew();
+            let done = cell false;
+            let total = cell 0;
+            while (!@done && @total < 16384) {
+                match tlsRead(tls, 4096) {
+                    Ok(chunk) if (strLen(chunk) > 0) -> {
+                        bytesPushStr(acc, chunk);
+                        total <- @total + strLen(chunk)
+                    },
+                    _ -> done <- true,
+                }
+            };
+            tlsClose(tls);
+            Ok(bytesToString(acc))
+        },
+    }?;
+    let (status, body) = extractHttpStatusAndBody(respRaw)?;
+    let v = parseWithMaxDepth(6, strTrim(body))?;
+    if (status == 200) {
+        let tk = field(v, "ticket");
+        let rUrl = normalizeRelayUrl(field(v, "relay_url"));
+        require(tk != "" && relayUrlValid(rUrl), "invalid ticket response from signal")?;
+        let effCap = if (maxTransferBytes > 0) maxTransferBytes else relayMaxTransferBytesDefault();
+        Ok(AcquiredTicket {
+            ticket: tk,
+            relayUrl: rUrl,
+            isPublic: true,
+            maxTransferBytes: effCap,
+        })
+    } else {
+        let code = field(v, "error");
+        Err(if (code != "") code else "RELAY_TICKET_FAILED")
+    }
+}
+
+/// Mint a self-hosted relay ticket locally when `[remote] relay_url` + `relay_secret` are configured.
+pub def mintSelfHostedRelayTicket(
+    cfg: RemoteConfig,
+    root: Identity,
+    srcDeviceId: String,
+    sid: String
+): Result AcquiredTicket String = {
+    let rUrl = normalizeRelayUrl(cfg.relayUrl);
+    require(relayUrlValid(rUrl) || strStartsWith(rUrl, "ws://127.0.0.1:"), "invalid custom relay_url")?;
+    require(strLen(cfg.relaySecret) >= 16, "relay_secret (>=16 bytes) required for custom relay_url")?;
+    let jti = nonce()?;
+    let tk = signTicketHs256(RelayTicket {
+        version: 1,
+        alg: AlgHs256,
+        srcNodeId: srcDeviceId,
+        dstNodeId: root.id,
+        ownerId: root.id,
+        sid: sid,
+        jti: jti,
+        tier: TierSelfHosted,
+        exp: seconds() + 480,
+        relayUrl: rUrl,
+    }, cfg.relaySecret)?;
+    Ok(AcquiredTicket {
+        ticket: tk,
+        relayUrl: rUrl,
+        isPublic: false,
+        maxTransferBytes: 0, // Self-hosted relay does not block >5 MB transfers
+    })
+}
+
+def acquireRelayTicket(cfg: RemoteConfig, root: Identity, srcDeviceId: String, sid: String): Result AcquiredTicket String = {
+    let customUrl = normalizeRelayUrl(cfg.relayUrl);
+    if (customUrl != "") {
+        mintSelfHostedRelayTicket(cfg, root, srcDeviceId, sid)
+    } else {
+        fetchSignalRelayTicket(cfg.signalUrl, root, srcDeviceId, sid, cfg.relayMaxTransferBytes)
+    }
+}
+
+def serveRelayTunnel(
+    b: Peer,
+    relayUrl: String,
+    ticket: String,
+    cipher: RelayCipher,
+    isPublic: Bool,
+    maxTransferBytes: Int
+): Void = {
+    let s = b.auth;
+    let a = s.ctx.access;
+    let p = s.attempt.principal;
+    match relayWsConnect(relayUrl, 6000) {
+        Err(e) -> {
+            eprintLn("[remote.relay] connect failed sid=" + p.sid + ": " + e);
+            stopPeer(b)
+        },
+        Ok(ws) -> {
+            let authMsg = jsonStringify(VObj([
+                ("t", VStr("auth")),
+                ("role", VStr("dst")),
+                ("node_id", VStr(p.node)),
+                ("ticket", VStr(ticket)),
+            ]));
+            let authOk = match relayWsSendText(ws, authMsg, true) {
+                Ok(()) -> {
+                    let readyDeadline = monotonicMs() + 15000;
+                    let isReady = cell false;
+                    let aborted = cell false;
+                    while (!@isReady && !@aborted && live(s) && monotonicMs() < readyDeadline) {
+                        match relayWsPollRead(ws, 100) {
+                            Err(_) -> aborted <- true,
+                            Ok(false) -> (),
+                            Ok(true) -> match relayWsRecvBounded(ws, 4096) {
+                                Ok(RWsText(raw)) -> match parseWithMaxDepth(6, raw) {
+                                    Ok(v) if (field(v, "t") == "ready") -> isReady <- true,
+                                    _ -> aborted <- true,
+                                },
+                                Ok(RWsPing(pl)) -> { let _ = relayWsSendPong(ws, pl, true); () },
+                                _ -> aborted <- true,
+                            },
+                        }
+                    };
+                    @isReady
+                },
+                Err(_) -> false,
+            };
+            if (!authOk) {
+                eprintLn("[remote.relay] auth/ready failed sid=" + p.sid);
+                stopPeer(b);
+                relayWsClose(ws)
+            } else {
+                let sink = RpcSink {
+                    sendRaw: (aborted, plainFrame) -> {
+                        if (atomicLoad(aborted) != 0 || !live(s)) false
+                        else match relaySealFrame(cipher, plainFrame) {
+                            Ok(encFrame) -> match relayWsSendBinary(ws, encFrame, true) {
+                                Ok(()) -> true,
+                                Err(_) -> false,
+                            },
+                            Err(_) -> false,
+                        }
+                    },
+                    isPublicRelay: isPublic,
+                    relayMaxBytes: maxTransferBytes,
+                };
+                let old = mvarTake(a.connections);
+                mvarPut(a.connections, Cons((p.device.id, p.sid, s.stopped), old));
+                while (live(s)) {
+                    for x in mvarRead(b.streams) {
+                        if (!x.running && monotonicMs() - atomicLoad(x.updated) > 45000) {
+                            forget(b, x.id);
+                            let _ = sendSink(sink, x.cancel, frame(x, "err", [("message", VStr("body timeout"))]), "");
+                            ()
+                        }
+                    };
+                    match relayWsPollRead(ws, 100) {
+                        Err(_) -> break,
+                        Ok(false) -> (),
+                        Ok(true) -> match relayWsRecvBounded(ws, 65536) {
+                            Ok(RWsBinary(encPayload)) -> match relayOpenFrame(cipher, encPayload) {
+                                Err(e) -> {
+                                    eprintLn("[remote.relay] decrypt error sid=" + p.sid + ": " + e);
+                                    break
+                                },
+                                Ok(plainFrame) -> match receiveRpcFrame(b, sink, plainFrame) {
+                                    Ok(()) -> (),
+                                    Err(e) -> {
+                                        eprintLn("[remote.relay] closing sid=" + p.sid + ": " + e);
+                                        break
+                                    },
+                                },
+                            },
+                            Ok(RWsPing(pl)) -> { let _ = relayWsSendPong(ws, pl, true); () },
+                            Ok(RWsPong(_)) -> (),
+                            Ok(RWsText(_)) -> (),
+                            Ok(RWsClose(_, _)) -> break,
+                            Err(_) -> break,
+                        },
+                    }
+                };
+                stopPeer(b);
+                let _ = relayWsSendClose(ws, 1000, "closed", true);
+                relayWsClose(ws);
+                let xs = mvarTake(a.connections);
+                mvarPut(a.connections, listFilter(xs, ((_, id, _)) -> id != p.sid))
+            }
+        },
+    }
+}
+
+pub def acceptRelayOffer(ctx: Context, a: Attempt, cfg: RemoteConfig, st: WebState): Result Value String = {
+    require(a.transport == "relay", "invalid relay transport")?;
+    if (a.principal.device.revoked != 0) {
+        answer(ctx, a, "")
+    } else if (!cfg.relayEnabled) {
+        encryptedAnswer(ctx, a, VObj([("error", VStr("RELAY_DISABLED")), ("c", VStr(a.c))]))
+    } else {
+        let p = a.principal;
+        match acquireRelayTicket(cfg, ctx.root, p.device.id, p.sid) {
+            Err(code) ->
+                encryptedAnswer(ctx, a, VObj([("error", VStr(code)), ("c", VStr(a.c))])),
+            Ok(acq) -> {
+                let peerXRaw = decode(a.relayX, 32)?;
+                let ephSk = randomBytes(32)?;
+                let ephPk = xPublic(ephSk)?;
+                let cipher = newRelayCipherFromDh(ephSk, peerXRaw, p.sid, p.node, p.device.id, a.c, a.s, true)?;
+                let s = newSession(ctx, a);
+                let b = Peer { auth: s, web: st, dcId: atomicNew(0), last: atomicNew(0), streams: mvarNew(Nil), credit: atomicNew(262144) };
+                let inner = VObj([
+                    ("c", VStr(a.c)),
+                    ("end", VBool(true)),
+                    ("max_transfer_bytes", VInt(acq.maxTransferBytes)),
+                    ("path", VStr("relay")),
+                    ("public_relay", VBool(acq.isPublic)),
+                    ("relay_url", VStr(acq.relayUrl)),
+                    ("relay_x", VStr(b64(ephPk))),
+                    ("s", VStr(a.s)),
+                    ("ticket", VStr(acq.ticket)),
+                    ("version", VInt(1)),
+                ]);
+                let msg = encryptedAnswer(ctx, a, inner)?;
+                arm(s, msg)?;
+                let _ = spawn(() -> serveRelayTunnel(b, acq.relayUrl, acq.ticket, cipher, acq.isPublic, acq.maxTransferBytes));
+                Ok(msg)
+            },
+        }
+    }
+}

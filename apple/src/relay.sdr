@@ -1,0 +1,514 @@
+/// Pure-Sidra Encrypted Relay client for Apple (`loom_apple` / `loom_ios`) & integration tests.
+/// Speaks the exact `loom/relay/1/e2ee` + `loom-rpc/1` wire protocol served by `src/remote/relay.sdr`.
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
+use std.conc.{
+    AtomicInt, Chan, MVar, atomicAdd, atomicCas, atomicLoad, atomicNew, atomicStore,
+    chanClose, chanNew, chanRecv, chanSend, chanTryRecv, mvarNew, mvarPut, mvarRead, mvarTake, spawn,
+}
+use std.control.{findMap}
+use std.list.{listFilter, listLen}
+use std.str.{intToStr, strStartsWith}
+use sys.time.{monotonicMs, sleepMs}
+use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
+use crypto_box.{randomBytes, seal, unseal, xPublic}
+use loom_wire.{valBool}
+use loom_wire.node_protocol.{
+    canonical, relayLargeTransferBlocked, relayLargeTransferNoticeZh, relayMaxTransferBytesDefault,
+}
+use loom_relay.crypto.{RelayCipher, newRelayCipherFromDh, relayOpenFrame, relaySealFrame}
+use loom_relay.ws_frame.{
+    RWsBinary, RWsClose, RWsPing, RWsPong, RWsText, RelayWs, relayWsClose, relayWsConnect,
+    relayWsPollRead, relayWsRecvBounded, relayWsSendBinary, relayWsSendClose, relayWsSendPong,
+    relayWsSendText,
+}
+use identity.*
+use pair.{Profile, validSignal}
+use signal.{Mailbox, Open}
+use locale.tr
+
+data RelayStreamMsg {
+    RSMeta(Value),
+    RSChunk(String),
+    RSEnd,
+    RSErr(String),
+}
+
+data StreamWaiter {
+    id: Int,
+    ch: Chan RelayStreamMsg,
+}
+
+pub data RelayLink {
+    ws: RelayWs,
+    cipher: RelayCipher,
+    profile: Profile,
+    sid: String,
+    c: String,
+    s: String,
+    boot: String,
+    rtt: Int,
+    publicRelay: Bool,
+    maxTransferBytes: Int,
+    renewed: AtomicInt,
+    renewedSec: AtomicInt,
+    closed: AtomicInt,
+    nextReqId: AtomicInt,
+    waiters: MVar (List StreamWaiter),
+}
+
+pub def relayUsable(rl: RelayLink): Bool = {
+    let wallAge = seconds() - atomicLoad(rl.renewedSec);
+    atomicLoad(rl.closed) == 0
+        && monotonicMs() - atomicLoad(rl.renewed) < 900000
+        && (wallAge < 0 || wallAge < 870)
+}
+
+pub def closeRelay(rl: RelayLink): Void = {
+    if (atomicCas(rl.closed, 0, 1)) {
+        let ws = mvarTake(rl.waiters);
+        mvarPut(rl.waiters, Nil);
+        for w in ws {
+            let _ = chanSend(w.ch, RSErr("relay closed"));
+            chanClose(w.ch)
+        };
+        let _ = relayWsSendClose(rl.ws, 1000, "closed", true);
+        relayWsClose(rl.ws)
+    }
+}
+
+def encodeRpcWire(metaJson: String, payload: String): String = {
+    let mlen = strLen(metaJson);
+    let b = bytesNew();
+    bytesPushByte(b, (mlen >> 24) & 255);
+    bytesPushByte(b, (mlen >> 16) & 255);
+    bytesPushByte(b, (mlen >> 8) & 255);
+    bytesPushByte(b, mlen & 255);
+    bytesPushStr(b, metaJson);
+    if (strLen(payload) > 0) bytesPushStr(b, payload);
+    bytesToString(b)
+}
+
+def decodeRpcWire(raw: String): Option (String, String) = {
+    let total = strLen(raw);
+    if (total < 4 || total > 16384) None
+    else {
+        let mlen = ((strByteAt(raw, 0) & 255) << 24)
+            | ((strByteAt(raw, 1) & 255) << 16)
+            | ((strByteAt(raw, 2) & 255) << 8)
+            | (strByteAt(raw, 3) & 255);
+        if (mlen <= 0 || mlen > 4096 || 4 + mlen > total) None
+        else Some((strSlice(raw, 4, 4 + mlen), strSlice(raw, 4 + mlen, total)))
+    }
+}
+
+def sendEncryptedRpc(ws: RelayWs, cipher: RelayCipher, meta: Value, payload: String): Result Void String = {
+    let plain = encodeRpcWire(jsonStringify(meta), payload);
+    let enc = relaySealFrame(cipher, plain)?;
+    relayWsSendBinary(ws, enc, true)
+}
+
+def sendEncryptedControl(ws: RelayWs, cipher: RelayCipher, meta: Value): Result Void String = {
+    let plain = encodeRpcWire(canonical(meta)?, "");
+    let enc = relaySealFrame(cipher, plain)?;
+    relayWsSendBinary(ws, enc, true)
+}
+
+def recvEncryptedFrame(ws: RelayWs, cipher: RelayCipher, cancelled: () -> Bool, deadlineMs: Int): Result (Value, String) String = {
+    let result: Cell (Option (Result (Value, String) String)) = cell None;
+    while (match @result { None -> true, Some(_) -> false }) {
+        if (cancelled()) {
+            result <- Some(Err("cancelled"))
+        } else if (monotonicMs() >= deadlineMs) {
+            result <- Some(Err("relay read timeout"))
+        } else {
+            match relayWsPollRead(ws, 100) {
+                Err(e) -> result <- Some(Err(e)),
+                Ok(false) -> (),
+                Ok(true) -> match relayWsRecvBounded(ws, 65536) {
+                    Ok(RWsBinary(enc)) -> match relayOpenFrame(cipher, enc) {
+                        Err(e) -> result <- Some(Err(e)),
+                        Ok(plain) -> match decodeRpcWire(plain) {
+                            None -> result <- Some(Err("invalid rpc frame")),
+                            Some((metaStr, payload)) -> match parseWithMaxDepth(8, metaStr) {
+                                Ok(v) -> result <- Some(Ok((v, payload))),
+                                Err(e) -> result <- Some(Err(e)),
+                            },
+                        },
+                    },
+                    Ok(RWsPing(p)) -> { let _ = relayWsSendPong(ws, p, true); () },
+                    Ok(RWsPong(_)) -> (),
+                    Ok(RWsText(_)) -> (),
+                    Ok(RWsClose(_, r)) -> result <- Some(Err("relay closed: " + r)),
+                    Err(e) -> result <- Some(Err(e)),
+                },
+            }
+        }
+    };
+    match @result {
+        Some(r) -> r,
+        None -> Err("relay read aborted"),
+    }
+}
+
+def exchangeMailbox(ws: Mailbox, raw: String): Result Value String = {
+    require(strLen(raw) <= 32768, tr("Signaling frame too large", "信令帧过大"))?;
+    let reply = ws.exchange(raw)?;
+    require(strLen(reply) <= 32768, tr("Signaling frame too large", "信令帧过大"))?;
+    let v = record(reply)?;
+    require(field(v, "t") != "error", tr("Node unreachable; check the node and signaling URL", "节点暂不可达，请检查节点和信令地址"))?;
+    Ok(v)
+}
+
+def authorizeRelayControl(
+    ws: RelayWs,
+    cipher: RelayCipher,
+    p: Profile,
+    sid: String,
+    c: String,
+    s: String,
+    answerDigest: String,
+    cancelled: () -> Bool,
+    deadlineMs: Int
+): Result String String = {
+    let base = [("id", VInt(0)), ("path", VStr("relay")), ("node", VStr(p.node)), ("device", VStr(p.device.id)), ("sid", VStr(sid))];
+    let hello = sign(p.device, "loom/relay/1/hello", plus(VObj(base), [
+        ("t", VStr("hello")), ("prev", VStr(answerDigest)), ("c", VStr(c)), ("s", VStr(s)),
+        ("api", VArr([VInt(1)])), ("rpc", VArr([VInt(1)])), ("max_frame", VInt(16384)),
+        ("require", VArr([VStr("device_auth")])), ("want", VArr([VStr("events.resume"), VStr("chunks"), VStr("range")])),
+    ]))?;
+    sendEncryptedControl(ws, cipher, hello)?;
+    let (welcome, _) = recvEncryptedFrame(ws, cipher, cancelled, deadlineMs)?;
+    require(field(welcome, "t") == "welcome" && number(welcome, "id") == 0
+        && field(welcome, "node") == p.node && field(welcome, "device") == p.device.id
+        && field(welcome, "sid") == sid && field(welcome, "prev") == digest(hello)?, "bad relay welcome")?;
+    verify(p.ed, "loom/relay/1/welcome", welcome)?;
+    let ch = field(welcome, "challenge");
+    let _ = decode(ch, 16)?;
+    let boot = field(welcome, "boot_id");
+    let finish = sign(p.device, "loom/relay/1/finish", plus(VObj(base), [
+        ("t", VStr("finish")), ("prev", VStr(digest(welcome)?)), ("challenge", VStr(ch)), ("label", VStr("Apple")),
+    ]))?;
+    sendEncryptedControl(ws, cipher, finish)?;
+    let (grant, _) = recvEncryptedFrame(ws, cipher, cancelled, deadlineMs)?;
+    require(field(grant, "t") == "grant" && number(grant, "id") == 0
+        && field(grant, "node") == p.node && field(grant, "device") == p.device.id
+        && field(grant, "sid") == sid && field(grant, "prev") == digest(finish)?
+        && number(grant, "grant_epoch") == p.epoch, "bad relay grant")?;
+    verify(p.ed, "loom/relay/1/grant", grant)?;
+    Ok(boot)
+}
+
+def dispatchRelayReader(rl: RelayLink): Void = {
+    while (atomicLoad(rl.closed) == 0) {
+        match relayWsPollRead(rl.ws, 100) {
+            Err(_) -> break,
+            Ok(false) -> (),
+            Ok(true) -> match relayWsRecvBounded(rl.ws, 65536) {
+                Ok(RWsBinary(enc)) -> match relayOpenFrame(rl.cipher, enc) {
+                    Err(_) -> break,
+                    Ok(plain) -> match decodeRpcWire(plain) {
+                        None -> break,
+                        Some((metaStr, payload)) -> match parseWithMaxDepth(8, metaStr) {
+                            Err(_) -> break,
+                            Ok(m) -> {
+                                let id = number(m, "id");
+                                let tag = field(m, "t");
+                                if (id > 0) {
+                                    let ws = mvarRead(rl.waiters);
+                                    match findMap(ws, (w: StreamWaiter) -> if (w.id == id) Some(w.ch) else None) {
+                                        Some(ch) -> {
+                                            if (tag == "res") { let _ = chanSend(ch, RSMeta(m)); () }
+                                            else if (tag == "res_c" || tag == "blob") {
+                                                let n = strLen(payload);
+                                                if (n > 0) {
+                                                    let _ = sendEncryptedRpc(rl.ws, rl.cipher, VObj([("t", VStr("window")), ("id", VInt(id)), ("credit", VInt(n))]), "");
+                                                    let _ = sendEncryptedRpc(rl.ws, rl.cipher, VObj([("t", VStr("window")), ("id", VInt(0)), ("credit", VInt(n))]), "");
+                                                    ()
+                                                };
+                                                let _ = chanSend(ch, RSChunk(payload));
+                                                ()
+                                            } else if (tag == "res_e") {
+                                                let _ = chanSend(ch, RSEnd);
+                                                ()
+                                            } else if (tag == "err") {
+                                                let _ = chanSend(ch, RSErr(field(m, "message")));
+                                                ()
+                                            }
+                                        },
+                                        None -> (),
+                                    }
+                                }
+                            },
+                        },
+                    },
+                },
+                Ok(RWsPing(p)) -> { let _ = relayWsSendPong(rl.ws, p, true); () },
+                Ok(RWsPong(_)) -> (),
+                Ok(RWsText(_)) -> (),
+                Ok(RWsClose(_, _)) -> break,
+                Err(_) -> break,
+            },
+        }
+    };
+    closeRelay(rl)
+}
+
+/// Establish an End-to-End Encrypted Relay fallback session via signaling + `loom-relay`.
+pub def connectRelayCancelable(
+    open: Open,
+    p: Profile,
+    cancelled: () ->[Send] Bool,
+    timeoutMs: Int
+): Result RelayLink String = {
+    require(!cancelled(), "cancelled")?;
+    require(validSignal(p.url), tr("Invalid signaling URL", "无效信令地址"))?;
+    let started = monotonicMs();
+    let deadline = started + (if (timeoutMs > 1000) timeoutMs else 10000);
+    let sid = nonce()?;
+    let c = nonce()?;
+    let ephSk = randomBytes(32)?;
+    let ephPk = xPublic(ephSk)?;
+
+    let mb = open(p.url + "?room=" + p.node)?;
+    let closeMb = mb.close;
+    let mbDone = atomicNew(0);
+    let _ = spawn(() -> {
+        while (atomicLoad(mbDone) == 0 && !cancelled() && monotonicMs() < deadline) { sleepMs(40) };
+        if (atomicLoad(mbDone) == 0) closeMb()
+    });
+    let sigRes = {
+        let ch = exchangeMailbox(mb, "")?;
+        require(number(ch, "v") == 1 && field(ch, "t") == "challenge", "bad signal challenge")?;
+        let join = VObj([("t", VStr("join")), ("v", VInt(1)), ("room", VStr(p.node)), ("sid", VStr(sid)),
+            ("nonce", VStr(field(ch, "nonce"))), ("ws", VStr(field(ch, "ws")))]);
+        let joined = exchangeMailbox(mb, canonical(join)?)?;
+        require(field(joined, "t") == "joined" && field(joined, "sid") == sid, "node unreachable")?;
+        let domain = "loom/signal/1/offer";
+        let outer = VObj([("t", VStr("offer")), ("v", VInt(1)), ("sid", VStr(sid)), ("from", VStr(p.device.id)),
+            ("to", VStr(p.node)), ("exp", VInt(seconds() + 60)), ("prev", VStr(""))]);
+        let inner = VObj([("path", VStr("relay")), ("c", VStr(c)), ("versions", VArr([VInt(1)])),
+            ("relay_x", VStr(b64(ephPk))), ("end", VBool(true)), ("grant_epoch", VInt(p.epoch))]);
+        let (enc, ct) = seal(decode(p.box, 32)?, domain, canonical(outer)?, canonical(inner)?)?;
+        let offer = sign(p.device, domain, plus(outer, [("enc", VStr(b64(enc))), ("ct", VStr(b64(ct)))]))?;
+        let reply = exchangeMailbox(mb, canonical(offer)?)?;
+        Ok((offer, reply))
+    };
+    atomicStore(mbDone, 1);
+    mb.close();
+    let (offer, reply) = sigRes?;
+    require(!cancelled(), "cancelled")?;
+
+    let ansDomain = "loom/signal/1/answer";
+    require(listLen(pairs(reply)) == 10 && field(reply, "t") == "answer" && number(reply, "v") == 1
+        && field(reply, "sid") == sid && field(reply, "from") == p.node && field(reply, "to") == p.device.id
+        && field(reply, "prev") == digest(offer)? && number(reply, "exp") > seconds() && number(reply, "exp") <= seconds() + 90,
+        "invalid relay signaling answer")?;
+    verify(p.ed, ansDomain, reply)?;
+    let aad = canonical(without(without(without(reply, "sig"), "ct"), "enc"))?;
+    let ans = record(unseal(p.device.decrypt, decode(field(reply, "enc"), 32)?, ansDomain, aad, decode(field(reply, "ct"), -1)?)?)?;
+    require(field(ans, "c") == c, "challenge mismatch")?;
+    let errCode = field(ans, "error");
+    if (errCode != "") Err(errCode)?;
+    require(field(ans, "path") == "relay" && number(ans, "version") == 1 && valBool(ans, "end", false), "invalid relay answer")?;
+    let s = field(ans, "s");
+    let _ = decode(s, 16)?;
+    let ticket = field(ans, "ticket");
+    let relayUrl = field(ans, "relay_url");
+    let peerXRaw = decode(field(ans, "relay_x"), 32)?;
+    let isPublic = valBool(ans, "public_relay", true);
+    let maxTransfer = number(ans, "max_transfer_bytes");
+    let effMaxTransfer = if (maxTransfer > 0) maxTransfer else relayMaxTransferBytesDefault();
+    let cipher = newRelayCipherFromDh(ephSk, peerXRaw, sid, p.node, p.device.id, c, s, false)?;
+
+    let rws = relayWsConnect(relayUrl, 6000)?;
+    let authMsg = jsonStringify(VObj([
+        ("t", VStr("auth")), ("role", VStr("src")), ("node_id", VStr(p.device.id)), ("ticket", VStr(ticket)),
+    ]));
+    let setupRes = {
+        relayWsSendText(rws, authMsg, true)?;
+        let readyOk = cell false;
+        let readyErr = cell "";
+        while (!@readyOk && @readyErr == "" && !cancelled() && monotonicMs() < deadline) {
+            match relayWsPollRead(rws, 100) {
+                Err(e) -> readyErr <- e,
+                Ok(false) -> (),
+                Ok(true) -> match relayWsRecvBounded(rws, 4096) {
+                    Ok(RWsText(raw)) -> match parseWithMaxDepth(6, raw) {
+                        Ok(v) if (field(v, "t") == "ready") -> readyOk <- true,
+                        Ok(v) -> readyErr <- (if (field(v, "code") != "") field(v, "code") else "RELAY_REJECTED"),
+                        Err(e) -> readyErr <- e,
+                    },
+                    Ok(RWsPing(pl)) -> { let _ = relayWsSendPong(rws, pl, true); () },
+                    _ -> readyErr <- "relay handshake closed",
+                },
+            }
+        };
+        if (!@readyOk) Err(if (@readyErr != "") @readyErr else "relay ready timeout")? else ();
+        authorizeRelayControl(rws, cipher, p, sid, c, s, digest(reply)?, cancelled, deadline)
+    };
+    match setupRes {
+        Err(e) -> {
+            let _ = relayWsSendClose(rws, 1000, "abort", true);
+            relayWsClose(rws);
+            Err(e)
+        },
+        Ok(boot) -> {
+            let rtt = monotonicMs() - started;
+            let rl = RelayLink {
+                ws: rws,
+                cipher: cipher,
+                profile: p,
+                sid: sid,
+                c: c,
+                s: s,
+                boot: boot,
+                rtt: if (rtt < 0) 0 else rtt,
+                publicRelay: isPublic,
+                maxTransferBytes: effMaxTransfer,
+                renewed: atomicNew(monotonicMs()),
+                renewedSec: atomicNew(seconds()),
+                closed: atomicNew(0),
+                nextReqId: atomicNew(0),
+                waiters: mvarNew(Nil),
+            };
+            let _ = spawn(() -> dispatchRelayReader(rl));
+            Ok(rl)
+        },
+    }
+}
+
+def registerWaiter(rl: RelayLink, id: Int): Chan RelayStreamMsg = {
+    let ch = chanNew(64);
+    let old = mvarTake(rl.waiters);
+    mvarPut(rl.waiters, Cons(StreamWaiter { id: id, ch: ch }, old));
+    ch
+}
+
+def unregisterWaiter(rl: RelayLink, id: Int): Void = {
+    let old = mvarTake(rl.waiters);
+    mvarPut(rl.waiters, listFilter(old, (w: StreamWaiter) -> w.id != id))
+}
+
+/// Execute one HTTP-like RPC request over an active encrypted `RelayLink`.
+pub def relayExchange(
+    rl: RelayLink,
+    method: String,
+    path: String,
+    headers: List (String, String),
+    body: String,
+    cancelled: () -> Bool
+): Result (Int, String) String = {
+    if (!relayUsable(rl)) {
+        Err("relay closed")
+    } else if (relayLargeTransferBlocked(rl.publicRelay, rl.maxTransferBytes, strLen(body))) {
+        Ok((413, jsonStringify(VObj([
+            ("error", VStr("RELAY_LARGE_FILE_BLOCKED")),
+            ("code", VStr("RELAY_LARGE_FILE_BLOCKED")),
+            ("max_bytes", VInt(rl.maxTransferBytes)),
+            ("message", VStr(relayLargeTransferNoticeZh())),
+        ]))))
+    } else {
+        let id = atomicAdd(rl.nextReqId, 1) + 1;
+        let ch = registerWaiter(rl, id);
+        let hFields = cell Nil;
+        for (k, v) in headers { hFields <- Cons((k, VStr(v)), @hFields) };
+        let bodyLen = strLen(body);
+        let reqFields0 = [
+            ("t", VStr("req")), ("id", VInt(id)), ("method", VStr(method)),
+            ("path", VStr(path)), ("headers", VObj(@hFields)), ("len", VInt(bodyLen)),
+            ("gzip", VBool(false)),
+        ];
+        let reqFields = if (bodyLen > 0) {
+            Cons(("sha256", VStr(b64(hashBytes(body)))), Cons(("end", VBool(bodyLen <= 12288)), reqFields0))
+        } else {
+            Cons(("end", VBool(true)), reqFields0)
+        };
+        let sendRes = if (bodyLen <= 12288) {
+            sendEncryptedRpc(rl.ws, rl.cipher, VObj(reqFields), body)
+        } else {
+            let first = strSlice(body, 0, 12288);
+            sendEncryptedRpc(rl.ws, rl.cipher, VObj(reqFields), first)?;
+            let off = cell 12288;
+            let ok = cell Ok(());
+            while (@off < bodyLen && match @ok { Ok(()) -> true, Err(_) -> false }) {
+                let sz = if (bodyLen - @off > 12288) 12288 else bodyLen - @off;
+                let part = strSlice(body, @off, @off + sz);
+                ok <- sendEncryptedRpc(rl.ws, rl.cipher, VObj([("t", VStr("req_c")), ("id", VInt(id)), ("off", VInt(@off))]), part);
+                off <- @off + sz
+            };
+            let okVal = @ok;
+            okVal?;
+            sendEncryptedRpc(rl.ws, rl.cipher, VObj([("t", VStr("req_e")), ("id", VInt(id)), ("off", VInt(bodyLen))]), "")
+        };
+        match sendRes {
+            Err(e) -> {
+                unregisterWaiter(rl, id);
+                Err(e)
+            },
+            Ok(()) -> {
+                let status = cell 0;
+                let out = bytesNew();
+                let done = cell false;
+                let errMsg = cell "";
+                let deadline = monotonicMs() + 30000;
+                while (!@done && !cancelled() && monotonicMs() < deadline) {
+                    match chanTryRecv(ch) {
+                        Some(RSMeta(v)) -> status <- number(v, "status"),
+                        Some(RSChunk(chunk)) -> bytesPushStr(out, chunk),
+                        Some(RSEnd) -> done <- true,
+                        Some(RSErr(e)) -> { errMsg <- e; done <- true },
+                        None -> sleepMs(5),
+                    }
+                };
+                unregisterWaiter(rl, id);
+                if (cancelled()) Err("cancelled")
+                else if (@errMsg != "") Err(@errMsg)
+                else if (!@done) Err("relay rpc timeout")
+                else Ok((@status, bytesToString(out)))
+            },
+        }
+    }
+}
+
+/// Stream SSE chunks from `/api/events` over an active encrypted `RelayLink`.
+pub def relaySseStream(
+    rl: RelayLink,
+    path: String,
+    cancelled: () -> Bool,
+    onChunk: String -> Void
+): Result Void String = {
+    require(relayUsable(rl), "relay closed")?;
+    let id = atomicAdd(rl.nextReqId, 1) + 1;
+    let ch = registerWaiter(rl, id);
+    let req = VObj([
+        ("t", VStr("req")), ("id", VInt(id)), ("method", VStr("GET")),
+        ("path", VStr(path)), ("headers", VObj([("accept", VStr("text/event-stream"))])),
+        ("len", VInt(0)), ("end", VBool(true)), ("gzip", VBool(false)),
+    ]);
+    match sendEncryptedRpc(rl.ws, rl.cipher, req, "") {
+        Err(e) -> { unregisterWaiter(rl, id); Err(e) },
+        Ok(()) -> {
+            let errMsg = cell "";
+            let done = cell false;
+            while (!@done && !cancelled() && relayUsable(rl)) {
+                match chanTryRecv(ch) {
+                    Some(RSMeta(v)) -> {
+                        let st = number(v, "status");
+                        if (st != 200) { errMsg <- "HTTP " + intToStr(st); done <- true }
+                    },
+                    Some(RSChunk(chunk)) -> if (strLen(chunk) > 0) onChunk(chunk),
+                    Some(RSEnd) -> done <- true,
+                    Some(RSErr(e)) -> { errMsg <- e; done <- true },
+                    None -> sleepMs(10),
+                }
+            };
+            if (cancelled() && relayUsable(rl)) {
+                let _ = sendEncryptedRpc(rl.ws, rl.cipher, VObj([("t", VStr("abort")), ("id", VInt(id))]), "");
+                ()
+            };
+            unregisterWaiter(rl, id);
+            if (@errMsg != "") Err(@errMsg) else Ok(())
+        },
+    }
+}

@@ -1,0 +1,306 @@
+/// Four Hard Cost Gates for `loom-relay`:
+///   1. Per-node token bucket rate limiter (default 1 MB/s, burst 2 MB)
+///   2. Idle connection eviction (default 5 min without business frames)
+///   3. Single-frame size cap (default 64 KB)
+///   4. Monthly global traffic hard circuit breaker (80% warning / 95% cutoff
+///      for standard sessions while preserving whitelisted `owner` sessions)
+use std.codec.{Value, VBool, VInt, VObj, VStr}
+use std.conc.{MVar, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.control.{findMap}
+use std.list.{listFilter}
+use std.str.{intToStr}
+use sys.fs.{fileExists, readFile, writeFileAtomic}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use loom_wire.{valBool, valInt, valStr}
+use ticket.{TicketTier, TierOwner, TierSelfHosted, TierStandard}
+
+pub data RelayLimits : Eq {
+    rateLimitBps: Int,
+    burstBytes: Int,
+    idleTimeoutMs: Int,
+    maxFrameBytes: Int,
+    monthlyCapBytes: Int,
+    warnPct: Int,
+    cutoffPct: Int,
+    maxSessions: Int,
+}
+
+pub def defaultRelayLimits(): RelayLimits = RelayLimits {
+    rateLimitBps: 1048576,          // 1 MiB/s per node
+    burstBytes: 2097152,            // 2 MiB burst
+    idleTimeoutMs: 300000,          // 5 minutes idle without business frames
+    maxFrameBytes: 65536,           // 64 KiB single-frame hard cap
+    monthlyCapBytes: 536870912000,  // 500 GiB monthly global cap
+    warnPct: 80,                    // 80% warning
+    cutoffPct: 95,                  // 95% reject non-owner new sessions
+    maxSessions: 512,
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1: Per-Node Token Bucket Rate Limiter (Pure + Thread-Safe Map)
+// ---------------------------------------------------------------------------
+
+pub data TokenBucketState : Eq {
+    rateBps: Int,
+    burstBytes: Int,
+    tokens: Int,
+    lastRefillMs: Int,
+}
+
+pub data RateDecision : Eq {
+    RateAllowed,
+    RatePace(Int),   // waitMs <= maxPaceMs
+    RateRejected,    // exceeds burst or max pace window
+}
+
+pub def newTokenBucket(rateBps: Int, burstBytes: Int, nowMs: Int): TokenBucketState = {
+    let effRate = if (rateBps > 0) rateBps else 1048576;
+    let effBurst = if (burstBytes >= effRate) burstBytes else effRate * 2;
+    TokenBucketState {
+        rateBps: effRate,
+        burstBytes: effBurst,
+        tokens: effBurst,
+        lastRefillMs: nowMs,
+    }
+}
+
+/// Pure deterministic token bucket step.
+pub def tokenBucketConsume(
+    st: TokenBucketState,
+    nowMs: Int,
+    bytes: Int,
+    maxPaceMs: Int
+): (TokenBucketState, RateDecision) = {
+    if (bytes <= 0) {
+        (st, RateAllowed)
+    } else if (bytes > st.burstBytes) {
+        (st, RateRejected)
+    } else {
+        let elapsed = if (nowMs > st.lastRefillMs) nowMs - st.lastRefillMs else 0;
+        let refill = if (elapsed > 0) (elapsed * st.rateBps) / 1000 else 0;
+        let nextTokens0 = st.tokens + refill;
+        let avail = if (nextTokens0 > st.burstBytes) st.burstBytes else nextTokens0;
+        let nextRefillMs = if (refill > 0) nowMs else st.lastRefillMs;
+        if (avail >= bytes) {
+            (TokenBucketState { ..st, tokens: avail - bytes, lastRefillMs: nextRefillMs }, RateAllowed)
+        } else {
+            let deficit = bytes - avail;
+            let waitMs = (deficit * 1000 + st.rateBps - 1) / st.rateBps;
+            if (maxPaceMs > 0 && waitMs <= maxPaceMs) {
+                (TokenBucketState { ..st, tokens: avail, lastRefillMs: nextRefillMs }, RatePace(waitMs))
+            } else {
+                (TokenBucketState { ..st, tokens: avail, lastRefillMs: nextRefillMs }, RateRejected)
+            }
+        }
+    }
+}
+
+pub data NodeRateLimiter {
+    rateBps: Int,
+    burstBytes: Int,
+    buckets: MVar (List (String, TokenBucketState)),
+}
+
+pub def newNodeRateLimiter(rateBps: Int, burstBytes: Int): NodeRateLimiter = NodeRateLimiter {
+    rateBps: if (rateBps > 0) rateBps else 1048576,
+    burstBytes: if (burstBytes > 0) burstBytes else 2097152,
+    buckets: mvarNew(Nil),
+}
+
+pub def nodeLimiterTryConsume(
+    lim: NodeRateLimiter,
+    nodeId: String,
+    nowMs: Int,
+    bytes: Int,
+    maxPaceMs: Int
+): RateDecision = {
+    let cur = mvarTake(lim.buckets);
+    let existing = match findMap(cur, (item: (String, TokenBucketState)) -> {
+        let (nid, st) = item;
+        if (nid == nodeId) Some(st) else None
+    }) {
+        Some(st) -> st,
+        None -> newTokenBucket(lim.rateBps, lim.burstBytes, nowMs),
+    };
+    let (nextSt, decision) = tokenBucketConsume(existing, nowMs, bytes, maxPaceMs);
+    let pruned = listFilter(cur, (item: (String, TokenBucketState)) -> {
+        let (nid, st) = item;
+        nid != nodeId && (nowMs - st.lastRefillMs < 600000)
+    });
+    mvarPut(lim.buckets, Cons((nodeId, nextSt), pruned));
+    decision
+}
+
+// ---------------------------------------------------------------------------
+// Gate 2 & 3: Idle Eviction & Single-Frame Size Cap Helpers
+// ---------------------------------------------------------------------------
+
+pub def shouldEvictIdle(lastBusinessMs: Int, nowMs: Int, idleTimeoutMs: Int): Bool =
+    idleTimeoutMs > 0 && nowMs - lastBusinessMs >= idleTimeoutMs
+
+pub def frameExceedsLimit(frameLen: Int, maxFrameBytes: Int): Bool =
+    frameLen < 0 || frameLen > maxFrameBytes
+
+// ---------------------------------------------------------------------------
+// Gate 4: Monthly Global Traffic Hard Circuit Breaker
+// ---------------------------------------------------------------------------
+
+pub data QuotaStatus : Eq {
+    QuotaOk,
+    QuotaWarning,
+    QuotaCutoff,
+}
+
+pub def quotaStatusStr(s: QuotaStatus): String = match s {
+    QuotaOk -> "ok",
+    QuotaWarning -> "warning",
+    QuotaCutoff -> "cutoff",
+}
+
+pub data MonthlyQuotaState : Eq {
+    monthKey: String,
+    bytesUsed: Int,
+    capBytes: Int,
+    warnPct: Int,
+    cutoffPct: Int,
+    warned: Bool,
+}
+
+pub def newMonthlyQuotaState(monthKey: String, capBytes: Int, warnPct: Int, cutoffPct: Int): MonthlyQuotaState = MonthlyQuotaState {
+    monthKey: monthKey,
+    bytesUsed: 0,
+    capBytes: if (capBytes > 0) capBytes else 536870912000,
+    warnPct: if (warnPct > 0 && warnPct < 100) warnPct else 80,
+    cutoffPct: if (cutoffPct > 0 && cutoffPct <= 100) cutoffPct else 95,
+    warned: false,
+}
+
+pub def monthlyUsagePct(st: MonthlyQuotaState): Int =
+    if (st.capBytes <= 0) 0
+    else (st.bytesUsed * 100) / st.capBytes
+
+pub def monthlyQuotaStatus(st: MonthlyQuotaState): QuotaStatus = {
+    let pct = monthlyUsagePct(st);
+    if (pct >= st.cutoffPct) QuotaCutoff
+    else if (pct >= st.warnPct) QuotaWarning
+    else QuotaOk
+}
+
+/// Check whether a new session of `tier` may be admitted under current monthly usage.
+/// At >= 95% (`cutoffPct`), `TierStandard` new sessions are rejected while `TierOwner`
+/// (and `TierSelfHosted`) remain permitted!
+pub def monthlyQuotaAdmitSession(st: MonthlyQuotaState, currentMonthKey: String, tier: TicketTier): (MonthlyQuotaState, Bool) = {
+    let aligned = if (st.monthKey == currentMonthKey) st
+        else MonthlyQuotaState { ..st, monthKey: currentMonthKey, bytesUsed: 0, warned: false };
+    let status = monthlyQuotaStatus(aligned);
+    let allowed = match status {
+        QuotaCutoff -> match tier {
+            TierOwner -> true,
+            TierSelfHosted -> true,
+            TierStandard -> false,
+        },
+        _ -> true,
+    };
+    (aligned, allowed)
+}
+
+/// Record forwarded bytes and return `(nextState, newlyTriggeredWarning)`.
+pub def monthlyQuotaCharge(st: MonthlyQuotaState, currentMonthKey: String, bytes: Int): (MonthlyQuotaState, Bool) = {
+    let base = if (st.monthKey == currentMonthKey) st
+        else MonthlyQuotaState { ..st, monthKey: currentMonthKey, bytesUsed: 0, warned: false };
+    let add = if (bytes > 0) bytes else 0;
+    let nextBytes = base.bytesUsed + add;
+    let next0 = MonthlyQuotaState { ..base, bytesUsed: nextBytes };
+    let status = monthlyQuotaStatus(next0);
+    let fireWarn = !base.warned && (status == QuotaWarning || status == QuotaCutoff);
+    let next1 = if (fireWarn) MonthlyQuotaState { ..next0, warned: true } else next0;
+    (next1, fireWarn)
+}
+
+/// Compute `YYYY-MM` UTC month key from Unix epoch seconds (pure arithmetic, no FFI).
+pub def utcMonthKeyFromSec(epochSec: Int): String = {
+    let days = if (epochSec > 0) epochSec / 86400 else 0;
+    // Howard Hinnant civil_from_days algorithm
+    let z = days + 719468;
+    let era = (if (z >= 0) z else z - 146096) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = mp + (if (mp < 10) 3 else -9);
+    let year = y + (if (m <= 2) 1 else 0);
+    let mm = if (m < 10) "0" + intToStr(m) else intToStr(m);
+    intToStr(year) + "-" + mm
+}
+
+pub data MonthlyQuotaTracker {
+    stateFile: String,
+    box: MVar MonthlyQuotaState,
+    lastFlushBytes: MVar Int,
+}
+
+pub def newMonthlyQuotaTracker(
+    stateFile: String,
+    initialMonthKey: String,
+    capBytes: Int,
+    warnPct: Int,
+    cutoffPct: Int
+): MonthlyQuotaTracker = {
+    let base = newMonthlyQuotaState(initialMonthKey, capBytes, warnPct, cutoffPct);
+    let loaded = if (stateFile != "" && fileExists(stateFile)) {
+        match readFile(stateFile) {
+            Ok(raw) -> match jsonParse(raw) {
+                Ok(v) -> {
+                    let mk = valStr(v, "month_key", "");
+                    let used = valInt(v, "bytes_used", 0);
+                    let w = valBool(v, "warned", false);
+                    if (mk == initialMonthKey && used >= 0) {
+                        MonthlyQuotaState { ..base, bytesUsed: used, warned: w }
+                    } else base
+                },
+                Err(_) -> base,
+            },
+            Err(_) -> base,
+        }
+    } else base;
+    MonthlyQuotaTracker {
+        stateFile: stateFile,
+        box: mvarNew(loaded),
+        lastFlushBytes: mvarNew(loaded.bytesUsed),
+    }
+}
+
+def persistQuotaState(stateFile: String, st: MonthlyQuotaState): Void =
+    if (stateFile != "") {
+        let raw = jsonStringify(VObj([
+            ("month_key", VStr(st.monthKey)),
+            ("bytes_used", VInt(st.bytesUsed)),
+            ("cap_bytes", VInt(st.capBytes)),
+            ("warned", VBool(st.warned)),
+        ]));
+        let _ = writeFileAtomic(stateFile, raw);
+        ()
+    }
+
+pub def trackerSnapshot(tr: MonthlyQuotaTracker): MonthlyQuotaState = mvarRead(tr.box)
+
+pub def trackerAdmitSession(tr: MonthlyQuotaTracker, monthKey: String, tier: TicketTier): Bool = {
+    let cur = mvarTake(tr.box);
+    let (next, ok) = monthlyQuotaAdmitSession(cur, monthKey, tier);
+    mvarPut(tr.box, next);
+    ok
+}
+
+pub def trackerChargeBytes(tr: MonthlyQuotaTracker, monthKey: String, bytes: Int): (Bool, MonthlyQuotaState) = {
+    let cur = mvarTake(tr.box);
+    let (next, fireWarn) = monthlyQuotaCharge(cur, monthKey, bytes);
+    mvarPut(tr.box, next);
+    if (tr.stateFile != "") {
+        let lastFlushed = mvarTake(tr.lastFlushBytes);
+        let shouldFlush = fireWarn || next.monthKey != cur.monthKey || (next.bytesUsed - lastFlushed >= 1048576);
+        mvarPut(tr.lastFlushBytes, if (shouldFlush) next.bytesUsed else lastFlushed);
+        if (shouldFlush) persistQuotaState(tr.stateFile, next)
+    };
+    (fireWarn, next)
+}

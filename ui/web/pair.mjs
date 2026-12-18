@@ -428,10 +428,11 @@ function readControl(data) {
   check(data.byteLength <= 4100 && new DataView(data).getUint32(0) === data.byteLength - 4);
   return parse(string(new Uint8Array(data, 4)));
 }
-async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal) {
-  const base = { id: 0, path: "dc", node: profile.node_id, device: profile.device_id, sid };
+async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal, path = "dc") {
+  const base = { id: 0, path, node: profile.node_id, device: profile.device_id, sid };
+  const domainPrefix = "loom/" + path + "/1/";
   const exchange = async (tag, extra, expected) => {
-    const m = await sign(keys, "loom/dc/1/" + tag, { ...base, t: tag, ...extra });
+    const m = await sign(keys, domainPrefix + tag, { ...base, t: tag, ...extra });
     signal.throwIfAborted();
     dc.send(controlFrame(m));
     let result;
@@ -447,7 +448,7 @@ async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal) {
       check(!pairing);
     }
     check(result.prev === (await digest(m)) && Object.keys(base).every((k) => base[k] === result[k]));
-    await verify(profile.identity.ed, "loom/dc/1/" + expected, result);
+    await verify(profile.identity.ed, domainPrefix + expected, result);
     return result;
   };
   const caps = await exchange(
@@ -562,11 +563,12 @@ function directMailbox(origin, signal) {
     },
   };
 }
-// Pure three-tier router shared by Web standalone shell and deterministic tests:
+// Pure multi-tier router shared by Web standalone shell and deterministic tests:
 //   1. LAN direct (`canLan`)
-//   2. P2P WebRTC (short timeout when `hasFallback` is true; unchanged 18s when false)
-//   3. Optional `fallback_url` HTTPS + SSE (only when `hasFallback` is true and not REVOKED/IDENTITY/aborted)
-export async function routeThreeTierWeb({ canLan, hasFallback, signal, tryLan, tryP2p, tryFallback }) {
+//   2. P2P WebRTC (1.8s tight timeout when relay or fallback is available; unchanged 18s when direct-only)
+//   3. Encrypted Relay fallback (`tryRelay`, when enabled and direct times out)
+//   4. Optional `fallback_url` HTTPS + SSE (only when `hasFallback` is true and not REVOKED/IDENTITY/aborted)
+export async function routeThreeTierWeb({ canLan, hasRelay = false, hasFallback, signal, tryLan, tryP2p, tryRelay, tryFallback }) {
   signal?.throwIfAborted();
   if (canLan) {
     try {
@@ -578,11 +580,21 @@ export async function routeThreeTierWeb({ canLan, hasFallback, signal, tryLan, t
   }
   signal?.throwIfAborted();
   try {
-    return await tryP2p(Boolean(hasFallback));
+    return await tryP2p(Boolean(hasRelay || hasFallback));
   } catch (err) {
     signal?.throwIfAborted();
     if (err?.code === "REVOKED" || err?.code === "IDENTITY") throw err;
-    if (!hasFallback) throw err;
+    if (hasRelay && typeof tryRelay === "function") {
+      try {
+        return await tryRelay();
+      } catch (relayErr) {
+        signal?.throwIfAborted();
+        if (relayErr?.code === "REVOKED" || relayErr?.code === "IDENTITY") throw relayErr;
+        if (!hasFallback) throw relayErr;
+      }
+    } else if (!hasFallback) {
+      throw err;
+    }
     return await tryFallback();
   }
 }
@@ -592,6 +604,7 @@ export async function probeDirectPeer(options) {
   if (!profile?.signal_url?.startsWith("wss:")) fail(webTr("Direct probe is only supported for WSS nodes", "仅支持直连探测"), "OFFLINE");
   return routeThreeTierWeb({
     canLan: Boolean(profile.direct_url),
+    hasRelay: false,
     hasFallback: false,
     signal,
     tryLan: () => attemptPeer(options, profile.direct_url, 2000),
@@ -605,18 +618,271 @@ export async function connectPeer(options) {
   const isWssResume = !invite && profile?.signal_url?.startsWith("wss:");
   const fbOrigin = isWssResume ? normalizeFallbackUrl(profile.fallback_url || "") : "";
   const hasFallback = isWssResume && fallbackUrlValid(fbOrigin);
+  const hasRelay = isWssResume && profile.relay_enabled !== false;
   return routeThreeTierWeb({
     canLan: Boolean(isWssResume && profile.direct_url),
+    hasRelay,
     hasFallback,
     signal,
-    tryLan: () => attemptPeer(options, profile.direct_url, 2000),
+    tryLan: () => attemptPeer(options, profile.direct_url, 1800),
     tryP2p: (tight) =>
-      attemptPeer(options, undefined, tight ? (options.p2pFallbackTimeoutMs ?? 5000) : 18000),
+      attemptPeer(options, undefined, tight ? (options.p2pFallbackTimeoutMs ?? 1800) : 18000),
+    tryRelay: () => {
+      options.stage?.(webTr("Switching to encrypted relay", "切换加密中继"));
+      return relayPeer(options);
+    },
     tryFallback: () => {
       options.stage?.(webTr("Switching to fallback HTTPS", "切换备用 HTTPS"));
       return fallbackHttpsPeer(profile, options.keys, fbOrigin, signal, options.fetchImpl);
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Relay Tunnel (`loom/relay/1/e2ee` — bit-identical to `relay/src/crypto.sdr`)
+// ---------------------------------------------------------------------------
+async function hmacSha256Raw(keyBytes, dataBytes) {
+  const k = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, dataBytes));
+}
+
+function concatBytes(...parts) {
+  const total = parts.reduce((n, p) => n + p.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+function u64BeBytes(seq) {
+  const out = new Uint8Array(8);
+  const dv = new DataView(out.buffer);
+  dv.setBigUint64(0, BigInt(seq), false);
+  return out;
+}
+
+function xorIvWithSeq(ivBase, seq) {
+  const seqB = u64BeBytes(seq);
+  const out = new Uint8Array(12);
+  for (let i = 0; i < 12; i++) out[i] = ivBase[i] ^ (i < 4 ? 0 : seqB[i - 4]);
+  return out;
+}
+
+async function deriveRelayCipher(localPrivKey, peerPubRaw, sid, nodeId, deviceId, c, s) {
+  const peerKey = await crypto.subtle.importKey("raw", peerPubRaw, { name: "X25519" }, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "X25519", public: peerKey }, localPrivKey, 256));
+  const zero = new Uint8Array([0]);
+  const one = new Uint8Array([1]);
+  const prk = await hmacSha256Raw(concatBytes(utf("loom/relay/1/e2ee"), zero, utf(sid)), shared);
+  const ctx = concatBytes(utf(nodeId), zero, utf(deviceId), zero, utf(c), zero, utf(s));
+  const c2nKeyRaw = (await hmacSha256Raw(prk, concatBytes(utf("c2n-key"), zero, ctx, one))).subarray(0, 16);
+  const c2nIv = (await hmacSha256Raw(prk, concatBytes(utf("c2n-iv"), zero, ctx, one))).subarray(0, 12);
+  const n2cKeyRaw = (await hmacSha256Raw(prk, concatBytes(utf("n2c-key"), zero, ctx, one))).subarray(0, 16);
+  const n2cIv = (await hmacSha256Raw(prk, concatBytes(utf("n2c-iv"), zero, ctx, one))).subarray(0, 12);
+  const sendKey = await crypto.subtle.importKey("raw", c2nKeyRaw, { name: "AES-GCM" }, false, ["encrypt"]);
+  const recvKey = await crypto.subtle.importKey("raw", n2cKeyRaw, { name: "AES-GCM" }, false, ["decrypt"]);
+  const sidBytes = utf(sid);
+  const aadPrefix = concatBytes(utf("loom/relay/1/frame"), zero, sidBytes);
+  let sendSeq = 0;
+  let recvSeq = 0;
+  return {
+    async seal(plainU8) {
+      const seq = sendSeq++;
+      const seqB = u64BeBytes(seq);
+      const iv = xorIvWithSeq(c2nIv, seq);
+      const aad = concatBytes(aadPrefix, new Uint8Array([0]), seqB);
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, sendKey, plainU8));
+      return concatBytes(new Uint8Array([1, 0]), seqB, ct);
+    },
+    async open(wireU8) {
+      if (wireU8.byteLength < 26 || wireU8[0] !== 1 || wireU8[1] !== 1) throw Error("relay frame header mismatch");
+      const seq = Number(new DataView(wireU8.buffer, wireU8.byteOffset + 2, 8).getBigUint64(0, false));
+      if (seq !== recvSeq) throw Error("relay frame replay or sequence mismatch");
+      const seqB = wireU8.subarray(2, 10);
+      const iv = xorIvWithSeq(n2cIv, seq);
+      const aad = concatBytes(aadPrefix, new Uint8Array([1]), seqB);
+      const pt = new Uint8Array(
+        await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, recvKey, wireU8.subarray(10)),
+      );
+      recvSeq++;
+      return pt;
+    },
+  };
+}
+
+function createEncryptedRelayChannel(ws, cipher) {
+  const listeners = { message: new Set(), close: new Set(), error: new Set(), open: new Set() };
+  let sendChain = Promise.resolve();
+  let closed = false;
+  const dispatch = (type, ev) => {
+    const fn = channel["on" + type];
+    if (typeof fn === "function") fn(ev);
+    for (const cb of [...listeners[type]]) cb(ev);
+  };
+  const failClose = () => {
+    if (closed) return;
+    closed = true;
+    try { ws.close(); } catch {}
+    dispatch("close", { type: "close" });
+  };
+  ws.addEventListener("close", () => {
+    if (closed) return;
+    closed = true;
+    dispatch("close", { type: "close" });
+  });
+  ws.addEventListener("error", () => dispatch("error", { type: "error" }));
+  let recvChain = Promise.resolve();
+  ws.addEventListener("message", (ev) => {
+    if (typeof ev.data === "string") return;
+    const raw = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : new Uint8Array(ev.data);
+    recvChain = recvChain.then(async () => {
+      if (closed) return;
+      try {
+        const pt = await cipher.open(raw);
+        dispatch("message", { data: pt.buffer.slice(pt.byteOffset, pt.byteOffset + pt.byteLength) });
+      } catch {
+        failClose();
+      }
+    });
+  });
+  const channel = {
+    binaryType: "arraybuffer",
+    bufferedAmount: 0,
+    bufferedAmountLowThreshold: 65536,
+    onopen: null,
+    onclose: null,
+    onerror: null,
+    onmessage: null,
+    get readyState() {
+      return closed ? "closed" : ws.readyState === WebSocket.OPEN ? "open" : "closed";
+    },
+    addEventListener(type, fn) {
+      listeners[type]?.add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners[type]?.delete(fn);
+    },
+    send(data) {
+      if (closed || ws.readyState !== WebSocket.OPEN) throw Error("relay closed");
+      const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+      sendChain = sendChain.then(async () => {
+        if (closed || ws.readyState !== WebSocket.OPEN) return;
+        const enc = await cipher.seal(u8);
+        if (!closed && ws.readyState === WebSocket.OPEN) ws.send(enc);
+      }).catch(() => failClose());
+    },
+    close() {
+      failClose();
+    },
+  };
+  return channel;
+}
+
+async function relayPeer({ profile, keys, signal, stage = () => {} }, timeoutMs = 10000) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const life = AbortSignal.any([signal, timeout]);
+  const sid = random();
+  const c = random();
+  const { node_id, device_id, identity, signal_url } = profile;
+  check((await keyId("ln1_", identity.ed)) === node_id && (await keyId("ld1_", keys.ed)) === device_id);
+  const eph = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const ephPub = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
+  const ws = await mailbox(signal_url, node_id, sid, life);
+  let reply;
+  let offer;
+  try {
+    const domain = "loom/signal/1/offer";
+    const outer = { t: "offer", v: 1, sid, from: device_id, to: node_id, exp: now() + 60, prev: "" };
+    const body = {
+      path: "relay",
+      c,
+      versions: [1],
+      relay_x: b64(ephPub),
+      end: true,
+      grant_epoch: profile.grant_epoch,
+    };
+    const encrypted = await sealBox(identity.x, domain, canonical(outer), utf(canonical(body)));
+    offer = await sign(keys, domain, { ...outer, ...encrypted });
+    reply = await ws.exchange(offer);
+  } finally {
+    ws.close();
+  }
+  check(
+    reply.t === "answer" &&
+      reply.v === 1 &&
+      reply.from === node_id &&
+      reply.to === device_id &&
+      reply.sid === sid &&
+      reply.prev === (await digest(offer)),
+  );
+  check(reply.exp > now() && reply.exp <= now() + 90);
+  await verify(identity.ed, "loom/signal/1/answer", reply);
+  const { enc, ct, sig: _s, ...aad } = reply;
+  const ans = parse(string(await openBox(keys, "loom/signal/1/answer", canonical(aad), enc, ct)));
+  check(ans.c === c);
+  if (ans.error === "REVOKED") fail(webTr("This device was revoked; please pair again", "此设备已被撤销，请重新配对"), "REVOKED");
+  if (ans.error) fail(ans.error, ans.error);
+  check(ans.path === "relay" && ans.version === 1 && ans.end === true && typeof ans.ticket === "string");
+  check(typeof ans.relay_url === "string" && ans.relay_url.startsWith("wss://"));
+  const peerRelayX = decode(ans.relay_x, 32);
+  const cipher = await deriveRelayCipher(eph.privateKey, peerRelayX, sid, node_id, device_id, c, ans.s);
+
+  const rws = new WebSocket(ans.relay_url);
+  rws.binaryType = "arraybuffer";
+  life.addEventListener("abort", () => { try { rws.close(); } catch {} }, { once: true });
+  try {
+    if (rws.readyState !== WebSocket.OPEN) await wait(rws, "open", life);
+    rws.send(JSON.stringify({ t: "auth", role: "src", node_id: device_id, ticket: ans.ticket }));
+    const readyRaw = (await wait(rws, "message", life)).data;
+    const readyMsg = typeof readyRaw === "string" ? JSON.parse(readyRaw) : null;
+    if (!readyMsg || readyMsg.t !== "ready") {
+      fail(readyMsg?.message || webTr("Relay authentication rejected", "中继认证失败"), readyMsg?.code || "RELAY_REJECTED");
+    }
+    const dc = createEncryptedRelayChannel(rws, cipher);
+    const started = performance.now();
+    let auth = await authorize(dc, keys, profile, sid, c, ans.s, await digest(reply), false, life, "relay");
+    const rtt = Math.max(0, Math.round(performance.now() - started));
+    let closed = false;
+    let renewedAt = Date.now();
+    let renewing = false;
+    const refresh = async () => {
+      if (closed || renewing || Date.now() - renewedAt < 660000) return;
+      renewing = true;
+      try {
+        auth = await authorize(dc, keys, profile, sid, c, ans.s, auth.prev, false, signal, "relay");
+        renewedAt = Date.now();
+      } catch {
+        dc.close();
+      } finally {
+        renewing = false;
+      }
+    };
+    const timer = setInterval(refresh, 60000);
+    const close = () => {
+      closed = true;
+      clearInterval(timer);
+      dc.close();
+    };
+    return {
+      dc,
+      pc: null,
+      auth,
+      path: {
+        type: "relay",
+        rtt,
+        publicRelay: Boolean(ans.public_relay),
+        maxTransferBytes: Number.isInteger(ans.max_transfer_bytes) ? ans.max_transfer_bytes : 5242880,
+      },
+      refresh,
+      close,
+    };
+  } catch (err) {
+    try { rws.close(); } catch {}
+    throw err;
+  }
 }
 async function attemptPeer({
   profile,

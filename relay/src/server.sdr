@@ -1,0 +1,652 @@
+/// Pure-Sidra Encrypted Dumb Relay Server (`loom-relay`).
+///
+/// Security & cost invariants:
+/// - NEVER decrypts business frames (strictly forwards opaque binary WS frames).
+/// - Verifies short-lived signed Tickets (`hs256` or `ed25519`) + `exp` locally.
+/// - Strictly binds forwarding ONLY between the exact signed `(src_node_id <-> dst_node_id)` pair on `sid`.
+/// - Enforces all 4 hard cost gates:
+///     1. Per-node token bucket rate limit (default 1 MiB/s)
+///     2. Idle connection eviction (default 5 min without business frames)
+///     3. Single-frame size cap (default 64 KiB, enforced before payload allocation)
+///     4. Monthly global traffic circuit breaker (80% warning / 95% reject non-owner new sessions)
+/// - Serves `/healthz` + lightweight metrics logs on the same port.
+/// - Runs behind Nginx/Caddy TLS (plain TCP) OR native TLS 1.3 (`--tls-cert` + `--tls-key`).
+use std.codec.{Value, VBool, VInt, VObj, VStr}
+use std.conc.{
+    AtomicInt, MVar, atomicAdd, atomicCas, atomicLoad, atomicNew, atomicStore,
+    mvarNew, mvarPut, mvarRead, mvarTake, spawn,
+}
+use std.control.{findMap}
+use std.list.{listFilter, listLen}
+use std.str.{intToStr, strContains, strStartsWith, strTrim}
+use sys.io.{eprintLn}
+use sys.net.{
+    TcpListener, TcpStream, tcpAccept, tcpClose, tcpCloseListener, tcpListen, tcpLocalPort,
+}
+use sys.poll.{
+    AfterMs, Level, PollToken, interestRead, interestWithMode, pollEventsNew, pollWait,
+    pollerClose, pollerNew, pollerRegister,
+}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
+use net_sdr.tls.{
+    TlsListener, tlsAccept, tlsDiscard, tlsHandshake, tlsListen, tlsListenerClose, tlsListenerPort,
+}
+use loom_wire.{valStr}
+use ticket.{
+    RelayTicket, TicketVerifier, ticketAllowsPeer, ticketTierStr, ticketsMatchPair, verifyTicket,
+}
+use limiter.{
+    MonthlyQuotaTracker, NodeRateLimiter, RateAllowed, RatePace, RateRejected, RelayLimits,
+    defaultRelayLimits, monthlyQuotaStatus, monthlyUsagePct, newMonthlyQuotaTracker,
+    newNodeRateLimiter, nodeLimiterTryConsume, quotaStatusStr, shouldEvictIdle,
+    trackerAdmitSession, trackerChargeBytes, trackerSnapshot, utcMonthKeyFromSec,
+}
+use ws_frame.{
+    RWsBinary, RWsClose, RWsPing, RWsPong, RWsText, RelayWs, findHttpHeader, newRelayWsTcp,
+    newRelayWsTls, parseHttpRequestLine, readHttpHeaderBlock, relayWsClose, relayWsPollRead,
+    relayWsRecvBounded, relayWsSendBinary, relayWsSendClose, relayWsSendPong, relayWsSendText,
+    relayWsServerCompleteUpgrade, relayWsWriteRaw,
+}
+
+pub data RelayServerConfig {
+    bindHost: String,
+    bindPort: Int,
+    tlsCertPath: String,
+    tlsKeyPath: String,
+    verifier: TicketVerifier,
+    limits: RelayLimits,
+    stateFile: String,
+    metricsIntervalSec: Int,
+    pendingTimeoutMs: Int,
+}
+
+pub def defaultRelayServerConfig(hmacSecret: String): RelayServerConfig = RelayServerConfig {
+    bindHost: "127.0.0.1",
+    bindPort: 8443,
+    tlsCertPath: "",
+    tlsKeyPath: "",
+    verifier: TicketVerifier {
+        hmacSecret: hmacSecret,
+        ed25519Pub: "",
+        maxTtlSec: 600,
+        allowLoopbackWs: false,
+    },
+    limits: defaultRelayLimits(),
+    stateFile: "",
+    metricsIntervalSec: 60,
+    pendingTimeoutMs: 30000,
+}
+
+data PendingSlot {
+    sid: String,
+    srcNodeId: String,
+    dstNodeId: String,
+    role: String,
+    ticket: RelayTicket,
+    ws: RelayWs,
+    createdMs: Int,
+    peerBox: MVar (Option RelayWs),
+    paired: AtomicInt,
+    cancelled: AtomicInt,
+}
+
+data RelayMetrics {
+    startedMs: Int,
+    activeSessions: AtomicInt,
+    totalSessions: AtomicInt,
+    forwardedBytes: AtomicInt,
+    rejectedAuth: AtomicInt,
+    rejectedRate: AtomicInt,
+    rejectedQuota: AtomicInt,
+    rejectedFrame: AtomicInt,
+    evictedIdle: AtomicInt,
+}
+
+data RelayEngine {
+    cfg: RelayServerConfig,
+    stopped: AtomicInt,
+    pending: MVar (List PendingSlot),
+    limiter: NodeRateLimiter,
+    quota: MonthlyQuotaTracker,
+    metrics: RelayMetrics,
+}
+
+pub data RelayServerHandle {
+    engine: RelayEngine,
+    port: Int,
+    stopped: AtomicInt,
+    done: AtomicInt,
+}
+
+pub def relayServerPort(h: RelayServerHandle): Int = h.port
+
+pub def stopRelayServer(h: RelayServerHandle): Void = {
+    atomicStore(h.stopped, 1);
+    atomicStore(h.engine.stopped, 1);
+    let deadline = monotonicMs() + 2000;
+    while (atomicLoad(h.done) == 0 && monotonicMs() < deadline) {
+        sleepMs(10)
+    }
+}
+
+pub def relayServerMetricsJson(h: RelayServerHandle): String =
+    buildHealthJson(h.engine)
+
+def currentMonthKey(): String = utcMonthKeyFromSec(nowMs() / 1000)
+
+def buildHealthJson(eng: RelayEngine): String = {
+    let q = trackerSnapshot(eng.quota);
+    let uptimeS = (monotonicMs() - eng.metrics.startedMs) / 1000;
+    let pendingN = listLen(mvarRead(eng.pending));
+    jsonStringify(VObj([
+        ("ok", VBool(true)),
+        ("uptime_s", VInt(if (uptimeS < 0) 0 else uptimeS)),
+        ("active_sessions", VInt(atomicLoad(eng.metrics.activeSessions))),
+        ("pending_sessions", VInt(pendingN)),
+        ("total_sessions", VInt(atomicLoad(eng.metrics.totalSessions))),
+        ("forwarded_bytes", VInt(atomicLoad(eng.metrics.forwardedBytes))),
+        ("month_key", VStr(q.monthKey)),
+        ("monthly_bytes", VInt(q.bytesUsed)),
+        ("monthly_cap_bytes", VInt(q.capBytes)),
+        ("monthly_pct", VInt(monthlyUsagePct(q))),
+        ("quota_status", VStr(quotaStatusStr(monthlyQuotaStatus(q)))),
+        ("rejected_auth", VInt(atomicLoad(eng.metrics.rejectedAuth))),
+        ("rejected_rate", VInt(atomicLoad(eng.metrics.rejectedRate))),
+        ("rejected_quota", VInt(atomicLoad(eng.metrics.rejectedQuota))),
+        ("rejected_frame", VInt(atomicLoad(eng.metrics.rejectedFrame))),
+        ("evicted_idle", VInt(atomicLoad(eng.metrics.evictedIdle))),
+    ]))
+}
+
+def writeHttpJson(ws: RelayWs, status: Int, reason: String, body: String): Void = {
+    let resp = "HTTP/1.1 " + intToStr(status) + " " + reason + "\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Content-Length: " + intToStr(strLen(body)) + "\r\n"
+        + "Cache-Control: no-store\r\n"
+        + "Connection: close\r\n\r\n" + body;
+    let _ = relayWsWriteRaw(ws, resp);
+    ()
+}
+
+def sendErrorAndClose(ws: RelayWs, wsCode: Int, code: String, msg: String): Void = {
+    let _ = relayWsSendText(ws, jsonStringify(VObj([
+        ("t", VStr("error")),
+        ("code", VStr(code)),
+        ("message", VStr(msg)),
+    ])), false);
+    let _ = relayWsSendClose(ws, wsCode, code, false);
+    ()
+}
+
+def removePendingSlot(eng: RelayEngine, sid: String, role: String): Void = {
+    let cur = mvarTake(eng.pending);
+    mvarPut(eng.pending, listFilter(cur, (s: PendingSlot) -> !(s.sid == sid && s.role == role)))
+}
+
+def reapExpiredPending(eng: RelayEngine): Void = {
+    let now = monotonicMs();
+    let ttl = if (eng.cfg.pendingTimeoutMs > 0) eng.cfg.pendingTimeoutMs else 30000;
+    let cur = mvarTake(eng.pending);
+    let expired = cell Nil;
+    let keep = cell Nil;
+    for s in cur {
+        if (atomicLoad(s.paired) == 0 && (now - s.createdMs >= ttl || atomicLoad(eng.stopped) != 0)) {
+            expired <- Cons(s, @expired)
+        } else {
+            keep <- Cons(s, @keep)
+        }
+    };
+    mvarPut(eng.pending, @keep);
+    for s in @expired {
+        atomicStore(s.cancelled, 1);
+        let _ = mvarTake(s.peerBox);
+        mvarPut(s.peerBox, None)
+    }
+}
+
+/// Forward opaque binary frames from `rxWs` to `txWs` without decrypting or inspecting payload.
+def pumpDirection(
+    eng: RelayEngine,
+    rxWs: RelayWs,
+    txWs: RelayWs,
+    nodeId: String,
+    lastBusinessMs: AtomicInt,
+    sessionClosed: AtomicInt,
+    expSec: Int
+): Void = {
+    let maxFrame = eng.cfg.limits.maxFrameBytes;
+    let idleMs = eng.cfg.limits.idleTimeoutMs;
+    while (atomicLoad(eng.stopped) == 0 && atomicLoad(sessionClosed) == 0) {
+        let nowMono = monotonicMs();
+        if (shouldEvictIdle(atomicLoad(lastBusinessMs), nowMono, idleMs)) {
+            if (atomicCas(sessionClosed, 0, 1)) {
+                let _ = atomicAdd(eng.metrics.evictedIdle, 1);
+                let _ = relayWsSendClose(rxWs, 4004, "idle timeout", false);
+                let _ = relayWsSendClose(txWs, 4004, "idle timeout", false);
+                ()
+            };
+            break
+        };
+        if (nowMs() / 1000 >= expSec) {
+            if (atomicCas(sessionClosed, 0, 1)) {
+                let _ = relayWsSendClose(rxWs, 4001, "ticket expired", false);
+                let _ = relayWsSendClose(txWs, 4001, "ticket expired", false);
+                ()
+            };
+            break
+        };
+        match relayWsPollRead(rxWs, 100) {
+            Err(_) -> {
+                atomicStore(sessionClosed, 1);
+                break
+            },
+            Ok(false) -> (),
+            Ok(true) -> match relayWsRecvBounded(rxWs, maxFrame) {
+                Err(e) -> {
+                    if (e == "frame too large") {
+                        let _ = atomicAdd(eng.metrics.rejectedFrame, 1);
+                        let _ = relayWsSendClose(rxWs, 1009, "frame too large", false);
+                        ()
+                    };
+                    atomicStore(sessionClosed, 1);
+                    break
+                },
+                Ok(RWsClose(_, _)) -> {
+                    atomicStore(sessionClosed, 1);
+                    let _ = relayWsSendClose(txWs, 1000, "peer closed", false);
+                    break
+                },
+                Ok(RWsPing(p)) -> {
+                    let _ = relayWsSendPong(rxWs, p, false);
+                    ()
+                },
+                Ok(RWsPong(_)) -> (),
+                Ok(RWsText(raw)) -> {
+                    // Only allow lightweight keepalive ping JSON on text channel; never forward unencrypted text!
+                    if (strLen(raw) <= 64 && strContains(raw, "\"ping\"")) {
+                        let _ = relayWsSendText(rxWs, "{\"t\":\"pong\"}", false);
+                        ()
+                    } else {
+                        atomicStore(sessionClosed, 1);
+                        let _ = relayWsSendClose(rxWs, 1008, "binary frames only", false);
+                        break
+                    }
+                },
+                Ok(RWsBinary(payload)) -> {
+                    let n = strLen(payload);
+                    if (n > maxFrame) {
+                        let _ = atomicAdd(eng.metrics.rejectedFrame, 1);
+                        let _ = relayWsSendClose(rxWs, 1009, "frame too large", false);
+                        atomicStore(sessionClosed, 1);
+                        break
+                    };
+                    // Gate 1: Per-node token bucket rate limit
+                    let rateOk = cell true;
+                    let attempts = cell 0;
+                    let consumed = cell false;
+                    while (@rateOk && !@consumed && atomicLoad(sessionClosed) == 0 && atomicLoad(eng.stopped) == 0) {
+                        match nodeLimiterTryConsume(eng.limiter, nodeId, monotonicMs(), n, 1500) {
+                            RateAllowed -> consumed <- true,
+                            RatePace(waitMs) -> {
+                                if (@attempts >= 3) {
+                                    rateOk <- false
+                                } else {
+                                    attempts <- @attempts + 1;
+                                    sleepMs(if (waitMs < 1) 1 else waitMs)
+                                }
+                            },
+                            RateRejected -> rateOk <- false,
+                        }
+                    };
+                    if (!@rateOk) {
+                        let _ = atomicAdd(eng.metrics.rejectedRate, 1);
+                        sendErrorAndClose(rxWs, 4029, "RATE_LIMITED", "per-node relay rate limit exceeded");
+                        atomicStore(sessionClosed, 1);
+                        break
+                    };
+                    if (!@consumed) break;
+                    // Gate 4: Monthly global traffic accounting & 80% warning
+                    let (fireWarn, qSnap) = trackerChargeBytes(eng.quota, currentMonthKey(), n);
+                    if (fireWarn) {
+                        eprintLn("[loom-relay] WARN monthly traffic reached "
+                            + intToStr(monthlyUsagePct(qSnap)) + "% ("
+                            + intToStr(qSnap.bytesUsed) + "/" + intToStr(qSnap.capBytes) + " bytes)")
+                    };
+                    let _ = atomicAdd(eng.metrics.forwardedBytes, n);
+                    atomicStore(lastBusinessMs, monotonicMs());
+                    match relayWsSendBinary(txWs, payload, false) {
+                        Ok(()) -> (),
+                        Err(_) -> {
+                            atomicStore(sessionClosed, 1);
+                            break
+                        },
+                    }
+                },
+            },
+        }
+    }
+}
+
+def handleAuthAndPair(eng: RelayEngine, ws: RelayWs): Bool = {
+    let authDeadline = monotonicMs() + 10000;
+    let authFrame: Cell (Option String) = cell None;
+    let failed = cell false;
+    while (!@failed && match @authFrame { None -> true, Some(_) -> false }
+        && atomicLoad(eng.stopped) == 0 && monotonicMs() < authDeadline) {
+        match relayWsPollRead(ws, 100) {
+            Err(_) -> failed <- true,
+            Ok(false) -> (),
+            Ok(true) -> match relayWsRecvBounded(ws, 4096) {
+                Ok(RWsText(raw)) -> authFrame <- Some(raw),
+                Ok(RWsPing(p)) -> { let _ = relayWsSendPong(ws, p, false); () },
+                _ -> failed <- true,
+            },
+        }
+    };
+    match @authFrame {
+        None -> {
+            let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+            sendErrorAndClose(ws, 4001, "AUTH_TIMEOUT", "relay auth timeout");
+            false
+        },
+        Some(raw) -> {
+            let parsedRes = parseWithMaxDepth(6, raw);
+            match parsedRes {
+                Err(_) -> {
+                    let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                    sendErrorAndClose(ws, 4002, "BAD_AUTH", "malformed auth JSON");
+                    false
+                },
+                Ok(v) -> {
+                    let tag = valStr(v, "t", "");
+                    let role = valStr(v, "role", "");
+                    let peerId = valStr(v, "node_id", "");
+                    let rawTicket = valStr(v, "ticket", "");
+                    if (tag != "auth" || (role != "src" && role != "dst")) {
+                        let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                        sendErrorAndClose(ws, 4002, "BAD_AUTH", "invalid auth fields");
+                        false
+                    } else {
+                        match verifyTicket(rawTicket, eng.cfg.verifier, nowMs() / 1000) {
+                            Err(e) -> {
+                                let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                                sendErrorAndClose(ws, 4003, "INVALID_TICKET", e);
+                                false
+                            },
+                            Ok(ticket) -> {
+                                if (peerId != "" && !ticketAllowsPeer(ticket, role, peerId)) {
+                                    let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                                    sendErrorAndClose(ws, 4003, "PAIR_MISMATCH", "ticket does not authorize this endpoint");
+                                    false
+                                } else if (!trackerAdmitSession(eng.quota, currentMonthKey(), ticket.tier)) {
+                                    let _ = atomicAdd(eng.metrics.rejectedQuota, 1);
+                                    sendErrorAndClose(ws, 4029, "QUOTA_EXCEEDED", "monthly relay quota reached; owner whitelist only");
+                                    false
+                                } else if (atomicLoad(eng.metrics.activeSessions) >= eng.cfg.limits.maxSessions) {
+                                    sendErrorAndClose(ws, 4029, "RELAY_BUSY", "relay at max session capacity");
+                                    false
+                                } else {
+                                    pairAndRelay(eng, ws, role, ticket)
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+def pairAndRelay(eng: RelayEngine, ws: RelayWs, role: String, ticket: RelayTicket): Bool = {
+    let opposite = if (role == "src") "dst" else "src";
+    let cur = mvarTake(eng.pending);
+    let dupSameRole = findMap(cur, (s: PendingSlot) ->
+        if (s.sid == ticket.sid && s.role == role) Some(s) else None);
+    let matchedOpt = findMap(cur, (s: PendingSlot) ->
+        if (s.sid == ticket.sid && s.role == opposite) Some(s) else None);
+    match dupSameRole {
+        Some(_) -> {
+            mvarPut(eng.pending, cur);
+            let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+            sendErrorAndClose(ws, 4008, "DUPLICATE_ROLE", "session role already bound");
+            false
+        },
+        None -> match matchedOpt {
+            Some(slot) -> {
+                // Strictly verify BOTH tickets bind the exact same (sid, src_node_id, dst_node_id)
+                let pairOk = ticketsMatchPair(slot.ticket, ticket);
+                let remaining = listFilter(cur, (s: PendingSlot) -> !(s.sid == ticket.sid && s.role == opposite));
+                mvarPut(eng.pending, remaining);
+                if (!pairOk) {
+                    let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                    sendErrorAndClose(ws, 4003, "PAIR_MISMATCH", "peer pair does not match ticket");
+                    atomicStore(slot.cancelled, 1);
+                    let _ = mvarTake(slot.peerBox);
+                    mvarPut(slot.peerBox, None);
+                    false
+                } else {
+                    atomicStore(slot.paired, 1);
+                    let _ = mvarTake(slot.peerBox);
+                    mvarPut(slot.peerBox, Some(ws));
+                    runPairedSession(eng, slot.ws, ws, ticket);
+                    true
+                }
+            },
+            None -> {
+                let slot = PendingSlot {
+                    sid: ticket.sid,
+                    srcNodeId: ticket.srcNodeId,
+                    dstNodeId: ticket.dstNodeId,
+                    role: role,
+                    ticket: ticket,
+                    ws: ws,
+                    createdMs: monotonicMs(),
+                    peerBox: mvarNew(None),
+                    paired: atomicNew(0),
+                    cancelled: atomicNew(0),
+                };
+                mvarPut(eng.pending, Cons(slot, cur));
+                // Wait for peer to join or timeout without reading `ws` concurrently
+                // (so `runPairedSession` has exclusive read ownership once paired).
+                let ttl = if (eng.cfg.pendingTimeoutMs > 0) eng.cfg.pendingTimeoutMs else 30000;
+                let deadline = monotonicMs() + ttl;
+                while (atomicLoad(slot.paired) == 0 && atomicLoad(slot.cancelled) == 0
+                    && atomicLoad(eng.stopped) == 0 && monotonicMs() < deadline) {
+                    sleepMs(10)
+                };
+                if (atomicLoad(slot.paired) == 0) {
+                    removePendingSlot(eng, ticket.sid, role);
+                    // Re-check `paired` in case peer paired concurrently before removal
+                    if (atomicLoad(slot.paired) == 0) {
+                        sendErrorAndClose(ws, 4004, "PEER_TIMEOUT", "paired peer did not connect in time");
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    // Peer fiber took ownership of `runPairedSession` and will close both sockets when done.
+                    true
+                }
+            },
+        },
+    }
+}
+
+def runPairedSession(eng: RelayEngine, wsA: RelayWs, wsB: RelayWs, ticket: RelayTicket): Void = {
+    let _ = atomicAdd(eng.metrics.activeSessions, 1);
+    let _ = atomicAdd(eng.metrics.totalSessions, 1);
+    let readyMsg = jsonStringify(VObj([
+        ("t", VStr("ready")),
+        ("sid", VStr(ticket.sid)),
+        ("tier", VStr(ticketTierStr(ticket.tier))),
+        ("max_frame", VInt(eng.cfg.limits.maxFrameBytes)),
+        ("idle_timeout_s", VInt(eng.cfg.limits.idleTimeoutMs / 1000)),
+    ]));
+    let okA = match relayWsSendText(wsA, readyMsg, false) { Ok(()) -> true, Err(_) -> false };
+    let okB = match relayWsSendText(wsB, readyMsg, false) { Ok(()) -> true, Err(_) -> false };
+    if (okA && okB) {
+        let lastBusinessMs = atomicNew(monotonicMs());
+        let sessionClosed = atomicNew(0);
+        let bDone = atomicNew(0);
+        let _ = spawn(() -> {
+            pumpDirection(eng, wsB, wsA, ticket.dstNodeId, lastBusinessMs, sessionClosed, ticket.exp);
+            atomicStore(bDone, 1)
+        });
+        pumpDirection(eng, wsA, wsB, ticket.dstNodeId, lastBusinessMs, sessionClosed, ticket.exp);
+        atomicStore(sessionClosed, 1);
+        let waitUntil = monotonicMs() + 500;
+        while (atomicLoad(bDone) == 0 && monotonicMs() < waitUntil) {
+            sleepMs(10)
+        }
+    };
+    relayWsClose(wsA);
+    relayWsClose(wsB);
+    let _ = atomicAdd(eng.metrics.activeSessions, -1);
+    ()
+}
+
+def handleConnection(eng: RelayEngine, ws: RelayWs): Void = {
+    let handoffOwned = cell false;
+    match readHttpHeaderBlock(ws, 16384) {
+        Err(_) -> (),
+        Ok(rawHead) -> match parseHttpRequestLine(rawHead) {
+            None -> writeHttpJson(ws, 400, "Bad Request", "{\"error\":\"bad request\"}"),
+            Some((method, target)) -> {
+                if (method == "GET" && (target == "/healthz" || target == "/health")) {
+                    writeHttpJson(ws, 200, "OK", buildHealthJson(eng))
+                } else if (method == "GET" && (target == "/v1/relay" || strStartsWith(target, "/v1/relay?"))) {
+                    match findHttpHeader(rawHead, "upgrade") {
+                        Some(u) if (u == "websocket" || u == "WebSocket") ->
+                            match relayWsServerCompleteUpgrade(ws, rawHead) {
+                                Ok(()) -> {
+                                    handoffOwned <- handleAuthAndPair(eng, ws)
+                                },
+                                Err(_) -> writeHttpJson(ws, 400, "Bad Request", "{\"error\":\"upgrade failed\"}"),
+                            },
+                        _ -> writeHttpJson(ws, 426, "Upgrade Required", "{\"error\":\"websocket upgrade required\"}"),
+                    }
+                } else {
+                    writeHttpJson(ws, 404, "Not Found", "{\"error\":\"not found\"}")
+                }
+            },
+        },
+    };
+    if (!@handoffOwned) relayWsClose(ws)
+}
+
+def startMetricsAndReaper(eng: RelayEngine): Void = {
+    let intervalMs = if (eng.cfg.metricsIntervalSec > 0) eng.cfg.metricsIntervalSec * 1000 else 0;
+    let _ = spawn(() -> {
+        let lastLog = cell monotonicMs();
+        while (atomicLoad(eng.stopped) == 0) {
+            reapExpiredPending(eng);
+            let now = monotonicMs();
+            if (intervalMs > 0 && now - @lastLog >= intervalMs) {
+                lastLog <- now;
+                let q = trackerSnapshot(eng.quota);
+                eprintLn("[loom-relay] metrics active=" + intToStr(atomicLoad(eng.metrics.activeSessions))
+                    + " total=" + intToStr(atomicLoad(eng.metrics.totalSessions))
+                    + " forwarded_bytes=" + intToStr(atomicLoad(eng.metrics.forwardedBytes))
+                    + " monthly_pct=" + intToStr(monthlyUsagePct(q)) + "%"
+                    + " evicted_idle=" + intToStr(atomicLoad(eng.metrics.evictedIdle))
+                    + " rejected_rate=" + intToStr(atomicLoad(eng.metrics.rejectedRate))
+                    + " rejected_quota=" + intToStr(atomicLoad(eng.metrics.rejectedQuota)))
+            };
+            sleepMs(250)
+        };
+        reapExpiredPending(eng)
+    });
+    ()
+}
+
+pub def startRelayServer(cfg: RelayServerConfig): Result RelayServerHandle String = {
+    let eng = RelayEngine {
+        cfg: cfg,
+        stopped: atomicNew(0),
+        pending: mvarNew(Nil),
+        limiter: newNodeRateLimiter(cfg.limits.rateLimitBps, cfg.limits.burstBytes),
+        quota: newMonthlyQuotaTracker(
+            cfg.stateFile,
+            currentMonthKey(),
+            cfg.limits.monthlyCapBytes,
+            cfg.limits.warnPct,
+            cfg.limits.cutoffPct
+        ),
+        metrics: RelayMetrics {
+            startedMs: monotonicMs(),
+            activeSessions: atomicNew(0),
+            totalSessions: atomicNew(0),
+            forwardedBytes: atomicNew(0),
+            rejectedAuth: atomicNew(0),
+            rejectedRate: atomicNew(0),
+            rejectedQuota: atomicNew(0),
+            rejectedFrame: atomicNew(0),
+            evictedIdle: atomicNew(0),
+        },
+    };
+    let done = atomicNew(0);
+    let useTls = strTrim(cfg.tlsCertPath) != "" && strTrim(cfg.tlsKeyPath) != "";
+    if (useTls) {
+        let srv = tlsListen(cfg.bindHost, cfg.bindPort, cfg.tlsCertPath, cfg.tlsKeyPath)?;
+        let actualPort = tlsListenerPort(srv);
+        startMetricsAndReaper(eng);
+        let _ = spawn(() -> {
+            while (atomicLoad(eng.stopped) == 0) {
+                match tlsAccept(srv, 150) {
+                    Ok(Some(pending)) -> {
+                        let _ = spawn(() -> match tlsHandshake(pending, 8000) {
+                            Ok(tlsStream) -> handleConnection(eng, newRelayWsTls(tlsStream)),
+                            Err(_) -> (),
+                        });
+                        ()
+                    },
+                    Ok(None) -> (),
+                    Err(_) -> sleepMs(20),
+                }
+            };
+            tlsListenerClose(srv);
+            atomicStore(done, 1)
+        });
+        Ok(RelayServerHandle { engine: eng, port: actualPort, stopped: eng.stopped, done: done })
+    } else {
+        let listener = tcpListen(cfg.bindHost, cfg.bindPort)?;
+        let actualPort = tcpLocalPort(listener);
+        let poller = match pollerNew() {
+            Ok(p) -> Ok(p),
+            Err(_) -> { tcpCloseListener(listener); Err("failed to create accept poller") },
+        }?;
+        match pollerRegister(poller, listener, PollToken(1), interestWithMode(interestRead(), Level)) {
+            Ok(()) -> (),
+            Err(_) -> {
+                pollerClose(poller);
+                tcpCloseListener(listener);
+                Err("failed to register listener with poller")?
+            },
+        };
+        startMetricsAndReaper(eng);
+        let _ = spawn(() -> {
+            let evs = pollEventsNew(8);
+            while (atomicLoad(eng.stopped) == 0) {
+                match pollWait(poller, evs, AfterMs(150)) {
+                    Ok(n) if (n > 0) -> match tcpAccept(listener) {
+                        Ok(stream) -> {
+                            let _ = spawn(() -> match newRelayWsTcp(stream) {
+                                Ok(ws) -> handleConnection(eng, ws),
+                                Err(_) -> tcpClose(stream),
+                            });
+                            ()
+                        },
+                        Err(_) -> sleepMs(10),
+                    },
+                    Ok(_) -> (),
+                    Err(_) -> break,
+                }
+            };
+            pollerClose(poller);
+            tcpCloseListener(listener);
+            atomicStore(done, 1)
+        });
+        Ok(RelayServerHandle { engine: eng, port: actualPort, stopped: eng.stopped, done: done })
+    }
+}

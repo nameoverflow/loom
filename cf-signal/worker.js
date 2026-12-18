@@ -1,8 +1,12 @@
 export { Room } from "./room.js";
+import { handleRelayTicketRequest } from "./relay_ticket.js";
 export default {
   async fetch(req, env) {
     const u = new URL(req.url);
     const deny = (status = 404) => new Response(null, { status });
+    if ((u.pathname === "/relay/ticket" || u.pathname === "/v1/relay/ticket") && !u.search) {
+      return handleRelayTicketRequest(req, env);
+    }
     if (req.method !== "GET") return deny(405);
     if ((u.pathname === "/" || u.pathname === "/v1/info") && !u.search && !req.headers.has("Upgrade"))
       return Response.json({ versions: [1], max_frame: 32768, attempt_ttl_s: 60 });

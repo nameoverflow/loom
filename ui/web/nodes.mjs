@@ -96,6 +96,7 @@ const PATH_LABELS = {
     "lan-webrtc": "LAN direct",
     "ipv6-webrtc": "IPv6 direct",
     "p2p-webrtc": "P2P direct",
+    relay: "Encrypted relay",
     direct: "Direct HTTP · legacy",
     embedded: "Local",
   },
@@ -106,6 +107,7 @@ const PATH_LABELS = {
     "lan-webrtc": "局域网直连",
     "ipv6-webrtc": "IPv6 直连",
     "p2p-webrtc": "P2P 直连",
+    relay: "加密中继",
     direct: "直达 HTTP · 旧版",
     embedded: "本机",
   },
@@ -146,6 +148,10 @@ export class P2pTransport {
     this.rpc = createDataChannelTransport(peer.dc);
     const stats = async () => {
       if (!this.rpc.isReady() || document.hidden) return;
+      if (!peer.pc) {
+        notify(peer.path?.type || "relay", this.rpc.getStatus().rttMs);
+        return;
+      }
       try {
         const path = await selectedPath(peer.pc);
         if (this.rpc.isReady()) notify(path.type, path.rtt < 0 ? this.rpc.getStatus().rttMs : path.rtt);
@@ -354,7 +360,10 @@ export class NodeRuntime {
       ...(effFb ? { fallback_url: effFb } : { fallback_url: "" }),
     };
   }
+  #upgradeTimer = null;
   #installTransport(peer, keys) {
+    clearInterval(this.#upgradeTimer);
+    this.#upgradeTimer = null;
     const transport = peer.send
       ? { send: peer.send, clear: peer.close, peer }
       : new P2pTransport(peer, (status, rtt) => {
@@ -376,16 +385,23 @@ export class NodeRuntime {
         prev.clear();
       } catch {}
     }
+    if (peer.path?.type === "relay" || peer.path?.type === "fallback-https") {
+      this.#upgradeTimer = setInterval(() => {
+        this.#tryUpgradeFromFallback(keys);
+      }, 30000);
+      this.signal.addEventListener("abort", () => clearInterval(this.#upgradeTimer), { once: true });
+    }
     return transport;
   }
   async #tryUpgradeFromFallback(keys) {
+    const curType = this.#transport?.peer?.path?.type;
     if (
       this.#upgrading ||
       this.#dialing ||
       this.#terminal ||
       !this.#ready ||
       this.signal.aborted ||
-      this.#transport?.peer?.path?.type !== "fallback-https" ||
+      (curType !== "fallback-https" && curType !== "relay") ||
       (typeof document !== "undefined" && document.hidden) ||
       (typeof navigator !== "undefined" && navigator.onLine === false)
     )
@@ -397,11 +413,8 @@ export class NodeRuntime {
         profile: this.#effectiveProfile(),
         signal: this.signal,
       });
-      if (
-        this.signal.aborted ||
-        !this.#ready ||
-        this.#transport?.peer?.path?.type !== "fallback-https"
-      ) {
+      const stillFallback = this.#transport?.peer?.path?.type === "fallback-https" || this.#transport?.peer?.path?.type === "relay";
+      if (this.signal.aborted || !this.#ready || !stillFallback) {
         upgraded.close();
         return;
       }
@@ -412,7 +425,7 @@ export class NodeRuntime {
       this.onConnected?.(this.caps);
       this.setStatus(upgraded.path.type);
     } catch {
-      // Keep the active fallback HTTPS link untouched if LAN/P2P is still unreachable.
+      // Keep the active relay / fallback HTTPS link untouched if LAN/P2P is still unreachable.
     } finally {
       this.#upgrading = false;
     }
@@ -437,7 +450,7 @@ export class NodeRuntime {
         clearTimeout(this.#retry);
         this.#attempt = 0;
         if (!this.#ready) return this.reconnect(keys, true);
-        if (this.#transport?.peer?.path?.type === "fallback-https") {
+        if (this.#transport?.peer?.path?.type === "fallback-https" || this.#transport?.peer?.path?.type === "relay") {
           this.#transport.peer.refresh?.().catch(() => {});
           this.#tryUpgradeFromFallback(keys);
           return;
@@ -643,7 +656,7 @@ export class NodeRuntime {
         clearTimeout(this.#retry);
         this.#attempt = 0;
         if (!this.#ready) return this.reconnect(keys, true);
-        if (this.#transport?.peer?.path?.type === "fallback-https") {
+        if (this.#transport?.peer?.path?.type === "fallback-https" || this.#transport?.peer?.path?.type === "relay") {
           this.#transport.peer.refresh?.().catch(() => {});
           this.#tryUpgradeFromFallback(keys);
           return;

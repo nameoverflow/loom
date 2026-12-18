@@ -1,0 +1,506 @@
+/// Comprehensive Pure-Sidra Relay Test Suite (`relay_test`):
+///   1. Ticket sign/verify (HMAC-SHA256 & Ed25519), expiry, TTL cap, whitelist, pair_proof, pair isolation
+///   2. E2EE RelayCipher (X25519 + HKDF + AES-128-GCM, embedded NULs, tamper/replay/dir-swap rejection)
+///   3. Four cost gates: per-node token bucket, idle eviction, 64KB frame cap, monthly 80%/95% circuit breaker
+///   4. Live loopback `loom-relay` server: `/healthz`, auth/pair isolation, E2EE forwarding, frame-limit close, idle eviction, quota cutoff
+///   5. Direct-first (1.5–2s) -> relay fallback -> background direct upgrade state machine & 5MB public-relay guard
+///   6. `loom.toml` `[remote]` relay config parsing + `publicRelayLargeFileGuard` HTTP 413 check
+use std.codec.{VObj, VStr}
+use std.conc.{spawn, await}
+use std.str.{intToStr, strContains}
+use sys.fs.{mkdirAll, removeDirAll, writeFileAtomic}
+use sys.net.{tcpClose, tcpConnectTimeout, tcpRead, tcpWrite}
+use sys.time.{nowMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use crypto_box.{edPublic, octet, randomBytes, xPublic}
+use crypto_sdr.{base64UrlEncodeNoPad as b64}
+use loom_wire.{valBool, valInt, valStr}
+use loom_wire.node_protocol.{
+    relayLargeTransferBlocked, relayLargeTransferNoticeEn, relayLargeTransferNoticeZh,
+    relayMaxTransferBytesDefault, relayUrlValid,
+}
+use loom_relay.ticket.{
+    AlgEd25519, AlgHs256, RelayTicket, TicketVerifier, TierOwner, TierSelfHosted, TierStandard,
+    WhitelistPolicy, defaultTicketVerifier, deriveKeyId, issueWhitelistedTicket, signPairProof,
+    signTicketEd25519, signTicketHs256, ticketAllowsPeer, ticketsMatchPair, verifyPairProof,
+    verifyTicket,
+}
+use loom_relay.crypto.{newRelayCipherFromDh, relayOpenFrame, relaySealFrame}
+use loom_relay.limiter.{
+    MonthlyQuotaState, QuotaCutoff, QuotaOk, QuotaWarning, RateAllowed, RatePace, RateRejected,
+    RelayLimits, defaultRelayLimits, frameExceedsLimit, monthlyQuotaAdmitSession,
+    monthlyQuotaCharge, monthlyQuotaStatus, newMonthlyQuotaState, newNodeRateLimiter,
+    newTokenBucket, nodeLimiterTryConsume, shouldEvictIdle, tokenBucketConsume, utcMonthKeyFromSec,
+}
+use loom_relay.routing.{
+    ConnPathKind, DialDirectFirst, DialEncryptedRelay, DialFallbackHttps, DialGiveUp,
+    PathEncryptedRelay, PathFallbackHttps, PathLanDirect, PathOffline, PathP2pDirect,
+    defaultRelayRouteConfig, initialRouteState, routeAfterDirectAttempt, routeAfterRelayAttempt,
+    routeApplyUpgradeProbeResult, routeCheckTransferAllowed, routeInstallPath,
+    routeShouldProbeDirectUpgrade, routeStartDial,
+}
+use loom_relay.server.{
+    RelayServerConfig, defaultRelayServerConfig, relayServerMetricsJson, relayServerPort,
+    startRelayServer, stopRelayServer,
+}
+use loom_relay.ws_frame.{
+    RWsBinary, RWsClose, RWsText, relayWsClose, relayWsConnect, relayWsRecvBounded,
+    relayWsSendBinary, relayWsSendText,
+}
+use store.{loadConfig}
+use remote.signal.{validate}
+use web_sdr.core.{Get, headersEmpty, requestNew, requestSetExtension}
+use webui.uploads.{publicRelayLargeFileGuard}
+use test_support.{freshDir}
+
+def unwrap(r: Result a String): a = match r {
+    Ok(v) -> v,
+    Err(e) -> panic(e),
+}
+
+def genTestId(prefix: String): (String, String, String) = {
+    let sk = unwrap(randomBytes(32));
+    let pk = unwrap(edPublic(sk));
+    let id = deriveKeyId(prefix, pk);
+    (id, b64(pk), sk)
+}
+
+def genToken22(): String = b64(unwrap(randomBytes(16)))
+
+def testTicketsAndWhitelist(): Void = {
+    let nowSec = nowMs() / 1000;
+    let (nodeId, nodeEd, nodeSk) = genTestId("ln1_");
+    let (otherNodeId, _, _) = genTestId("ln1_");
+    let (devId, _, _) = genTestId("ld1_");
+    let (rogueDevId, _, _) = genTestId("ld1_");
+    let sid = genToken22();
+    let jti = genToken22();
+    let secret = "test-relay-hmac-secret-at-least-32-bytes";
+    let (signerId, signerPubB64, signerSk) = genTestId("ln1_");
+    let _ = signerId;
+
+    // 1. Whitelist policy: allow whitelisted owner, reject non-whitelisted, reject unpaired
+    let policy = WhitelistPolicy {
+        allowedOwners: ["owner_alice"],
+        nodeToOwner: [(nodeId, "owner_alice")],
+        relayUrl: "wss://relay.loomd.dev/v1/relay",
+        defaultTtlSec: 480,
+        allowLoopbackWs: false,
+    };
+
+    // Unpaired -> rejected
+    match issueWhitelistedTicket(policy, AlgHs256, secret, devId, nodeId, sid, jti, false, 480, nowSec) {
+        Err(e) -> assert(e == "RELAY_PAIRING_REQUIRED"),
+        Ok(_) -> assert(false),
+    };
+
+    // Non-whitelisted node -> rejected
+    match issueWhitelistedTicket(policy, AlgHs256, secret, devId, otherNodeId, sid, jti, true, 480, nowSec) {
+        Err(e) -> assert(e == "RELAY_NOT_WHITELISTED"),
+        Ok(_) -> assert(false),
+    };
+
+    // Valid whitelisted HMAC-SHA256 ticket (TTL clamped to 600 max)
+    let (hsTicket, hsRaw) = unwrap(issueWhitelistedTicket(policy, AlgHs256, secret, devId, nodeId, sid, jti, true, 9999, nowSec));
+    assert(hsTicket.exp == nowSec + 600);
+    assert(hsTicket.tier == TierOwner);
+    assert(hsTicket.ownerId == "owner_alice");
+
+    let verifier = defaultTicketVerifier(secret, signerPubB64);
+    let verified = unwrap(verifyTicket(hsRaw, verifier, nowSec));
+    assert(verified == hsTicket);
+    assert(ticketAllowsPeer(verified, "src", devId));
+    assert(ticketAllowsPeer(verified, "dst", nodeId));
+    assert(!ticketAllowsPeer(verified, "src", rogueDevId));
+    assert(!ticketAllowsPeer(verified, "dst", otherNodeId));
+
+    // Expired ticket rejected
+    match verifyTicket(hsRaw, verifier, nowSec + 601) {
+        Err(e) -> assert(e == "ticket expired"),
+        Ok(_) -> assert(false),
+    };
+
+    // Tampered ticket signature rejected
+    let tampered = strSlice(hsRaw, 0, strLen(hsRaw) - 1) + (if (strByteAt(hsRaw, strLen(hsRaw) - 1) == 65) "B" else "A");
+    match verifyTicket(tampered, verifier, nowSec) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+
+    // Wrong secret rejected
+    match verifyTicket(hsRaw, defaultTicketVerifier("wrong-secret-key-000000000000", ""), nowSec) {
+        Err(e) -> assert(e == "invalid ticket signature"),
+        Ok(_) -> assert(false),
+    };
+
+    // Valid Ed25519 signed ticket + verification
+    let (edTicket, edRaw) = unwrap(issueWhitelistedTicket(policy, AlgEd25519, signerSk, devId, nodeId, sid, jti, true, 300, nowSec));
+    assert(edTicket.exp == nowSec + 300);
+    let edVerified = unwrap(verifyTicket(edRaw, verifier, nowSec));
+    assert(edVerified == edTicket);
+
+    // Pair isolation check
+    let otherPairTicket = RelayTicket { ..hsTicket, srcNodeId: rogueDevId };
+    assert(ticketsMatchPair(hsTicket, verified));
+    assert(!ticketsMatchPair(hsTicket, otherPairTicket));
+
+    // Node-signed pair_proof verification
+    let proof = unwrap(signPairProof(nodeId, nodeEd, nodeSk, devId, 3, nowSec + 3600));
+    assert(unwrap(verifyPairProof(proof, nodeId, devId, nowSec)) == 3);
+    // Wrong device rejected
+    match verifyPairProof(proof, nodeId, rogueDevId, nowSec) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+    // Expired proof rejected
+    match verifyPairProof(proof, nodeId, devId, nowSec + 3601) {
+        Err(e) -> assert(e == "pair proof expired"),
+        Ok(_) -> assert(false),
+    };
+    printLn("PASS: relay ticket sign/verify (HS256 + Ed25519), expiry, whitelist, pair_proof & pair isolation")
+}
+
+def testE2eeCipher(): Void = {
+    let (nodeId, _, _) = genTestId("ln1_");
+    let (devId, _, _) = genTestId("ld1_");
+    let sid = genToken22();
+    let c = genToken22();
+    let s = genToken22();
+    let clientSk = unwrap(randomBytes(32));
+    let clientPk = unwrap(xPublic(clientSk));
+    let nodeSk = unwrap(randomBytes(32));
+    let nodePk = unwrap(xPublic(nodeSk));
+
+    let clientCipher = unwrap(newRelayCipherFromDh(clientSk, nodePk, sid, nodeId, devId, c, s, false));
+    let nodeCipher = unwrap(newRelayCipherFromDh(nodeSk, clientPk, sid, nodeId, devId, c, s, true));
+
+    // Bidirectional with embedded NUL bytes (simulating binary loom-rpc/1 header `\0\0\0...`)
+    let secretText = octet(0) + octet(0) + octet(0) + octet(14) + "{\"t\":\"ping\"}" + "TOP_SECRET_PAYLOAD";
+    let wire0 = unwrap(relaySealFrame(clientCipher, secretText));
+    assert(!strContains(wire0, "TOP_SECRET_PAYLOAD")); // Relay NEVER sees plaintext
+    let opened0 = unwrap(relayOpenFrame(nodeCipher, wire0));
+    assert(opened0 == secretText);
+
+    // Replay of seq 0 MUST be rejected
+    match relayOpenFrame(nodeCipher, wire0) {
+        Err(e) -> assert(strContains(e, "replay")),
+        Ok(_) -> assert(false),
+    };
+
+    // Reflection attack (feeding c2n frame back to client) MUST be rejected
+    match relayOpenFrame(clientCipher, wire0) {
+        Err(e) -> assert(strContains(e, "header mismatch")),
+        Ok(_) -> assert(false),
+    };
+
+    // Node -> Client frame + tamper rejection
+    let replyText = "ENCRYPTED_REPLY_42";
+    let wireReply = unwrap(relaySealFrame(nodeCipher, replyText));
+    assert(!strContains(wireReply, "ENCRYPTED_REPLY_42"));
+    let lastPos = strLen(wireReply) - 1;
+    let badWire = strSlice(wireReply, 0, lastPos) + (if (strByteAt(wireReply, lastPos) == 0) "A" else octet(0));
+    match relayOpenFrame(clientCipher, badWire) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+    assert(unwrap(relayOpenFrame(clientCipher, wireReply)) == replyText);
+    printLn("PASS: relay E2EE X25519+AES-128-GCM bidirectional tunnel, anti-replay, anti-tamper & opacity")
+}
+
+def testFourCostGates(): Void = {
+    // Gate 1: Per-node token bucket (1 MiB/s, 2 MiB burst)
+    let b0 = newTokenBucket(1000, 2000, 1000);
+    let (b1, d1) = tokenBucketConsume(b0, 1000, 1500, 1500);
+    assert(d1 == RateAllowed && b1.tokens == 500);
+    // Exceed remaining tokens within pace window -> RatePace(500ms)
+    let (b2, d2) = tokenBucketConsume(b1, 1000, 1000, 1500);
+    assert(d2 == RatePace(500));
+    // After 600ms elapsed, refills 600 tokens -> 1100 available -> 1000 allowed!
+    let (b3, d3) = tokenBucketConsume(b2, 1600, 1000, 1500);
+    assert(d3 == RateAllowed && b3.tokens == 100);
+    // Larger than burst -> RateRejected immediately
+    let (_, d4) = tokenBucketConsume(b3, 1600, 2500, 1500);
+    assert(d4 == RateRejected);
+
+    // Per-node isolation
+    let lim = newNodeRateLimiter(1000, 1000);
+    assert(nodeLimiterTryConsume(lim, "node_a", 100, 1000, 0) == RateAllowed);
+    assert(nodeLimiterTryConsume(lim, "node_a", 100, 100, 0) == RateRejected);
+    assert(nodeLimiterTryConsume(lim, "node_b", 100, 1000, 0) == RateAllowed);
+
+    // Gate 2: Idle eviction (default 5 minutes = 300,000 ms)
+    assert(!shouldEvictIdle(1000, 300999, 300000));
+    assert(shouldEvictIdle(1000, 301000, 300000));
+
+    // Gate 3: Single-frame size cap (64 KiB = 65536)
+    assert(!frameExceedsLimit(65536, 65536));
+    assert(frameExceedsLimit(65537, 65536));
+    assert(frameExceedsLimit(-1, 65536));
+
+    // Gate 4: Monthly global traffic circuit breaker (80% warn / 95% cutoff preserving owner)
+    assert(utcMonthKeyFromSec(1766000000) == "2025-12");
+    let q0 = newMonthlyQuotaState("2026-12", 10000, 80, 95);
+    let (q1, w1) = monthlyQuotaCharge(q0, "2026-12", 7900);
+    assert(!w1 && monthlyQuotaStatus(q1) == QuotaOk);
+    let (q2, w2) = monthlyQuotaCharge(q1, "2026-12", 200); // 81%
+    assert(w2 && monthlyQuotaStatus(q2) == QuotaWarning);
+    let (q3, w3) = monthlyQuotaCharge(q2, "2026-12", 100); // 82%, warn fires once
+    assert(!w3);
+    let (_, admitStd82) = monthlyQuotaAdmitSession(q3, "2026-12", TierStandard);
+    assert(admitStd82);
+
+    // Hit 95% -> standard rejected, owner preserved!
+    let (q4, _) = monthlyQuotaCharge(q3, "2026-12", 1400); // 96%
+    assert(monthlyQuotaStatus(q4) == QuotaCutoff);
+    let (_, admitStd96) = monthlyQuotaAdmitSession(q4, "2026-12", TierStandard);
+    let (_, admitOwner96) = monthlyQuotaAdmitSession(q4, "2026-12", TierOwner);
+    let (_, admitSelf96) = monthlyQuotaAdmitSession(q4, "2026-12", TierSelfHosted);
+    assert(!admitStd96);
+    assert(admitOwner96);
+    assert(admitSelf96);
+
+    // Month rollover resets counter & re-admits standard sessions
+    let (qNext, admitNext) = monthlyQuotaAdmitSession(q4, "2027-01", TierStandard);
+    assert(admitNext && qNext.bytesUsed == 0 && qNext.monthKey == "2027-01");
+    printLn("PASS: all four cost gates (token bucket, idle eviction, 64KB frame cap, monthly 80%/95% breaker)")
+}
+
+def testLiveRelayServerLoopback(): Void = {
+    let secret = "live-loopback-relay-secret-32-bytes!!";
+    let (nodeId, _, _) = genTestId("ln1_");
+    let (devId, _, _) = genTestId("ld1_");
+    let (otherDevId, _, _) = genTestId("ld1_");
+    let baseCfg = defaultRelayServerConfig(secret);
+    let cfg = RelayServerConfig {
+        ..baseCfg,
+        bindHost: "127.0.0.1",
+        bindPort: 0,
+        verifier: TicketVerifier { ..baseCfg.verifier, allowLoopbackWs: true },
+        limits: RelayLimits {
+            ..defaultRelayLimits(),
+            maxFrameBytes: 1024,      // small cap to test 1009 frame rejection live
+            idleTimeoutMs: 350,       // short idle timeout to test live idle eviction
+            monthlyCapBytes: 100000,
+        },
+        metricsIntervalSec: 0,
+        pendingTimeoutMs: 5000,
+    };
+    let srv = unwrap(startRelayServer(cfg));
+    let port = relayServerPort(srv);
+    let wsUrl = "ws://127.0.0.1:" + intToStr(port) + "/v1/relay";
+    let nowSec = nowMs() / 1000;
+
+    // 1. /healthz HTTP endpoint returns valid metrics JSON
+    let sock = unwrap(tcpConnectTimeout("127.0.0.1", port, 2000));
+    let _ = unwrap(tcpWrite(sock, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"));
+    let healthResp = unwrap(tcpRead(sock, 4096));
+    tcpClose(sock);
+    assert(strContains(healthResp, "200 OK") && strContains(healthResp, "\"ok\":true") && strContains(healthResp, "\"active_sessions\""));
+
+    // 2. End-to-end paired E2EE binary forwarding + pair isolation
+    let sid = genToken22();
+    let tk = unwrap(signTicketHs256(RelayTicket {
+        version: 1, alg: AlgHs256, srcNodeId: devId, dstNodeId: nodeId, ownerId: nodeId,
+        sid: sid, jti: genToken22(), tier: TierOwner, exp: nowSec + 300, relayUrl: wsUrl,
+    }, secret));
+    let clientSk = unwrap(randomBytes(32));
+    let clientPk = unwrap(xPublic(clientSk));
+    let nodeSk = unwrap(randomBytes(32));
+    let nodePk = unwrap(xPublic(nodeSk));
+    let c = genToken22();
+    let s = genToken22();
+    let cCipher = unwrap(newRelayCipherFromDh(clientSk, nodePk, sid, nodeId, devId, c, s, false));
+    let nCipher = unwrap(newRelayCipherFromDh(nodeSk, clientPk, sid, nodeId, devId, c, s, true));
+
+    // Unpaired device trying to auth with devId's ticket claiming otherDevId -> rejected
+    let badWs = unwrap(relayWsConnect(wsUrl, 2000));
+    let _ = unwrap(relayWsSendText(badWs, jsonStringify(VObj([
+        ("t", VStr("auth")), ("role", VStr("src")), ("node_id", VStr(otherDevId)), ("ticket", VStr(tk)),
+    ])), true));
+    match unwrap(relayWsRecvBounded(badWs, 4096)) {
+        RWsText(msg) -> assert(strContains(msg, "PAIR_MISMATCH")),
+        _ -> assert(false),
+    };
+    relayWsClose(badWs);
+
+    // Connect both legitimate paired endpoints and exchange E2EE binary frames
+    let wsSrc = unwrap(relayWsConnect(wsUrl, 2000));
+    let wsDst = unwrap(relayWsConnect(wsUrl, 2000));
+    let _ = unwrap(relayWsSendText(wsDst, jsonStringify(VObj([
+        ("t", VStr("auth")), ("role", VStr("dst")), ("node_id", VStr(nodeId)), ("ticket", VStr(tk)),
+    ])), true));
+    let _ = unwrap(relayWsSendText(wsSrc, jsonStringify(VObj([
+        ("t", VStr("auth")), ("role", VStr("src")), ("node_id", VStr(devId)), ("ticket", VStr(tk)),
+    ])), true));
+    match unwrap(relayWsRecvBounded(wsSrc, 4096)) {
+        RWsText(m) -> assert(strContains(m, "\"ready\"")),
+        _ -> assert(false),
+    };
+    match unwrap(relayWsRecvBounded(wsDst, 4096)) {
+        RWsText(m) -> assert(strContains(m, "\"ready\"")),
+        _ -> assert(false),
+    };
+
+    let msg1 = "hello-over-e2ee-relay-" + octet(0) + "-binary";
+    let enc1 = unwrap(relaySealFrame(cCipher, msg1));
+    let _ = unwrap(relayWsSendBinary(wsSrc, enc1, true));
+    match unwrap(relayWsRecvBounded(wsDst, 4096)) {
+        RWsBinary(gotEnc) -> assert(unwrap(relayOpenFrame(nCipher, gotEnc)) == msg1),
+        _ -> assert(false),
+    };
+
+    let msg2 = "reply-from-node-via-relay";
+    let enc2 = unwrap(relaySealFrame(nCipher, msg2));
+    let _ = unwrap(relayWsSendBinary(wsDst, enc2, true));
+    match unwrap(relayWsRecvBounded(wsSrc, 4096)) {
+        RWsBinary(gotEnc) -> assert(unwrap(relayOpenFrame(cCipher, gotEnc)) == msg2),
+        _ -> assert(false),
+    };
+
+    // 3. Oversized frame (>1024 B limit) rejected with close 1009 & increments rejected_frame
+    let big = std.bytes.bytesNew();
+    let i = cell 0;
+    while (@i < 1200) { std.bytes.bytesPushByte(big, 65); i <- @i + 1 };
+    let _ = relayWsSendBinary(wsSrc, std.bytes.bytesToString(big), true);
+    let sawCloseOrErr = cell false;
+    match relayWsRecvBounded(wsSrc, 4096) {
+        Ok(RWsClose(code, _)) -> { assert(code == 1009); sawCloseOrErr <- true },
+        Err(_) -> sawCloseOrErr <- true,
+        _ -> (),
+    };
+    assert(@sawCloseOrErr);
+    relayWsClose(wsSrc);
+    relayWsClose(wsDst);
+
+    // 4. Idle eviction test: open a paired session and send NO business frames for > 350ms
+    let sidIdle = genToken22();
+    let tkIdle = unwrap(signTicketHs256(RelayTicket {
+        version: 1, alg: AlgHs256, srcNodeId: devId, dstNodeId: nodeId, ownerId: nodeId,
+        sid: sidIdle, jti: genToken22(), tier: TierOwner, exp: nowSec + 300, relayUrl: wsUrl,
+    }, secret));
+    let w1 = unwrap(relayWsConnect(wsUrl, 2000));
+    let w2 = unwrap(relayWsConnect(wsUrl, 2000));
+    let _ = unwrap(relayWsSendText(w1, jsonStringify(VObj([("t", VStr("auth")), ("role", VStr("dst")), ("ticket", VStr(tkIdle))])), true));
+    let _ = unwrap(relayWsSendText(w2, jsonStringify(VObj([("t", VStr("auth")), ("role", VStr("src")), ("ticket", VStr(tkIdle))])), true));
+    let _ = unwrap(relayWsRecvBounded(w1, 4096));
+    let _ = unwrap(relayWsRecvBounded(w2, 4096));
+    sleepMs(500);
+    let idleEvicted = cell false;
+    match relayWsRecvBounded(w2, 4096) {
+        Ok(RWsClose(code, _)) -> { assert(code == 4004); idleEvicted <- true },
+        Err(_) -> idleEvicted <- true,
+        _ -> (),
+    };
+    assert(@idleEvicted);
+    relayWsClose(w1);
+    relayWsClose(w2);
+    sleepMs(100);
+
+    // Verify metrics reflect forwarded bytes, frame rejection, and idle eviction
+    let metricsVal = unwrap(jsonParse(relayServerMetricsJson(srv)));
+    assert(valBool(metricsVal, "ok", false));
+    assert(valInt(metricsVal, "total_sessions", 0) >= 2);
+    assert(valInt(metricsVal, "forwarded_bytes", 0) > 0);
+    assert(valInt(metricsVal, "rejected_frame", 0) >= 1);
+    assert(valInt(metricsVal, "evicted_idle", 0) >= 1);
+    assert(valInt(metricsVal, "rejected_auth", 0) >= 1);
+
+    stopRelayServer(srv);
+    printLn("PASS: live loopback loom-relay server (/healthz, E2EE forward, pair isolation, frame cap, idle eviction)")
+}
+
+def testRoutingAndLargeFileGuard(): Void = {
+    let cfg = defaultRelayRouteConfig(true, true);
+    // Direct-first window strictly in 1.5–2.0s (default 1800ms)
+    match routeStartDial(cfg) {
+        DialDirectFirst { timeoutMs } -> assert(timeoutMs >= 1500 && timeoutMs <= 2000),
+        _ -> assert(false),
+    };
+
+    // Direct succeeds -> no relay fallback
+    let (chosenDirect, _) = routeAfterDirectAttempt(cfg, Ok(PathLanDirect));
+    assert(chosenDirect == Some(PathLanDirect));
+
+    // Direct times out -> automatically falls back to encrypted relay
+    let (chosenTimeout, stepAfterDirect) = routeAfterDirectAttempt(cfg, Err("direct timeout"));
+    assert(chosenTimeout == None && stepAfterDirect == DialEncryptedRelay);
+
+    // REVOKED never falls back to relay
+    let (_, stepRevoked) = routeAfterDirectAttempt(cfg, Err("REVOKED"));
+    assert(stepRevoked == DialGiveUp("REVOKED"));
+
+    // Relay not whitelisted -> falls back to optional fallback HTTPS if configured
+    let (_, stepFb) = routeAfterRelayAttempt(cfg, Err("RELAY_NOT_WHITELISTED"));
+    assert(stepFb == DialFallbackHttps);
+
+    // Install public relay path
+    let st0 = initialRouteState();
+    let pubRelay = PathEncryptedRelay { isPublic: true, maxTransferBytes: relayMaxTransferBytesDefault() };
+    let (st1, rel1) = routeInstallPath(st0, pubRelay, 10000);
+    assert(!rel1 && st1.activePath == pubRelay);
+
+    // Background direct upgrade probe: not yet at +5s, YES immediately on network switch, YES at +30s
+    assert(!routeShouldProbeDirectUpgrade(cfg, st1, 15000, false, true, true));
+    assert(routeShouldProbeDirectUpgrade(cfg, st1, 15000, true, true, true));
+    assert(routeShouldProbeDirectUpgrade(cfg, st1, 40000, false, true, true));
+    assert(!routeShouldProbeDirectUpgrade(cfg, st1, 40000, true, false, true)); // offline
+
+    // Failed upgrade probe keeps relay active
+    let (st2, rel2) = routeApplyUpgradeProbeResult(st1, 40000, Err("still behind NAT"));
+    assert(!rel2 && st2.activePath == pubRelay && st2.upgradeAttempts == 1);
+
+    // Successful direct probe upgrades seamlessly & releases relay connection
+    let (st3, rel3) = routeApplyUpgradeProbeResult(st2, 70000, Ok(PathP2pDirect));
+    assert(rel3 && st3.activePath == PathP2pDirect && st3.relayConnectionsReleased == 1);
+
+    // Large file guard: > 5 MB blocked on public relay with clear Chinese/English message
+    let fiveMb = 5242880;
+    assert(!relayLargeTransferBlocked(true, fiveMb, fiveMb));       // <= 5 MB allowed
+    assert(relayLargeTransferBlocked(true, fiveMb, fiveMb + 1));    // > 5 MB blocked on public relay
+    assert(!relayLargeTransferBlocked(false, fiveMb, 50000000));    // self-hosted relay allowed
+    match routeCheckTransferAllowed(pubRelay, fiveMb + 1024, true) {
+        Err(msg) -> assert(msg == relayLargeTransferNoticeZh()),
+        Ok(()) -> assert(false),
+    };
+    match routeCheckTransferAllowed(pubRelay, fiveMb + 1024, false) {
+        Err(msg) -> assert(msg == relayLargeTransferNoticeEn()),
+        Ok(()) -> assert(false),
+    };
+    let selfRelay = PathEncryptedRelay { isPublic: false, maxTransferBytes: 0 };
+    assert(match routeCheckTransferAllowed(selfRelay, 50000000, true) { Ok(()) -> true, Err(_) -> false });
+    assert(match routeCheckTransferAllowed(PathLanDirect, 50000000, true) { Ok(()) -> true, Err(_) -> false });
+
+    // Server-side `publicRelayLargeFileGuard` HTTP 413 enforcement
+    let reqBase = requestNew(Get, "/api/artifacts/big.mp4", "", headersEmpty(), "");
+    let reqPub = requestSetExtension(requestSetExtension(reqBase, "loom.transport", "public_relay"), "loom.relay_max_bytes", "5242880");
+    match publicRelayLargeFileGuard(reqPub.parts, 6000000) {
+        Some(resp) -> assert(resp.status == 413),
+        None -> assert(false),
+    };
+    assert(match publicRelayLargeFileGuard(reqPub.parts, 1024) { None -> true, Some(_) -> false });
+    assert(match publicRelayLargeFileGuard(reqBase.parts, 6000000) { None -> true, Some(_) -> false });
+
+    // `loom.toml` `[remote]` relay_url / relay_enabled / relay_secret / relay_max_transfer_bytes parsing & validation
+    let dir = freshDir("relay_cfg");
+    let _ = unwrap(mkdirAll(dir));
+    let toml = "[remote]\nenabled = true\nsignal_url = \"wss://signal.loomd.dev/v1/ws\"\nrelay_enabled = true\nrelay_url = \"wss://relay.example.org/v1/relay\"\nrelay_secret = \"my-self-hosted-relay-secret-32b\"\nrelay_max_transfer_bytes = 6291456\n";
+    let _ = unwrap(writeFileAtomic(dir + "/loom.toml", toml));
+    let loaded = loadConfig(dir);
+    assert(loaded.remote.relayEnabled);
+    assert(loaded.remote.relayUrl == "wss://relay.example.org/v1/relay");
+    assert(loaded.remote.relaySecret == "my-self-hosted-relay-secret-32b");
+    assert(loaded.remote.relayMaxTransferBytes == 6291456);
+    assert(relayUrlValid(loaded.remote.relayUrl));
+    assert(!relayUrlValid("http://insecure.example.org/v1/relay"));
+    assert(match validate(loaded.remote) { Ok(()) -> true, Err(_) -> false });
+    let _ = removeDirAll(dir);
+    printLn("PASS: direct-first/relay-fallback/upgrade state machine, 5MB public relay guard & loom.toml config")
+}
+
+pub def main(): Void = {
+    testTicketsAndWhitelist();
+    testE2eeCipher();
+    testFourCostGates();
+    testLiveRelayServerLoopback();
+    testRoutingAndLargeFileGuard()
+}

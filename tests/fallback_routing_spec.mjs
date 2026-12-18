@@ -298,3 +298,56 @@ test("fallbackHttpsPeer completes Ed25519 handshake, RFC 9421 signing, 401 lease
     (err) => err.code === "REVOKED",
   );
 });
+
+test("routeThreeTierWeb escalates LAN -> tight P2P -> Encrypted Relay -> optional Fallback HTTPS", async () => {
+  const ac = new AbortController();
+  const order = [];
+  const relayPeerRes = await routeThreeTierWeb({
+    canLan: true,
+    hasRelay: true,
+    hasFallback: true,
+    signal: ac.signal,
+    tryLan: async () => {
+      order.push("lan");
+      throw Object.assign(Error("lan miss"), { code: "OFFLINE" });
+    },
+    tryP2p: async (tight) => {
+      order.push("p2p:" + tight);
+      throw Object.assign(Error("p2p timeout"), { code: "OFFLINE" });
+    },
+    tryRelay: async () => {
+      order.push("relay");
+      return { path: { type: "relay", publicRelay: true } };
+    },
+    tryFallback: async () => {
+      order.push("fallback");
+      return { path: { type: "fallback-https" } };
+    },
+  });
+  assert.equal(relayPeerRes.path.type, "relay");
+  assert.deepEqual(order, ["lan", "p2p:true", "relay"]);
+
+  // When public relay returns RELAY_NOT_WHITELISTED, falls back to optional fallback-https
+  const order2 = [];
+  const fbRes = await routeThreeTierWeb({
+    canLan: false,
+    hasRelay: true,
+    hasFallback: true,
+    signal: ac.signal,
+    tryLan: async () => { order2.push("lan"); },
+    tryP2p: async () => {
+      order2.push("p2p");
+      throw Object.assign(Error("p2p timeout"), { code: "OFFLINE" });
+    },
+    tryRelay: async () => {
+      order2.push("relay");
+      throw Object.assign(Error("not whitelisted"), { code: "RELAY_NOT_WHITELISTED" });
+    },
+    tryFallback: async () => {
+      order2.push("fallback");
+      return { path: { type: "fallback-https" } };
+    },
+  });
+  assert.equal(fbRes.path.type, "fallback-https");
+  assert.deepEqual(order2, ["p2p", "relay", "fallback"]);
+});
