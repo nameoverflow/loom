@@ -34,6 +34,7 @@ loom handover [note] | skills | memory | trigger-tick
 
 - **配对离线** 检查 WSS 地址、浏览器密钥存储、局域网权限与 UDP。无法打洞时保留草稿。吊销后需重新配对。
 
+- **模型目录**：启动时和每 15 分钟后台读取各账号的 CLI 清单或本地缓存。访问 `GET /api/models` 查看可用路由，`POST /api/accounts/refresh` 手动刷新，探测失败沿用上一次结果或内置目录。
 - **Pi / Google AI Ultra**：`loom account-login <id>` 登录或续登，独立凭证位于 `<home>/pi/`。`loom accounts --probe-pi` 对每个启用的 Pi 账号发一次小请求，消耗少量额度；Pi 不返回剩余百分比。
 - **服务状态与日志**：`loom service status`、`curl -s http://127.0.0.1:7420/api/health`、`~/.loom/logs/loom.stderr.log`、`~/.loom/dev_reload.json`（LaunchAgent plist：`~/Library/LaunchAgents/com.loom.agent.plist`）。
 - **`loom dev` 热重载**：检测到后端改动后会先编 Staging；由 `loom shim`（`~/.loom/runners/`）托管的活跃 CLI Worker 与 Router 不断活，可直接零等待热切并在新进程按 offset 无缝续接；仅在存在非 shim 阻塞操作时进入 `pending_reload`（可用 `POST /api/dev/reload` 强制切换）。
