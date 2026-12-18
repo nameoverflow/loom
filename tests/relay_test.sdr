@@ -5,18 +5,22 @@
 ///   4. Live loopback `loom-relay` server: `/healthz`, auth/pair isolation, E2EE forwarding, frame-limit close, idle eviction, quota cutoff
 ///   5. Direct-first (1.5–2s) -> relay fallback -> background direct upgrade state machine & 5MB public-relay guard
 ///   6. `loom.toml` `[remote]` relay config parsing + `publicRelayLargeFileGuard` HTTP 413 check
-use std.codec.{VObj, VStr}
-use std.conc.{MVar, atomicAdd, atomicLoad, atomicNew, await, mvarNew, mvarPut, mvarTake, spawn}
+use std.codec.{VArr, VBool, VInt, VObj, VStr}
+use std.conc.{MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, await, mvarNew, mvarPut, mvarTake, spawn}
 use std.str.{intToStr, strContains}
 use sys.fs.{mkdirAll, removeDirAll, writeFileAtomic}
 use sys.net.{tcpClose, tcpConnectTimeout, tcpRead, tcpWrite}
 use sys.time.{nowMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
-use crypto_box.{edPublic, octet, randomBytes, xPublic}
+use crypto_box.{
+    aes256GcmOpen, aes256GcmSeal, edPublic, mlkem768CtBytes, mlkem768Decapsulate,
+    mlkem768DkBytes, mlkem768EkBytes, mlkem768Encapsulate, mlkem768Keypair, mlkem768SsBytes,
+    octet, randomBytes, seal, xPublic,
+}
 use crypto_sdr.{base64UrlEncodeNoPad as b64}
 use loom_wire.{valBool, valInt, valStr}
 use loom_wire.node_protocol.{
-    relayLargeTransferBlocked, relayLargeTransferNoticeEn, relayLargeTransferNoticeZh,
+    canonical, relayLargeTransferBlocked, relayLargeTransferNoticeEn, relayLargeTransferNoticeZh,
     relayMaxTransferBytesDefault, relayUrlValid,
 }
 use loom_relay.ticket.{
@@ -25,7 +29,11 @@ use loom_relay.ticket.{
     signTicketEd25519, signTicketHs256, ticketAllowsPeer, ticketsMatchPair, verifyPairProof,
     verifyTicket,
 }
-use loom_relay.crypto.{newRelayCipherFromDh, relayOpenFrame, relaySealFrame}
+use loom_relay.crypto.{
+    deriveRelayKeysV2, newRelayCipher, newRelayCipherFromDh, newRelayCipherV2Client,
+    relayNodeHybridKeyExchange, relayOpenFrame, relaySealFrame, relaySigAlgEd25519,
+    relaySuiteV1, relaySuiteV2Hybrid,
+}
 use loom_relay.limiter.{
     MonthlyQuotaState, QuotaCutoff, QuotaOk, QuotaWarning, RateAllowed, RatePace, RateRejected,
     RelayLimits, defaultRelayLimits, frameExceedsLimit, monthlyQuotaAdmitSession,
@@ -47,9 +55,24 @@ use loom_relay.ws_frame.{
     RWsBinary, RWsClose, RWsText, relayWsClose, relayWsConnect, relayWsRecvBounded,
     relayWsSendBinary, relayWsSendText,
 }
+use loom_apple.identity.{
+    Identity as AppleIdentity, identity as appleIdentity, keyId as appleKeyId, sign as appleSign,
+}
+use loom_apple.pair.{Profile}
+use loom_apple.signal.{Mailbox}
+use loom_apple.relay.{
+    closeRelay, connectRelayWithSocketCancelable, connectRelayWithSocketV1Cancelable,
+    openRelaySocketDefault, relayExchange, renewRelayLink,
+}
 use store.{loadConfig}
+use types.{RemoteConfig}
+use remote.identity.{openIdentity, record as remoteRecord, seconds as remoteSeconds}
+use remote.devices.{Device, loadAccess, register as registerDevice}
+use remote.session.{Attempt, Context, authenticate}
+use remote.relay.{acceptRelayOffer}
 use remote.signal.{validate}
 use web_sdr.core.{Get, headersEmpty, requestNew, requestSetExtension}
+use webui.static.{newWebState}
 use webui.uploads.{publicRelayLargeFileGuard}
 use test_support.{freshDir}
 
@@ -205,6 +228,408 @@ def testE2eeCipher(): Void = {
     };
     assert(unwrap(relayOpenFrame(clientCipher, wireReply)) == replyText);
     printLn("PASS: relay E2EE X25519+AES-128-GCM bidirectional tunnel, anti-replay, anti-tamper & opacity")
+}
+
+def flipByteAt(s: String, idx: Int): String = {
+    let cur = strByteAt(s, idx) & 255;
+    let next = cur ^ 1;
+    strSlice(s, 0, idx) + octet(next) + strSlice(s, idx + 1, strLen(s))
+}
+
+def repeatByte(b: Int, n: Int): String = {
+    let buf = std.bytes.bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        std.bytes.bytesPushByte(buf, b);
+        i <- @i + 1
+    };
+    std.bytes.bytesToString(buf)
+}
+
+def testMlkem768AndAes256Primitives(): Void = {
+    // FIPS 203 ML-KEM-768 keygen, encapsulate, decapsulate roundtrip via OpenSSL 3.5+ EVP
+    let (dk, ek) = unwrap(mlkem768Keypair());
+    assert(strLen(dk) == mlkem768DkBytes() && strLen(dk) == 2400);
+    assert(strLen(ek) == mlkem768EkBytes() && strLen(ek) == 1184);
+
+    let (ct, ss1) = unwrap(mlkem768Encapsulate(ek));
+    assert(strLen(ct) == mlkem768CtBytes() && strLen(ct) == 1088);
+    assert(strLen(ss1) == mlkem768SsBytes() && strLen(ss1) == 32);
+
+    let ss2 = unwrap(mlkem768Decapsulate(dk, ct));
+    assert(ss2 == ss1);
+
+    // 1-bit tamper in ciphertext triggers FIPS 203 constant-time implicit rejection (different shared secret)
+    let badCt = flipByteAt(ct, 17);
+    let ssImplicit = unwrap(mlkem768Decapsulate(dk, badCt));
+    assert(strLen(ssImplicit) == 32 && ssImplicit != ss1);
+
+    // Malformed encapsulation key (0xFF.. violates modulus < 3329) MUST be rejected
+    match mlkem768Encapsulate(repeatByte(255, 1184)) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+    // Invalid lengths MUST be rejected
+    match mlkem768Encapsulate(strSlice(ek, 0, 1000)) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+    match mlkem768Decapsulate(strSlice(dk, 0, 100), ct) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+    match mlkem768Decapsulate(dk, strSlice(ct, 0, 500)) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+
+    // AES-256-GCM seal/open + tamper rejection + key length enforcement
+    let k32 = unwrap(randomBytes(32));
+    let iv12 = unwrap(randomBytes(12));
+    let aad = "loom/relay/2/test" + octet(0) + "aad";
+    let pt = octet(0) + "post-quantum-aes-256-gcm" + octet(0) + "payload";
+    let sealed = unwrap(aes256GcmSeal(k32, iv12, aad, pt));
+    assert(strLen(sealed) == strLen(pt) + 16);
+    assert(unwrap(aes256GcmOpen(k32, iv12, aad, sealed)) == pt);
+    // Tampered ciphertext / AAD / wrong key length rejected
+    match aes256GcmOpen(k32, iv12, aad, flipByteAt(sealed, 0)) { Err(_) -> (), Ok(_) -> assert(false) };
+    match aes256GcmOpen(k32, iv12, aad + "x", sealed) { Err(_) -> (), Ok(_) -> assert(false) };
+    match aes256GcmSeal(strSlice(k32, 0, 16), iv12, aad, pt) { Err(_) -> (), Ok(_) -> assert(false) };
+    printLn("PASS: OpenSSL EVP FIPS-203 ML-KEM-768 (keygen/encap/decap/implicit-reject/bad-ek) & AES-256-GCM")
+}
+
+def testE2eeCipherV2Hybrid(): Void = {
+    let (nodeId, _, _) = genTestId("ln1_");
+    let (devId, _, _) = genTestId("ld1_");
+    let sid = genToken22();
+    let c = genToken22();
+    let s = genToken22();
+    let offerDigest = b64(unwrap(randomBytes(32)));
+    let answerDigest = b64(unwrap(randomBytes(32)));
+    let suite = relaySuiteV2Hybrid();
+    let sigAlg = relaySigAlgEd25519();
+
+    let clientXSk = unwrap(randomBytes(32));
+    let clientXPk = unwrap(xPublic(clientXSk));
+    let (clientPqDk, clientPqEk) = unwrap(mlkem768Keypair());
+
+    // Node performs hybrid X25519 + ML-KEM-768 encapsulation
+    let (nodeXPk, nodePqCt, ssX, ssPq) = unwrap(relayNodeHybridKeyExchange(clientXPk, clientPqEk));
+    let nodeKeys = unwrap(deriveRelayKeysV2(
+        ssX, ssPq, clientXPk, nodeXPk, clientPqEk, nodePqCt,
+        suite, sigAlg, sid, nodeId, devId, c, s, offerDigest, answerDigest
+    ));
+    let nodeCipher = newRelayCipher(nodeKeys, true);
+    let clientCipher = unwrap(newRelayCipherV2Client(
+        clientXSk, clientXPk, nodeXPk, clientPqDk, clientPqEk, nodePqCt,
+        suite, sigAlg, sid, nodeId, devId, c, s, offerDigest, answerDigest
+    ));
+    assert(clientCipher.keys == nodeCipher.keys);
+    assert(clientCipher.keys.version == 2 && clientCipher.keys.suite == "x25519-mlkem768");
+    assert(strLen(clientCipher.keys.c2nKey) == 32 && strLen(clientCipher.keys.n2cKey) == 32);
+
+    // Bidirectional AES-256-GCM frames with ver=2 header + opacity
+    let msgC2N = octet(0) + octet(0) + octet(0) + octet(12) + "{\"t\":\"ping\"}" + "PQ_HYBRID_SECRET_C2N";
+    let wireC2N = unwrap(relaySealFrame(clientCipher, msgC2N));
+    assert((strByteAt(wireC2N, 0) & 255) == 2);
+    assert((strByteAt(wireC2N, 1) & 255) == 0);
+    assert(!strContains(wireC2N, "PQ_HYBRID_SECRET_C2N"));
+    assert(unwrap(relayOpenFrame(nodeCipher, wireC2N)) == msgC2N);
+
+    // Anti-replay & anti-reflection on v2
+    match relayOpenFrame(nodeCipher, wireC2N) {
+        Err(e) -> assert(strContains(e, "replay")),
+        Ok(_) -> assert(false),
+    };
+    match relayOpenFrame(clientCipher, wireC2N) {
+        Err(e) -> assert(strContains(e, "header mismatch")),
+        Ok(_) -> assert(false),
+    };
+
+    // Node -> Client frame + tag tamper rejection
+    let msgN2C = "PQ_HYBRID_SECRET_N2C";
+    let wireN2C = unwrap(relaySealFrame(nodeCipher, msgN2C));
+    assert((strByteAt(wireN2C, 0) & 255) == 2 && (strByteAt(wireN2C, 1) & 255) == 1);
+    match relayOpenFrame(clientCipher, flipByteAt(wireN2C, strLen(wireN2C) - 1)) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+    assert(unwrap(relayOpenFrame(clientCipher, wireN2C)) == msgN2C);
+
+    // Cross-version isolation: v1 frame fed to v2 cipher MUST fail, and v2 frame fed to v1 cipher MUST fail
+    let v1NodeSk = unwrap(randomBytes(32));
+    let v1NodePk = unwrap(xPublic(v1NodeSk));
+    let v1ClientCipher = unwrap(newRelayCipherFromDh(clientXSk, v1NodePk, sid, nodeId, devId, c, s, false));
+    let v1Wire = unwrap(relaySealFrame(v1ClientCipher, "v1-frame"));
+    match relayOpenFrame(nodeCipher, v1Wire) {
+        Err(e) -> assert(strContains(e, "header mismatch")),
+        Ok(_) -> assert(false),
+    };
+    let v2WireNext = unwrap(relaySealFrame(clientCipher, "v2-frame"));
+    match relayOpenFrame(v1ClientCipher, v2WireNext) {
+        Err(e) -> assert(strContains(e, "header mismatch")),
+        Ok(_) -> assert(false),
+    };
+    assert(unwrap(relayOpenFrame(nodeCipher, v2WireNext)) == "v2-frame");
+
+    // Hybrid Combiner & Transcript Binding Tamper Matrix (EVERY tamper MUST diverge keys & fail AEAD!)
+    let probeNodeCipher = newRelayCipher(nodeKeys, true);
+    let probeClientCipher = newRelayCipher(nodeKeys, false);
+    let probeWire = unwrap(relaySealFrame(probeClientCipher, "auth-bound-payload"));
+    assert(unwrap(relayOpenFrame(probeNodeCipher, probeWire)) == "auth-bound-payload");
+
+    // 1. Tampered ML-KEM ciphertext (`ct`) -> client decapsulates different key -> AEAD fails!
+    let badCtCipher = unwrap(newRelayCipherV2Client(
+        clientXSk, clientXPk, nodeXPk, clientPqDk, clientPqEk, flipByteAt(nodePqCt, 42),
+        suite, sigAlg, sid, nodeId, devId, c, s, offerDigest, answerDigest
+    ));
+    assert(badCtCipher.keys != nodeKeys);
+    let badCtWire = unwrap(relaySealFrame(badCtCipher, "tampered-ct"));
+    match relayOpenFrame(newRelayCipher(nodeKeys, true), badCtWire) { Err(_) -> (), Ok(_) -> assert(false) };
+
+    // 2. Tampered ML-KEM encapsulation key (`ek`) -> keys diverge -> AEAD fails!
+    let (_, otherEk) = unwrap(mlkem768Keypair());
+    let badEkKeys = unwrap(deriveRelayKeysV2(
+        ssX, ssPq, clientXPk, nodeXPk, otherEk, nodePqCt,
+        suite, sigAlg, sid, nodeId, devId, c, s, offerDigest, answerDigest
+    ));
+    assert(badEkKeys != nodeKeys);
+    match relayOpenFrame(newRelayCipher(badEkKeys, true), probeWire) { Err(_) -> (), Ok(_) -> assert(false) };
+
+    // 3. Tampered transcript (`offerDigest` / `answerDigest` / `sigAlg` / `sid` / `c` / `s` / `clientXPk` / `nodeXPk`)
+    let badOfferKeys = unwrap(deriveRelayKeysV2(
+        ssX, ssPq, clientXPk, nodeXPk, clientPqEk, nodePqCt,
+        suite, sigAlg, sid, nodeId, devId, c, s, b64(unwrap(randomBytes(32))), answerDigest
+    ));
+    assert(badOfferKeys != nodeKeys);
+    match relayOpenFrame(newRelayCipher(badOfferKeys, true), probeWire) { Err(_) -> (), Ok(_) -> assert(false) };
+
+    let badAnsKeys = unwrap(deriveRelayKeysV2(
+        ssX, ssPq, clientXPk, nodeXPk, clientPqEk, nodePqCt,
+        suite, sigAlg, sid, nodeId, devId, c, s, offerDigest, b64(unwrap(randomBytes(32)))
+    ));
+    assert(badAnsKeys != nodeKeys);
+    match relayOpenFrame(newRelayCipher(badAnsKeys, true), probeWire) { Err(_) -> (), Ok(_) -> assert(false) };
+
+    let badSigAlgKeys = unwrap(deriveRelayKeysV2(
+        ssX, ssPq, clientXPk, nodeXPk, clientPqEk, nodePqCt,
+        suite, "ml-dsa-65", sid, nodeId, devId, c, s, offerDigest, answerDigest
+    ));
+    assert(badSigAlgKeys != nodeKeys);
+    match relayOpenFrame(newRelayCipher(badSigAlgKeys, true), probeWire) { Err(_) -> (), Ok(_) -> assert(false) };
+
+    // 4. Dual-security property: breaking/altering EITHER ssX25519 OR ssMlkem768 independently changes ALL keys!
+    let diffPqOnly = unwrap(deriveRelayKeysV2(
+        ssX, flipByteAt(ssPq, 0), clientXPk, nodeXPk, clientPqEk, nodePqCt,
+        suite, sigAlg, sid, nodeId, devId, c, s, offerDigest, answerDigest
+    ));
+    assert(diffPqOnly.c2nKey != nodeKeys.c2nKey && diffPqOnly.n2cKey != nodeKeys.n2cKey);
+
+    let diffXOnly = unwrap(deriveRelayKeysV2(
+        flipByteAt(ssX, 0), ssPq, clientXPk, nodeXPk, clientPqEk, nodePqCt,
+        suite, sigAlg, sid, nodeId, devId, c, s, offerDigest, answerDigest
+    ));
+    assert(diffXOnly.c2nKey != nodeKeys.c2nKey && diffXOnly.n2cKey != nodeKeys.n2cKey);
+    printLn("PASS: relay E2EE v2 hybrid (X25519+ML-KEM-768+AES-256-GCM), transcript binding, tamper rejection & v1/v2 isolation")
+}
+
+def testLiveDaemonToAppleRelayNegotiationV2AndV1Fallback(): Void = {
+    // Spin up real loopback loom-relay server + real daemon Context/Access/WebState + Apple relay client!
+    let dir = freshDir("relay_pq_e2e");
+    let _ = unwrap(mkdirAll(dir));
+    let secret = "live-pq-hybrid-relay-secret-32bytes!!";
+    let baseCfg = defaultRelayServerConfig(secret);
+    let srvCfg = RelayServerConfig {
+        ..baseCfg,
+        bindHost: "127.0.0.1",
+        bindPort: 0,
+        verifier: TicketVerifier { ..baseCfg.verifier, allowLoopbackWs: true },
+        metricsIntervalSec: 0,
+        pendingTimeoutMs: 5000,
+    };
+    let srv = unwrap(startRelayServer(srvCfg));
+    let port = relayServerPort(srv);
+    let wsUrl = "ws://127.0.0.1:" + intToStr(port) + "/v1/relay";
+
+    let root = unwrap(openIdentity(dir, true));
+    let access = unwrap(loadAccess(dir));
+    let devKeys = unwrap(appleIdentity(unwrap(randomBytes(64))));
+    let devEdRaw = unwrap(crypto_sdr.base64UrlDecode(devKeys.ed));
+    let devId = appleKeyId("ld1_", devEdRaw);
+    let dev = AppleIdentity { ..devKeys, id: devId };
+    let _ = unwrap(registerDevice(access, Device {
+        id: dev.id, ed: dev.ed, box: dev.box, label: "iPhone-PQ-Test",
+        epoch: 1, created: remoteSeconds(), lastSeen: 0, revoked: 0,
+    }));
+    let ctx = Context {
+        root: root, access: access, boot: b64(unwrap(randomBytes(16))),
+        stopped: atomicNew(0), url: "wss://signal.loomd.dev/v1/ws",
+        directUrl: "", fallbackUrl: "", tickets: mvarNew(Nil),
+    };
+    let web = newWebState(dir, false);
+    let remCfg = RemoteConfig {
+        quic: false, ipv6: false, mdns: false, tls: None, enabled: true,
+        signalUrl: "wss://signal.loomd.dev/v1/ws", fallbackUrl: "",
+        relayEnabled: true, relayUrl: wsUrl, relaySecret: secret,
+        relayMaxTransferBytes: 5242880, allowedWebOrigins: Nil, stunUrls: Nil, maxPeers: 4,
+    };
+    let profile = Profile {
+        url: "wss://signal.loomd.dev/v1/ws", node: root.id, ed: root.ed, box: root.box,
+        device: dev, epoch: 1, stuns: Nil,
+    };
+
+    let lastOfferBytes = atomicNew(0);
+    let lastAnswerBytes = atomicNew(0);
+    let forceDaemonV1 = atomicNew(0);
+
+    // In-memory signaling Mailbox bridging loom_apple.relay <-> daemon authenticate/acceptRelayOffer
+    let makeSignalOpen = () -> (url: String) -> {
+        let _ = url;
+        let step = atomicNew(0);
+        let wsNonce = genToken22();
+        let wsId = genToken22();
+        Ok(Mailbox {
+            close: () -> (),
+            exchange: raw -> {
+                let st = atomicLoad(step);
+                if (st == 0) {
+                    atomicStore(step, 1);
+                    canonical(VObj([
+                        ("t", VStr("challenge")), ("v", VInt(1)),
+                        ("ws", VStr(wsId)), ("nonce", VStr(wsNonce)), ("ttl", VInt(10)),
+                    ]))
+                } else if (st == 1) {
+                    atomicStore(step, 2);
+                    let j = remoteRecord(raw)?;
+                    canonical(VObj([("t", VStr("joined")), ("sid", VStr(valStr(j, "sid", "")))]))
+                } else {
+                    atomicStore(step, 3);
+                    atomicStore(lastOfferBytes, strLen(raw));
+                    let offerVal = remoteRecord(raw)?;
+                    let a0 = authenticate(ctx, None, offerVal)?;
+                    let a = if (atomicLoad(forceDaemonV1) == 1) {
+                        Attempt { ..a0, relayVersion: 1, relaySuite: relaySuiteV1(), relayPqEk: "" }
+                    } else a0;
+                    let ansVal = acceptRelayOffer(ctx, a, remCfg, web)?;
+                    let ansStr = canonical(ansVal)?;
+                    atomicStore(lastAnswerBytes, strLen(ansStr));
+                    Ok(ansStr)
+                }
+            },
+        })
+    };
+
+    // Case A: New v2 Client <-> New v2 Daemon -> negotiates v2 Hybrid (X25519 + ML-KEM-768 + AES-256-GCM)!
+    let linkV2 = unwrap(connectRelayWithSocketCancelable(
+        makeSignalOpen(), openRelaySocketDefault, profile, () -> false, 8000
+    ));
+    assert(linkV2.protocolVersion == 2);
+    assert(linkV2.cipherSuite == "x25519-mlkem768");
+    let v2OfferSz = atomicLoad(lastOfferBytes);
+    let v2AnsSz = atomicLoad(lastAnswerBytes);
+    // Verify handshake fits comfortably within cf-signal's 32 KiB per-frame & 73,728 B total limits!
+    assert(v2OfferSz > 2000 && v2OfferSz < 8192);
+    assert(v2AnsSz > 2000 && v2AnsSz < 8192);
+    assert(v2OfferSz + v2AnsSz < 16384);
+    let (stV2, bodyV2) = unwrap(relayExchange(linkV2, "GET", "/api/version", Nil, "", () -> false));
+    assert(stV2 == 200 && strContains(bodyV2, "version"));
+    unwrap(renewRelayLink(linkV2, () -> false));
+    closeRelay(linkV2);
+
+    // Case B: Legacy v1 Client (Build 24 / WebUI shape: versions=[1], 6 fields) <-> New v2 Daemon!
+    let linkLegacyV1 = unwrap(connectRelayWithSocketV1Cancelable(
+        makeSignalOpen(), openRelaySocketDefault, profile, () -> false, 8000
+    ));
+    assert(linkLegacyV1.protocolVersion == 1);
+    assert(linkLegacyV1.cipherSuite == "x25519");
+    let v1OfferSz = atomicLoad(lastOfferBytes);
+    let v1AnsSz = atomicLoad(lastAnswerBytes);
+    let (stLegacy, bodyLegacy) = unwrap(relayExchange(linkLegacyV1, "GET", "/api/version", Nil, "", () -> false));
+    assert(stLegacy == 200 && strContains(bodyLegacy, "version"));
+    closeRelay(linkLegacyV1);
+
+    // Case C: New v2 Client (versions=[2,1]) <-> Daemon responding v1 (graceful fallback)!
+    atomicStore(forceDaemonV1, 1);
+    let linkFallback = unwrap(connectRelayWithSocketCancelable(
+        makeSignalOpen(), openRelaySocketDefault, profile, () -> false, 8000
+    ));
+    atomicStore(forceDaemonV1, 0);
+    assert(linkFallback.protocolVersion == 1);
+    assert(linkFallback.cipherSuite == "x25519");
+    let (stFb, bodyFb) = unwrap(relayExchange(linkFallback, "GET", "/api/version", Nil, "", () -> false));
+    assert(stFb == 200 && strContains(bodyFb, "version"));
+    closeRelay(linkFallback);
+
+    // Case D: Negative handshake tests (tampered ek / bad length / bad sig_alg / extra field MUST fail, NO silent downgrade!)
+    let buildSignedOffer = (inner: std.codec.Value) -> {
+        let sid = genToken22();
+        let domain = "loom/signal/1/offer";
+        let outer = VObj([
+            ("t", VStr("offer")), ("v", VInt(1)), ("sid", VStr(sid)),
+            ("from", VStr(dev.id)), ("to", VStr(root.id)),
+            ("exp", VInt(remoteSeconds() + 60)), ("prev", VStr("")),
+        ]);
+        let nodeBoxRaw = unwrap(crypto_sdr.base64UrlDecode(root.box));
+        let (enc, ct) = unwrap(seal(nodeBoxRaw, domain, unwrap(canonical(outer)), unwrap(canonical(inner))));
+        unwrap(appleSign(dev, domain, VObj([
+            ("t", VStr("offer")), ("v", VInt(1)), ("sid", VStr(sid)),
+            ("from", VStr(dev.id)), ("to", VStr(root.id)),
+            ("exp", VInt(remoteSeconds() + 60)), ("prev", VStr("")),
+            ("enc", VStr(b64(enc))), ("ct", VStr(b64(ct))),
+        ])))
+    };
+    let ephPk = unwrap(xPublic(unwrap(randomBytes(32))));
+
+    // D1: Malformed ML-KEM-768 ek (1184B of 0xFF) passes decode(1184) -> MUST fail at acceptRelayOffer encapsulation!
+    let offerBadModulus = buildSignedOffer(VObj([
+        ("path", VStr("relay")), ("c", VStr(genToken22())), ("versions", VArr([VInt(2), VInt(1)])),
+        ("relay_suite", VStr(relaySuiteV2Hybrid())), ("relay_sig_alg", VStr(relaySigAlgEd25519())),
+        ("relay_x", VStr(b64(ephPk))), ("relay_pq_ek", VStr(b64(repeatByte(255, 1184)))),
+        ("end", VBool(true)), ("grant_epoch", VInt(1)),
+    ]));
+    let attBadMod = unwrap(authenticate(ctx, None, offerBadModulus));
+    assert(attBadMod.relayVersion == 2);
+    match acceptRelayOffer(ctx, attBadMod, remCfg, web) {
+        Err(_) -> (),
+        Ok(_) -> assert(false),
+    };
+
+    // D2: Truncated ML-KEM-768 ek (1000B) -> MUST fail at authenticate (NO silent downgrade to v1!)
+    let offerTruncEk = buildSignedOffer(VObj([
+        ("path", VStr("relay")), ("c", VStr(genToken22())), ("versions", VArr([VInt(2), VInt(1)])),
+        ("relay_suite", VStr(relaySuiteV2Hybrid())), ("relay_sig_alg", VStr(relaySigAlgEd25519())),
+        ("relay_x", VStr(b64(ephPk))), ("relay_pq_ek", VStr(b64(repeatByte(7, 1000)))),
+        ("end", VBool(true)), ("grant_epoch", VInt(1)),
+    ]));
+    match authenticate(ctx, None, offerTruncEk) { Err(_) -> (), Ok(_) -> assert(false) };
+
+    // D3: Unknown relay_sig_alg -> MUST fail at authenticate
+    let (_, validEk) = unwrap(mlkem768Keypair());
+    let offerBadSigAlg = buildSignedOffer(VObj([
+        ("path", VStr("relay")), ("c", VStr(genToken22())), ("versions", VArr([VInt(2), VInt(1)])),
+        ("relay_suite", VStr(relaySuiteV2Hybrid())), ("relay_sig_alg", VStr("rsa-pss")),
+        ("relay_x", VStr(b64(ephPk))), ("relay_pq_ek", VStr(b64(validEk))),
+        ("end", VBool(true)), ("grant_epoch", VInt(1)),
+    ]));
+    match authenticate(ctx, None, offerBadSigAlg) { Err(_) -> (), Ok(_) -> assert(false) };
+
+    // D4: Extra smuggled field in v2 offer -> MUST fail at authenticate
+    let offerExtraField = buildSignedOffer(VObj([
+        ("path", VStr("relay")), ("c", VStr(genToken22())), ("versions", VArr([VInt(2), VInt(1)])),
+        ("relay_suite", VStr(relaySuiteV2Hybrid())), ("relay_sig_alg", VStr(relaySigAlgEd25519())),
+        ("relay_x", VStr(b64(ephPk))), ("relay_pq_ek", VStr(b64(validEk))),
+        ("end", VBool(true)), ("grant_epoch", VInt(1)), ("extra", VStr("smuggled")),
+    ]));
+    match authenticate(ctx, None, offerExtraField) { Err(_) -> (), Ok(_) -> assert(false) };
+
+    atomicStore(ctx.stopped, 1);
+    sleepMs(150);
+    stopRelayServer(srv);
+    let _ = removeDirAll(dir);
+    printLn("PASS: live Daemon<->Apple Relay negotiation v2 hybrid (offer="
+        + intToStr(v2OfferSz) + "B, ans=" + intToStr(v2AnsSz)
+        + "B) vs v1 legacy (offer=" + intToStr(v1OfferSz) + "B, ans=" + intToStr(v1AnsSz)
+        + "B), v1 fallback & anti-tamper rejection")
 }
 
 def testFourCostGates(): Void = {
@@ -585,6 +1010,9 @@ def testRoutingAndLargeFileGuard(): Void = {
 pub def main(): Void = {
     testTicketsAndWhitelist();
     testE2eeCipher();
+    testMlkem768AndAes256Primitives();
+    testE2eeCipherV2Hybrid();
+    testLiveDaemonToAppleRelayNegotiationV2AndV1Fallback();
     testFourCostGates();
     testLiveRelayServerLoopback();
     testConcurrentEncryptedSendSerialization();
