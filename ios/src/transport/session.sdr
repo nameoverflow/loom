@@ -125,6 +125,13 @@ pub data Paired {
     backgroundedAtSec: AtomicInt,
     probe: AtomicInt,
     probeFast: AtomicInt,
+    resumeMode: AtomicInt,
+    resuming: AtomicInt,
+    resumeSeq: AtomicInt,
+    silentResumeMs: Int,
+    silentGraceUntilMs: AtomicInt,
+    silentGraceSeq: AtomicInt,
+    connectingPublishes: AtomicInt,
     wake: AtomicInt,
     wakeGate: AtomicInt,
     wakeBox: MVar Void,
@@ -135,6 +142,55 @@ pub data Paired {
     alive: AtomicInt,
     core: TransportCore,
     status: MVar Status,
+}
+
+def resumeModeNone(): Int = 0
+def resumeModeProbeRaceShort(): Int = 1
+def resumeModeProbeRaceLong(): Int = 2
+def defaultSilentResumeMs(): Int = 1400
+
+pub def isSilentResuming(p: Paired): Bool =
+    atomicLoad(p.resuming) != 0 || atomicLoad(p.silentGraceUntilMs) > 0
+
+pub def resumeGeneration(p: Paired): Int = atomicLoad(p.resumeSeq)
+
+/// Test helper returning the total number of times `"connecting"` was published to `p.status`.
+pub def connectingPublishCountForTest(p: Paired): Int = atomicLoad(p.connectingPublishes)
+
+/// Wait briefly while a foreground silent resume (probe or Make-Before-Break dial) is settling
+/// so immediate post-resume `/api/state`, SSE, and user sends execute cleanly on the verified
+/// or freshly hot-swapped link instead of failing transiently with `(0, "OFFLINE")`.
+pub def waitSilentResumeSettled(p: Paired, cancelled: () -> Bool): Void = {
+    if (atomicLoad(p.resuming) != 0) {
+        let hardMax = monotonicMs() + p.silentResumeMs + 150;
+        while (atomicLoad(p.resuming) != 0
+            && atomicLoad(p.alive) == 1
+            && atomicLoad(p.revoked) == 0
+            && atomicLoad(p.foreground) == 1
+            && atomicLoad(p.online) == 1
+            && !cancelled()
+            && monotonicMs() < hardMax) {
+            let until = atomicLoad(p.silentGraceUntilMs);
+            if (until > 0 && monotonicMs() >= until) break;
+            sleepMs(5)
+        }
+    }
+}
+
+def clearSilentResumeNoWake(p: Paired): Bool = {
+    let _ = atomicAdd(p.silentGraceSeq, 1);
+    atomicStore(p.silentGraceUntilMs, 0);
+    atomicStore(p.resumeMode, resumeModeNone());
+    if (atomicCas(p.resuming, 1, 0)) {
+        let _ = atomicAdd(p.resumeSeq, 1);
+        true
+    } else false
+}
+
+def clearSilentResume(p: Paired): Void = {
+    if (clearSilentResumeNoWake(p)) {
+        enqueueMainEvent(p.core, MtQuicConnected)
+    }
 }
 
 def wakeSupervisor(p: Paired): Void = {
@@ -178,7 +234,13 @@ def publish(p: Paired, g: Int, path: String, boot: String, rtt: Int, error: Stri
     let old = mvarTake(p.status);
     let ok = atomicLoad(p.epoch) == g;
     mvarPut(p.status, if (ok) Status { generation: g, path: path, boot: boot, rtt: rtt, error: error } else old);
-    if (ok) enqueueMainEvent(p.core, MtQuicConnected)
+    if (ok) {
+        if (path == "connecting") {
+            let _ = atomicAdd(p.connectingPublishes, 1);
+            ()
+        };
+        enqueueMainEvent(p.core, MtQuicConnected)
+    }
 }
 
 def resetBackoffForEpoch(p: Paired, g: Int): Void = {
@@ -214,18 +276,124 @@ def armOfflineGrace(p: Paired, g: Int, graceMs: Int): Void = {
     ()
 }
 
-pub def invalidate(p: Paired, g: Int, online: Bool): Void = {
+def armSilentGraceEscalator(p: Paired, seq: Int, deadlineMs: Int): Void = {
+    let _ = spawn(() -> {
+        while (atomicLoad(p.silentGraceSeq) == seq
+            && atomicLoad(p.alive) == 1
+            && atomicLoad(p.revoked) == 0
+            && atomicLoad(p.foreground) == 1
+            && monotonicMs() < deadlineMs) {
+            let rem = deadlineMs - monotonicMs();
+            sleepMs(if (rem > 20) 20 else if (rem < 5) 5 else rem)
+        };
+        if (atomicLoad(p.silentGraceSeq) == seq
+            && atomicLoad(p.alive) == 1
+            && atomicLoad(p.revoked) == 0
+            && atomicLoad(p.foreground) == 1) {
+            // Silent grace window elapsed without a confirmed live link.
+            // Transition smoothly to "connecting" WITHOUT cancelling any in-flight dial!
+            let curG = atomicLoad(p.epoch);
+            let curLink = mvarTake(p.link);
+            if (atomicLoad(p.silentGraceSeq) != seq
+                || atomicLoad(p.alive) != 1
+                || atomicLoad(p.revoked) != 0
+                || atomicLoad(p.foreground) != 1) {
+                mvarPut(p.link, curLink)
+            } else {
+                let remGrace = p.graceMs - p.silentResumeMs;
+                let effRemGrace = if (remGrace < 50) 50 else remGrace;
+                match curLink {
+                    None -> {
+                        let onlineNow = atomicLoad(p.online) == 1;
+                        atomicStore(p.silentGraceUntilMs, 0);
+                        atomicStore(p.resumeMode, resumeModeNone());
+                        publish(p, curG, if (onlineNow) "connecting" else "offline", "", -1, "");
+                        if (atomicCas(p.resuming, 1, 0)) {
+                            let _ = atomicAdd(p.resumeSeq, 1);
+                            ()
+                        };
+                        mvarPut(p.link, None);
+                        if (onlineNow) armOfflineGrace(p, curG, effRemGrace)
+                    },
+                    Some(stale) -> {
+                        if (atomicLoad(p.dialEpoch) == curG) {
+                            // A Make-Before-Break dial is already running on `curG`: retire the
+                            // unverified stale link and reveal "connecting" without interrupting it.
+                            let onlineNow = atomicLoad(p.online) == 1;
+                            atomicStore(p.silentGraceUntilMs, 0);
+                            atomicStore(p.resumeMode, resumeModeNone());
+                            publish(p, curG, if (onlineNow) "connecting" else "offline", "", -1, "");
+                            if (atomicCas(p.resuming, 1, 0)) {
+                                let _ = atomicAdd(p.resumeSeq, 1);
+                                ()
+                            };
+                            mvarPut(p.link, None);
+                            if (onlineNow) armOfflineGrace(p, curG, effRemGrace);
+                            closeActiveLink(stale)
+                        } else {
+                            mvarPut(p.link, Some(stale));
+                            invalidate(p, curG, atomicLoad(p.online) == 1)
+                        }
+                    },
+                }
+            }
+        }
+    });
+    ()
+}
+
+def beginSilentGrace(p: Paired): Void = {
+    let seq = atomicAdd(p.silentGraceSeq, 1) + 1;
+    let deadline = monotonicMs() + p.silentResumeMs;
+    atomicStore(p.silentGraceUntilMs, deadline);
+    atomicStore(p.resuming, 1);
+    armSilentGraceEscalator(p, seq, deadline)
+}
+
+def invalidateCore(p: Paired, g: Int, online: Bool, armGrace: Bool): Bool = {
     let old = mvarTake(p.link);
     if (atomicLoad(p.revoked) == 0 && atomicCas(p.epoch, g, g + 1)) {
         let nextG = g + 1;
         atomicStore(p.online, if (online) 1 else 0);
         atomicStore(p.probe, 0);
         atomicStore(p.probeFast, 0);
+        let _ = clearSilentResumeNoWake(p);
         resetBackoffForEpoch(p, nextG);
         wakeSupervisor(p);
-        publish(p, nextG, "connecting", "", -1, "");
+        publish(p, nextG, if (online) "connecting" else "offline", "", -1, "");
         mvarPut(p.link, None);
-        armOfflineGrace(p, nextG, p.graceMs);
+        if (online && armGrace) armOfflineGrace(p, nextG, p.graceMs);
+        match old { Some(al) -> closeActiveLink(al), _ -> () };
+        true
+    } else {
+        mvarPut(p.link, old);
+        false
+    }
+}
+
+pub def invalidate(p: Paired, g: Int, online: Bool): Void = {
+    let _ = invalidateCore(p, g, online, true);
+    ()
+}
+
+/// Invalidate an expired/incompatible link during foreground resume WITHOUT immediately
+/// publishing `"connecting"`, keeping the UI visually calm while dialing within `silentResumeMs`.
+def invalidateSilent(p: Paired, g: Int, startFreshGrace: Bool): Void = {
+    let old = mvarTake(p.link);
+    if (atomicLoad(p.revoked) == 0 && atomicCas(p.epoch, g, g + 1)) {
+        let nextG = g + 1;
+        atomicStore(p.online, 1);
+        atomicStore(p.probe, 0);
+        atomicStore(p.probeFast, 0);
+        atomicStore(p.resumeMode, resumeModeNone());
+        if (startFreshGrace) {
+            beginSilentGrace(p)
+        } else {
+            atomicStore(p.resuming, 1)
+        };
+        resetBackoffForEpoch(p, nextG);
+        mvarPut(p.link, None);
+        wakeSupervisor(p);
         match old { Some(al) -> closeActiveLink(al), _ -> () }
     } else mvarPut(p.link, old)
 }
@@ -893,62 +1061,78 @@ pub def simulateBackgroundAgeForTest(p: Paired, awaySec: Int): Void = {
 
 pub def foreground(p: Paired, visible: Bool): Void = {
     if (!visible) {
-        if (atomicCas(p.foreground, 1, 0)) {
+        if (atomicCas(p.foreground, 1, 0) || atomicCas(p.foreground, 2, 0)) {
             atomicStore(p.backgroundedAtSec, seconds());
+            let _ = clearSilentResumeNoWake(p);
             pauseMdnsBrowser();
             wakeSupervisor(p)
         }
-    } else if (atomicCas(p.foreground, 0, 1)) {
-        // Force fresh OS path evaluation, refresh mDNS on non-cellular, and flush stale HTTP sockets.
+    } else if (atomicCas(p.foreground, 0, 2)) {
+        // Hold `p.foreground == 2` (waking) while refreshing OS path/mDNS/HTTP pools and
+        // staging silent-resume state so `superviseCancelable` cannot race ahead and call
+        // non-silent `invalidate` on an expired lease before silent grace is armed.
         refreshNetworkMonitor();
         if (!isCellularPath()) refreshMdnsBrowser(false);
         resetNativeHttpPool(false);
         let bgAt = atomicLoad(p.backgroundedAtSec);
         let awaySec = if (bgAt > 0) seconds() - bgAt else 0;
         atomicStore(p.backgroundedAtSec, 0);
-        let g = atomicLoad(p.epoch);
-        match currentActive(p) {
-            Some(QuicActive(l)) ->
-                if (!usable(l) || awaySec >= 8) {
-                    // Long suspend (>= 8s) or expired lease: iOS likely reclaimed the UDP socket or server
-                    // hit QUIC idle timeout. Immediately invalidate so UI pauses sync instead of
-                    // stalling on a zombie socket, and LAN cached direct resumes in ~10-20ms.
-                    invalidate(p, g, atomicLoad(p.online) == 1)
-                } else {
-                    // Brief background peek (< 8s): verify liveness immediately with a single 700ms probe.
-                    atomicStore(p.probeFast, 1);
-                    atomicStore(p.probe, 1);
-                    wakeSupervisor(p)
-                },
-            Some(RelayActive(rl)) ->
-                if (!relayUsable(rl)) {
-                    invalidate(p, g, atomicLoad(p.online) == 1)
-                } else {
-                    atomicStore(p.probeFast, 1);
-                    atomicStore(p.probe, 1);
-                    wakeSupervisor(p);
-                    if (atomicLoad(p.online) == 1) {
-                        spawnDirectUpgradeFromRelayProbe(p, g)
+        let armKind = cell 0; // 0 = none, 1 = silent grace escalator, 2 = offline grace
+        let armArg = cell 0;
+        let armDeadline = cell 0;
+        if (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
+            let g = atomicLoad(p.epoch);
+            let onlineNow = atomicLoad(p.online) == 1;
+            match mvarRead(p.link) {
+                Some(al) ->
+                    if (!onlineNow) {
+                        // No network path available on foreground: reflect offline immediately without silent grace.
+                        invalidate(p, g, false)
+                    } else if (!linkUsable(al)) {
+                        // Lease expired (>= 870s) or socket closed while suspended: retire expired link
+                        // immediately and dial fresh under silent grace so fast LAN/P2P/Relay recovery
+                        // never flashes "connecting".
+                        let seq = atomicAdd(p.silentGraceSeq, 1) + 1;
+                        let dl = monotonicMs() + p.silentResumeMs;
+                        atomicStore(p.silentGraceUntilMs, dl);
+                        atomicStore(p.resuming, 1);
+                        invalidateSilent(p, g, false);
+                        armKind <- 1;
+                        armArg <- seq;
+                        armDeadline <- dl
+                    } else {
+                        // Previously active link with valid lease: run Make-Before-Break silent resume
+                        // (fast probe racing fresh dial: 200ms head-start for probe on brief <8s peek,
+                        // 0ms immediate parallel dial on >=8s suspend) inside the silent grace window.
+                        let mode = if (awaySec >= 8) resumeModeProbeRaceLong() else resumeModeProbeRaceShort();
+                        let seq = atomicAdd(p.silentGraceSeq, 1) + 1;
+                        let dl = monotonicMs() + p.silentResumeMs;
+                        atomicStore(p.probe, 0);
+                        atomicStore(p.probeFast, 0);
+                        atomicStore(p.resumeMode, mode);
+                        atomicStore(p.silentGraceUntilMs, dl);
+                        atomicStore(p.resuming, 1);
+                        armKind <- 1;
+                        armArg <- seq;
+                        armDeadline <- dl
+                    },
+                None -> {
+                    // Disconnected / connecting / offline before background: advance epoch to drop any
+                    // stale pre-background state or negotiation and immediately start a fresh cycle.
+                    if (invalidateCore(p, g, onlineNow, false) && onlineNow) {
+                        armKind <- 2;
+                        armArg <- g + 1
                     }
                 },
-            Some(FallbackActive(fb)) ->
-                if (!fallbackUsable(fb)) {
-                    invalidate(p, g, atomicLoad(p.online) == 1)
-                } else {
-                    // HTTP pool was already flushed above so the fast probe tests a clean fresh socket;
-                    // on Wi-Fi, also probe LAN direct non-destructively to upgrade with zero drop.
-                    atomicStore(p.probeFast, 1);
-                    atomicStore(p.probe, 1);
-                    wakeSupervisor(p);
-                    if (!isCellularPath() && atomicLoad(p.online) == 1) {
-                        spawnLanUpgradeProbe(p, g)
-                    }
-                },
-            None -> {
-                // Disconnected / connecting / offline before background: advance epoch to drop any
-                // stale pre-background state or negotiation and immediately start a fresh cycle.
-                invalidate(p, g, atomicLoad(p.online) == 1)
-            },
+            }
+        };
+        if (atomicCas(p.foreground, 2, 1)) {
+            if (@armKind == 1) {
+                armSilentGraceEscalator(p, @armArg, @armDeadline)
+            } else if (@armKind == 2) {
+                armOfflineGrace(p, @armArg, p.graceMs)
+            };
+            wakeSupervisor(p)
         }
     }
 }
@@ -961,7 +1145,7 @@ def spawnLanUpgradeProbe(p: Paired, g: Int): Void = {
             Ok(keys) -> match lanDirectCancelable(prof, keys, false, cancelled) {
                 Ok(lanLink) -> match currentActive(p) {
                     Some(QuicActive(cur)) if (cur.path == "lan-quic") -> close(lanLink),
-                    _ -> install(p, g, QuicActive(lanLink)),
+                    _ -> { let _ = installHotSwap(p, g, QuicActive(lanLink)); () },
                 },
                 Err(_) -> (),
             },
@@ -991,7 +1175,7 @@ def spawnDirectUpgradeFromRelayProbe(p: Paired, g: Int): Void = {
                 };
                 match directRes {
                     Ok(directLink) -> match currentActive(p) {
-                        Some(RelayActive(_)) -> install(p, g, QuicActive(directLink)),
+                        Some(RelayActive(_)) -> { let _ = installHotSwap(p, g, QuicActive(directLink)); () },
                         _ -> close(directLink),
                     },
                     Err(_) -> (),
@@ -1056,6 +1240,7 @@ pub def wakeNow(p: Paired): Void = {
         refreshNetworkMonitor();
         if (!isCellularPath()) refreshMdnsBrowser(false);
         resetNativeHttpPool(false);
+        let _ = clearSilentResumeNoWake(p);
         atomicStore(p.online, 1);
         atomicStore(p.foreground, 1);
         atomicStore(p.backgroundedAtSec, 0);
@@ -1095,6 +1280,8 @@ pub def pathUpdate(p: Paired, online: Bool): Void = {
             Some(_) -> suspect(p, g),
             None -> invalidate(p, g, true),
         }
+    } else if (isSilentResuming(p)) {
+        invalidate(p, g, false)
     } else {
         let _ = spawn(() -> {
             sleepMs(3000);
@@ -1116,29 +1303,33 @@ pub def interfaceSwitched(p: Paired, online: Bool, cellular: Bool): Void = {
     } else {
         if (cellular) pauseMdnsBrowser() else refreshMdnsBrowser(true);
         let g = atomicLoad(p.epoch);
+        let inSilentGrace = atomicLoad(p.silentGraceUntilMs) > monotonicMs();
+        let redialForSwitch = () ->
+            if (inSilentGrace) invalidateSilent(p, g, false)
+            else invalidate(p, g, true);
         atomicStore(p.online, 1);
         wakeSupervisor(p);
         match currentActive(p) {
-            None -> invalidate(p, g, true),
+            None -> redialForSwitch(),
             Some(QuicActive(l)) ->
                 if ((cellular && isLanOnlyIp(l.endpoint.ip)) || (!cellular && l.path != "lan-quic")) {
-                    invalidate(p, g, true)
-                } else {
+                    redialForSwitch()
+                } else if (!inSilentGrace) {
                     atomicStore(p.probeFast, 1);
                     atomicStore(p.probe, 1);
                     wakeSupervisor(p)
                 },
             Some(RelayActive(_)) ->
                 if (!cellular) {
-                    invalidate(p, g, true)
-                } else {
+                    redialForSwitch()
+                } else if (!inSilentGrace) {
                     spawnDirectUpgradeFromRelayProbe(p, g)
                 },
             Some(FallbackActive(_)) ->
                 if (!cellular) {
                     // Returned to Wi-Fi / wired while on fallback HTTPS: bump epoch to prefer LAN direct.
-                    invalidate(p, g, true)
-                } else {
+                    redialForSwitch()
+                } else if (!inSilentGrace) {
                     atomicStore(p.probeFast, 1);
                     atomicStore(p.probe, 1);
                     wakeSupervisor(p)
@@ -1155,14 +1346,45 @@ def install(p: Paired, g: Int, al: ActiveLink): Void = {
     if (!active(p, g)) { mvarPut(p.link, old); closeActiveLink(al) }
     else {
         mvarPut(p.link, Some(al));
+        atomicStore(p.probe, 0);
+        atomicStore(p.probeFast, 0);
         resetBackoffForEpoch(p, g);
         publish(p, g, linkPath(al), linkBoot(al), linkRtt(al), "");
+        let _ = clearSilentResumeNoWake(p);
         match al {
             QuicActive(l) -> remember(pairedProfile(p), l),
             RelayActive(_) -> (),
             FallbackActive(_) -> (),
         };
         match old { Some(prev) -> closeActiveLink(prev), None -> () }
+    }
+}
+
+/// Atomically install a Make-Before-Break replacement link and advance `p.epoch` (`g -> g + 1`)
+/// BEFORE closing the previous link so superseded SSE/HTTP drops never trigger `suspect` on
+/// the newly installed link and `main.sdr` observes the new generation cleanly.
+def installHotSwap(p: Paired, g: Int, al: ActiveLink): Bool = {
+    let old = mvarTake(p.link);
+    if (!active(p, g) || !atomicCas(p.epoch, g, g + 1)) {
+        mvarPut(p.link, old);
+        closeActiveLink(al);
+        false
+    } else {
+        let nextG = g + 1;
+        mvarPut(p.link, Some(al));
+        atomicStore(p.probe, 0);
+        atomicStore(p.probeFast, 0);
+        resetBackoffForEpoch(p, nextG);
+        publish(p, nextG, linkPath(al), linkBoot(al), linkRtt(al), "");
+        let _ = clearSilentResumeNoWake(p);
+        wakeSupervisor(p);
+        match al {
+            QuicActive(l) -> remember(pairedProfile(p), l),
+            RelayActive(_) -> (),
+            FallbackActive(_) -> (),
+        };
+        match old { Some(prev) -> closeActiveLink(prev), None -> () };
+        true
     }
 }
 
@@ -1229,23 +1451,171 @@ def launchDialForEpoch(p: Paired, g: Int, dial: (NodeProfile, () ->[Send] Bool) 
             Ok(al) -> install(p, g, al),
             Err(e) -> if (active(p, g)) {
                 if (e == "REVOKED") {
+                    let old = mvarTake(p.link);
+                    publish(p, g, "offline", "", -1, tr("This device was revoked. Drafts are preserved locally; please pair again.", "此设备已被撤销。草稿保留在本机，请重新配对。"));
+                    let _ = clearSilentResumeNoWake(p);
                     atomicStore(p.revoked, 1);
-                    publish(p, g, "offline", "", -1, tr("This device was revoked. Drafts are preserved locally; please pair again.", "此设备已被撤销。草稿保留在本机，请重新配对。"))
+                    mvarPut(p.link, None);
+                    match old { Some(prev) -> closeActiveLink(prev), None -> () }
                 } else if (e == "CF_AUTH_REQUIRED" || e == "FALLBACK_FORBIDDEN") {
                     // Anti-loop protection: do not spin on Cloudflare Access / 403 failures.
                     let _ = mvarTake(p.retryState);
                     mvarPut(p.retryState, (g, 4, monotonicMs() + 60000));
                     let msg = if (e == "CF_AUTH_REQUIRED") tr("Fallback HTTPS requires Cloudflare Access sign-in", "备用 HTTPS 需要完成 Cloudflare Access 登录")
                         else tr("Fallback HTTPS access denied (403); check access policy", "备用 HTTPS 鉴权被拒绝（403），请检查访问策略");
-                    publish(p, g, "offline", "", -1, msg)
+                    publish(p, g, "offline", "", -1, msg);
+                    let _ = clearSilentResumeNoWake(p);
+                    ()
                 } else {
                     let effErr = if (atomicLoad(timedOut) != 0) tr("P2P negotiation timed out", "P2P 协商超时") else e;
                     let (recorded, failCount) = recordEpochFailure(p, g);
                     if (recorded && failCount == 4) {
-                        publish(p, g, "offline", "", -1, tr("Connection failed; drafts are preserved locally. " + effErr, "连接失败，草稿已保留。" + effErr))
+                        publish(p, g, "offline", "", -1, tr("Connection failed; drafts are preserved locally. " + effErr, "连接失败，草稿已保留。" + effErr));
+                        let _ = clearSilentResumeNoWake(p);
+                        ()
                     }
                 }
             },
+        }
+    });
+    ()
+}
+
+/// Make-Before-Break silent foreground resume race:
+/// - Branch A probes the existing link `al` with a tight timeout (`<= 450ms`).
+/// - Branch B dials a fresh link in parallel (staggered `200ms` for brief `<8s` background peeks
+///   so live LAN/WAN sockets incur zero redials, and `0ms` immediate for `>=8s` suspends).
+/// - Whichever succeeds first cancels the loser and settles silent resume with zero `"connecting"` flash.
+def launchSilentResumeRace(
+    p: Paired,
+    g: Int,
+    al: ActiveLink,
+    staggerMs: Int,
+    dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result ActiveLink String
+): Void = {
+    atomicStore(p.dialEpoch, g);
+    let won = atomicNew(0);        // 0 = undecided, 1 = probe won, 2 = dial won/terminal
+    let probeDone = atomicNew(0);  // 1 once probe finished unsuccessfully
+    let probeMs = {
+        let half = p.silentResumeMs / 2;
+        if (half < 120) 120 else if (half > 450) 450 else half
+    };
+    let effStagger = if (staggerMs <= 0) 0
+        else if (staggerMs >= probeMs) probeMs / 2
+        else staggerMs;
+
+    // Branch A: fast liveness probe on existing link `al`
+    let _ = spawn(() -> {
+        let ok = active(p, g) && linkUsable(al) && responsiveWithin(p, g, al, probeMs);
+        if (ok && active(p, g) && atomicCas(won, 0, 1)) {
+            let _ = atomicCas(p.dialEpoch, g, 0);
+            atomicStore(p.probe, 0);
+            atomicStore(p.probeFast, 0);
+            clearSilentResume(p);
+            match al {
+                RelayActive(_) ->
+                    if (atomicLoad(p.online) == 1) spawnDirectUpgradeFromRelayProbe(p, g),
+                FallbackActive(_) ->
+                    if (!isCellularPath() && atomicLoad(p.online) == 1) spawnLanUpgradeProbe(p, g),
+                QuicActive(_) -> (),
+            }
+        } else {
+            atomicStore(probeDone, 1);
+            // Retire proven-dead link from `p.link` without bumping `p.epoch` so Branch B's
+            // in-flight dial on epoch `g` continues uninterrupted.
+            if (active(p, g) && atomicLoad(won) == 0) {
+                let cur = mvarTake(p.link);
+                if (active(p, g) && atomicLoad(won) == 0) {
+                    mvarPut(p.link, None);
+                    match cur { Some(dead) -> closeActiveLink(dead), None -> () }
+                } else {
+                    mvarPut(p.link, cur)
+                }
+            }
+        }
+    });
+
+    // Branch B: Make-Before-Break fresh dial
+    let _ = spawn(() -> {
+        if (effStagger > 0) {
+            let until = monotonicMs() + effStagger;
+            while (atomicLoad(won) == 0
+                && atomicLoad(probeDone) == 0
+                && active(p, g)
+                && monotonicMs() < until) {
+                let rem = until - monotonicMs();
+                sleepMs(if (rem > 10) 10 else if (rem < 1) 1 else rem)
+            }
+        };
+        if (atomicLoad(won) != 0 || !active(p, g)) {
+            let _ = atomicCas(p.dialEpoch, g, 0);
+            ()
+        } else {
+            let attemptDeadline = monotonicMs() + p.dialTimeoutMs;
+            let timedOut = atomicNew(0);
+            let cancelled = () -> {
+                if (!active(p, g) || atomicLoad(won) != 0) true
+                else if (monotonicMs() >= attemptDeadline) {
+                    atomicStore(timedOut, 1);
+                    true
+                } else false
+            };
+            let res = dial(pairedProfile(p), cancelled);
+            match res {
+                Ok(fresh) -> {
+                    let _ = atomicCas(p.dialEpoch, g, 0);
+                    if (atomicCas(won, 0, 2)) {
+                        let _ = installHotSwap(p, g, fresh);
+                        ()
+                    } else {
+                        closeActiveLink(fresh)
+                    }
+                },
+                Err(e) -> {
+                    if (atomicLoad(won) == 0 && active(p, g)) {
+                        if (e == "REVOKED") {
+                            let _ = atomicCas(won, 0, 2);
+                            let _ = atomicCas(p.dialEpoch, g, 0);
+                            let old = mvarTake(p.link);
+                            publish(p, g, "offline", "", -1, tr("This device was revoked. Drafts are preserved locally; please pair again.", "此设备已被撤销。草稿保留在本机，请重新配对。"));
+                            let _ = clearSilentResumeNoWake(p);
+                            atomicStore(p.revoked, 1);
+                            mvarPut(p.link, None);
+                            match old { Some(prev) -> closeActiveLink(prev), None -> () }
+                        } else if (e == "CF_AUTH_REQUIRED" || e == "FALLBACK_FORBIDDEN") {
+                            let _ = atomicCas(won, 0, 2);
+                            let _ = atomicCas(p.dialEpoch, g, 0);
+                            let _ = mvarTake(p.retryState);
+                            mvarPut(p.retryState, (g, 4, monotonicMs() + 60000));
+                            let msg = if (e == "CF_AUTH_REQUIRED") tr("Fallback HTTPS requires Cloudflare Access sign-in", "备用 HTTPS 需要完成 Cloudflare Access 登录")
+                                else tr("Fallback HTTPS access denied (403); check access policy", "备用 HTTPS 鉴权被拒绝（403），请检查访问策略");
+                            let old = mvarTake(p.link);
+                            publish(p, g, "offline", "", -1, msg);
+                            let _ = clearSilentResumeNoWake(p);
+                            mvarPut(p.link, None);
+                            match old { Some(prev) -> closeActiveLink(prev), None -> () }
+                        } else {
+                            while (atomicLoad(won) == 0 && atomicLoad(probeDone) == 0 && active(p, g)) {
+                                sleepMs(10)
+                            };
+                            let _ = atomicCas(p.dialEpoch, g, 0);
+                            if (atomicLoad(won) == 0 && active(p, g)) {
+                                let effErr = if (atomicLoad(timedOut) != 0) tr("P2P negotiation timed out", "P2P 协商超时") else e;
+                                let (recorded, failCount) = recordEpochFailure(p, g);
+                                if (recorded && failCount == 4) {
+                                    publish(p, g, "offline", "", -1, tr("Connection failed; drafts are preserved locally. " + effErr, "连接失败，草稿已保留。" + effErr));
+                                    let _ = clearSilentResumeNoWake(p);
+                                    ()
+                                };
+                                wakeSupervisor(p)
+                            }
+                        }
+                    } else {
+                        let _ = atomicCas(p.dialEpoch, g, 0);
+                        ()
+                    }
+                },
+            }
         }
     });
     ()
@@ -1271,8 +1641,21 @@ def superviseCancelable(p: Paired, dial: (NodeProfile, () ->[Send] Bool) ->[Send
         };
         match mvarRead(p.link) {
             Some(al) -> {
-                if (!linkUsable(al)) invalidate(p, g, true)
-                else if (atomicCas(p.probe, 1, 0)) {
+                let rMode = atomicLoad(p.resumeMode);
+                if (rMode != resumeModeNone() && atomicCas(p.resumeMode, rMode, resumeModeNone())) {
+                    if (!linkUsable(al)) {
+                        invalidateSilent(p, g, false)
+                    } else {
+                        let stagger = if (rMode == resumeModeProbeRaceShort()) 200 else 0;
+                        launchSilentResumeRace(p, g, al, stagger, dial)
+                    };
+                    sleepWakeable(p, w, 30)
+                } else if (atomicLoad(p.resuming) != 0 && atomicLoad(p.dialEpoch) == g) {
+                    // Make-Before-Break silent resume race is actively running for this epoch.
+                    sleepWakeable(p, w, 30)
+                } else if (!linkUsable(al)) {
+                    invalidate(p, g, true)
+                } else if (atomicCas(p.probe, 1, 0)) {
                     let fast = atomicCas(p.probeFast, 1, 0);
                     let ok = if (fast) {
                         responsiveWithin(p, g, al, 700)
@@ -1280,44 +1663,46 @@ def superviseCancelable(p: Paired, dial: (NodeProfile, () ->[Send] Bool) ->[Send
                         responsiveWithin(p, g, al, 1500) || (active(p, g) && responsiveWithin(p, g, al, 1500))
                     };
                     if (!ok && active(p, g)) invalidate(p, g, true)
-                } else match al {
-                    QuicActive(l) ->
-                        if (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660) {
-                            let _ = spawn(() -> {
-                                let until = monotonicMs() + 15000;
-                                while (atomicLoad(p.epoch) == g && monotonicMs() < until &&
-                                    (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660)) {
-                                    sleepMs(100)
-                                };
-                                if (atomicLoad(p.epoch) == g &&
-                                    (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660)) {
-                                    invalidate(p, g, atomicLoad(p.online) == 1)
-                                }
-                            });
-                            match renew(l) { Err(_) -> invalidate(p, g, atomicLoad(p.online) == 1), _ -> () }
-                        },
-                    RelayActive(_) -> {
-                        let nowMono = monotonicMs();
-                        if (@lastRelayUpgradeMs == 0) {
-                            lastRelayUpgradeMs <- nowMono
-                        } else if (nowMono - @lastRelayUpgradeMs >= 30000) {
-                            lastRelayUpgradeMs <- nowMono;
-                            spawnDirectUpgradeFromRelayProbe(p, g)
-                        }
-                    },
-                    FallbackActive(fb) ->
-                        if (monotonicMs() - atomicLoad(fb.renewed) >= 660000 || seconds() - atomicLoad(fb.renewedSec) >= 660) {
-                            match renewFallbackLink(fb, () -> !active(p, g)) {
-                                Ok(()) -> (),
-                                Err(e) if (e == "REVOKED") -> {
-                                    atomicStore(p.revoked, 1);
-                                    publish(p, g, "offline", "", -1, tr("This device was revoked. Drafts are preserved locally; please pair again.", "此设备已被撤销。草稿保留在本机，请重新配对。"))
-                                },
-                                Err(_) -> invalidate(p, g, atomicLoad(p.online) == 1),
+                } else {
+                    match al {
+                        QuicActive(l) ->
+                            if (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660) {
+                                let _ = spawn(() -> {
+                                    let until = monotonicMs() + 15000;
+                                    while (atomicLoad(p.epoch) == g && monotonicMs() < until &&
+                                        (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660)) {
+                                        sleepMs(100)
+                                    };
+                                    if (atomicLoad(p.epoch) == g &&
+                                        (monotonicMs() - atomicLoad(l.renewed) >= 660000 || seconds() - atomicLoad(l.renewedSec) >= 660)) {
+                                        invalidate(p, g, atomicLoad(p.online) == 1)
+                                    }
+                                });
+                                match renew(l) { Err(_) -> invalidate(p, g, atomicLoad(p.online) == 1), _ -> () }
+                            },
+                        RelayActive(_) -> {
+                            let nowMono = monotonicMs();
+                            if (@lastRelayUpgradeMs == 0) {
+                                lastRelayUpgradeMs <- nowMono
+                            } else if (nowMono - @lastRelayUpgradeMs >= 30000) {
+                                lastRelayUpgradeMs <- nowMono;
+                                spawnDirectUpgradeFromRelayProbe(p, g)
                             }
                         },
-                };
-                sleepWakeable(p, w, 150)
+                        FallbackActive(fb) ->
+                            if (monotonicMs() - atomicLoad(fb.renewed) >= 660000 || seconds() - atomicLoad(fb.renewedSec) >= 660) {
+                                match renewFallbackLink(fb, () -> !active(p, g)) {
+                                    Ok(()) -> (),
+                                    Err(e) if (e == "REVOKED") -> {
+                                        atomicStore(p.revoked, 1);
+                                        publish(p, g, "offline", "", -1, tr("This device was revoked. Drafts are preserved locally; please pair again.", "此设备已被撤销。草稿保留在本机，请重新配对。"))
+                                    },
+                                    Err(_) -> invalidate(p, g, atomicLoad(p.online) == 1),
+                                }
+                            },
+                    };
+                    sleepWakeable(p, w, 150)
+                }
             },
             None -> {
                 let curDial = atomicLoad(p.dialEpoch);
@@ -1334,11 +1719,14 @@ def superviseCancelable(p: Paired, dial: (NodeProfile, () ->[Send] Bool) ->[Send
     }
 }
 
-pub def startPairedActiveCancelable(
+pub def startPairedActiveWithTiming(
     profile: NodeProfile,
     initial: ActiveLink,
     core: TransportCore,
     alive: AtomicInt,
+    graceMs: Int,
+    dialTimeoutMs: Int,
+    silentResumeMs: Int,
     dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result ActiveLink String
 ): Paired = {
     let p = Paired {
@@ -1351,13 +1739,20 @@ pub def startPairedActiveCancelable(
         backgroundedAtSec: atomicNew(0),
         probe: atomicNew(0),
         probeFast: atomicNew(0),
+        resumeMode: atomicNew(resumeModeNone()),
+        resuming: atomicNew(0),
+        resumeSeq: atomicNew(0),
+        silentResumeMs: if (silentResumeMs < 50) 50 else silentResumeMs,
+        silentGraceUntilMs: atomicNew(0),
+        silentGraceSeq: atomicNew(0),
+        connectingPublishes: atomicNew(0),
         wake: atomicNew(0),
         wakeGate: atomicNew(0),
         wakeBox: mvarEmpty(),
         dialEpoch: atomicNew(0),
         retryState: mvarNew((1, 0, 0)),
-        graceMs: 6000,
-        dialTimeoutMs: 15000,
+        graceMs: if (graceMs < 50) 50 else graceMs,
+        dialTimeoutMs: if (dialTimeoutMs < 50) 50 else dialTimeoutMs,
         epoch: atomicNew(1),
         link: mvarNew(Some(initial)),
         status: mvarNew(Status {
@@ -1371,6 +1766,15 @@ pub def startPairedActiveCancelable(
     });
     p
 }
+
+pub def startPairedActiveCancelable(
+    profile: NodeProfile,
+    initial: ActiveLink,
+    core: TransportCore,
+    alive: AtomicInt,
+    dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result ActiveLink String
+): Paired =
+    startPairedActiveWithTiming(profile, initial, core, alive, 6000, 15000, defaultSilentResumeMs(), dial)
 
 pub def startPairedCancelable(
     profile: NodeProfile,
@@ -1404,6 +1808,13 @@ pub def startPairedActiveOfflineWithTiming(
         backgroundedAtSec: atomicNew(0),
         probe: atomicNew(0),
         probeFast: atomicNew(0),
+        resumeMode: atomicNew(resumeModeNone()),
+        resuming: atomicNew(0),
+        resumeSeq: atomicNew(0),
+        silentResumeMs: defaultSilentResumeMs(),
+        silentGraceUntilMs: atomicNew(0),
+        silentGraceSeq: atomicNew(0),
+        connectingPublishes: atomicNew(0),
         wake: atomicNew(0),
         wakeGate: atomicNew(0),
         wakeBox: mvarEmpty(),

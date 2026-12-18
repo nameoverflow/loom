@@ -5,7 +5,7 @@ use transport.session.{
     Paired, ActiveLink, QuicActive, RelayActive, FallbackActive, FallbackLink,
     startPairedActiveCancelable, startPairedActiveOfflineCancelable,
     redialActiveWhenCancelable, currentActive, buildFallbackRequestHeadersJson,
-    suspect, changed, invalidate, wakeNow
+    suspect, changed, invalidate, wakeNow, isSilentResuming, waitSilentResumeSettled
 }
 use loom_apple.relay.{relayExchange, relaySseStream}
 use transport.network.{readInitialNetworkPathSnapshot}
@@ -224,7 +224,7 @@ def submitFallback(
                 invalidate(p, g, true);
                 (0, "OFFLINE")
             } else if (code == 0) {
-                suspect(p, g);
+                if (!isSilentResuming(p)) suspect(p, g);
                 (0, "OFFLINE")
             } else if (exportPath != "") {
                 if (code == 200) match writeBinaryFileAtomic0600(exportPath, body) {
@@ -256,7 +256,7 @@ def submit(core:TransportCore,session:Option Paired,g:Int,id:Int,method:String,p
                 Err(e) -> (0,e),
                 Ok(raw) -> match quicExchange(link.conn,method,"loom.local",path,hs,raw,cancelled) {
                     Ok(result) -> if (cancelled()) (0,"OFFLINE") else result,
-                    Err(_) -> { if (!cancelled()) suspect(p,g); (0,"OFFLINE") },
+                    Err(_) -> { if (!cancelled() && !isSilentResuming(p)) suspect(p,g); (0,"OFFLINE") },
                 },
             }
         },
@@ -289,7 +289,7 @@ def submit(core:TransportCore,session:Option Paired,g:Int,id:Int,method:String,p
                                 Err(e) -> (0, e),
                             } else (code, respBody)
                         } else (code, respBody),
-                    Err(_) -> { if (!cancelled()) suspect(p,g); (0,"OFFLINE") },
+                    Err(_) -> { if (!cancelled() && !isSilentResuming(p)) suspect(p,g); (0,"OFFLINE") },
                 },
             }
         },
@@ -308,11 +308,52 @@ def exportName(scope:NodeScope,path:String):String = {
     pathJoin(exportDir(scope),safe)
 }
 
+/// Execute `submit` while cooperating with foreground silent resume:
+/// - If a silent resume is in progress when the request starts, waits for the verified or
+///   freshly hot-swapped link before transmitting (so both `GET` and `POST` run cleanly on
+///   the live link without transient `(0, "OFFLINE")` / `"RESULT_UNCONFIRMED"` errors).
+/// - If an idempotent `GET` fails right as silent resume begins, waits once and retries on
+///   the settled link.
+pub def submitResilient(
+    core: TransportCore,
+    session: Option Paired,
+    alive: AtomicInt,
+    id: Int,
+    method: String,
+    path: String,
+    headers: String,
+    payload: HttpPayload,
+    exportPath: String
+): (Int, String) = {
+    let callerCancelled = () -> atomicLoad(alive) == 0 || !contains(readState(core).dispatchedToBase, id);
+    match session {
+        Some(p) -> waitSilentResumeSettled(p, callerCancelled),
+        None -> (),
+    };
+    if (callerCancelled()) (0, "OFFLINE")
+    else {
+        let g0 = generation(session);
+        let (code0, body0) = submit(core, session, g0, id, method, path, headers, payload, exportPath);
+        if (code0 == 0 && method == "GET" && !callerCancelled()) {
+            match session {
+                Some(p) if (isSilentResuming(p) || atomicLoad(p.epoch) != g0) -> {
+                    waitSilentResumeSettled(p, callerCancelled);
+                    if (callerCancelled()) (0, "OFFLINE")
+                    else {
+                        let g1 = generation(session);
+                        submit(core, session, g1, id, method, path, headers, payload, exportPath)
+                    }
+                },
+                _ -> (code0, body0),
+            }
+        } else (code0, body0)
+    }
+}
+
 def send(rt: DirectRuntime, id: Int, method: String, path: String, headers: String, payload: HttpPayload): Void = {
     let core = rt.core;
     let alive = rt.alive;
     let session = rt.session;
-    let g = generation(session);
     if (atomicLoad(alive) == 0 || !directPath(path)) {
         enqueueMainEvent(core, MtHttpResp { reqId: id, status: 0, body: "OFFLINE" })
     } else {
@@ -326,7 +367,7 @@ def send(rt: DirectRuntime, id: Int, method: String, path: String, headers: Stri
         recordDispatchedToBase(core,id);
         let _ = spawn(() -> {
             let (code, body) = if (atomicLoad(alive) == 0) (0, "OFFLINE")
-                else submit(core,session,g,id,method,path,headers,payload,dest);
+                else submitResilient(core,session,alive,id,method,path,headers,payload,dest);
             if (consumeDispatchedToBase(core,id) && atomicLoad(alive) != 0) {
                 let status = if (code == cfChallengeSentinelStatus()) 401 else code;
                 let result = if (code == 0 && method != "GET") "RESULT_UNCONFIRMED" else body;
@@ -390,7 +431,7 @@ pub def directImage(rt: DirectRuntime, key: String): Void = {
                     let raw = match cached {
                         Some(bytes) -> bytes,
                         None -> {
-                            let (status, payload) = submit(core, session, g, id, "GET", path, "{}", PayloadText(""), "");
+                            let (status, payload) = submitResilient(core, session, alive, id, "GET", path, "{}", PayloadText(""), "");
                             if (status == 200 && isLikelyImageBytes(payload) && atomicLoad(alive) != 0) {
                                 writeArtifactToDiskCache(core, path, payload);
                                 payload
@@ -447,82 +488,83 @@ pub def directHost(rt: DirectRuntime, base: HostBridge, picker: Bool -> Void): H
                         ()
                     },
                     Some(p) -> {
-                        let g = atomicLoad(p.epoch);
-                        match currentActive(p) {
-                            Some(QuicActive(l)) -> {
-                                let _ = spawn(() -> sseLoop(core,g,l.conn,id,path,flag,old -> suspect(p,old),true));
+                        let alive = rt.alive;
+                        let _ = spawn(() -> {
+                            waitSilentResumeSettled(p, () -> atomicLoad(alive) == 0 || sseCancelled(flag));
+                            if (atomicLoad(alive) == 0 || sseCancelled(flag)) {
                                 ()
-                            },
-                            Some(RelayActive(rl)) -> {
-                                let _ = spawn(() -> {
-                                    let buf = cell "";
-                                    let res = relaySseStream(rl, path, () -> sseCancelled(flag) || atomicLoad(p.epoch) != g, chunk -> {
-                                        buf <- @buf + chunk;
-                                        let cur = @buf;
-                                        let lines = strSplitChar(cur, '\n');
-                                        let evType = cell "message";
-                                        let dataAcc = cell "";
-                                        for rawLine in lines {
-                                            let line = strTrim(rawLine);
-                                            if (strStartsWith(line, "event:")) {
-                                                evType <- strTrim(strSlice(line, 6, strLen(line)))
-                                            } else if (strStartsWith(line, "data:")) {
-                                                let d = strTrim(strSlice(line, 5, strLen(line)));
-                                                dataAcc <- if (@dataAcc == "") d else @dataAcc + "\n" + d
-                                            } else if (line == "" && @dataAcc != "") {
-                                                enqueueMainEvent(core, MtSseEvent { subId: id, evType: @evType, payload: @dataAcc });
-                                                evType <- "message";
-                                                dataAcc <- ""
-                                            }
-                                        };
-                                        if (@dataAcc == "") buf <- ""
-                                    });
-                                    if (!sseCancelled(flag) && atomicLoad(p.epoch) == g) {
-                                        match res {
-                                            Err(_) -> suspect(p, g),
-                                            Ok(()) -> (),
-                                        };
-                                        enqueueMainEvent(core, MtSseError { subId: id, err: "OFFLINE" })
-                                    }
-                                });
-                                ()
-                            },
-                            Some(FallbackActive(fb)) -> {
-                                let _ = spawn(() -> {
-                                    let openedSid = mvarRead(fb.sid);
-                                    match buildFallbackRequestHeadersJson(fb, "GET", path, "", "{\"Accept\":\"text/event-stream\"}") {
-                                        Err(_) -> {
-                                            let _ = cancelSseEntry(core, id);
+                            } else {
+                                let g = atomicLoad(p.epoch);
+                                match currentActive(p) {
+                                    Some(QuicActive(l)) ->
+                                        sseLoop(core,g,l.conn,id,path,flag,old -> suspect(p,old),true),
+                                    Some(RelayActive(rl)) -> {
+                                        let buf = cell "";
+                                        let res = relaySseStream(rl, path, () -> sseCancelled(flag) || atomicLoad(p.epoch) != g, chunk -> {
+                                            buf <- @buf + chunk;
+                                            let cur = @buf;
+                                            let lines = strSplitChar(cur, '\n');
+                                            let evType = cell "message";
+                                            let dataAcc = cell "";
+                                            for rawLine in lines {
+                                                let line = strTrim(rawLine);
+                                                if (strStartsWith(line, "event:")) {
+                                                    evType <- strTrim(strSlice(line, 6, strLen(line)))
+                                                } else if (strStartsWith(line, "data:")) {
+                                                    let d = strTrim(strSlice(line, 5, strLen(line)));
+                                                    dataAcc <- if (@dataAcc == "") d else @dataAcc + "\n" + d
+                                                } else if (line == "" && @dataAcc != "") {
+                                                    enqueueMainEvent(core, MtSseEvent { subId: id, evType: @evType, payload: @dataAcc });
+                                                    evType <- "message";
+                                                    dataAcc <- ""
+                                                }
+                                            };
+                                            if (@dataAcc == "") buf <- ""
+                                        });
+                                        if (!sseCancelled(flag) && atomicLoad(p.epoch) == g) {
+                                            match res {
+                                                Err(_) -> if (!isSilentResuming(p)) suspect(p, g),
+                                                Ok(()) -> (),
+                                            };
                                             enqueueMainEvent(core, MtSseError { subId: id, err: "OFFLINE" })
-                                        },
-                                        Ok(hdrJson) -> {
-                                            let errReason = runNativeSseLoopWithResult(core, id, fb.origin + path, hdrJson, flag, loginUrl -> {
-                                                cfCookieClear(fb.origin);
-                                                let _ = mvarTake(fb.cfCookie);
-                                                mvarPut(fb.cfCookie, "");
-                                                match resolveCfAccessChallengeWithProfile(fb.origin, loginUrl, Some(fb.profile)) {
-                                                    Ok(freshCookie) -> {
-                                                        let _ = mvarTake(fb.cfCookie);
-                                                        mvarPut(fb.cfCookie, freshCookie);
-                                                        enqueueMainEvent(core, MtSseError { subId: id, err: "cf_auth_refreshed" })
-                                                    },
-                                                    Err(_) -> enqueueMainEvent(core, MtSseError { subId: id, err: "HTTP 511" }),
+                                        }
+                                    },
+                                    Some(FallbackActive(fb)) -> {
+                                        let openedSid = mvarRead(fb.sid);
+                                        match buildFallbackRequestHeadersJson(fb, "GET", path, "", "{\"Accept\":\"text/event-stream\"}") {
+                                            Err(_) -> {
+                                                let _ = cancelSseEntry(core, id);
+                                                enqueueMainEvent(core, MtSseError { subId: id, err: "OFFLINE" })
+                                            },
+                                            Ok(hdrJson) -> {
+                                                let errReason = runNativeSseLoopWithResult(core, id, fb.origin + path, hdrJson, flag, loginUrl -> {
+                                                    cfCookieClear(fb.origin);
+                                                    let _ = mvarTake(fb.cfCookie);
+                                                    mvarPut(fb.cfCookie, "");
+                                                    match resolveCfAccessChallengeWithProfile(fb.origin, loginUrl, Some(fb.profile)) {
+                                                        Ok(freshCookie) -> {
+                                                            let _ = mvarTake(fb.cfCookie);
+                                                            mvarPut(fb.cfCookie, freshCookie);
+                                                            enqueueMainEvent(core, MtSseError { subId: id, err: "cf_auth_refreshed" })
+                                                        },
+                                                        Err(_) -> enqueueMainEvent(core, MtSseError { subId: id, err: "HTTP 511" }),
+                                                    }
+                                                });
+                                                if (!sseCancelled(flag) && atomicLoad(p.epoch) == g) {
+                                                    if (errReason == "SSE HTTP 401" && mvarRead(fb.sid) == openedSid) {
+                                                        invalidate(p, g, true)
+                                                    } else if (errReason != "" && !isSilentResuming(p)) {
+                                                        suspect(p, g)
+                                                    }
                                                 }
-                                            });
-                                            if (!sseCancelled(flag) && atomicLoad(p.epoch) == g) {
-                                                if (errReason == "SSE HTTP 401" && mvarRead(fb.sid) == openedSid) {
-                                                    invalidate(p, g, true)
-                                                } else if (errReason != "") {
-                                                    suspect(p, g)
-                                                }
-                                            }
-                                        },
-                                    }
-                                });
-                                ()
-                            },
-                            None -> { let _ = cancelSseEntry(core,id); enqueueMainEvent(core,MtSseError {subId:id,err:"OFFLINE"}) },
-                        }
+                                            },
+                                        }
+                                    },
+                                    None -> { let _ = cancelSseEntry(core,id); enqueueMainEvent(core,MtSseError {subId:id,err:"OFFLINE"}) },
+                                }
+                            }
+                        });
+                        ()
                     },
                 }
             }
@@ -614,7 +656,7 @@ pub def stageMediaFileForAction(
                                 let fname0 = sanitizeMediaFileName(suggestedName, cleanPath, "", "", fallbackBase);
                                 let dest0 = pathJoin(stageDir, fname0);
                                 recordDispatchedToBase(core, reqId);
-                                let (code, body) = submit(core, session, g, reqId, "GET", cleanPath, "{}", PayloadText(""), dest0);
+                                let (code, body) = submitResilient(core, session, alive, reqId, "GET", cleanPath, "{}", PayloadText(""), dest0);
                                 let _ = consumeDispatchedToBase(core, reqId);
                                 if (atomicLoad(alive) == 0) {
                                     let _ = removeDirAll(stageDir);
