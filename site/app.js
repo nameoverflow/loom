@@ -20,13 +20,13 @@
   function readPalette() {
     var cs = getComputedStyle(rootEl);
     palette = {
-      bg: cs.getPropertyValue('--bg').trim() || '#08090B',
-      line: cs.getPropertyValue('--line').trim() || '#1A1E27',
-      lineStrong: cs.getPropertyValue('--line-strong').trim() || '#2A3140',
-      spine: cs.getPropertyValue('--spine').trim() || '#323A4C',
-      ink: cs.getPropertyValue('--ink').trim() || '#F3F5F8',
-      ink2: cs.getPropertyValue('--ink-2').trim() || '#9AA3B2',
-      ink3: cs.getPropertyValue('--ink-3').trim() || '#7B8496',
+      bg: cs.getPropertyValue('--bg').trim() || '#0A0A0C',
+      line: cs.getPropertyValue('--line').trim() || 'rgba(255, 255, 255, 0.08)',
+      lineStrong: cs.getPropertyValue('--line-strong').trim() || 'rgba(255, 255, 255, 0.14)',
+      spine: cs.getPropertyValue('--spine').trim() || 'rgba(255, 255, 255, 0.11)',
+      ink: cs.getPropertyValue('--ink').trim() || '#F5F5F7',
+      ink2: cs.getPropertyValue('--ink-2').trim() || '#A1A1AA',
+      ink3: cs.getPropertyValue('--ink-3').trim() || '#71717A',
       run: cs.getPropertyValue('--sig-run').trim() || '#38BDF8',
       done: cs.getPropertyValue('--sig-done').trim() || '#22C55E',
       warn: cs.getPropertyValue('--sig-warn').trim() || '#F59E0B'
@@ -56,7 +56,7 @@
       );
     }
     if (themeMetaTag) {
-      themeMetaTag.setAttribute('content', resolved === 'light' ? '#F8F9FB' : '#08090B');
+      themeMetaTag.setAttribute('content', resolved === 'light' ? '#FFFFFF' : '#0A0A0C');
     }
     applyShotTheme(resolved);
     readPalette();

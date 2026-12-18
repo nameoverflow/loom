@@ -1,5 +1,7 @@
 # Loom
 
+**one session. get things done.** your coding agents handle the rest.
+
 Run AI coding agents in the background on your own machine, and talk to them from your browser, phone, or chat apps. Loom gives you one continuous thread that stays responsive while real CLI agents — Claude Code, Codex, Antigravity (Gemini), and Pi — work in parallel on your repos.
 
 Single native binary, plain local files, no Docker or database.
