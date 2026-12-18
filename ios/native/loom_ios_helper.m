@@ -2956,6 +2956,7 @@ void loom_rendezvous_close(int64_t handle) {
     BOOL _opened;
     BOOL _closed;
     NSMutableArray<LoomRelayFrame *> *_rxQueue;
+    dispatch_source_t _pingTimer;
 }
 @property(nonatomic,strong) NSURLSession *session;
 @property(nonatomic,strong) NSURLSessionWebSocketTask *socket;
@@ -3099,8 +3100,48 @@ didCompleteWithError:(NSError *)error {
         [self close];
         return NO;
     }
+    [self startPingTimer];
     [self pumpReceive];
     return YES;
+}
+
+- (void)startPingTimer {
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    if (!timer) return;
+    // Send lightweight RFC 6455 Ping every 35s to keep cellular NAT mappings alive
+    // and fail fast when a half-open socket stops returning Pong.
+    dispatch_source_set_timer(
+        timer,
+        dispatch_time(DISPATCH_TIME_NOW, 35LL * NSEC_PER_SEC),
+        35ULL * NSEC_PER_SEC,
+        2ULL * NSEC_PER_SEC
+    );
+    __weak LoomRelaySocket *weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        LoomRelaySocket *strong = weakSelf;
+        if (!strong) return;
+        NSURLSessionWebSocketTask *sock = nil;
+        pthread_mutex_lock(&strong->_mu);
+        if (!strong->_closed) sock = strong->_socket;
+        pthread_mutex_unlock(&strong->_mu);
+        if (!sock) return;
+        [sock sendPingWithPongReceiveHandler:^(NSError *error) {
+            if (!error) return;
+            LoomRelaySocket *s2 = weakSelf;
+            if (!s2) return;
+            [s2 close];
+        }];
+    });
+    pthread_mutex_lock(&_mu);
+    if (_closed) {
+        pthread_mutex_unlock(&_mu);
+        dispatch_source_cancel(timer);
+        return;
+    }
+    _pingTimer = timer;
+    pthread_mutex_unlock(&_mu);
+    dispatch_resume(timer);
 }
 
 - (int32_t)sendBinary:(BOOL)isBinary bytes:(const uint8_t *)bytes len:(int32_t)len {
@@ -3181,14 +3222,18 @@ didCompleteWithError:(NSError *)error {
 - (void)close {
     NSURLSessionWebSocketTask *sock = nil;
     NSURLSession *sess = nil;
+    dispatch_source_t timer = nil;
     pthread_mutex_lock(&_mu);
     _closed = YES;
     sock = _socket;
     sess = _session;
+    timer = _pingTimer;
     _socket = nil;
     _session = nil;
+    _pingTimer = nil;
     pthread_cond_broadcast(&_cond);
     pthread_mutex_unlock(&_mu);
+    if (timer) dispatch_source_cancel(timer);
     if (sock) [sock cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
     if (sess) [sess invalidateAndCancel];
 }
