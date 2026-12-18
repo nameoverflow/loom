@@ -5,8 +5,16 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarEmpty, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
 use std.list.{listLen}
-use std.str.{strContains}
-use sys.time.{monotonicMs, sleepMs}
+use std.str.{intToStr, strContains}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{stringify as jsonStringify}
+use crypto_box.{octet, randomBytes}
+use loom_relay.ticket.{AlgHs256, RelayTicket, TicketVerifier, TierOwner, signTicketHs256}
+use loom_relay.server.{
+    RelayServerConfig, defaultRelayServerConfig, relayServerPort, startRelayServer, stopRelayServer,
+}
+use loom_apple.relay.{RSockBinary, RSockText}
+use transport.signal.{appleRelaySocket}
 use net.udp.{udpBindDualStack, udpClose}
 use net.quic.{
     QuicServer, QuicConn, QuicStream,
@@ -45,6 +53,7 @@ use transport.state.{
 use transport.direct.{submitResilient}
 use transport.session.{
     ActiveLink, QuicActive, FallbackActive, FallbackLink, linkPath, routeThreeTier, routeThreeTierRaceWithDelay,
+    routeFourTierRaceWithDelay,
     raceLanTargetsCancelable, lanDirectWithDiscoveryCancelable,
     startPairedActiveWithTiming, startPairedActiveCancelable, startPairedCancelable, startPairedOfflineWithTiming,
     current, currentActive, snapshot, foreground, simulateBackgroundAgeForTest,
@@ -912,6 +921,7 @@ pub def main(): Void = {
     testHappyEyeballsRaceAndBackgroundGraceInvariant(srv);
     testMdnsLanDiscoveryAndFallbackRouting(srv);
     testNativeNwBrowserMdnsRoundtrip();
+    testFourTierRelayRoutingAndNativeRelaySocket(srv);
 
     let _ = mvarTake(stopBox);
     mvarPut(stopBox, true);
@@ -1371,4 +1381,212 @@ def testSilentResumeGraceEscalationRequestsAndBoundaries(srv: QuicServer): Void 
     mvarPut(stopDead, true);
     sleepMs(80);
     quicServerClose(deadSrv)
+}
+
+/// 13. Four-tier routing regression (P2P budget timeout != caller cancel) + live native NSURLSessionWebSocketTask relay socket.
+def testFourTierRelayRoutingAndNativeRelaySocket(srv: QuicServer): Void = {
+    // A. Cellular P2P budget expiry returns Err("cancelled") -> MUST NOT abort! Must escalate to Relay/Fallback!
+    let relayCalls = atomicNew(0);
+    let fbCalls = atomicNew(0);
+    let rBudgetEsc = routeFourTierRaceWithDelay(
+        true,
+        true,
+        80,   // tight P2P budget
+        400,  // relay -> fallback stagger
+        () -> false,
+        _ -> Err("unexpected lan on cellular"),
+        (_, p2pCancel) -> {
+            // Simulate connectWithPathBudgetCancelable returning Err("cancelled") when budget timer trips
+            let dl = monotonicMs() + 500;
+            while (!p2pCancel() && monotonicMs() < dl) { sleepMs(5) };
+            Err("cancelled")
+        },
+        _ -> {
+            let _ = atomicAdd(relayCalls, 1);
+            // Relay wins before fallback stagger!
+            Ok(QuicActive(makeMockLink(srv, "sid-relay-win", "boot-relay-win")))
+        },
+        _ -> {
+            let _ = atomicAdd(fbCalls, 1);
+            Ok(FallbackActive(makeMockFallbackLink("https://loom.hcyue.me", "boot-fb-unused")))
+        },
+        _ -> Err("unexpected extended p2p")
+    );
+    match rBudgetEsc {
+        Ok(QuicActive(l)) -> {
+            assert(l.boot == "boot-relay-win");
+            close(l)
+        },
+        Err(e) -> panic("P2P budget timeout must escalate to relay, got Err: " + e),
+        _ -> panic("unexpected result"),
+    };
+    assert(atomicLoad(relayCalls) == 1);
+    sleepMs(40);
+    assert(atomicLoad(fbCalls) == 0);
+
+    // B. Genuine outer caller cancellation during P2P MUST abort immediately with Err("cancelled") without calling relay/fallback
+    let outerCancelled = atomicNew(0);
+    atomicStore(relayCalls, 0);
+    atomicStore(fbCalls, 0);
+    let _ = spawn(() -> { sleepMs(30); atomicStore(outerCancelled, 1) });
+    let rOuterCancel = routeFourTierRaceWithDelay(
+        true,
+        true,
+        500,
+        400,
+        () -> atomicLoad(outerCancelled) != 0,
+        _ -> Err("cellular"),
+        (_, p2pCancel) -> {
+            let dl = monotonicMs() + 600;
+            while (!p2pCancel() && monotonicMs() < dl) { sleepMs(5) };
+            Err("cancelled")
+        },
+        _ -> { let _ = atomicAdd(relayCalls, 1); Err("should not run") },
+        _ -> { let _ = atomicAdd(fbCalls, 1); Err("should not run") },
+        _ -> Err("should not run")
+    );
+    assert(match rOuterCancel { Err(e) -> e == "cancelled", Ok(_) -> false });
+    assert(atomicLoad(relayCalls) == 0);
+    assert(atomicLoad(fbCalls) == 0);
+
+    // C. Early Relay failure (RELAY_NOT_WHITELISTED) immediately launches Fallback HTTPS with ~0ms stagger wait
+    let tEarlyFb = monotonicMs();
+    let rEarlyFb = routeFourTierRaceWithDelay(
+        true,
+        true,
+        60,
+        1500,
+        () -> false,
+        _ -> Err("cellular"),
+        (_, p2pCancel) -> {
+            let dl = monotonicMs() + 200;
+            while (!p2pCancel() && monotonicMs() < dl) { sleepMs(5) };
+            Err("cancelled")
+        },
+        _ -> Err("RELAY_NOT_WHITELISTED"),
+        _ -> Ok(FallbackActive(makeMockFallbackLink("https://loom.hcyue.me", "boot-fb-rescue"))),
+        _ -> Err("unused")
+    );
+    assert(match rEarlyFb { Ok(FallbackActive(fb)) -> fb.boot == "boot-fb-rescue", _ -> false });
+    assert(monotonicMs() - tEarlyFb < 600);
+
+    // D. Slow/hung Relay triggers Fallback HTTPS after staggerMs and cancels the hung Relay attempt
+    let relayWasCancelled = atomicNew(0);
+    let tHungRelay = monotonicMs();
+    let rHungRelay = routeFourTierRaceWithDelay(
+        true,
+        true,
+        60,
+        100,
+        () -> false,
+        _ -> Err("cellular"),
+        (_, _) -> Err("no udp"),
+        cancel -> {
+            let dl = monotonicMs() + 2000;
+            while (!cancel() && monotonicMs() < dl) { sleepMs(10) };
+            if (cancel()) atomicStore(relayWasCancelled, 1);
+            Err("cancelled")
+        },
+        _ -> {
+            sleepMs(20);
+            Ok(FallbackActive(makeMockFallbackLink("https://loom.hcyue.me", "boot-fb-race")))
+        },
+        _ -> Err("unused")
+    );
+    assert(match rHungRelay { Ok(FallbackActive(fb)) -> fb.boot == "boot-fb-race", _ -> false });
+    assert(monotonicMs() - tHungRelay < 600);
+    let wRc = monotonicMs() + 500;
+    while (atomicLoad(relayWasCancelled) == 0 && monotonicMs() < wRc) { sleepMs(10) };
+    assert(atomicLoad(relayWasCancelled) == 1);
+
+    // E. No fallback_url + Relay fails -> escalates to extended P2P
+    let extP2pCalls = atomicNew(0);
+    let rExtP2p = routeFourTierRaceWithDelay(
+        true,
+        false,
+        60,
+        100,
+        () -> false,
+        _ -> Err("cellular"),
+        (_, p2pCancel) -> {
+            let dl = monotonicMs() + 200;
+            while (!p2pCancel() && monotonicMs() < dl) { sleepMs(5) };
+            Err("cancelled")
+        },
+        _ -> Err("RELAY_NOT_WHITELISTED"),
+        _ -> Err("unused fallback"),
+        _ -> {
+            let _ = atomicAdd(extP2pCalls, 1);
+            Ok(QuicActive(makeMockLink(srv, "sid-ext-p2p", "boot-ext-p2p")))
+        }
+    );
+    match rExtP2p {
+        Ok(QuicActive(l)) -> {
+            assert(l.boot == "boot-ext-p2p");
+            close(l)
+        },
+        _ -> panic("expected extended P2P fallback when hasFallback=false"),
+    };
+    assert(atomicLoad(extP2pCalls) == 1);
+
+    // F. Live native Apple NSURLSessionWebSocketTask (`appleRelaySocket`) roundtrip against loopback `loom-relay`
+    let secret = "ios-native-ws-relay-test-secret-32b!";
+    let baseCfg = defaultRelayServerConfig(secret);
+    let cfg = RelayServerConfig {
+        ..baseCfg,
+        bindHost: "127.0.0.1",
+        bindPort: 0,
+        verifier: TicketVerifier { ..baseCfg.verifier, allowLoopbackWs: true },
+        metricsIntervalSec: 0,
+        pendingTimeoutMs: 5000,
+    };
+    let relaySrv = match startRelayServer(cfg) { Ok(s) -> s, Err(e) -> panic("startRelayServer: " + e) };
+    let rPort = relayServerPort(relaySrv);
+    let wsUrl = "ws://127.0.0.1:" + intToStr(rPort) + "/v1/relay";
+    let sid = match nonce() { Ok(v) -> v, Err(e) -> panic(e) };
+    let jti = match nonce() { Ok(v) -> v, Err(e) -> panic(e) };
+    let nodeId = "ln1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst";
+    let devId = "ld1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst";
+    let tk = match signTicketHs256(RelayTicket {
+        version: 1, alg: AlgHs256, srcNodeId: devId, dstNodeId: nodeId, ownerId: nodeId,
+        sid: sid, jti: jti, tier: TierOwner, exp: (nowMs() / 1000) + 300, relayUrl: wsUrl,
+    }, secret) { Ok(v) -> v, Err(e) -> panic(e) };
+
+    let dstSock = match appleRelaySocket(wsUrl, 4000) { Ok(s) -> s, Err(e) -> panic("appleRelaySocket dst: " + e) };
+    let srcSock = match appleRelaySocket(wsUrl, 4000) { Ok(s) -> s, Err(e) -> panic("appleRelaySocket src: " + e) };
+    let authDst = jsonStringify(VObj([("t", VStr("auth")), ("role", VStr("dst")), ("node_id", VStr(nodeId)), ("ticket", VStr(tk))]));
+    let authSrc = jsonStringify(VObj([("t", VStr("auth")), ("role", VStr("src")), ("node_id", VStr(devId)), ("ticket", VStr(tk))]));
+    assert(match (dstSock.sendText)(authDst) { Ok(()) -> true, Err(_) -> false });
+    assert(match (srcSock.sendText)(authSrc) { Ok(()) -> true, Err(_) -> false });
+
+    let gotReadyDst = match (dstSock.recvTimeout)(3000) {
+        Ok(Some(RSockText(raw))) -> strContains(raw, "\"ready\""),
+        _ -> false,
+    };
+    let gotReadySrc = match (srcSock.recvTimeout)(3000) {
+        Ok(Some(RSockText(raw))) -> strContains(raw, "\"ready\""),
+        _ -> false,
+    };
+    assert(gotReadyDst && gotReadySrc);
+
+    // Binary payload with embedded NUL bytes (matching loom-rpc/1 + E2EE binary framing)
+    let binMsg = octet(1) + octet(0) + octet(0) + octet(0) + octet(0) + "apple-native-relay-binary-ok";
+    assert(match (srcSock.sendBinary)(binMsg) { Ok(()) -> true, Err(_) -> false });
+    let gotBin = match (dstSock.recvTimeout)(3000) {
+        Ok(Some(RSockBinary(raw))) -> raw == binMsg,
+        _ -> false,
+    };
+    assert(gotBin);
+
+    let replyBin = octet(1) + octet(1) + octet(0) + octet(0) + "node-reply-ok";
+    assert(match (dstSock.sendBinary)(replyBin) { Ok(()) -> true, Err(_) -> false });
+    let gotReply = match (srcSock.recvTimeout)(3000) {
+        Ok(Some(RSockBinary(raw))) -> raw == replyBin,
+        _ -> false,
+    };
+    assert(gotReply);
+
+    (srcSock.close)();
+    (dstSock.close)();
+    stopRelayServer(relaySrv)
 }
