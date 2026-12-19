@@ -2738,6 +2738,7 @@ int32_t loom_device_delete(const char *account) {
     BOOL _stepDone;
     uint64_t _stepGen;
     NSString *_stepReply;
+    NSError *_stepError;
 }
 @property(nonatomic,strong) NSURLSession *session;
 @property(nonatomic,strong) NSURLSessionWebSocketTask *socket;
@@ -2811,16 +2812,20 @@ int32_t loom_device_delete(const char *account) {
     curGen = _stepGen;
     _stepDone = NO;
     _stepReply = nil;
+    _stepError = nil;
     sock = _socket;
     pthread_mutex_unlock(&_mu);
 
     __weak LoomRendezvous *weakSelf = self;
-    void (^finishStep)(NSString *) = ^(NSString *reply) {
+    void (^finishStep)(NSString *, NSError *) = ^(NSString *reply, NSError *error) {
         LoomRendezvous *strong = weakSelf;
         if (!strong) return;
         pthread_mutex_lock(&strong->_mu);
         if (strong->_stepGen == curGen && !strong->_stepDone) {
-            if (!strong->_aborted) strong->_stepReply = reply;
+            if (!strong->_aborted) {
+                strong->_stepReply = reply;
+                strong->_stepError = error;
+            }
             strong->_stepDone = YES;
             pthread_cond_broadcast(&strong->_cond);
         }
@@ -2828,12 +2833,12 @@ int32_t loom_device_delete(const char *account) {
     };
 
     void (^receive)(NSError *) = ^(NSError *error) {
-        if (error) { finishStep(nil); return; }
+        if (error) { finishStep(nil, error); return; }
         [sock receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *err) {
             if (!err && message.type == NSURLSessionWebSocketMessageTypeString) {
-                finishStep(message.string);
+                finishStep(message.string, nil);
             } else {
-                finishStep(nil);
+                finishStep(nil, err);
             }
         }];
     };
@@ -2871,15 +2876,33 @@ int32_t loom_device_delete(const char *account) {
             reply = _stepReply;
         }
     }
+    NSError *error = _stepError;
+    _stepError = nil;
     _stepReply = nil;
     pthread_mutex_unlock(&_mu);
 
     if (wasAborted) return -3;
     if (wasTimeout) {
         [self abortAndClose];
+        loom_copy_nsstring_out(sock.originalRequest.URL.host, out, len);
         return -2;
     }
-    if (!reply) return -1;
+    if (!reply) {
+        // Never surface a URL path, room identifier, server payload or userInfo.
+        NSString *host = sock.originalRequest.URL.host ?: @"WSS";
+        NSHTTPURLResponse *http = [sock.response isKindOfClass:NSHTTPURLResponse.class]
+            ? (NSHTTPURLResponse *)sock.response : nil;
+        NSString *detail = host;
+        if (http && http.statusCode >= 300) {
+            detail = [NSString stringWithFormat:@"%@ · HTTP %ld", host, (long)http.statusCode];
+        } else if (sock.closeCode != NSURLSessionWebSocketCloseCodeInvalid) {
+            detail = [NSString stringWithFormat:@"%@ · WS %ld", host, (long)sock.closeCode];
+        } else if (error) {
+            detail = [NSString stringWithFormat:@"%@ · %@ %ld", host, error.domain, (long)error.code];
+        }
+        loom_copy_nsstring_out(detail, out, len);
+        return -4;
+    }
     NSData *data = [reply dataUsingEncoding:NSUTF8StringEncoding];
     return loom_copy_bytes_out(data.bytes, data.length, out, len);
 }
