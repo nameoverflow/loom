@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
-test("MP4 upload survives a failed PUT and a new selection after reload gets a new ID", async t => {
+test("MP4 upload survives a failed PUT, reload, and offline selection with automatic resume", async t => {
   const dir = await mkdtemp(join(process.env.LOOM_WORKSPACE || tmpdir(), "video-"));
   let server, browser;
   t.after(async () => {
@@ -45,9 +45,10 @@ test("MP4 upload survives a failed PUT and a new selection after reload gets a n
     args: ["--enable-unsafe-swiftshader"] });
   const page = await browser.newPage();
   const sessions = origin + "/api/uploads/sessions";
-  let firstChunkPuts = 0;
+  let firstChunkPuts = 0, creates = 0;
   page.on("request", req => {
     if (req.url().endsWith("/chunks/0")) firstChunkPuts++;
+    if (req.url() === sessions && req.method() === "POST") creates++;
   });
   // Ensure the first PUT has been acknowledged before simulating the outage.
   const first = page.waitForResponse("**/chunks/0");
@@ -56,13 +57,28 @@ test("MP4 upload survives a failed PUT and a new selection after reload gets a n
     await route.fulfill({ status: 503, body: "retry" });
   }, { times: 1 });
   const ids = new Set();
-  for (let i = 0; i < 2; ++i) {
+  for (let i = 0; i < 3; ++i) {
     await page.goto(origin);
     await page.waitForFunction(() => !!window.__loomUi);
     const created = page.waitForResponse(sessions);
     const finished = page.waitForResponse("**/complete", { timeout: 90000 });
     const failure = i === 0 && page.waitForResponse("**/chunks/2");
+    let interrupted = false;
+    if (i === 2) {
+      // Also drop a PUT after reconnect, without a second navigator event.
+      await page.route("**/chunks/3", async route => {
+        interrupted = true;
+        await route.abort("internetdisconnected");
+      }, { times: 1 });
+      await page.context().setOffline(true);
+      await page.waitForFunction(() => !navigator.onLine);
+    }
     await page.locator('input[type="file"]').first().setInputFiles(video);
+    if (i === 2) {
+      await page.waitForFunction(() => JSON.parse(window.__loomUi.saveState())["loom.pausedUploads"]?.includes("mp4"));
+      assert.equal(creates, 2, "offline selection must not start an HTTP request");
+      await page.context().setOffline(false);
+    }
     const response = await created;
     assert.equal(response.status(), 200);
     assert.equal(response.request().postDataJSON().client_upload_id, undefined);
@@ -79,10 +95,12 @@ test("MP4 upload survives a failed PUT and a new selection after reload gets a n
       assert(status.receivedChunks.includes(0) && status.receivedSha256.length === status.receivedChunks.length);
     }
     const { attachment } = await (await finished).json();
+    if (i === 2) assert(interrupted);
     assert.equal(attachment.sizeBytes, bytes.length);
     const saved = await fetch(new URL(attachment.url, origin));
     assert.equal(sha(Buffer.from(await saved.arrayBuffer())), sha(bytes));
     assert.equal(firstChunkPuts, i + 1);
+    assert.equal(creates, i + 1);
     console.log("MP4 verified", bytes.length, "bytes, selection", i + 1);
   }
 });

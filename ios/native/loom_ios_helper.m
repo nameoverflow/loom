@@ -502,7 +502,7 @@ int32_t loom_ios_http_request(
                 NSFileHandle *fh = fPath ? [NSFileHandle fileHandleForReadingAtPath:fPath] : nil;
                 if (!fh) {
                     loom_copy_nsstring_out(@"failed to open file handle", out_buf, out_len);
-                    return 0;
+                    return -1;
                 }
                 unsigned long long offU = file_offset > 0 ? (unsigned long long)file_offset : 0ULL;
                 NSUInteger lenU = file_len > 0 ? (NSUInteger)file_len : 0U;
@@ -511,7 +511,7 @@ int32_t loom_ios_http_request(
                 [fh closeFile];
                 if (slice.length != lenU) {
                     loom_copy_nsstring_out(@"short file read", out_buf, out_len);
-                    return 0;
+                    return -1;
                 }
                 req.HTTPBody = slice;
             } else if (body_buf && body_len > 0) {

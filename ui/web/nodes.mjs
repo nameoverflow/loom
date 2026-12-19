@@ -592,10 +592,17 @@ export class NodeRuntime {
       this.reason = webTr("Node is unreachable; drafts are preserved locally", "节点暂不可达，草稿保留在本机");
       this.setStatus("offline");
     }, 12000);
+    this.#watchHttp(token);
+    this.retryNow();
+  }
+  #watchHttp(token) {
+    // A mounted HTTP transport survives a network change. Revalidate it
+    // with a read before publishing direct and releasing queued writes.
     const parked = () =>
       this.signal.aborted ||
       this.#terminal ||
-      this.#ready ||
+      this.status === "auth" ||
+      (this.#ready && this.status === "direct") ||
       (typeof document !== "undefined" && document.hidden) ||
       (typeof navigator !== "undefined" && navigator.onLine === false);
     const dialHttp = (immediate = false) => {
@@ -607,6 +614,10 @@ export class NodeRuntime {
         this.#dialing = true;
         this.#attempt++;
         try {
+          if (this.#ready) {
+            await this.request("/api/version", { signal: AbortSignal.timeout(12000) });
+            return;
+          }
           await this.connect(token, undefined, undefined, true);
           clearTimeout(this.#grace);
           this.#grace = null;
@@ -634,15 +645,15 @@ export class NodeRuntime {
       if ((typeof document !== "undefined" && document.hidden) || this.#terminal || this.signal.aborted) return;
       clearTimeout(this.#retry);
       this.#attempt = 0;
-      if (!this.#ready) {
-        if (this.status === "offline") this.setStatus("connecting");
-        dialHttp(true);
-      }
+      if (this.status === "offline") this.setStatus("connecting");
+      dialHttp(true);
     };
-    const park = () => clearTimeout(this.#retry);
-    this.#retryFn = triggerImmediate;
+    const park = (event) => {
+      clearTimeout(this.#retry);
+      if (event?.type === "offline" && this.#ready) this.recovering();
+    };
+    this.#retryFn = (immediate = true) => immediate ? triggerImmediate() : dialHttp(false);
     this.#ensureWatchers(triggerImmediate, park);
-    dialHttp(true);
   }
   connectOffline(keys = "") {
     this.check();
@@ -718,6 +729,8 @@ export class NodeRuntime {
       if (!Number.isInteger(state.version) || !Array.isArray(state.tasks)) throw Error(webTr("Incompatible node state format", "节点状态格式不兼容"));
       this.check();
       this.#transport = http;
+      if (!background) this.#watchHttp(token);
+      this.#attempt = 0;
       this.#ready = true;
       this.rtt = Math.round(performance.now() - started);
       this.setStatus("direct");
@@ -797,7 +810,10 @@ export class NodeRuntime {
         transport.clear();
         this.recovering();
         if (this.#keys) this.reconnect(this.#keys, false);
-      } else if (!isPaired(this.profile)) this.recovering();
+      } else if (!isPaired(this.profile)) {
+        this.recovering();
+        if (!this.#dialing) this.#retryFn?.(false);
+      }
       if (!["HEAD", "GET"].includes(init.method || "GET"))
         throw new DirectError("RESULT_UNCONFIRMED", webTr("Connection interrupted; write outcome is unconfirmed", "连接中断，写入结果待确认"));
       throw err;
@@ -829,6 +845,7 @@ export class NodeRuntime {
       } else {
         clearTimeout(this.#grace);
         this.#grace = null;
+        this.#attempt = 0;
         this.rtt = Math.round(performance.now() - started);
         this.setStatus("direct");
       }

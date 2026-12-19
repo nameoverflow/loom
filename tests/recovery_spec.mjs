@@ -172,5 +172,23 @@ test("connectBackground and connectBackgroundHttp mount immediately, tolerate co
   t.mock.timers.tick(1);
   for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
   assert.equal(httpRt.status, "direct");
+
+  // Cold-start watchers must continue to supervise an already-mounted node.
+  window.dispatchEvent(new Event("offline"));
+  assert.equal(httpRt.status, "connecting");
+  window.dispatchEvent(new Event("online"));
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(httpRt.status, "direct");
+
+  // A broken request without navigator events also needs a recovery read.
+  httpUp = false;
+  await assert.rejects(httpRt.request("/api/uploads/sessions", { method: "POST" }),
+    { code: "RESULT_UNCONFIRMED" });
+  assert.equal(httpRt.status, "connecting");
+  httpUp = true;
+  t.mock.timers.tick(1500);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(httpRt.status, "direct");
   httpRt.close();
 });
