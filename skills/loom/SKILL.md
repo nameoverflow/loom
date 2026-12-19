@@ -35,6 +35,7 @@ loom handover [note] | skills | memory | trigger-tick
 - **备用 HTTPS** 在节点编辑页留空保存即可停用。服务端 `[remote]` 显式设置 `fallback_url = ""` 可停用旧 `[p2p]` 的同名配置。
 - **配对离线** 检查 WSS 地址、浏览器密钥存储、局域网权限与 UDP。无法打洞时保留草稿。吊销后需重新配对。
 
+- Router 优先使用空间指定的模型和思考级别，未指定时沿用全局设置。排查模型偏差时对照 sessions/router*.meta.json 的 router_target_model 与 last_model，日志搜索 `[router-model]`。
 - **模型目录**：启动时和每 15 分钟后台读取各账号的 CLI 清单或本地缓存。访问 `GET /api/models` 查看可用路由，`POST /api/accounts/refresh` 手动刷新，探测失败沿用上一次结果或内置目录。
 - **Pi / Google AI Ultra**：`loom account-login <id>` 登录或续登，独立凭证位于 `<home>/pi/`。`loom accounts --probe-pi` 对每个启用的 Pi 账号发一次小请求，消耗少量额度；Pi 不返回剩余百分比。
 - **服务状态与日志**：`loom service status`、`curl -s http://127.0.0.1:7420/api/health`、`~/.loom/logs/loom.stderr.log`、`~/.loom/dev_reload.json`（LaunchAgent plist：`~/Library/LaunchAgents/com.loom.agent.plist`）。
