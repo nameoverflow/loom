@@ -32,6 +32,7 @@ loom handover [note] | skills | memory | trigger-tick
 
 ## 运维与排障速查
 
+- **备用 HTTPS** 在节点编辑页留空保存即可停用。服务端 `[remote]` 显式设置 `fallback_url = ""` 可停用旧 `[p2p]` 的同名配置。
 - **配对离线** 检查 WSS 地址、浏览器密钥存储、局域网权限与 UDP。无法打洞时保留草稿。吊销后需重新配对。
 
 - **模型目录**：启动时和每 15 分钟后台读取各账号的 CLI 清单或本地缓存。访问 `GET /api/models` 查看可用路由，`POST /api/accounts/refresh` 手动刷新，探测失败沿用上一次结果或内置目录。

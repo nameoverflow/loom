@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { NodeRuntime, selectColdStartNode, directProfile } from "../ui/web/nodes.mjs";
+import { NodeRuntime, selectColdStartNode, directProfile, effectiveFallbackUrl } from "../ui/web/nodes.mjs";
 
 const profile = { mode: "paired", node_id: "ln1_" + "a".repeat(52),
   device_id: "ld1_" + "b".repeat(52), policy: "direct_only" };
@@ -191,4 +191,26 @@ test("connectBackground and connectBackgroundHttp mount immediately, tolerate co
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(httpRt.status, "direct");
   httpRt.close();
+});
+
+test("clearing the active fallback retires it before another request", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const origin = "https://old.example";
+  const rt = new NodeRuntime({ ...profile, fallback_url: origin }, 1, { shell: "https://shell.example" });
+  t.after(() => rt.close());
+  let closed = 0;
+  const peer = {
+    path: { type: "fallback-https", rtt: 9 },
+    auth: { caps: { boot_id: "a", fallback_url: origin } },
+    send: async () => Response.json({ version: 1 }),
+    close: () => closed++,
+  };
+  await rt.connect({}, peer);
+  rt.setFallbackUrl("");
+  assert.equal(closed, 1);
+  assert.equal(rt.profile.fallback_url, "");
+  assert.equal(effectiveFallbackUrl(rt.profile, peer.auth.caps), "");
+  assert.equal(effectiveFallbackUrl(profile, peer.auth.caps), origin);
+  assert.equal(rt.status, "connecting");
+  await assert.rejects(rt.request("/api/state"), { code: "OFFLINE" });
 });

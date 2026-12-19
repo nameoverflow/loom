@@ -278,6 +278,12 @@ export class HttpTransport {
   }
 }
 
+// A missing field accepts a node default. A saved empty string disables it.
+export function effectiveFallbackUrl(profile, caps) {
+  const url = normalizeFallbackUrl(profile.fallback_url ?? caps?.fallback_url);
+  return fallbackUrlValid(url) ? url : "";
+}
+
 export class NodeRuntime {
   #life = new AbortController();
   #transport;
@@ -294,7 +300,7 @@ export class NodeRuntime {
   #ready = false;
   #retryFn = null;
   #keys = null;
-  #fallbackUrlOverride = undefined;
+  #dialAbort = null;
   #cfAuthCooldownUntil = 0;
   constructor(
     profile,
@@ -340,24 +346,27 @@ export class NodeRuntime {
     this.onStatus?.(status, this.rtt);
   }
   setFallbackUrl(raw) {
-    this.#fallbackUrlOverride = normalizeFallbackUrl(raw);
+    const url = normalizeFallbackUrl(raw);
+    const previous = this.#effectiveProfile().fallback_url;
+    this.profile = Object.freeze({ ...this.profile, fallback_url: url });
     this.#cfAuthCooldownUntil = 0;
+    if (url === previous) return;
+    this.#attempt = 0;
+    this.#dialAbort?.abort();
+    if (this.#transport?.peer?.path?.type === "fallback-https") {
+      clearInterval(this.#upgradeTimer);
+      this.#ready = false;
+      this.#transport.clear();
+      this.#transport = null;
+      this.recovering();
+    }
+    if (!this.#ready && this.#keys) this.reconnect(this.#keys, true);
   }
   #effectiveProfile() {
-    let effFb;
-    if (this.#fallbackUrlOverride !== undefined) {
-      effFb = this.#fallbackUrlOverride;
-    } else if (this.profile.fallback_url !== undefined) {
-      effFb = normalizeFallbackUrl(this.profile.fallback_url);
-    } else if (this.caps?.fallback_url && fallbackUrlValid(this.caps.fallback_url)) {
-      effFb = normalizeFallbackUrl(this.caps.fallback_url);
-    } else {
-      effFb = "";
-    }
     return {
       ...this.profile,
       ...(this.caps?.direct_url ? { direct_url: this.caps.direct_url } : {}),
-      ...(effFb ? { fallback_url: effFb } : { fallback_url: "" }),
+      fallback_url: effectiveFallbackUrl(this.profile, this.caps),
     };
   }
   #upgradeTimer = null;
@@ -434,9 +443,22 @@ export class NodeRuntime {
     this.check();
     this.#keys = keys;
     const profile = this.#effectiveProfile();
-    const peer =
-      initial || (await connectPeer({ keys, profile, signal: this.signal, fetchImpl: this.fetchImpl }));
+    const dial = new AbortController();
+    this.#dialAbort = dial;
+    let peer;
     try {
+      peer = initial || await connectPeer({
+        keys, profile, signal: AbortSignal.any([this.signal, dial.signal]), fetchImpl: this.fetchImpl,
+      });
+    } catch (err) {
+      // A retired route must not put its replacement into an auth cooldown.
+      dial.signal.throwIfAborted();
+      throw err;
+    } finally {
+      if (this.#dialAbort === dial) this.#dialAbort = null;
+    }
+    try {
+      dial.signal.throwIfAborted();
       this.check();
     } catch (e) {
       peer.close();
@@ -1071,6 +1093,18 @@ class LocalStore {
       }
     }
   }
+  // Merge connection metadata and edits in one transaction so a delayed
+  // welcome/rename cannot restore an old URL or recreate a deleted node.
+  async updateProfile(p, edit) {
+    const previous = await this.run(store => {
+      const req = store.get(p.node_id);
+      req.onsuccess = () => {
+        if (req.result?.device_id === p.device_id) store.put(edit(req.result), p.node_id);
+      };
+      return req;
+    });
+    if (previous?.device_id !== p.device_id) throw new DirectError("REMOVED", webTr("Node was removed or signed out", "节点已移除或退出"));
+  }
   read(key) {
     return this.run((store) => store.get(key), "readonly");
   }
@@ -1494,7 +1528,7 @@ export async function startNodes(mount) {
       if (isPaired(p))
         button(actions, webTr("Rename", "更名"), async () => {
           const alias = prompt(webTr("Node name", "节点名称"), p.alias)?.trim().slice(0, 48);
-          if (alias) await profiles.write(p.node_id, { ...p, alias });
+          if (alias) await profiles.updateProfile(p, row => ({ ...row, alias }));
           await manage();
         });
       else
@@ -1508,8 +1542,8 @@ export async function startNodes(mount) {
           if (raw === null) return;
           const norm = normalizeFallbackUrl(raw);
           if (norm && !fallbackUrlValid(norm)) throw Error(webTr("Fallback HTTPS URL must be an https:// origin without a path", "备用 HTTPS 地址需为不含路径的 https:// 域名"));
-          await profiles.write(p.node_id, { ...p, fallback_url: norm });
-          if (selected && current?.runtime) {
+          await profiles.updateProfile(p, row => ({ ...row, fallback_url: norm }));
+          if (current?.runtime.profile.device_id === p.device_id && current.runtime.profile.node_id === p.node_id) {
             current.runtime.setFallbackUrl(norm);
             if (current.runtime.status === "offline") current.runtime.retryNow();
           }
@@ -1672,21 +1706,19 @@ export async function startNodes(mount) {
       { once: true },
     );
     const partition = await openPartition(runtime);
-    const persistProfileOnline = async (caps) => {
-      const latest = (await profiles.read(p.node_id).catch(() => null)) || p;
+    const persistProfileOnline = caps => profiles.updateProfile(p, latest => {
       const profile = { ...latest, last_ok_at: Date.now() };
       if (isPaired(p) && caps) {
         if (latest.boot_id && latest.boot_id !== caps.boot_id) runtime.resetCursor = true;
         profile.boot_id = caps.boot_id;
         profile.direct_url = caps.direct_url || "";
-        if (latest.fallback_url === undefined && caps.fallback_url && fallbackUrlValid(caps.fallback_url)) {
-          profile.fallback_url = normalizeFallbackUrl(caps.fallback_url);
-        }
+        const fallback = effectiveFallbackUrl(latest, caps);
+        if (latest.fallback_url === undefined && fallback) profile.fallback_url = fallback;
       } else if (!isPaired(p) && p.mode === "legacy") {
         profile.auth_required = Boolean(credential);
       }
-      await profiles.write(p.node_id, profile);
-    };
+      return profile;
+    });
     if (online) {
       await persistProfileOnline(runtime.caps);
       runtime.check();

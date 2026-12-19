@@ -616,3 +616,61 @@ if (process.env.LOOM_BROWSER_TEST)
     assert.equal(node.requests.filter((r) => r.path === "/api/chat").length, 1);
     assert.deepEqual(errors, []);
   });
+
+if (process.env.LOOM_BROWSER_TEST)
+  test("paired fallback edit survives a stale rename, reload and another node advertisement", async t => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || undefined });
+    t.after(() => browser.close());
+    const shell = await server(t, serveBundle);
+    const context = await browser.newContext({ locale: "en-US" });
+    const page = await context.newPage();
+    page.setDefaultTimeout(6000);
+    await page.goto(shell.origin);
+    await page.locator("#nodes[open]").waitFor();
+    const row = {
+      mode: "paired", alias: "Saved", node_id: "ln1_" + "a".repeat(52),
+      device_id: "ld1_" + "b".repeat(52), signal_url: "wss://signal.example",
+      policy: "direct_only", stun_urls: [],
+    };
+    await page.evaluate(async p => {
+      const { LocalStore } = await import("/nodes.mjs");
+      const db = new LocalStore("loom_profiles_v2");
+      await db.write(p.node_id, p);
+      db.close();
+    }, row);
+    await page.reload();
+    const edit = async (value, expected) => {
+      const button = page.getByRole("button", { name: "Fallback URL" });
+      const prompt = page.waitForEvent("dialog");
+      const click = button.click();
+      const dialog = await prompt;
+      const old = dialog.defaultValue();
+      if (value === null) await dialog.dismiss();
+      else await dialog.accept(value);
+      await click;
+      await page.locator("#nodes[aria-busy]").waitFor({ state: "detached" });
+      assert.equal(old, expected);
+    };
+    const url = "https://old.example";
+    await edit(url + "/", "");
+    // Another window still has a row captured before the clear.
+    const stale = await context.newPage();
+    await stale.goto(shell.origin);
+    const rename = stale.getByRole("button", { name: "Rename" });
+    await rename.waitFor();
+    await edit("", url);
+    stale.once("dialog", dialog => dialog.accept("Updated"));
+    await rename.click();
+    await stale.locator("#nodes[aria-busy]").waitFor({ state: "detached" });
+    await page.reload();
+    await edit(null, "");
+    const saved = await page.evaluate(async ({ id, url }) => {
+      const { LocalStore, effectiveFallbackUrl } = await import("/nodes.mjs");
+      const db = new LocalStore("loom_profiles_v2");
+      const profile = await db.read(id);
+      db.close();
+      return [profile.alias, profile.fallback_url, effectiveFallbackUrl(profile, { fallback_url: url })];
+    }, { id: row.node_id, url });
+    assert.deepEqual(saved, ["Updated", "", ""]);
+  });
