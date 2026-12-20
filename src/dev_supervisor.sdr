@@ -7,7 +7,7 @@
 ///   (safe for Loom self-improvement; supports manual force-reload from WebUI)
 /// - Startup health check + automatic rollback to `build/loom.good` on boot failure
 
-use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}
+use std.bytes.{Bytes, bytesGet, bytesLen, bytesNew, bytesPushStr, bytesToString}
 use std.codec.{Value, VBool, VInt, VObj, VStr}
 use std.control.{forEach}
 use std.list.{listFold}
@@ -17,7 +17,7 @@ use util.{findSubstrIdx, sortBy, stripSidraThreadEnv, utf8SafeCut}
 use sys.env.{getEnv}
 use sys.fs.{
     chmod, fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, readDir, readFile,
-    removeFile, renameFile, writeFileAtomic,
+    readFileBytes, removeFile, renameFile, writeFileAtomic,
 }
 use sys.proc.{
     Child, ExitStatus, Exited, Inherit, Null, Output, SigKill, SigTerm, Signaled,
@@ -364,6 +364,119 @@ pub def onDevBuildFailed(st: DevWatchState, preBuildFpWithUi: String): DevWatchS
     needsBuild: false,
     lastBuildFailed: true,
 }
+
+/// Default soak duration (ms) a freshly swapped binary must survive without crashing
+/// before replacing `dev-bin/loom.good`.
+pub def devGoodSoakMs(): Int = 120000
+
+/// Crash-streak window (ms) for grouping repeated post-swap crashes (wide enough to catch
+/// request-triggered crashes spaced tens of seconds apart).
+pub def devCrashStreakWindowMs(): Int = 120000
+
+/// Probation and rollback state for `dev-bin/loom.good` (last known-good binary).
+/// Keeps `loom.good` distinct from a newly swapped binary until it survives `soakMs`
+/// crash-free, preventing `/api/health` from immediately overwriting the real rollback target.
+pub data DevGoodBinState {
+    hasDistinctGood: Bool,
+    swappedAtMs: Int,
+    lastCrashMs: Int,
+    crashStreak: Int,
+} : Eq
+
+pub data DevCrashAction {
+    CrashRespawnOnly,
+    CrashRollbackToGood,
+} : Eq
+
+pub def initialDevGoodBinState(hasDistinctGood: Bool, nowMonoMs: Int): DevGoodBinState = DevGoodBinState {
+    hasDistinctGood: hasDistinctGood,
+    swappedAtMs: nowMonoMs,
+    lastCrashMs: 0,
+    crashStreak: 0,
+}
+
+/// Whether `liveBin` should be copied to `goodBin` right before replacing `liveBin` with `nextBin`.
+/// Returns `false` if `goodBin` already holds an older proven binary while `liveBin` is still unpromoted.
+pub def shouldSnapshotGoodBeforeSwap(st: DevGoodBinState): Bool =
+    !st.hasDistinctGood
+
+/// Record that a newly swapped binary passed `/api/health` and entered its stability soak window.
+pub def onDevSwapHealthy(st: DevGoodBinState, nowMonoMs: Int): DevGoodBinState = DevGoodBinState {
+    hasDistinctGood: true,
+    swappedAtMs: nowMonoMs,
+    lastCrashMs: 0,
+    crashStreak: 0,
+}
+
+/// True once the currently running unpromoted binary has survived `soakMs` with zero crashes.
+pub def shouldPromoteLiveToGood(st: DevGoodBinState, nowMonoMs: Int, soakMs: Int): Bool =
+    st.hasDistinctGood && st.crashStreak == 0 && (nowMonoMs - st.swappedAtMs >= soakMs)
+
+/// Mark `liveBin` as promoted to `goodBin` (or restored back to `goodBin`).
+pub def onDevGoodSynced(nowMonoMs: Int): DevGoodBinState = DevGoodBinState {
+    hasDistinctGood: false,
+    swappedAtMs: nowMonoMs,
+    lastCrashMs: 0,
+    crashStreak: 0,
+}
+
+/// Evaluate an unexpected child exit: resets the probation timer so a flaky binary is never
+/// promoted, and triggers a rollback only when a distinct proven `loom.good` exists and the
+/// unpromoted binary has crashed at least twice within `streakWindowMs`.
+pub def onDevChildCrash(
+    st: DevGoodBinState,
+    nowMonoMs: Int,
+    streakWindowMs: Int
+): (DevGoodBinState, DevCrashAction) = {
+    let nextStreak =
+        if (st.lastCrashMs > 0 && nowMonoMs - st.lastCrashMs < streakWindowMs) st.crashStreak + 1
+        else 1;
+    if (st.hasDistinctGood && nextStreak >= 2) {
+        (
+            DevGoodBinState {
+                hasDistinctGood: false,
+                swappedAtMs: nowMonoMs,
+                lastCrashMs: nowMonoMs,
+                crashStreak: 0,
+            },
+            CrashRollbackToGood,
+        )
+    } else {
+        (
+            DevGoodBinState {
+                hasDistinctGood: st.hasDistinctGood,
+                swappedAtMs: nowMonoMs,
+                lastCrashMs: nowMonoMs,
+                crashStreak: nextStreak,
+            },
+            CrashRespawnOnly,
+        )
+    }
+}
+
+def bytesEqual(a: Bytes, b: Bytes): Bool = {
+    let n = bytesLen(a);
+    if (n != bytesLen(b)) false
+    else {
+        let i = cell 0;
+        let same = cell true;
+        while (@same && @i < n) {
+            if (bytesGet(a, @i) != bytesGet(b, @i)) same <- false;
+            i <- @i + 1
+        };
+        @same
+    }
+}
+
+def binariesDiffer(pathA: String, pathB: String): Bool =
+    match (fileSize(pathA), fileSize(pathB)) {
+        (Some(szA), Some(szB)) if (szA != szB) -> true,
+        (Some(_), Some(_)) -> match (readFileBytes(pathA), readFileBytes(pathB)) {
+            (Ok(ba), Ok(bb)) -> !bytesEqual(ba, bb),
+            _ -> false,
+        },
+        _ -> false,
+    }
 
 def maxMtimeUnder(dir: String): Int = {
     let rels: Cell (List String) = cell Nil;
@@ -800,10 +913,13 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
             let _ = chmod(liveBin, 493);
             printLn("[loom-dev] initial binary built in " + intToStr(ms) + "ms")
         };
-        if (!fileExists(goodBin)) {
-            let _ = copyExecutableAtomic(liveBin, goodBin);
-            ()
-        };
+        let bootDistinctGood =
+            if (!fileExists(goodBin)) {
+                let _ = copyExecutableAtomic(liveBin, goodBin);
+                false
+            } else {
+                binariesDiffer(liveBin, goodBin)
+            };
 
         printLn("[loom-dev] starting managed Loom server (source=" + opts.sourceDir + ", url=http://" + opts.host + ":" + intToStr(opts.port) + ", test_gate=" + (if (opts.testGate) "on" else "off") + ")...");
         let firstChild = spawnServeChild(opts, liveBin, supToken)?;
@@ -813,7 +929,6 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                 Err("initial Loom startup failed: " + e)
             },
             Ok(_) -> {
-                let _ = copyExecutableAtomic(liveBin, goodBin);
                 let childCell = cell firstChild;
                 let genCell = cell 1;
                 let lastGoodBuildMs = cell 0;
@@ -822,34 +937,33 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                 let stagedReady = cell false;
                 let stagedBuildMs = cell 0;
                 let lastPendingSig = cell "";
-                let lastCrashMs = cell 0;
-                let crashStreak = cell 0;
+                let goodStateCell = cell initialDevGoodBinState(bootDistinctGood, monotonicMs());
 
                 publishStatus(opts.dataDir, opts.host, opts.port, supToken, "ready", "", 0, 1, 0, true);
                 printLn("[loom-dev] ready (gen #1) — watching src/*.sdr (backend auto-swap) + ui/ (Carafe HMR)");
 
                 let pollStep = if (opts.pollMs >= 100) opts.pollMs else 400;
                 let debounce = if (opts.debounceMs >= 100) opts.debounceMs else 450;
+                let soakMs = devGoodSoakMs();
+                let streakWindowMs = devCrashStreakWindowMs();
 
                 while (true) {
                     // 1. Check whether managed child exited unexpectedly
                     match childWaitTimeout(@childCell, pollStep) {
                         Ok(Some(st)) -> {
                             let nowM = monotonicMs();
-                            if (@lastCrashMs > 0 && nowM - @lastCrashMs < 15000) {
-                                crashStreak <- @crashStreak + 1
-                            } else {
-                                crashStreak <- 1
-                            };
-                            lastCrashMs <- nowM;
+                            let (nextGoodSt, crashAct) = onDevChildCrash(@goodStateCell, nowM, streakWindowMs);
+                            goodStateCell <- nextGoodSt;
                             let msg = "Loom server exited unexpectedly (" + exitStatusSummary(st) + ")";
                             printLn("[loom-dev] " + msg);
-                            if (@crashStreak >= 2 && fileExists(goodBin)) {
-                                printLn("[loom-dev] repeated crash detected — restoring last known-good binary");
-                                let _ = copyExecutableAtomic(goodBin, liveBin);
-                                let _ = appendNotification(opts.dataDir, nowMs(), "error", "[loom-dev] " + msg + "; restored last known-good binary");
-                                publishStatus(opts.dataDir, opts.host, opts.port, supToken, "rolled_back", msg + "; restored last known-good binary", @lastGoodBuildMs, @genCell, 0, false);
-                                crashStreak <- 0
+                            match crashAct {
+                                CrashRollbackToGood if (fileExists(goodBin)) -> {
+                                    printLn("[loom-dev] repeated crash detected on unpromoted build — restoring last known-good binary");
+                                    let _ = copyExecutableAtomic(goodBin, liveBin);
+                                    let _ = appendNotification(opts.dataDir, nowMs(), "error", "[loom-dev] " + msg + "; restored last known-good binary");
+                                    publishStatus(opts.dataDir, opts.host, opts.port, supToken, "rolled_back", msg + "; restored last known-good binary", @lastGoodBuildMs, @genCell, 0, false)
+                                },
+                                _ -> (),
                             };
                             sleepMs(1000);
                                 match spawnServeChild(opts, liveBin, supToken) {
@@ -871,9 +985,22 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                         },
                         Err(_) -> sleepMs(pollStep),
                         Ok(None) -> {
+                            // 1b. Promote an unpromoted live binary to `loom.good` only after it survives
+                            //     the stability soak window without crashing.
+                            let tickNowM = monotonicMs();
+                            if (shouldPromoteLiveToGood(@goodStateCell, tickNowM, soakMs)) {
+                                match copyExecutableAtomic(liveBin, goodBin) {
+                                    Ok(_) -> {
+                                        goodStateCell <- onDevGoodSynced(tickNowM);
+                                        printLn("[loom-dev] promoted gen #" + intToStr(@genCell) + " to last known-good binary after " + intToStr(soakMs / 1000) + "s soak")
+                                    },
+                                    Err(pe) -> printLn("[loom-dev] warning: failed to promote loom.good: " + pe),
+                                }
+                            };
+
                             // 2. Scan backend sources for changes (debounced, git-rebase/merge aware,
                             //    and watching `src/ui_assets.sdr` while recovering from a build error).
-                            let (nextWatch, watchAct) = evaluateDevWatchTick(opts.sourceDir, @watchCell, monotonicMs(), debounce);
+                            let (nextWatch, watchAct) = evaluateDevWatchTick(opts.sourceDir, @watchCell, tickNowM, debounce);
                             watchCell <- nextWatch;
                             match watchAct {
                                 WatchDeferGit -> {
@@ -937,7 +1064,10 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                                     printLn("[loom-dev] draining server and swapping to new binary" + swapReason + "...");
                                     publishStatus(opts.dataDir, opts.host, opts.port, supToken, decStatus, decMsg, @stagedBuildMs, @genCell, decCount, true);
                                     stopChildCleanly(@childCell, opts.host, opts.port, supToken);
-                                    let _ = copyExecutableAtomic(liveBin, goodBin);
+                                    if (shouldSnapshotGoodBeforeSwap(@goodStateCell)) {
+                                        let _ = copyExecutableAtomic(liveBin, goodBin);
+                                        ()
+                                    };
                                     match renameFile(nextBin, liveBin) {
                                         Err(re) -> {
                                             let errMsg = "binary swap failed (" + re + "); restarted previous binary";
@@ -962,6 +1092,7 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                                                     let errMsg = "spawn of new build failed (" + se + "); rolled back";
                                                     printLn("[loom-dev] " + errMsg);
                                                     let _ = copyExecutableAtomic(goodBin, liveBin);
+                                                    goodStateCell <- onDevGoodSynced(monotonicMs());
                                                     match spawnServeChild(opts, liveBin, supToken) {
                                                         Ok(rbChild) -> {
                                                             childCell <- rbChild;
@@ -981,8 +1112,8 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                                                         lastGoodBuildMs <- @stagedBuildMs;
                                                         stagedReady <- false;
                                                         lastPendingSig <- "";
-                                                        let _ = copyExecutableAtomic(liveBin, goodBin);
-                                                        printLn("[loom-dev] swapped live to gen #" + intToStr(@genCell) + " (build " + intToStr(@lastGoodBuildMs) + "ms)");
+                                                        goodStateCell <- onDevSwapHealthy(@goodStateCell, monotonicMs());
+                                                        printLn("[loom-dev] swapped live to gen #" + intToStr(@genCell) + " (build " + intToStr(@lastGoodBuildMs) + "ms; soaking " + intToStr(soakMs / 1000) + "s before promoting loom.good)");
                                                         publishStatus(opts.dataDir, opts.host, opts.port, supToken, "ready", "", @lastGoodBuildMs, @genCell, 0, true)
                                                     },
                                                     Err(he) -> {
@@ -990,6 +1121,7 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                                                         printLn("[loom-dev] " + rbMsg);
                                                         stopChildCleanly(newChild, opts.host, opts.port, supToken);
                                                         let _ = copyExecutableAtomic(goodBin, liveBin);
+                                                        goodStateCell <- onDevGoodSynced(monotonicMs());
                                                         match spawnServeChild(opts, liveBin, supToken) {
                                                             Ok(rbChild) -> {
                                                                 childCell <- rbChild;
