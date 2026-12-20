@@ -87,10 +87,10 @@ export function createDataChannelTransport(channel) {
         probeTimer = null;
         if (!dc || globalThis.document?.hidden || receivedFrames !== before) return;
         // Another sleep while probing must not count against this channel.
-        if (performance.now() - started > 9000) return resume();
-        if (++attempts >= 3) teardown("resume probe timeout");
+        if (performance.now() - started > 4500) return resume();
+        if (++attempts >= 2) teardown("resume probe timeout");
         else verify();
-      }, 4500);
+      }, 1500);
     };
     verify();
   }
@@ -98,9 +98,9 @@ export function createDataChannelTransport(channel) {
   function probe(force = true) {
     if (!dc || dc.readyState !== "open") return;
     const now = performance.now();
-    if (now - lastTick > 30000) misses = 0;
+    if (now - lastTick > 25000) misses = 0;
     lastTick = now;
-    if (!force && (globalThis.document?.hidden || now - lastRx < 15000)) return;
+    if (!force && (globalThis.document?.hidden || now - lastRx < 11000)) return;
     if (!force && misses >= 3) return teardown("p2p ping timeout");
     if (!force) misses++;
     try {
@@ -430,7 +430,7 @@ export function createDataChannelTransport(channel) {
       state.mode = "p2p";
       lastRx = performance.now();
       notifyStatus();
-      pingTimer = setInterval(() => probe(false), 20000);
+      pingTimer = setInterval(() => probe(false), 12000);
       probe();
     };
     if (dc.readyState === "open") dc.onopen();

@@ -26,8 +26,8 @@ use loom_wire.node_protocol.{
 use loom_relay.ticket.{
     AlgEd25519, AlgHs256, RelayTicket, TicketVerifier, TierOwner, TierSelfHosted, TierStandard,
     WhitelistPolicy, defaultTicketVerifier, deriveKeyId, issueWhitelistedTicket, signPairProof,
-    signTicketEd25519, signTicketHs256, ticketAllowsPeer, ticketsMatchPair, verifyPairProof,
-    verifyTicket,
+    signStandbyAuth, signTicketEd25519, signTicketHs256, ticketAllowsPeer, ticketsMatchPair,
+    verifyPairProof, verifyTicket,
 }
 use loom_relay.crypto.{
     deriveRelayKeysV2, newRelayCipher, newRelayCipherFromDh, newRelayCipherV2Client,
@@ -61,15 +61,16 @@ use loom_apple.identity.{
 use loom_apple.pair.{Profile}
 use loom_apple.signal.{Mailbox}
 use loom_apple.relay.{
-    closeRelay, connectRelayWithSocketCancelable, connectRelayWithSocketV1Cancelable,
-    openRelaySocketDefault, relayExchange, renewRelayLink,
+    closeRelay, connectRelayMultiDirectCancelable, connectRelayWithSocketCancelable,
+    connectRelayWithSocketV1Cancelable, openRelaySocketDefault, relayExchange, relayPing,
+    renewRelayLink,
 }
 use store.{loadConfig}
 use types.{RemoteConfig}
 use remote.identity.{openIdentity, record as remoteRecord, seconds as remoteSeconds}
 use remote.devices.{Device, loadAccess, register as registerDevice}
 use remote.session.{Attempt, Context, authenticate}
-use remote.relay.{acceptRelayOffer}
+use remote.relay.{acceptRelayOffer, startRelayStandby}
 use remote.signal.{validate}
 use web_sdr.core.{Get, headersEmpty, requestNew, requestSetExtension}
 use webui.static.{newWebState}
@@ -464,13 +465,13 @@ def testLiveDaemonToAppleRelayNegotiationV2AndV1Fallback(): Void = {
     let ctx = Context {
         root: root, access: access, boot: b64(unwrap(randomBytes(16))),
         stopped: atomicNew(0), url: "wss://signal.loomd.dev/v1/ws",
-        directUrl: "", fallbackUrl: "", tickets: mvarNew(Nil),
+        directUrl: "", fallbackUrl: "", relayUrls: mvarNew(Nil), tickets: mvarNew(Nil),
     };
     let web = newWebState(dir, false);
     let remCfg = RemoteConfig {
         quic: false, ipv6: false, mdns: false, tls: None, enabled: true,
         signalUrl: "wss://signal.loomd.dev/v1/ws", fallbackUrl: "",
-        relayEnabled: true, relayUrl: wsUrl, relaySecret: secret,
+        relayEnabled: true, relayUrl: wsUrl, relayUrls: Nil, relaySecret: secret,
         relayMaxTransferBytes: 5242880, allowedWebOrigins: Nil, stunUrls: Nil, maxPeers: 4,
     };
     let profile = Profile {
@@ -990,14 +991,15 @@ def testRoutingAndLargeFileGuard(): Void = {
     assert(match publicRelayLargeFileGuard(reqPub.parts, 1024) { None -> true, Some(_) -> false });
     assert(match publicRelayLargeFileGuard(reqBase.parts, 6000000) { None -> true, Some(_) -> false });
 
-    // `loom.toml` `[remote]` relay_url / relay_enabled / relay_secret / relay_max_transfer_bytes parsing & validation
+    // `loom.toml` `[remote]` relay_url / relay_urls / relay_enabled / relay_secret / relay_max_transfer_bytes parsing & validation
     let dir = freshDir("relay_cfg");
     let _ = unwrap(mkdirAll(dir));
-    let toml = "[remote]\nenabled = true\nsignal_url = \"wss://signal.loomd.dev/v1/ws\"\nrelay_enabled = true\nrelay_url = \"wss://relay.example.org/v1/relay\"\nrelay_secret = \"my-self-hosted-relay-secret-32b\"\nrelay_max_transfer_bytes = 6291456\n";
+    let toml = "[remote]\nenabled = true\nsignal_url = \"wss://signal.loomd.dev/v1/ws\"\nrelay_enabled = true\nrelay_url = \"wss://relay.example.org/v1/relay\"\nrelay_urls = [\"wss://relay-us.example.org/v1/relay\", \"wss://relay-sg.example.org/v1/relay\"]\nrelay_secret = \"my-self-hosted-relay-secret-32b\"\nrelay_max_transfer_bytes = 6291456\n";
     let _ = unwrap(writeFileAtomic(dir + "/loom.toml", toml));
     let loaded = loadConfig(dir);
     assert(loaded.remote.relayEnabled);
     assert(loaded.remote.relayUrl == "wss://relay.example.org/v1/relay");
+    assert(loaded.remote.relayUrls == ["wss://relay-us.example.org/v1/relay", "wss://relay-sg.example.org/v1/relay"]);
     assert(loaded.remote.relaySecret == "my-self-hosted-relay-secret-32b");
     assert(loaded.remote.relayMaxTransferBytes == 6291456);
     assert(relayUrlValid(loaded.remote.relayUrl));
@@ -1005,6 +1007,180 @@ def testRoutingAndLargeFileGuard(): Void = {
     assert(match validate(loaded.remote) { Ok(()) -> true, Err(_) -> false });
     let _ = removeDirAll(dir);
     printLn("PASS: direct-first/relay-fallback/upgrade state machine, 5MB public relay guard & loom.toml config")
+}
+
+/// Phase 1 regression: `expSec` is enforced at admission ONLY — an already paired active relay
+/// session MUST survive past ticket `exp` (eliminating the 8-minute hard kill), while a new
+/// connection presenting the expired ticket is still rejected!
+def testActiveSessionSurvivesTicketExpiry(): Void = {
+    let secret = "active-session-survives-exp-secret-32b!";
+    let (nodeId, _, _) = genTestId("ln1_");
+    let (devId, _, _) = genTestId("ld1_");
+    let baseCfg = defaultRelayServerConfig(secret);
+    let cfg = RelayServerConfig {
+        ..baseCfg,
+        bindHost: "127.0.0.1",
+        bindPort: 0,
+        verifier: TicketVerifier { ..baseCfg.verifier, allowLoopbackWs: true },
+        metricsIntervalSec: 0,
+        pendingTimeoutMs: 5000,
+    };
+    let srv = unwrap(startRelayServer(cfg));
+    let port = relayServerPort(srv);
+    let wsUrl = "ws://127.0.0.1:" + intToStr(port) + "/v1/relay";
+    let nowSec = nowMs() / 1000;
+    let sid = genToken22();
+    let shortTk = unwrap(signTicketHs256(RelayTicket {
+        version: 1, alg: AlgHs256, srcNodeId: devId, dstNodeId: nodeId, ownerId: nodeId,
+        sid: sid, jti: genToken22(), tier: TierOwner, exp: nowSec + 2, relayUrl: wsUrl,
+    }, secret));
+
+    let wsDst = unwrap(relayWsConnect(wsUrl, 2000));
+    let wsSrc = unwrap(relayWsConnect(wsUrl, 2000));
+    let _ = unwrap(relayWsSendText(wsDst, jsonStringify(VObj([("t", VStr("auth")), ("role", VStr("dst")), ("node_id", VStr(nodeId)), ("ticket", VStr(shortTk))])), true));
+    let _ = unwrap(relayWsSendText(wsSrc, jsonStringify(VObj([("t", VStr("auth")), ("role", VStr("src")), ("node_id", VStr(devId)), ("ticket", VStr(shortTk))])), true));
+    let _ = unwrap(relayWsRecvBounded(wsDst, 4096));
+    let _ = unwrap(relayWsRecvBounded(wsSrc, 4096));
+
+    // Wait past ticket expiry (2.6s > 2s TTL): active session MUST keep forwarding!
+    sleepMs(2600);
+    let _ = unwrap(relayWsSendBinary(wsSrc, "still-alive-past-exp", true));
+    match unwrap(relayWsRecvBounded(wsDst, 4096)) {
+        RWsBinary(raw) -> assert(raw == "still-alive-past-exp"),
+        _ -> assert(false),
+    };
+    let _ = unwrap(relayWsSendBinary(wsDst, "reply-past-exp", true));
+    match unwrap(relayWsRecvBounded(wsSrc, 4096)) {
+        RWsBinary(raw) -> assert(raw == "reply-past-exp"),
+        _ -> assert(false),
+    };
+
+    // New connection trying admission with the SAME expired ticket MUST still be rejected!
+    let wsLate = unwrap(relayWsConnect(wsUrl, 2000));
+    let _ = unwrap(relayWsSendText(wsLate, jsonStringify(VObj([("t", VStr("auth")), ("role", VStr("src")), ("node_id", VStr(devId)), ("ticket", VStr(shortTk))])), true));
+    match unwrap(relayWsRecvBounded(wsLate, 4096)) {
+        RWsText(msg) -> assert(strContains(msg, "BAD_TICKET") || strContains(msg, "expired")),
+        _ -> assert(false),
+    };
+    relayWsClose(wsLate);
+    relayWsClose(wsSrc);
+    relayWsClose(wsDst);
+    stopRelayServer(srv);
+    printLn("PASS: active relay session survives past ticket expiry while late admission is rejected")
+}
+
+/// Phase 2 live E2E:
+///   1. Daemon maintains persistent standby registration on `loom-relay`
+///   2. Same-node standby re-bind immediately evicts stale standby socket with code 4000
+///   3. Apple client connects ZERO-SIGNALING (no `signal.loomd.dev`!) using cached 30-day `pair_proof`
+///      racing `[deadRelayUrl, liveRelayUrl]` in parallel -> v2 PQ hybrid E2EE + `relayPing` + `/api/version`!
+def testPhase2StandbyEvictionZeroSignalingAndMultiRelayRace(): Void = {
+    let dir = freshDir("relay_phase2_e2e");
+    let _ = unwrap(mkdirAll(dir));
+    let secret = "phase2-standby-zero-signal-secret-32b!";
+    let baseCfg = defaultRelayServerConfig(secret);
+    let srvCfg = RelayServerConfig {
+        ..baseCfg,
+        bindHost: "127.0.0.1",
+        bindPort: 0,
+        verifier: TicketVerifier { ..baseCfg.verifier, allowLoopbackWs: true },
+        metricsIntervalSec: 0,
+        pendingTimeoutMs: 5000,
+    };
+    let srv = unwrap(startRelayServer(srvCfg));
+    let port = relayServerPort(srv);
+    let liveWsUrl = "ws://127.0.0.1:" + intToStr(port) + "/v1/relay";
+    let deadWsUrl = "ws://127.0.0.1:1/v1/relay";
+
+    let root = unwrap(openIdentity(dir, true));
+    let access = unwrap(loadAccess(dir));
+    let devKeys = unwrap(appleIdentity(unwrap(randomBytes(64))));
+    let devEdRaw = unwrap(crypto_sdr.base64UrlDecode(devKeys.ed));
+    let devId = appleKeyId("ld1_", devEdRaw);
+    let dev = AppleIdentity { ..devKeys, id: devId };
+    let _ = unwrap(registerDevice(access, Device {
+        id: dev.id, ed: dev.ed, box: dev.box, label: "iPhone-Phase2",
+        epoch: 1, created: remoteSeconds(), lastSeen: 0, revoked: 0,
+    }));
+
+    // 1. Verify same-node standby eviction (close code 4000, zero 90s lockout)
+    let st1 = unwrap(relayWsConnect(liveWsUrl, 2000));
+    let auth1 = unwrap(signStandbyAuth(root.id, root.ed, root.signing, nowMs() / 1000, secret));
+    let _ = unwrap(relayWsSendText(st1, auth1, true));
+    match unwrap(relayWsRecvBounded(st1, 4096)) {
+        RWsText(m) -> assert(strContains(m, "standby_ready")),
+        _ -> assert(false),
+    };
+    let st2 = unwrap(relayWsConnect(liveWsUrl, 2000));
+    let auth2 = unwrap(signStandbyAuth(root.id, root.ed, root.signing, nowMs() / 1000, secret));
+    let _ = unwrap(relayWsSendText(st2, auth2, true));
+    match unwrap(relayWsRecvBounded(st2, 4096)) {
+        RWsText(m) -> assert(strContains(m, "standby_ready")),
+        _ -> assert(false),
+    };
+    // Old standby socket MUST be evicted immediately with close 4000
+    let evicted4000 = cell false;
+    match relayWsRecvBounded(st1, 4096) {
+        Ok(RWsClose(code, _)) -> { assert(code == 4000); evicted4000 <- true },
+        Err(_) -> evicted4000 <- true,
+        _ -> (),
+    };
+    assert(@evicted4000);
+    relayWsClose(st1);
+    relayWsClose(st2);
+    sleepMs(80);
+
+    // 2. Start real Daemon persistent standby loop on `[liveWsUrl]`
+    let ctx = Context {
+        root: root, access: access, boot: b64(unwrap(randomBytes(16))),
+        stopped: atomicNew(0), url: "wss://signal.loomd.dev/v1/ws",
+        directUrl: "", fallbackUrl: "", relayUrls: mvarNew([liveWsUrl]), tickets: mvarNew(Nil),
+    };
+    let web = newWebState(dir, false);
+    let remCfg = RemoteConfig {
+        quic: false, ipv6: false, mdns: false, tls: None, enabled: true,
+        signalUrl: "wss://signal.loomd.dev/v1/ws", fallbackUrl: "",
+        relayEnabled: true, relayUrl: "", relayUrls: [liveWsUrl], relaySecret: secret,
+        relayMaxTransferBytes: 5242880, allowedWebOrigins: Nil, stunUrls: Nil, maxPeers: 4,
+    };
+    startRelayStandby(ctx, remCfg, web);
+
+    // Wait until Daemon standby registers on `srv`
+    let readyStandby = cell false;
+    let waitIdx = cell 0;
+    while (!@readyStandby && @waitIdx < 60) {
+        let m = unwrap(jsonParse(relayServerMetricsJson(srv)));
+        if (valInt(m, "standby_nodes", 0) >= 1) readyStandby <- true
+        else { sleepMs(50); waitIdx <- @waitIdx + 1 }
+    };
+    assert(@readyStandby);
+
+    // 3. Apple client connects ZERO-SIGNALING with 30-day `pair_proof`, racing `[deadWsUrl, liveWsUrl]`!
+    let proof = unwrap(signPairProof(root.id, root.ed, root.signing, dev.id, 1, remoteSeconds() + 2592000));
+    let profile = Profile {
+        url: "wss://signal.loomd.dev/v1/ws", node: root.id, ed: root.ed, box: root.box,
+        device: dev, epoch: 1, stuns: Nil,
+    };
+    let link = unwrap(connectRelayMultiDirectCancelable(
+        openRelaySocketDefault, profile, [deadWsUrl, liveWsUrl], proof, () -> false, 8000
+    ));
+    assert(link.protocolVersion == 2);
+    assert(link.cipherSuite == "x25519-mlkem768");
+    assert(link.pairProof != "");
+    assert(link.relayUrls == [liveWsUrl]);
+
+    // 4. End-to-end encrypted `relayPing` (1-RTT) and `/api/version` exchange over zero-signaling relay!
+    assert(relayPing(link, 2000, () -> false));
+    let (stCode, body) = unwrap(relayExchange(link, "GET", "/api/version", Nil, "", () -> false));
+    assert(stCode == 200 && strContains(body, "version"));
+    unwrap(renewRelayLink(link, () -> false));
+
+    closeRelay(link);
+    atomicStore(ctx.stopped, 1);
+    sleepMs(150);
+    stopRelayServer(srv);
+    let _ = removeDirAll(dir);
+    printLn("PASS: Phase 2 standby eviction (4000), zero-signaling pair_proof direct_dial, multi-relay race & relayPing")
 }
 
 pub def main(): Void = {
@@ -1016,5 +1192,7 @@ pub def main(): Void = {
     testFourCostGates();
     testLiveRelayServerLoopback();
     testConcurrentEncryptedSendSerialization();
-    testRoutingAndLargeFileGuard()
+    testRoutingAndLargeFileGuard();
+    testActiveSessionSurvivesTicketExpiry();
+    testPhase2StandbyEvictionZeroSignalingAndMultiRelayRace()
 }

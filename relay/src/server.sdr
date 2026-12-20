@@ -29,12 +29,16 @@ use sys.poll.{
 }
 use sys.time.{monotonicMs, nowMs, sleepMs}
 use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
+use crypto_box.{randomBytes}
+use crypto_sdr.{base64UrlEncodeNoPad as b64, constantTimeEq}
 use net_sdr.tls.{
     TlsListener, tlsAccept, tlsDiscard, tlsHandshake, tlsListen, tlsListenerClose, tlsListenerPort,
 }
-use loom_wire.{valStr}
+use loom_wire.{valField, valStr}
 use ticket.{
-    RelayTicket, TicketVerifier, ticketAllowsPeer, ticketTierStr, ticketsMatchPair, verifyTicket,
+    AlgHs256, RelayTicket, TicketTier, TicketVerifier, TierSelfHosted, TierStandard, isEndpointId,
+    isNodeId, isShortToken, ticketAllowsPeer, ticketTierStr, ticketsMatchPair, verifyPairProof,
+    verifyPairProofValue, verifyStandbyAuth, verifyTicket,
 }
 use limiter.{
     MonthlyQuotaTracker, NodeRateLimiter, RateAllowed, RatePace, RateRejected, RelayLimits,
@@ -91,6 +95,28 @@ data PendingSlot {
     cancelled: AtomicInt,
 }
 
+data StandbyNode {
+    id: Int,
+    nodeId: String,
+    ws: RelayWs,
+    tier: TicketTier,
+    lastSeenMs: AtomicInt,
+    replaced: AtomicInt,
+}
+
+data DirectDialSlot {
+    sid: String,
+    srcNodeId: String,
+    dstNodeId: String,
+    joinToken: String,
+    tier: TicketTier,
+    clientWs: RelayWs,
+    createdMs: Int,
+    answerSent: AtomicInt,
+    paired: AtomicInt,
+    cancelled: AtomicInt,
+}
+
 data RelayMetrics {
     startedMs: Int,
     activeSessions: AtomicInt,
@@ -106,7 +132,10 @@ data RelayMetrics {
 data RelayEngine {
     cfg: RelayServerConfig,
     stopped: AtomicInt,
+    nextStandbyId: AtomicInt,
     pending: MVar (List PendingSlot),
+    standby: MVar (List StandbyNode),
+    directPending: MVar (List DirectDialSlot),
     limiter: NodeRateLimiter,
     quota: MonthlyQuotaTracker,
     metrics: RelayMetrics,
@@ -139,11 +168,15 @@ def buildHealthJson(eng: RelayEngine): String = {
     let q = trackerSnapshot(eng.quota);
     let uptimeS = (monotonicMs() - eng.metrics.startedMs) / 1000;
     let pendingN = listLen(mvarRead(eng.pending));
+    let standbyN = listLen(mvarRead(eng.standby));
+    let directPendingN = listLen(mvarRead(eng.directPending));
     jsonStringify(VObj([
         ("ok", VBool(true)),
         ("uptime_s", VInt(if (uptimeS < 0) 0 else uptimeS)),
         ("active_sessions", VInt(atomicLoad(eng.metrics.activeSessions))),
         ("pending_sessions", VInt(pendingN)),
+        ("standby_nodes", VInt(standbyN)),
+        ("direct_pending", VInt(directPendingN)),
         ("total_sessions", VInt(atomicLoad(eng.metrics.totalSessions))),
         ("forwarded_bytes", VInt(atomicLoad(eng.metrics.forwardedBytes))),
         ("month_key", VStr(q.monthKey)),
@@ -202,18 +235,33 @@ def reapExpiredPending(eng: RelayEngine): Void = {
         atomicStore(s.cancelled, 1);
         let _ = mvarTake(s.peerBox);
         mvarPut(s.peerBox, None)
+    };
+    let dCur = mvarTake(eng.directPending);
+    let dExpired = cell Nil;
+    let dKeep = cell Nil;
+    for ds in dCur {
+        if (atomicLoad(ds.paired) == 0 && (now - ds.createdMs >= ttl || atomicLoad(eng.stopped) != 0)) {
+            dExpired <- Cons(ds, @dExpired)
+        } else {
+            dKeep <- Cons(ds, @dKeep)
+        }
+    };
+    mvarPut(eng.directPending, @dKeep);
+    for ds in @dExpired {
+        atomicStore(ds.cancelled, 1)
     }
 }
 
 /// Forward opaque binary frames from `rxWs` to `txWs` without decrypting or inspecting payload.
+/// Ticket expiry is enforced at admission time; active sessions stay alive until idle eviction,
+/// explicit close, or peer disconnect (eliminating forced 8-minute mid-session teardowns).
 def pumpDirection(
     eng: RelayEngine,
     rxWs: RelayWs,
     txWs: RelayWs,
     nodeId: String,
     lastBusinessMs: AtomicInt,
-    sessionClosed: AtomicInt,
-    expSec: Int
+    sessionClosed: AtomicInt
 ): Void = {
     let maxFrame = eng.cfg.limits.maxFrameBytes;
     let idleMs = eng.cfg.limits.idleTimeoutMs;
@@ -224,14 +272,6 @@ def pumpDirection(
                 let _ = atomicAdd(eng.metrics.evictedIdle, 1);
                 let _ = relayWsSendClose(rxWs, 4004, "idle timeout", false);
                 let _ = relayWsSendClose(txWs, 4004, "idle timeout", false);
-                ()
-            };
-            break
-        };
-        if (nowMs() / 1000 >= expSec) {
-            if (atomicCas(sessionClosed, 0, 1)) {
-                let _ = relayWsSendClose(rxWs, 4001, "ticket expired", false);
-                let _ = relayWsSendClose(txWs, 4001, "ticket expired", false);
                 ()
             };
             break
@@ -328,6 +368,299 @@ def pumpDirection(
     }
 }
 
+def removeDirectSlot(eng: RelayEngine, sid: String): Void = {
+    let cur = mvarTake(eng.directPending);
+    mvarPut(eng.directPending, listFilter(cur, (d: DirectDialSlot) -> d.sid != sid))
+}
+
+def removeStandbyById(eng: RelayEngine, slotId: Int): Void = {
+    let cur = mvarTake(eng.standby);
+    mvarPut(eng.standby, listFilter(cur, (s: StandbyNode) -> s.id != slotId))
+}
+
+def handleStandbyNode(eng: RelayEngine, ws: RelayWs, v: Value): Bool = {
+    match verifyStandbyAuth(v, nowMs() / 1000, eng.cfg.verifier.hmacSecret) {
+        Err(e) -> {
+            let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+            sendErrorAndClose(ws, 4003, "BAD_STANDBY_AUTH", e);
+            false
+        },
+        Ok((nodeId, tier)) -> {
+            let slotId = atomicAdd(eng.nextStandbyId, 1) + 1;
+            let slot = StandbyNode {
+                id: slotId,
+                nodeId: nodeId,
+                ws: ws,
+                tier: tier,
+                lastSeenMs: atomicNew(monotonicMs()),
+                replaced: atomicNew(0),
+            };
+            let cur = mvarTake(eng.standby);
+            let evicted = listFilter(cur, (s: StandbyNode) -> s.nodeId == nodeId);
+            let kept = listFilter(cur, (s: StandbyNode) -> s.nodeId != nodeId);
+            mvarPut(eng.standby, Cons(slot, kept));
+            // Immediately evict any stale/half-open standby socket for the same verified node.
+            for old in evicted {
+                atomicStore(old.replaced, 1);
+                let _ = relayWsSendClose(old.ws, 4000, "replaced", false);
+                relayWsClose(old.ws)
+            };
+            let ready = jsonStringify(VObj([
+                ("t", VStr("standby_ready")),
+                ("node_id", VStr(nodeId)),
+                ("heartbeat_s", VInt(15)),
+                ("tier", VStr(ticketTierStr(tier))),
+            ]));
+            let sendOk = match relayWsSendText(ws, ready, false) { Ok(()) -> true, Err(_) -> false };
+            if (!sendOk) {
+                removeStandbyById(eng, slotId);
+                false
+            } else {
+                while (atomicLoad(eng.stopped) == 0 && atomicLoad(slot.replaced) == 0) {
+                    if (monotonicMs() - atomicLoad(slot.lastSeenMs) >= 60000) {
+                        let _ = relayWsSendClose(ws, 4008, "standby silent", false);
+                        break
+                    };
+                    match relayWsPollRead(ws, 100) {
+                        Err(_) -> break,
+                        Ok(false) -> (),
+                        Ok(true) -> match relayWsRecvBounded(ws, 32768) {
+                            Err(_) -> break,
+                            Ok(RWsClose(_, _)) -> break,
+                            Ok(RWsPing(p)) -> {
+                                atomicStore(slot.lastSeenMs, monotonicMs());
+                                let _ = relayWsSendPong(ws, p, false);
+                                ()
+                            },
+                            Ok(RWsPong(_)) -> atomicStore(slot.lastSeenMs, monotonicMs()),
+                            Ok(RWsText(raw)) -> {
+                                atomicStore(slot.lastSeenMs, monotonicMs());
+                                match parseWithMaxDepth(10, raw) {
+                                    Ok(msg) -> {
+                                        let mt = valStr(msg, "t", "");
+                                        if (mt == "ping") {
+                                            let _ = relayWsSendText(ws, "{\"t\":\"pong\"}", false);
+                                            ()
+                                        } else if (mt == "dial_answer") {
+                                            let sid = valStr(msg, "sid", "");
+                                            let joinTok = valStr(msg, "join_token", "");
+                                            match valField(msg, "answer") {
+                                                Some(ansVal) -> {
+                                                    let found = findMap(mvarRead(eng.directPending), (d: DirectDialSlot) ->
+                                                        if (d.sid == sid && d.dstNodeId == nodeId && constantTimeEq(d.joinToken, joinTok)
+                                                            && atomicLoad(d.cancelled) == 0 && atomicLoad(d.paired) == 0)
+                                                            Some(d)
+                                                        else None);
+                                                    match found {
+                                                        Some(ds) -> {
+                                                            let fwd = jsonStringify(VObj([
+                                                                ("t", VStr("direct_answer")),
+                                                                ("sid", VStr(sid)),
+                                                                ("answer", ansVal),
+                                                            ]));
+                                                            let _ = relayWsSendText(ds.clientWs, fwd, false);
+                                                            atomicStore(ds.answerSent, 1);
+                                                            if (loom_wire.valBool(msg, "close", false)) {
+                                                                atomicStore(ds.cancelled, 1)
+                                                            }
+                                                        },
+                                                        None -> (),
+                                                    }
+                                                },
+                                                None -> (),
+                                            }
+                                        }
+                                    },
+                                    Err(_) -> (),
+                                }
+                            },
+                            Ok(RWsBinary(_)) -> break,
+                        },
+                    }
+                };
+                if (atomicLoad(slot.replaced) == 0) {
+                    removeStandbyById(eng, slotId)
+                };
+                false
+            }
+        },
+    }
+}
+
+def handleDirectDial(eng: RelayEngine, ws: RelayWs, v: Value): Bool = {
+    let sid = valStr(v, "sid", "");
+    let srcNodeId = valStr(v, "src_node_id", "");
+    let dstNodeId = valStr(v, "dst_node_id", "");
+    if (!isShortToken(sid) || !isEndpointId(srcNodeId) || !isNodeId(dstNodeId) || srcNodeId == dstNodeId) {
+        let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+        sendErrorAndClose(ws, 4002, "BAD_DIRECT_DIAL", "invalid direct_dial endpoints");
+        false
+    } else {
+        let nowSec = nowMs() / 1000;
+        let proofRes = match valField(v, "pair_proof") {
+            Some(VStr(proofStr)) -> verifyPairProof(proofStr, dstNodeId, srcNodeId, nowSec),
+            Some(proofObj) -> verifyPairProofValue(proofObj, dstNodeId, srcNodeId, nowSec),
+            None -> Err("missing pair_proof"),
+        };
+        match proofRes {
+            Err(e) -> {
+                let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                sendErrorAndClose(ws, 4003, "INVALID_PAIR_PROOF", e);
+                false
+            },
+            Ok(_) -> match valField(v, "offer") {
+                None -> {
+                    let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                    sendErrorAndClose(ws, 4002, "BAD_DIRECT_DIAL", "missing offer");
+                    false
+                },
+                Some(offerVal) -> {
+                    let standbyOpt = findMap(mvarRead(eng.standby), (s: StandbyNode) ->
+                        if (s.nodeId == dstNodeId && atomicLoad(s.replaced) == 0) Some(s) else None);
+                    match standbyOpt {
+                        None -> {
+                            sendErrorAndClose(ws, 4004, "NODE_OFFLINE", "target node is not standing by on this relay");
+                            false
+                        },
+                        Some(stNode) -> if (!trackerAdmitSession(eng.quota, currentMonthKey(), stNode.tier)) {
+                            let _ = atomicAdd(eng.metrics.rejectedQuota, 1);
+                            sendErrorAndClose(ws, 4029, "QUOTA_EXCEEDED", "monthly relay quota reached");
+                            false
+                        } else if (atomicLoad(eng.metrics.activeSessions) >= eng.cfg.limits.maxSessions) {
+                            sendErrorAndClose(ws, 4029, "RELAY_BUSY", "relay at max session capacity");
+                            false
+                        } else match randomBytes(16) {
+                            Err(_) -> {
+                                sendErrorAndClose(ws, 4500, "INTERNAL_ERROR", "random failed");
+                                false
+                            },
+                            Ok(tokRaw) -> {
+                                let joinTok = b64(tokRaw);
+                                let cur = mvarTake(eng.directPending);
+                                let dup = findMap(cur, (d: DirectDialSlot) -> if (d.sid == sid) Some(d) else None);
+                                match dup {
+                                    Some(_) -> {
+                                        mvarPut(eng.directPending, cur);
+                                        let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                                        sendErrorAndClose(ws, 4008, "DUPLICATE_SID", "session id already pending");
+                                        false
+                                    },
+                                    None -> {
+                                        let slot = DirectDialSlot {
+                                            sid: sid,
+                                            srcNodeId: srcNodeId,
+                                            dstNodeId: dstNodeId,
+                                            joinToken: joinTok,
+                                            tier: stNode.tier,
+                                            clientWs: ws,
+                                            createdMs: monotonicMs(),
+                                            answerSent: atomicNew(0),
+                                            paired: atomicNew(0),
+                                            cancelled: atomicNew(0),
+                                        };
+                                        mvarPut(eng.directPending, Cons(slot, cur));
+                                        let incomingMsg = jsonStringify(VObj([
+                                            ("t", VStr("incoming_dial")),
+                                            ("sid", VStr(sid)),
+                                            ("src_node_id", VStr(srcNodeId)),
+                                            ("join_token", VStr(joinTok)),
+                                            ("offer", offerVal),
+                                        ]));
+                                        match relayWsSendText(stNode.ws, incomingMsg, false) {
+                                            Err(_) -> {
+                                                removeDirectSlot(eng, sid);
+                                                sendErrorAndClose(ws, 4004, "NODE_OFFLINE", "failed to reach standby node");
+                                                false
+                                            },
+                                            Ok(()) -> {
+                                                let maxWait = if (eng.cfg.pendingTimeoutMs > 0 && eng.cfg.pendingTimeoutMs < 12000)
+                                                    eng.cfg.pendingTimeoutMs else 12000;
+                                                let deadline = monotonicMs() + maxWait;
+                                                while (atomicLoad(slot.paired) == 0 && atomicLoad(slot.cancelled) == 0
+                                                    && atomicLoad(eng.stopped) == 0 && monotonicMs() < deadline) {
+                                                    sleepMs(10)
+                                                };
+                                                if (atomicLoad(slot.paired) == 0) {
+                                                    removeDirectSlot(eng, sid);
+                                                    if (atomicLoad(slot.paired) == 0) {
+                                                        sendErrorAndClose(ws, 4004, "PEER_TIMEOUT", "standby node did not complete direct dial in time");
+                                                        false
+                                                    } else {
+                                                        true
+                                                    }
+                                                } else {
+                                                    true
+                                                }
+                                            },
+                                        }
+                                    },
+                                }
+                            },
+                        },
+                    }
+                },
+            },
+        }
+    }
+}
+
+def handleAuthDirect(eng: RelayEngine, ws: RelayWs, v: Value): Bool = {
+    let role = valStr(v, "role", "");
+    let sid = valStr(v, "sid", "");
+    let nodeId = valStr(v, "node_id", "");
+    let joinTok = valStr(v, "join_token", "");
+    if (role != "dst" || !isShortToken(sid) || !isNodeId(nodeId) || joinTok == "") {
+        let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+        sendErrorAndClose(ws, 4002, "BAD_AUTH_DIRECT", "invalid auth_direct fields");
+        false
+    } else {
+        let cur = mvarTake(eng.directPending);
+        let found = findMap(cur, (d: DirectDialSlot) ->
+            if (d.sid == sid && d.dstNodeId == nodeId && constantTimeEq(d.joinToken, joinTok)
+                && atomicLoad(d.cancelled) == 0 && atomicLoad(d.paired) == 0)
+                Some(d)
+            else None);
+        match found {
+            None -> {
+                mvarPut(eng.directPending, cur);
+                let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                sendErrorAndClose(ws, 4003, "INVALID_JOIN_TOKEN", "no matching direct dial session");
+                false
+            },
+            Some(slot) -> {
+                // Keep slot visible to standby's `dial_answer` handler briefly if data WS arrived first!
+                mvarPut(eng.directPending, cur);
+                let waitAnsDeadline = monotonicMs() + 2500;
+                while (atomicLoad(slot.answerSent) == 0 && atomicLoad(slot.cancelled) == 0
+                    && atomicLoad(eng.stopped) == 0 && monotonicMs() < waitAnsDeadline) {
+                    sleepMs(5)
+                };
+                if (atomicLoad(slot.cancelled) != 0 || atomicLoad(eng.stopped) != 0) {
+                    sendErrorAndClose(ws, 4004, "PEER_TIMEOUT", "direct dial cancelled");
+                    false
+                } else {
+                    removeDirectSlot(eng, sid);
+                    atomicStore(slot.paired, 1);
+                    let synthetic = RelayTicket {
+                        version: 1,
+                        alg: AlgHs256,
+                        srcNodeId: slot.srcNodeId,
+                        dstNodeId: slot.dstNodeId,
+                        ownerId: slot.dstNodeId,
+                        sid: slot.sid,
+                        jti: slot.sid,
+                        tier: slot.tier,
+                        exp: (nowMs() / 1000) + 86400,
+                        relayUrl: "",
+                    };
+                    runPairedSession(eng, slot.clientWs, ws, synthetic);
+                    true
+                }
+            },
+        }
+    }
+}
+
 def handleAuthAndPair(eng: RelayEngine, ws: RelayWs): Bool = {
     let authDeadline = monotonicMs() + 10000;
     let authFrame: Cell (Option String) = cell None;
@@ -337,7 +670,7 @@ def handleAuthAndPair(eng: RelayEngine, ws: RelayWs): Bool = {
         match relayWsPollRead(ws, 100) {
             Err(_) -> failed <- true,
             Ok(false) -> (),
-            Ok(true) -> match relayWsRecvBounded(ws, 4096) {
+            Ok(true) -> match relayWsRecvBounded(ws, 32768) {
                 Ok(RWsText(raw)) -> authFrame <- Some(raw),
                 Ok(RWsPing(p)) -> { let _ = relayWsSendPong(ws, p, false); () },
                 _ -> failed <- true,
@@ -351,7 +684,7 @@ def handleAuthAndPair(eng: RelayEngine, ws: RelayWs): Bool = {
             false
         },
         Some(raw) -> {
-            let parsedRes = parseWithMaxDepth(6, raw);
+            let parsedRes = parseWithMaxDepth(10, raw);
             match parsedRes {
                 Err(_) -> {
                     let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
@@ -360,36 +693,44 @@ def handleAuthAndPair(eng: RelayEngine, ws: RelayWs): Bool = {
                 },
                 Ok(v) -> {
                     let tag = valStr(v, "t", "");
-                    let role = valStr(v, "role", "");
-                    let peerId = valStr(v, "node_id", "");
-                    let rawTicket = valStr(v, "ticket", "");
-                    if (tag != "auth" || (role != "src" && role != "dst")) {
-                        let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
-                        sendErrorAndClose(ws, 4002, "BAD_AUTH", "invalid auth fields");
-                        false
+                    if (tag == "standby") {
+                        handleStandbyNode(eng, ws, v)
+                    } else if (tag == "direct_dial") {
+                        handleDirectDial(eng, ws, v)
+                    } else if (tag == "auth_direct") {
+                        handleAuthDirect(eng, ws, v)
                     } else {
-                        match verifyTicket(rawTicket, eng.cfg.verifier, nowMs() / 1000) {
-                            Err(e) -> {
-                                let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
-                                sendErrorAndClose(ws, 4003, "INVALID_TICKET", e);
-                                false
-                            },
-                            Ok(ticket) -> {
-                                if (peerId != "" && !ticketAllowsPeer(ticket, role, peerId)) {
+                        let role = valStr(v, "role", "");
+                        let peerId = valStr(v, "node_id", "");
+                        let rawTicket = valStr(v, "ticket", "");
+                        if (tag != "auth" || (role != "src" && role != "dst")) {
+                            let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                            sendErrorAndClose(ws, 4002, "BAD_AUTH", "invalid auth fields");
+                            false
+                        } else {
+                            match verifyTicket(rawTicket, eng.cfg.verifier, nowMs() / 1000) {
+                                Err(e) -> {
                                     let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
-                                    sendErrorAndClose(ws, 4003, "PAIR_MISMATCH", "ticket does not authorize this endpoint");
+                                    sendErrorAndClose(ws, 4003, "INVALID_TICKET", e);
                                     false
-                                } else if (!trackerAdmitSession(eng.quota, currentMonthKey(), ticket.tier)) {
-                                    let _ = atomicAdd(eng.metrics.rejectedQuota, 1);
-                                    sendErrorAndClose(ws, 4029, "QUOTA_EXCEEDED", "monthly relay quota reached; owner whitelist only");
-                                    false
-                                } else if (atomicLoad(eng.metrics.activeSessions) >= eng.cfg.limits.maxSessions) {
-                                    sendErrorAndClose(ws, 4029, "RELAY_BUSY", "relay at max session capacity");
-                                    false
-                                } else {
-                                    pairAndRelay(eng, ws, role, ticket)
-                                }
-                            },
+                                },
+                                Ok(ticket) -> {
+                                    if (peerId != "" && !ticketAllowsPeer(ticket, role, peerId)) {
+                                        let _ = atomicAdd(eng.metrics.rejectedAuth, 1);
+                                        sendErrorAndClose(ws, 4003, "PAIR_MISMATCH", "ticket does not authorize this endpoint");
+                                        false
+                                    } else if (!trackerAdmitSession(eng.quota, currentMonthKey(), ticket.tier)) {
+                                        let _ = atomicAdd(eng.metrics.rejectedQuota, 1);
+                                        sendErrorAndClose(ws, 4029, "QUOTA_EXCEEDED", "monthly relay quota reached; owner whitelist only");
+                                        false
+                                    } else if (atomicLoad(eng.metrics.activeSessions) >= eng.cfg.limits.maxSessions) {
+                                        sendErrorAndClose(ws, 4029, "RELAY_BUSY", "relay at max session capacity");
+                                        false
+                                    } else {
+                                        pairAndRelay(eng, ws, role, ticket)
+                                    }
+                                },
+                            }
                         }
                     }
                 },
@@ -490,10 +831,10 @@ def runPairedSession(eng: RelayEngine, wsA: RelayWs, wsB: RelayWs, ticket: Relay
         let sessionClosed = atomicNew(0);
         let bDone = atomicNew(0);
         let _ = spawn(() -> {
-            pumpDirection(eng, wsB, wsA, ticket.dstNodeId, lastBusinessMs, sessionClosed, ticket.exp);
+            pumpDirection(eng, wsB, wsA, ticket.dstNodeId, lastBusinessMs, sessionClosed);
             atomicStore(bDone, 1)
         });
-        pumpDirection(eng, wsA, wsB, ticket.dstNodeId, lastBusinessMs, sessionClosed, ticket.exp);
+        pumpDirection(eng, wsA, wsB, ticket.dstNodeId, lastBusinessMs, sessionClosed);
         atomicStore(sessionClosed, 1);
         let waitUntil = monotonicMs() + 500;
         while (atomicLoad(bDone) == 0 && monotonicMs() < waitUntil) {
@@ -564,7 +905,10 @@ pub def startRelayServer(cfg: RelayServerConfig): Result RelayServerHandle Strin
     let eng = RelayEngine {
         cfg: cfg,
         stopped: atomicNew(0),
+        nextStandbyId: atomicNew(0),
         pending: mvarNew(Nil),
+        standby: mvarNew(Nil),
+        directPending: mvarNew(Nil),
         limiter: newNodeRateLimiter(cfg.limits.rateLimitBps, cfg.limits.burstBytes),
         quota: newMonthlyQuotaTracker(
             cfg.stateFile,

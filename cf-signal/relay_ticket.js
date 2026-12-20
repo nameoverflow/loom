@@ -72,6 +72,23 @@ async function verifyPairProof(proof, expectedNodeId, expectedDeviceId, nowSec) 
   return verifyEd25519(nodePk, "loom/relay/1/pair_proof", unsigned, sig);
 }
 
+export function parseRelayUrls(env) {
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const u = typeof raw === "string" ? raw.trim() : "";
+    if (!u || seen.has(u) || !RELAY_URL_RE.test(u) || u.includes("..") || u.length > 200) return;
+    if (out.length >= 4) return;
+    seen.add(u);
+    out.push(u);
+  };
+  if (typeof env?.RELAY_URL === "string") push(env.RELAY_URL);
+  if (typeof env?.RELAY_URLS === "string") {
+    for (const part of env.RELAY_URLS.split(",")) push(part);
+  }
+  return out;
+}
+
 function parseAllowOwners(env) {
   const raw = typeof env.RELAY_ALLOW_OWNERS === "string" ? env.RELAY_ALLOW_OWNERS : "";
   return new Set(
@@ -236,11 +253,13 @@ export async function handleRelayTicketRequest(req, env, nowSec = Math.floor(Dat
     });
   }
 
-  // 4. Validate configured relay URL and issue short-lived signed Ticket (5–10 minutes).
-  const relayUrl = typeof env.RELAY_URL === "string" ? env.RELAY_URL.trim() : "";
-  if (!RELAY_URL_RE.test(relayUrl) || relayUrl.includes("..") || relayUrl.length > 200) {
+  // 4. Validate configured relay URLs (multi-region `RELAY_URLS` + primary `RELAY_URL`)
+  //    and issue short-lived signed Ticket (5–10 minutes).
+  const relayUrls = parseRelayUrls(env);
+  if (relayUrls.length === 0) {
     return jsonResp(503, { error: "RELAY_UNCONFIGURED" });
   }
+  const relayUrl = relayUrls[0];
 
   const useEd25519 =
     typeof env.RELAY_TICKET_ED25519_KEY === "string" && env.RELAY_TICKET_ED25519_KEY.trim().length > 0;
@@ -274,6 +293,7 @@ export async function handleRelayTicketRequest(req, env, nowSec = Math.floor(Dat
   return jsonResp(200, {
     ticket: encoded,
     relay_url: relayUrl,
+    relay_urls: relayUrls,
     exp,
     tier: "owner",
     alg,

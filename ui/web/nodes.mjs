@@ -6,6 +6,7 @@ import {
   selectedPath,
   normalizeFallbackUrl,
   fallbackUrlValid,
+  normalizeRelayUrls,
   resolveWebLang,
   webTr,
 } from "./pair.mjs";
@@ -363,9 +364,20 @@ export class NodeRuntime {
     if (!this.#ready && this.#keys) this.reconnect(this.#keys, true);
   }
   #effectiveProfile() {
+    const relayUrls = normalizeRelayUrls(
+      Array.isArray(this.caps?.relay_urls) && this.caps.relay_urls.length > 0
+        ? this.caps.relay_urls
+        : this.profile.relay_urls || [],
+    );
+    const pairProof =
+      typeof this.caps?.pair_proof === "string" && this.caps.pair_proof.length > 0
+        ? this.caps.pair_proof
+        : this.profile.pair_proof || "";
     return {
       ...this.profile,
       ...(this.caps?.direct_url ? { direct_url: this.caps.direct_url } : {}),
+      ...(pairProof ? { pair_proof: pairProof } : {}),
+      ...(relayUrls.length > 0 ? { relay_urls: relayUrls } : {}),
       fallback_url: effectiveFallbackUrl(this.profile, this.caps),
     };
   }
@@ -472,8 +484,14 @@ export class NodeRuntime {
         clearTimeout(this.#retry);
         this.#attempt = 0;
         if (!this.#ready) return this.reconnect(keys, true);
-        if (this.#transport?.peer?.path?.type === "fallback-https" || this.#transport?.peer?.path?.type === "relay") {
+        if (this.#transport?.peer?.path?.type === "fallback-https") {
           this.#transport.peer.refresh?.().catch(() => {});
+          this.#tryUpgradeFromFallback(keys);
+          return;
+        }
+        if (this.#transport?.peer?.path?.type === "relay") {
+          this.#transport.peer.refresh?.().catch(() => {});
+          this.#transport?.rpc?.resume();
           this.#tryUpgradeFromFallback(keys);
           return;
         }
@@ -593,6 +611,12 @@ export class NodeRuntime {
         this.#tryUpgradeFromFallback(keys);
         return;
       }
+      if (this.#transport?.peer?.path?.type === "relay") {
+        this.#transport.peer.refresh?.().catch(() => {});
+        this.#transport?.rpc?.resume();
+        this.#tryUpgradeFromFallback(keys);
+        return;
+      }
       this.#transport?.peer.refresh?.();
       this.#transport?.rpc?.resume();
     };
@@ -689,8 +713,14 @@ export class NodeRuntime {
         clearTimeout(this.#retry);
         this.#attempt = 0;
         if (!this.#ready) return this.reconnect(keys, true);
-        if (this.#transport?.peer?.path?.type === "fallback-https" || this.#transport?.peer?.path?.type === "relay") {
+        if (this.#transport?.peer?.path?.type === "fallback-https") {
           this.#transport.peer.refresh?.().catch(() => {});
+          this.#tryUpgradeFromFallback(keys);
+          return;
+        }
+        if (this.#transport?.peer?.path?.type === "relay") {
+          this.#transport.peer.refresh?.().catch(() => {});
+          this.#transport?.rpc?.resume();
           this.#tryUpgradeFromFallback(keys);
           return;
         }
@@ -1712,6 +1742,13 @@ export async function startNodes(mount) {
         if (latest.boot_id && latest.boot_id !== caps.boot_id) runtime.resetCursor = true;
         profile.boot_id = caps.boot_id;
         profile.direct_url = caps.direct_url || "";
+        if (typeof caps.pair_proof === "string" && caps.pair_proof.length > 0) {
+          profile.pair_proof = caps.pair_proof;
+        }
+        const capsRelayUrls = normalizeRelayUrls(caps.relay_urls || []);
+        if (capsRelayUrls.length > 0) {
+          profile.relay_urls = capsRelayUrls;
+        }
         const fallback = effectiveFallbackUrl(latest, caps);
         if (latest.fallback_url === undefined && fallback) profile.fallback_url = fallback;
       } else if (!isPaired(p) && p.mode === "legacy") {

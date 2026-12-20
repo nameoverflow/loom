@@ -57,8 +57,22 @@ test("hibernating Room restores bind, join and frame order across wakeups", { ti
   assert.equal((await n.recv()).t, "bound");
   n.ws.send(j({ t: "ping" }));
   assert.equal((await n.recv()).t, "pong");
-  const dup = await bind();
-  assert.equal((await once(dup.ws, "close"))[0].code, 1008);
+  // Different Ed25519 key attempting to hijack an already-bound room MUST be rejected (1008).
+  const otherKeys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const otherEd = Buffer.from(await crypto.subtle.exportKey("raw", otherKeys.publicKey)).toString("base64url");
+  const hijack = await open();
+  const hm = { ...hijack.base, t: "bind", role: "node", ed: otherEd };
+  const hsig = Buffer.from(
+    await crypto.subtle.sign("Ed25519", otherKeys.privateKey, Buffer.from("loom/signal/1/bind\0" + j(hm))),
+  ).toString("base64url");
+  hijack.ws.send(j({ ...hm, sig: hsig }));
+  assert.equal((await once(hijack.ws, "close"))[0].code, 1008);
+  // Same verified node key re-binding MUST immediately evict the old host socket (code 4000)
+  // instead of locking the reconnecting daemon out for 90s.
+  const oldClosed = once(n.ws, "close");
+  const rebind = await bind();
+  assert.equal((await rebind.recv()).t, "bound");
+  assert.equal((await oldClosed)[0].code, 4000);
   const c = await open();
   c.ws.send(j({ ...c.base, t: "join", sid }));
   assert.equal((await c.recv()).t, "joined");
@@ -80,10 +94,10 @@ test("hibernating Room restores bind, join and frame order across wakeups", { ti
   for (const paths of [["dc", "quic"], ["turn"], ["https"], ["relay"]])
     assert.equal(validFrame({ ...init, paths }, "pair.init", room), false);
   c.ws.send(j(init));
-  assert.deepEqual(await n.recv(), init);
+  assert.deepEqual(await rebind.recv(), init);
   c.ws.send(j(init));
   assert.equal((await once(c.ws, "close"))[0].code, 1008);
-  n.ws.close();
+  rebind.ws.close();
 });
 test("edge rate limit, origin and query allowlist before allocation", async () => {
   const worker = (await import("../worker.js")).default;

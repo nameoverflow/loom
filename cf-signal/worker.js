@@ -1,5 +1,5 @@
 export { Room } from "./room.js";
-import { handleRelayTicketRequest } from "./relay_ticket.js";
+import { handleRelayTicketRequest, parseRelayUrls } from "./relay_ticket.js";
 export default {
   async fetch(req, env) {
     const u = new URL(req.url);
@@ -8,8 +8,12 @@ export default {
       return handleRelayTicketRequest(req, env);
     }
     if (req.method !== "GET") return deny(405);
-    if ((u.pathname === "/" || u.pathname === "/v1/info") && !u.search && !req.headers.has("Upgrade"))
-      return Response.json({ versions: [1], max_frame: 32768, attempt_ttl_s: 60 });
+    if ((u.pathname === "/" || u.pathname === "/v1/info") && !u.search && !req.headers.has("Upgrade")) {
+      const relayUrls = parseRelayUrls(env);
+      const info = { versions: [1], max_frame: 32768, attempt_ttl_s: 60 };
+      if (relayUrls.length > 0) info.relay_urls = relayUrls;
+      return Response.json(info);
+    }
     const room = u.searchParams.get("room");
     if (
       u.pathname !== "/v1/ws" ||

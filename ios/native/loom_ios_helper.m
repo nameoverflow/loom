@@ -2011,6 +2011,7 @@ static int32_t g_net_started = 0;
 static int64_t g_net_generation = 0;
 static int32_t g_net_satisfied = 1;
 static char g_net_kind[16] = "other";
+static char g_net_sig[128] = "";
 static int32_t g_net_expensive = 0;
 static int32_t g_net_constrained = 0;
 
@@ -2030,6 +2031,26 @@ static void loom_net_monitor_attach_locked(nw_path_monitor_t mon, dispatch_queue
                 kind = "other";
             }
         }
+        // Build a lightweight interface signature (active interface names/indices + v4/v6 flags)
+        // so Wi-Fi A -> Wi-Fi B, hotspot, and VPN (`utun*`) transitions trigger a path switch
+        // even when `interfaceKind` stays `"wifi"` or `"cellular"`.
+        char sigBuf[128];
+        char *sig = sigBuf;
+        const size_t sigCap = sizeof(sigBuf);
+        __block size_t pos = 0;
+        sig[0] = '\0';
+        int hasV4 = nw_path_has_ipv4(path) ? 1 : 0;
+        int hasV6 = nw_path_has_ipv6(path) ? 1 : 0;
+        pos += (size_t)snprintf(sig + pos, sigCap - pos, "v4=%d;v6=%d;", hasV4, hasV6);
+        nw_path_enumerate_interfaces(path, ^bool(nw_interface_t iface) {
+            const char *name = nw_interface_get_name(iface);
+            uint32_t idx = nw_interface_get_index(iface);
+            if (name && pos + 20 < sigCap) {
+                int w = snprintf(sig + pos, sigCap - pos, "%s:%u,", name, idx);
+                if (w > 0 && (size_t)w < sigCap - pos) pos += (size_t)w;
+            }
+            return true;
+        });
         int32_t exp = nw_path_is_expensive(path) ? 1 : 0;
         int32_t con = nw_path_is_constrained(path) ? 1 : 0;
 
@@ -2038,6 +2059,7 @@ static void loom_net_monitor_attach_locked(nw_path_monitor_t mon, dispatch_queue
             g_net_generation += 1;
             g_net_satisfied = sat;
             snprintf(g_net_kind, sizeof(g_net_kind), "%s", kind);
+            snprintf(g_net_sig, sizeof(g_net_sig), "%s", sig);
             g_net_expensive = exp;
             g_net_constrained = con;
             pthread_cond_broadcast(&g_net_cond);
@@ -2108,6 +2130,7 @@ void loom_net_monitor_stop(void) {
     g_net_generation = 0;
     g_net_satisfied = 1;
     snprintf(g_net_kind, sizeof(g_net_kind), "other");
+    g_net_sig[0] = '\0';
     g_net_expensive = 0;
     g_net_constrained = 0;
     pthread_cond_broadcast(&g_net_cond);
@@ -2130,18 +2153,21 @@ int32_t loom_net_monitor_snapshot(uint8_t **out_buf, int32_t *out_len) {
     int32_t sat = g_net_satisfied;
     char kind[16];
     snprintf(kind, sizeof(kind), "%s", g_net_kind);
+    char sig[128];
+    snprintf(sig, sizeof(sig), "%s", g_net_sig);
     int32_t exp = g_net_expensive;
     int32_t con = g_net_constrained;
     pthread_mutex_unlock(&g_net_mu);
 
-    char tmp[256];
+    char tmp[384];
     int n = snprintf(
         tmp,
         sizeof(tmp),
-        "{\"generation\":%lld,\"satisfied\":%s,\"interfaceKind\":\"%s\",\"isExpensive\":%s,\"isConstrained\":%s}",
+        "{\"generation\":%lld,\"satisfied\":%s,\"interfaceKind\":\"%s\",\"interfaceSig\":\"%s\",\"isExpensive\":%s,\"isConstrained\":%s}",
         (long long)gen,
         sat ? "true" : "false",
         kind,
+        sig,
         exp ? "true" : "false",
         con ? "true" : "false"
     );
@@ -4080,3 +4106,124 @@ int32_t loom_ios_share_file(
     return -1;
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// 7. iOS Background Flush Task (`beginBackgroundTask`) & Immediate Foreground Wake
+// ---------------------------------------------------------------------------
+
+#if TARGET_OS_IPHONE
+extern void carafe_on_lifecycle(int32_t fg, void *fv) __attribute__((weak));
+
+static pthread_mutex_t g_bg_task_mu = PTHREAD_MUTEX_INITIALIZER;
+static UIBackgroundTaskIdentifier g_bg_task_id = UIBackgroundTaskInvalid;
+static uint64_t g_bg_task_gen = 0;
+static BOOL g_lifecycle_observers_installed = NO;
+static BOOL g_was_inactive = NO;
+
+static void loom_ios_end_background_flush_locked(void) {
+    UIBackgroundTaskIdentifier tid = g_bg_task_id;
+    g_bg_task_id = UIBackgroundTaskInvalid;
+    g_bg_task_gen += 1;
+    if (tid != UIBackgroundTaskInvalid) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[UIApplication sharedApplication] endBackgroundTask:tid];
+        });
+    }
+}
+
+void loom_ios_end_background_flush(void) {
+    pthread_mutex_lock(&g_bg_task_mu);
+    loom_ios_end_background_flush_locked();
+    pthread_mutex_unlock(&g_bg_task_mu);
+}
+
+void loom_ios_begin_background_flush(int32_t max_ms) {
+    int32_t clamped = max_ms < 1000 ? 1000 : (max_ms > 25000 ? 25000 : max_ms);
+    void (^startTask)(void) = ^{
+        pthread_mutex_lock(&g_bg_task_mu);
+        loom_ios_end_background_flush_locked();
+        uint64_t myGen = ++g_bg_task_gen;
+        __block UIBackgroundTaskIdentifier tid = UIBackgroundTaskInvalid;
+        tid = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"dev.loomd.flush"
+                                                           expirationHandler:^{
+            pthread_mutex_lock(&g_bg_task_mu);
+            if (g_bg_task_id == tid) {
+                g_bg_task_id = UIBackgroundTaskInvalid;
+            }
+            pthread_mutex_unlock(&g_bg_task_mu);
+            if (tid != UIBackgroundTaskInvalid) {
+                [[UIApplication sharedApplication] endBackgroundTask:tid];
+                tid = UIBackgroundTaskInvalid;
+            }
+        }];
+        g_bg_task_id = tid;
+        pthread_mutex_unlock(&g_bg_task_mu);
+        if (tid != UIBackgroundTaskInvalid) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)clamped * NSEC_PER_MSEC),
+                dispatch_get_main_queue(),
+                ^{
+                    pthread_mutex_lock(&g_bg_task_mu);
+                    if (g_bg_task_gen == myGen && g_bg_task_id == tid) {
+                        loom_ios_end_background_flush_locked();
+                    }
+                    pthread_mutex_unlock(&g_bg_task_mu);
+                }
+            );
+        }
+    };
+    if (NSThread.isMainThread) startTask();
+    else dispatch_async(dispatch_get_main_queue(), startTask);
+}
+
+void loom_ios_install_lifecycle_observers(void) {
+    void (^install)(void) = ^{
+        pthread_mutex_lock(&g_bg_task_mu);
+        if (g_lifecycle_observers_installed) {
+            pthread_mutex_unlock(&g_bg_task_mu);
+            return;
+        }
+        g_lifecycle_observers_installed = YES;
+        pthread_mutex_unlock(&g_bg_task_mu);
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            g_was_inactive = YES;
+        }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            g_was_inactive = YES;
+            loom_ios_begin_background_flush(12000);
+        }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            g_was_inactive = NO;
+            loom_ios_end_background_flush();
+            if (carafe_on_lifecycle) carafe_on_lifecycle(1, NULL);
+        }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            loom_ios_end_background_flush();
+            if (g_was_inactive) {
+                g_was_inactive = NO;
+                if (carafe_on_lifecycle) carafe_on_lifecycle(1, NULL);
+            }
+        }];
+    };
+    if (NSThread.isMainThread) install();
+    else dispatch_async(dispatch_get_main_queue(), install);
+}
+#else
+void loom_ios_begin_background_flush(int32_t max_ms) { (void)max_ms; }
+void loom_ios_end_background_flush(void) {}
+void loom_ios_install_lifecycle_observers(void) {}
+#endif

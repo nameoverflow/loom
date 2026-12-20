@@ -9,6 +9,8 @@ import {
   invitation,
   keyId,
   normalizeFallbackUrl,
+  normalizeRelayUrls,
+  pairProofFresh,
   routeThreeTierWeb,
   sign,
   verify,
@@ -350,4 +352,76 @@ test("routeThreeTierWeb escalates LAN -> tight P2P -> Encrypted Relay -> optiona
   });
   assert.equal(fbRes.path.type, "fallback-https");
   assert.deepEqual(order2, ["p2p", "relay", "fallback"]);
+});
+
+test("routeThreeTierWeb Happy Eyeballs parallel racing launches Relay without waiting for stalling LAN/P2P", async () => {
+  const ac = new AbortController();
+  let lanAborted = false;
+  let p2pAborted = false;
+  const startedAt = Date.now();
+  const winner = await routeThreeTierWeb({
+    canLan: true,
+    hasRelay: true,
+    hasFallback: true,
+    lanHeadStartMs: 40,
+    p2pRelayStaggerMs: 40,
+    relayFallbackStaggerMs: 500,
+    signal: ac.signal,
+    tryLan: async (sig) => {
+      await new Promise((_, reject) => {
+        const t = setTimeout(() => reject(Object.assign(Error("lan stall"), { code: "OFFLINE" })), 3000);
+        sig.addEventListener("abort", () => {
+          lanAborted = true;
+          clearTimeout(t);
+          reject(Object.assign(Error("aborted"), { code: "OFFLINE" }));
+        });
+      });
+    },
+    tryP2p: async (_tight, sig) => {
+      await new Promise((_, reject) => {
+        const t = setTimeout(() => reject(Object.assign(Error("p2p stall"), { code: "OFFLINE" })), 3000);
+        sig.addEventListener("abort", () => {
+          p2pAborted = true;
+          clearTimeout(t);
+          reject(Object.assign(Error("aborted"), { code: "OFFLINE" }));
+        });
+      });
+    },
+    tryRelay: async () => {
+      await new Promise((r) => setTimeout(r, 25));
+      return { path: { type: "relay", rtt: 18 }, close() {} };
+    },
+    tryFallback: async () => ({ path: { type: "fallback-https", rtt: 80 }, close() {} }),
+  });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(winner.path.type, "relay");
+  assert.ok(elapsed < 600, `expected parallel Happy Eyeballs < 600ms, got ${elapsed}ms`);
+  assert.equal(lanAborted, true);
+  assert.equal(p2pAborted, true);
+
+  // Verify normalizeRelayUrls & pairProofFresh
+  assert.deepEqual(
+    normalizeRelayUrls([
+      "wss://relay-us.loomd.dev/v1/relay/",
+      "http://bad.invalid/v1/relay",
+      "wss://relay-sg.loomd.dev/v1/relay",
+      "wss://relay-us.loomd.dev/v1/relay",
+    ]),
+    ["wss://relay-us.loomd.dev/v1/relay", "wss://relay-sg.loomd.dev/v1/relay"],
+  );
+  const validProof = JSON.stringify({
+    v: 1,
+    node_id: "ln1_node",
+    device_id: "ld1_dev",
+    exp: nowSec() + 3600,
+  });
+  assert.equal(pairProofFresh(validProof, "ln1_node", "ld1_dev"), true);
+  assert.equal(pairProofFresh(validProof, "ln1_other", "ld1_dev"), false);
+  const expiredProof = JSON.stringify({
+    v: 1,
+    node_id: "ln1_node",
+    device_id: "ld1_dev",
+    exp: nowSec() - 10,
+  });
+  assert.equal(pairProofFresh(expiredProof, "ln1_node", "ld1_dev"), false);
 });

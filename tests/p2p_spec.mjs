@@ -502,9 +502,9 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   h.transport.resume();
   h.transport.resume();
   assert.equal(h.sentFrames.length, 1);
-  await h.advanceTime(9100);
+  await h.advanceTime(1600);
   assert(h.transport.isReady());
-  await h.advanceTime(4600);
+  await h.advanceTime(1600);
   assert(!h.transport.isReady());
 }
 await testBackpressurePauseAndResume();

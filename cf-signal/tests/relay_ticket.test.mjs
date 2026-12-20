@@ -221,6 +221,39 @@ test("/relay/ticket enforces pair_proof for device-signed requests and supports 
   assert.equal(okData.alg, "ed25519");
   assert.equal(okData.exp, nowSec + 480);
   assert.equal(okData.ticket.split(".").length, 3);
+  assert.deepEqual(okData.relay_urls, ["wss://relay.loomd.dev/v1/relay"]);
   const payloadObj = JSON.parse(new TextDecoder().decode(b64urlDecode(okData.ticket.split(".")[1])));
   assert.equal(payloadObj.owner_id, "owner_alice");
+});
+
+test("/v1/info and /relay/ticket return deduplicated multi-region relay_urls", async () => {
+  const node = await genEndpoint("ln1_");
+  const dev = await genEndpoint("ld1_");
+  const sid = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const env = {
+    RELAY_ALLOW_OWNERS: node.id,
+    RELAY_URL: "wss://relay.loomd.dev/v1/relay",
+    RELAY_URLS: "wss://hk.relay.loomd.dev/v1/relay, wss://relay.loomd.dev/v1/relay, wss://cn.relay.loomd.dev/v1/relay",
+    RELAY_TICKET_SECRET: "super-secret-relay-hmac-key-32-bytes",
+  };
+  const info = await (await worker.fetch(new Request("https://signal.loomd.dev/v1/info"), env)).json();
+  assert.deepEqual(info.relay_urls, [
+    "wss://relay.loomd.dev/v1/relay",
+    "wss://hk.relay.loomd.dev/v1/relay",
+    "wss://cn.relay.loomd.dev/v1/relay",
+  ]);
+  const base = { v: 1, src_node_id: dev.id, dst_node_id: node.id, signer: "dst", ed: node.ed, sid, ts: nowSec };
+  const sig = await node.sign("loom/relay/1/ticket_req", base);
+  const resp = await worker.fetch(
+    new Request("https://signal.loomd.dev/relay/ticket", {
+      method: "POST",
+      body: JSON.stringify({ ...base, sig }),
+    }),
+    env,
+  );
+  assert.equal(resp.status, 200);
+  const data = await resp.json();
+  assert.equal(data.relay_url, "wss://relay.loomd.dev/v1/relay");
+  assert.deepEqual(data.relay_urls, info.relay_urls);
 });

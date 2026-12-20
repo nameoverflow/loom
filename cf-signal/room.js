@@ -190,22 +190,25 @@ export class Room {
         if (m.v !== 1 || m.nonce !== state.nonce || m.ws !== state.id || m.room !== room) return close();
         if (m.t === "bind") {
           state.phase = "binding";
-          if (!(await verifyBind(m)) || !this.sockets.has(ws) || Date.now() >= state.deadline || this.host)
+          if (!(await verifyBind(m)) || !this.sockets.has(ws) || Date.now() >= state.deadline)
             return close();
           if (this.policy && this.policy.ed !== m.ed) return close();
           this.policy ??= { ed: m.ed, joins: [], failures: 0 };
+          // Immediately evict any stale/half-open host socket owned by the same verified node
+          // so daemon reconnects never hit a 90s zombie-socket lockout.
+          if (this.host && this.host !== ws) this.close(this.host, 4000);
           this.host = ws;
           this.save(ws, { phase: "node", room, deadline: Date.now() + 90000, policy: this.policy });
           if (this.sockets.size === 1) await this.ctx.storage.deleteAlarm();
-          return send({ t: "bound", lease: 90, heartbeat: 30 });
+          return send({ t: "bound", lease: 90, heartbeat: 20 });
         }
         if (m.t !== "join" || !exact(m, "nonce room sid t v ws") || !token(m.sid, 22)) return close();
         const host = this.sockets.get(this.host);
         if (host) host.policy.joins = host.policy.joins.filter((x) => x > Date.now() - 60000);
         if (
           !host ||
-          host.policy.joins.length >= 12 ||
-          this.routes.size >= 8 ||
+          host.policy.joins.length >= 24 ||
+          this.routes.size >= 12 ||
           this.routes.has(m.sid) ||
           host.policy.failures >= 5
         ) {

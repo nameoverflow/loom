@@ -100,6 +100,46 @@ export function normalizeFallbackUrl(raw) {
   const t = typeof raw === "string" ? raw.trim() : "";
   return t.length > 8 && t.endsWith("/") ? t.slice(0, -1) : t;
 }
+export function normalizeRelayUrl(raw) {
+  const t = typeof raw === "string" ? raw.trim() : "";
+  return t.length > 6 && t.endsWith("/") ? t.slice(0, -1) : t;
+}
+export function relayUrlValid(raw) {
+  const u = normalizeRelayUrl(raw);
+  if (!u || u.length > 240) return false;
+  try {
+    const parsed = new URL(u);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === "wss:") return true;
+    if (parsed.protocol === "ws:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]")) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+export function normalizeRelayUrls(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    const u = normalizeRelayUrl(item);
+    if (relayUrlValid(u) && !out.includes(u)) out.push(u);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+export function pairProofFresh(proofRaw, nodeId, deviceId) {
+  if (typeof proofRaw !== "string" || proofRaw.length < 32 || proofRaw.length > 2048) return false;
+  try {
+    const obj = JSON.parse(proofRaw);
+    if (!obj || typeof obj !== "object") return false;
+    if (obj.v !== 1 || obj.node_id !== nodeId || obj.device_id !== deviceId) return false;
+    return Number.isSafeInteger(obj.exp) && obj.exp > now() + 30;
+  } catch {
+    return false;
+  }
+}
 export function fallbackUrlValid(raw) {
   const u = normalizeFallbackUrl(raw);
   if (!u || !u.startsWith("https://") || u.length > 200) return false;
@@ -563,39 +603,220 @@ function directMailbox(origin, signal) {
     },
   };
 }
-// Pure multi-tier router shared by Web standalone shell and deterministic tests:
-//   1. LAN direct (`canLan`)
-//   2. P2P WebRTC (1.8s tight timeout when relay or fallback is available; unchanged 18s when direct-only)
-//   3. Encrypted Relay fallback (`tryRelay`, when enabled and direct times out)
-//   4. Optional `fallback_url` HTTPS + SSE (only when `hasFallback` is true and not REVOKED/IDENTITY/aborted)
-export async function routeThreeTierWeb({ canLan, hasRelay = false, hasFallback, signal, tryLan, tryP2p, tryRelay, tryFallback }) {
+// Pure multi-tier Happy Eyeballs router shared by Web standalone shell and deterministic tests:
+//   1. LAN direct (`canLan`) leads at t=0 with `lanHeadStartMs` (150ms) before P2P starts
+//      (or P2P starts immediately if LAN fails early).
+//   2. P2P WebRTC runs with tight timeout when relay or fallback is available; unchanged 18s when direct-only.
+//   3. Encrypted Relay (`tryRelay`) launches `p2pRelayStaggerMs` after P2P starts (or 0ms when
+//      cached `pair_proof` + `relay_urls` enables zero-signaling multi-relay, or immediately if P2P fails early).
+//   4. Optional `fallback_url` HTTPS + SSE launches `relayFallbackStaggerMs` after Relay starts
+//      (or immediately if Relay/P2P fails early).
+// First winner aborts all other branches and closes any late losers; `REVOKED`/`IDENTITY` aborts all immediately.
+export async function routeThreeTierWeb({
+  canLan,
+  hasRelay = false,
+  hasFallback,
+  signal,
+  tryLan,
+  tryP2p,
+  tryRelay,
+  tryFallback,
+  lanHeadStartMs = 150,
+  p2pRelayStaggerMs = 400,
+  relayFallbackStaggerMs = 1200,
+}) {
   signal?.throwIfAborted();
-  if (canLan) {
-    try {
-      return await tryLan();
-    } catch (err) {
-      signal?.throwIfAborted();
-      if (err?.code === "REVOKED" || err?.code === "IDENTITY") throw err;
-    }
-  }
-  signal?.throwIfAborted();
-  try {
-    return await tryP2p(Boolean(hasRelay || hasFallback));
-  } catch (err) {
-    signal?.throwIfAborted();
-    if (err?.code === "REVOKED" || err?.code === "IDENTITY") throw err;
-    if (hasRelay && typeof tryRelay === "function") {
+  const useRelay = Boolean(hasRelay && typeof tryRelay === "function");
+  const useFallback = Boolean(hasFallback);
+  const tightP2p = Boolean(useRelay || useFallback);
+  const raceAbort = new AbortController();
+  const branchSignal = signal ? AbortSignal.any([signal, raceAbort.signal]) : raceAbort.signal;
+
+  const createGate = () => {
+    let resolved = false;
+    let resolveFn;
+    const promise = new Promise((r) => {
+      resolveFn = r;
+    });
+    return {
+      promise,
+      get done() {
+        return resolved;
+      },
+      fire() {
+        if (!resolved) {
+          resolved = true;
+          resolveFn();
+        }
+      },
+    };
+  };
+
+  const waitDelayOrGate = (ms, gate) => {
+    if (ms <= 0 || gate.done || branchSignal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        branchSignal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      branchSignal.addEventListener("abort", done, { once: true });
+      gate.promise.then(done);
+    });
+  };
+
+  const lanDone = createGate();
+  const p2pStarted = createGate();
+  const p2pDone = createGate();
+  const relayStarted = createGate();
+  const relayDone = createGate();
+
+  let settled = false;
+  let winner = null;
+  let terminalErr = null;
+  let lanErr = null;
+  let p2pErr = null;
+  let relayErr = null;
+  let fbErr = null;
+
+  let resolveRace;
+  let rejectRace;
+  const raceDone = new Promise((res, rej) => {
+    resolveRace = res;
+    rejectRace = rej;
+  });
+
+  const expected = (canLan ? 1 : 0) + 1 + (useRelay ? 1 : 0) + (useFallback ? 1 : 0);
+  let finished = 0;
+
+  const finishSuccess = (peer) => {
+    if (settled) {
       try {
-        return await tryRelay();
-      } catch (relayErr) {
-        signal?.throwIfAborted();
-        if (relayErr?.code === "REVOKED" || relayErr?.code === "IDENTITY") throw relayErr;
-        if (!hasFallback) throw relayErr;
-      }
-    } else if (!hasFallback) {
-      throw err;
+        peer?.close?.();
+      } catch {}
+      return;
     }
-    return await tryFallback();
+    settled = true;
+    winner = peer;
+    raceAbort.abort();
+    resolveRace(peer);
+  };
+
+  const finishError = (slot, err) => {
+    finished++;
+    if (!settled) {
+      if (signal?.aborted) {
+        settled = true;
+        raceAbort.abort();
+        rejectRace(signal.reason || err);
+        return;
+      }
+      if (err?.code === "REVOKED" || err?.code === "IDENTITY") {
+        settled = true;
+        terminalErr = err;
+        raceAbort.abort();
+        rejectRace(err);
+        return;
+      }
+      if (slot === "lan") lanErr = err;
+      else if (slot === "p2p") p2pErr = err;
+      else if (slot === "relay") relayErr = err;
+      else if (slot === "fallback") fbErr = err;
+      if (finished >= expected) {
+        settled = true;
+        rejectRace(fbErr || relayErr || p2pErr || lanErr || Object.assign(Error("connection failed"), { code: "OFFLINE" }));
+      }
+    }
+  };
+
+  if (canLan) {
+    (async () => {
+      try {
+        const res = await tryLan(branchSignal);
+        lanDone.fire();
+        finishSuccess(res);
+      } catch (err) {
+        lanDone.fire();
+        finishError("lan", err);
+      }
+    })();
+  } else {
+    lanDone.fire();
+  }
+
+  (async () => {
+    try {
+      if (canLan) await waitDelayOrGate(lanHeadStartMs, lanDone);
+      if (settled || branchSignal.aborted) {
+        p2pStarted.fire();
+        p2pDone.fire();
+        finishError("p2p", Object.assign(Error("skipped"), { code: "SKIPPED" }));
+        return;
+      }
+      p2pStarted.fire();
+      const res = await tryP2p(tightP2p, branchSignal);
+      p2pDone.fire();
+      finishSuccess(res);
+    } catch (err) {
+      p2pStarted.fire();
+      p2pDone.fire();
+      finishError("p2p", err);
+    }
+  })();
+
+  if (useRelay) {
+    (async () => {
+      try {
+        await p2pStarted.promise;
+        await waitDelayOrGate(p2pRelayStaggerMs, p2pDone);
+        if (settled || branchSignal.aborted) {
+          relayStarted.fire();
+          relayDone.fire();
+          finishError("relay", Object.assign(Error("skipped"), { code: "SKIPPED" }));
+          return;
+        }
+        relayStarted.fire();
+        const res = await tryRelay(branchSignal);
+        relayDone.fire();
+        finishSuccess(res);
+      } catch (err) {
+        relayStarted.fire();
+        relayDone.fire();
+        finishError("relay", err);
+      }
+    })();
+  } else {
+    relayStarted.fire();
+    relayDone.fire();
+  }
+
+  if (useFallback) {
+    (async () => {
+      try {
+        if (useRelay) {
+          await relayStarted.promise;
+          await waitDelayOrGate(relayFallbackStaggerMs, relayDone);
+        } else {
+          await p2pStarted.promise;
+          await waitDelayOrGate(relayFallbackStaggerMs, p2pDone);
+        }
+        if (settled || branchSignal.aborted) {
+          finishError("fallback", Object.assign(Error("skipped"), { code: "SKIPPED" }));
+          return;
+        }
+        const res = await tryFallback(branchSignal);
+        finishSuccess(res);
+      } catch (err) {
+        finishError("fallback", err);
+      }
+    })();
+  }
+
+  try {
+    return await raceDone;
+  } finally {
+    if (!winner && !terminalErr) raceAbort.abort();
   }
 }
 
@@ -607,8 +828,8 @@ export async function probeDirectPeer(options) {
     hasRelay: false,
     hasFallback: false,
     signal,
-    tryLan: () => attemptPeer(options, profile.direct_url, 2000),
-    tryP2p: () => attemptPeer(options, undefined, options.p2pProbeTimeoutMs ?? 4500),
+    tryLan: (s) => attemptPeer({ ...options, signal: s }, profile.direct_url, 2000),
+    tryP2p: (_tight, s) => attemptPeer({ ...options, signal: s }, undefined, options.p2pProbeTimeoutMs ?? 4500),
     tryFallback: () => fail("no fallback", "OFFLINE"),
   });
 }
@@ -619,21 +840,29 @@ export async function connectPeer(options) {
   const fbOrigin = isWssResume ? normalizeFallbackUrl(profile.fallback_url || "") : "";
   const hasFallback = isWssResume && fallbackUrlValid(fbOrigin);
   const hasRelay = isWssResume && profile.relay_enabled !== false;
+  const cachedRelayUrls = isWssResume ? normalizeRelayUrls(profile.relay_urls || []) : [];
+  const hasDirectRelay =
+    hasRelay &&
+    cachedRelayUrls.length > 0 &&
+    pairProofFresh(profile.pair_proof, profile.node_id, profile.device_id);
   return routeThreeTierWeb({
     canLan: Boolean(isWssResume && profile.direct_url),
     hasRelay,
     hasFallback,
     signal,
-    tryLan: () => attemptPeer(options, profile.direct_url, 1800),
-    tryP2p: (tight) =>
-      attemptPeer(options, undefined, tight ? (options.p2pFallbackTimeoutMs ?? 1800) : 18000),
-    tryRelay: () => {
+    lanHeadStartMs: 150,
+    p2pRelayStaggerMs: hasDirectRelay ? 0 : 400,
+    relayFallbackStaggerMs: 1200,
+    tryLan: (s) => attemptPeer({ ...options, signal: s }, profile.direct_url, 1800),
+    tryP2p: (tight, s) =>
+      attemptPeer({ ...options, signal: s }, undefined, tight ? (options.p2pFallbackTimeoutMs ?? 1800) : 18000),
+    tryRelay: (s) => {
       options.stage?.(webTr("Switching to encrypted relay", "切换加密中继"));
-      return relayPeer(options);
+      return relayBestPeer({ ...options, signal: s }, cachedRelayUrls);
     },
-    tryFallback: () => {
+    tryFallback: (s) => {
       options.stage?.(webTr("Switching to fallback HTTPS", "切换备用 HTTPS"));
-      return fallbackHttpsPeer(profile, options.keys, fbOrigin, signal, options.fetchImpl);
+      return fallbackHttpsPeer(profile, options.keys, fbOrigin, s, options.fetchImpl);
     },
   });
 }
@@ -781,6 +1010,236 @@ function createEncryptedRelayChannel(ws, cipher) {
   return channel;
 }
 
+async function finishRelaySession({
+  rws,
+  cipher,
+  keys,
+  profile,
+  sid,
+  c,
+  ans,
+  replyDigest,
+  life,
+  signal,
+}) {
+  const dc = createEncryptedRelayChannel(rws, cipher);
+  const started = performance.now();
+  let auth = await authorize(dc, keys, profile, sid, c, ans.s, replyDigest, false, life, "relay");
+  const rtt = Math.max(0, Math.round(performance.now() - started));
+  let closed = false;
+  let renewedAt = Date.now();
+  let renewing = false;
+  const refresh = async () => {
+    if (closed || renewing || Date.now() - renewedAt < 660000) return;
+    renewing = true;
+    try {
+      auth = await authorize(dc, keys, profile, sid, c, ans.s, auth.prev, false, signal, "relay");
+      renewedAt = Date.now();
+    } catch {
+      dc.close();
+    } finally {
+      renewing = false;
+    }
+  };
+  const timer = setInterval(refresh, 60000);
+  const close = () => {
+    closed = true;
+    clearInterval(timer);
+    dc.close();
+  };
+  return {
+    dc,
+    pc: null,
+    auth,
+    path: {
+      type: "relay",
+      rtt,
+      publicRelay: Boolean(ans.public_relay),
+      maxTransferBytes: Number.isInteger(ans.max_transfer_bytes) ? ans.max_transfer_bytes : 5242880,
+    },
+    refresh,
+    close,
+  };
+}
+
+// Phase 2 zero-signaling direct dial against a standby `loom-relay` endpoint using a cached
+// 30-day node-signed `pair_proof` (single WebSocket, zero `signal.loomd.dev` dependency).
+export async function relayDirectPeer(
+  { profile, keys, signal, wsFactory = (url) => new WebSocket(url) },
+  relayUrl,
+  timeoutMs = 8000,
+) {
+  const normUrl = normalizeRelayUrl(relayUrl);
+  check(relayUrlValid(normUrl), webTr("Invalid relay URL", "无效的中继地址"));
+  const proofRaw = profile.pair_proof;
+  check(
+    pairProofFresh(proofRaw, profile.node_id, profile.device_id),
+    webTr("Missing or expired relay pair proof", "缺少或已过期的中继配对凭证"),
+  );
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const life = AbortSignal.any([signal, timeout]);
+  const sid = random();
+  const c = random();
+  const { node_id, device_id, identity } = profile;
+  check((await keyId("ln1_", identity.ed)) === node_id && (await keyId("ld1_", keys.ed)) === device_id);
+  const eph = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const ephPub = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
+  const domain = "loom/signal/1/offer";
+  const outer = { t: "offer", v: 1, sid, from: device_id, to: node_id, exp: now() + 60, prev: "" };
+  const body = {
+    path: "relay",
+    c,
+    versions: [1],
+    relay_x: encode(ephPub),
+    end: true,
+    grant_epoch: profile.grant_epoch,
+  };
+  const encrypted = await sealBox(identity.x, domain, canonical(outer), utf(canonical(body)));
+  const offer = await sign(keys, domain, { ...outer, ...encrypted });
+
+  const rws = wsFactory(normUrl);
+  rws.binaryType = "arraybuffer";
+  life.addEventListener(
+    "abort",
+    () => {
+      try {
+        rws.close();
+      } catch {}
+    },
+    { once: true },
+  );
+  try {
+    if (rws.readyState !== WebSocket.OPEN) await wait(rws, "open", life);
+    rws.send(
+      JSON.stringify({
+        t: "direct_dial",
+        v: 1,
+        sid,
+        src_node_id: device_id,
+        dst_node_id: node_id,
+        pair_proof: proofRaw,
+        offer,
+      }),
+    );
+
+    const readJson = async () => {
+      const raw = (await wait(rws, "message", life)).data;
+      if (typeof raw !== "string") fail(webTr("Unexpected binary relay frame", "收到异常中继二进制帧"), "RELAY_REJECTED");
+      return JSON.parse(raw);
+    };
+
+    const ansEnvelope = await readJson();
+    if (!ansEnvelope || ansEnvelope.t === "error") {
+      fail(
+        ansEnvelope?.message || webTr("Direct relay dial rejected", "中继直连被拒绝"),
+        ansEnvelope?.code || "RELAY_REJECTED",
+      );
+    }
+    check(ansEnvelope.t === "direct_answer" && ansEnvelope.sid === sid && ansEnvelope.answer);
+    const reply = ansEnvelope.answer;
+    check(
+      reply.t === "answer" &&
+        reply.v === 1 &&
+        reply.from === node_id &&
+        reply.to === device_id &&
+        reply.sid === sid &&
+        reply.prev === (await digest(offer)),
+    );
+    check(reply.exp > now() && reply.exp <= now() + 90);
+    await verify(identity.ed, "loom/signal/1/answer", reply);
+    const { enc, ct, sig: _s, ...aad } = reply;
+    const ans = parse(string(await openBox(keys, "loom/signal/1/answer", canonical(aad), enc, ct)));
+    check(ans.c === c);
+    if (ans.error === "REVOKED") fail(webTr("This device was revoked; please pair again", "此设备已被撤销，请重新配对"), "REVOKED");
+    if (ans.error) fail(ans.error, ans.error);
+    check(ans.path === "relay" && ans.version === 1 && ans.end === true);
+
+    const readyMsg = await readJson();
+    if (!readyMsg || readyMsg.t !== "ready") {
+      fail(readyMsg?.message || webTr("Relay authentication rejected", "中继认证失败"), readyMsg?.code || "RELAY_REJECTED");
+    }
+    const peerRelayX = decode(ans.relay_x, 32);
+    const cipher = await deriveRelayCipher(eph.privateKey, peerRelayX, sid, node_id, device_id, c, ans.s);
+    return await finishRelaySession({
+      rws,
+      cipher,
+      keys,
+      profile,
+      sid,
+      c,
+      ans,
+      replyDigest: await digest(reply),
+      life,
+      signal,
+    });
+  } catch (err) {
+    try {
+      rws.close();
+    } catch {}
+    throw err;
+  }
+}
+
+// Race all regional standby relays concurrently at t=0; first connected & authorized wins.
+export async function relayMultiDirectPeer(options, relayUrls, timeoutMs = 8000) {
+  const urls = normalizeRelayUrls(relayUrls);
+  if (!urls.length) fail(webTr("No standby relay URLs configured", "未配置中继地址"), "OFFLINE");
+  if (urls.length === 1) return relayDirectPeer(options, urls[0], timeoutMs);
+  const raceAbort = new AbortController();
+  const branchSignal = options.signal ? AbortSignal.any([options.signal, raceAbort.signal]) : raceAbort.signal;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let remaining = urls.length;
+    let lastErr = null;
+    for (const url of urls) {
+      relayDirectPeer({ ...options, signal: branchSignal }, url, timeoutMs).then(
+        (peer) => {
+          if (settled) {
+            try {
+              peer?.close?.();
+            } catch {}
+            return;
+          }
+          settled = true;
+          raceAbort.abort();
+          resolve(peer);
+        },
+        (err) => {
+          remaining--;
+          if (settled) return;
+          if (options.signal?.aborted || err?.code === "REVOKED" || err?.code === "IDENTITY") {
+            settled = true;
+            raceAbort.abort();
+            reject(options.signal?.aborted ? options.signal.reason || err : err);
+            return;
+          }
+          lastErr = err;
+          if (remaining === 0) {
+            settled = true;
+            reject(lastErr || Object.assign(Error("all standby relays failed"), { code: "OFFLINE" }));
+          }
+        },
+      );
+    }
+  });
+}
+
+async function relayBestPeer(options, cachedRelayUrls) {
+  const { profile, signal } = options;
+  if (
+    cachedRelayUrls.length > 0 &&
+    pairProofFresh(profile.pair_proof, profile.node_id, profile.device_id)
+  ) {
+    try {
+      return await relayMultiDirectPeer(options, cachedRelayUrls, 8000);
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (err?.code === "REVOKED" || err?.code === "IDENTITY") throw err;
+    }
+  }
+  return relayPeer(options);
+}
+
 async function relayPeer({ profile, keys, signal, stage = () => {} }, timeoutMs = 10000) {
   const timeout = AbortSignal.timeout(timeoutMs);
   const life = AbortSignal.any([signal, timeout]);
@@ -800,7 +1259,7 @@ async function relayPeer({ profile, keys, signal, stage = () => {} }, timeoutMs 
       path: "relay",
       c,
       versions: [1],
-      relay_x: b64(ephPub),
+      relay_x: encode(ephPub),
       end: true,
       grant_epoch: profile.grant_epoch,
     };
@@ -826,7 +1285,7 @@ async function relayPeer({ profile, keys, signal, stage = () => {} }, timeoutMs 
   if (ans.error === "REVOKED") fail(webTr("This device was revoked; please pair again", "此设备已被撤销，请重新配对"), "REVOKED");
   if (ans.error) fail(ans.error, ans.error);
   check(ans.path === "relay" && ans.version === 1 && ans.end === true && typeof ans.ticket === "string");
-  check(typeof ans.relay_url === "string" && ans.relay_url.startsWith("wss://"));
+  check(relayUrlValid(ans.relay_url));
   const peerRelayX = decode(ans.relay_x, 32);
   const cipher = await deriveRelayCipher(eph.privateKey, peerRelayX, sid, node_id, device_id, c, ans.s);
 
@@ -841,44 +1300,18 @@ async function relayPeer({ profile, keys, signal, stage = () => {} }, timeoutMs 
     if (!readyMsg || readyMsg.t !== "ready") {
       fail(readyMsg?.message || webTr("Relay authentication rejected", "中继认证失败"), readyMsg?.code || "RELAY_REJECTED");
     }
-    const dc = createEncryptedRelayChannel(rws, cipher);
-    const started = performance.now();
-    let auth = await authorize(dc, keys, profile, sid, c, ans.s, await digest(reply), false, life, "relay");
-    const rtt = Math.max(0, Math.round(performance.now() - started));
-    let closed = false;
-    let renewedAt = Date.now();
-    let renewing = false;
-    const refresh = async () => {
-      if (closed || renewing || Date.now() - renewedAt < 660000) return;
-      renewing = true;
-      try {
-        auth = await authorize(dc, keys, profile, sid, c, ans.s, auth.prev, false, signal, "relay");
-        renewedAt = Date.now();
-      } catch {
-        dc.close();
-      } finally {
-        renewing = false;
-      }
-    };
-    const timer = setInterval(refresh, 60000);
-    const close = () => {
-      closed = true;
-      clearInterval(timer);
-      dc.close();
-    };
-    return {
-      dc,
-      pc: null,
-      auth,
-      path: {
-        type: "relay",
-        rtt,
-        publicRelay: Boolean(ans.public_relay),
-        maxTransferBytes: Number.isInteger(ans.max_transfer_bytes) ? ans.max_transfer_bytes : 5242880,
-      },
-      refresh,
-      close,
-    };
+    return await finishRelaySession({
+      rws,
+      cipher,
+      keys,
+      profile,
+      sid,
+      c,
+      ans,
+      replyDigest: await digest(reply),
+      life,
+      signal,
+    });
   } catch (err) {
     try { rws.close(); } catch {}
     throw err;
