@@ -4115,16 +4115,19 @@ int32_t loom_ios_share_file(
 extern void carafe_on_lifecycle(int32_t fg, void *fv) __attribute__((weak));
 
 static pthread_mutex_t g_bg_task_mu = PTHREAD_MUTEX_INITIALIZER;
-static UIBackgroundTaskIdentifier g_bg_task_id = UIBackgroundTaskInvalid;
+static int g_bg_task_active = 0;
+static UIBackgroundTaskIdentifier g_bg_task_id = 0;
 static uint64_t g_bg_task_gen = 0;
 static BOOL g_lifecycle_observers_installed = NO;
 static BOOL g_was_inactive = NO;
 
 static void loom_ios_end_background_flush_locked(void) {
+    int wasActive = g_bg_task_active;
     UIBackgroundTaskIdentifier tid = g_bg_task_id;
+    g_bg_task_active = 0;
     g_bg_task_id = UIBackgroundTaskInvalid;
     g_bg_task_gen += 1;
-    if (tid != UIBackgroundTaskInvalid) {
+    if (wasActive && tid != UIBackgroundTaskInvalid) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [[UIApplication sharedApplication] endBackgroundTask:tid];
         });
@@ -4147,7 +4150,8 @@ void loom_ios_begin_background_flush(int32_t max_ms) {
         tid = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"dev.loomd.flush"
                                                            expirationHandler:^{
             pthread_mutex_lock(&g_bg_task_mu);
-            if (g_bg_task_id == tid) {
+            if (g_bg_task_active && g_bg_task_id == tid) {
+                g_bg_task_active = 0;
                 g_bg_task_id = UIBackgroundTaskInvalid;
             }
             pthread_mutex_unlock(&g_bg_task_mu);
@@ -4157,6 +4161,7 @@ void loom_ios_begin_background_flush(int32_t max_ms) {
             }
         }];
         g_bg_task_id = tid;
+        g_bg_task_active = (tid != UIBackgroundTaskInvalid) ? 1 : 0;
         pthread_mutex_unlock(&g_bg_task_mu);
         if (tid != UIBackgroundTaskInvalid) {
             dispatch_after(
@@ -4164,7 +4169,7 @@ void loom_ios_begin_background_flush(int32_t max_ms) {
                 dispatch_get_main_queue(),
                 ^{
                     pthread_mutex_lock(&g_bg_task_mu);
-                    if (g_bg_task_gen == myGen && g_bg_task_id == tid) {
+                    if (g_bg_task_gen == myGen && g_bg_task_active && g_bg_task_id == tid) {
                         loom_ios_end_background_flush_locked();
                     }
                     pthread_mutex_unlock(&g_bg_task_mu);
