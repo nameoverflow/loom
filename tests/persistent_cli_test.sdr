@@ -12,7 +12,7 @@ use sys.proc.{SigKill, SigTerm, childSignal, childWaitTimeout, cmdOwnGroup, comm
 use sys.time.{monotonicMs, nowMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use types.*
-use store.{bindRouterTarget, loadRouterContext, ConfigPatch, appendSessionEntry, clearRouterCliSession, ensureLayout, loadConfig, loadRouterCliSession, loadSession, loadSessionUsage, loadTask, saveEditableConfig, saveRouterCliSession, saveSessionMeta, saveTask}
+use store.{bindRouterTarget, loadRouterCliCompacted, loadRouterContext, ConfigPatch, appendSessionEntry, clearRouterCliSession, ensureLayout, loadConfig, loadRouterCliSession, loadSession, loadSessionUsage, loadTask, saveEditableConfig, saveRouterCliSession, saveSessionMeta, saveTask}
 use runtime.{PersistentHandle, PersistentProtocol, ShimTransport, setHubShimBin, ProtoAgyAcp, ProtoClaudeStream, ProtoCodexAppServer, ProtoPiRpc, RuntimeHub, activeChildDeadlineCount, advanceSpaceRouterSeenUserSeq, claimSpaceRouterActor, clearSpaceRouterTurnContext, closeAllPersistentSessions, decPersistentOpenCalls, disposePersistentSession, finishOrContinueSpaceRouterActor, getPersistentSession, getSpaceRouterTurnContext, hubAccountPool, hubVersion, incPersistentOpenCalls, markHubExternalReaper, newStandaloneHub, persistentHandleOpenToolCalls, persistentHandlePid, persistentSessionCount, queuedTaskInputCount, queuedTaskInputSeqs, reapExpiredChildDeadlines, reapPersistentSessions, refreshChildDeadline, registerSlidingChildDeadline, requeueTaskPendingInputs, setSpaceRouterTurnContext, trySteerPersistentSession, trySteerWithImages, unregisterChildDeadline}
 use shim.{
     ShimCtx, ShimMeta, ShimProtoPersistent, ShimRouter, ShimWorker,
@@ -25,11 +25,11 @@ use pi_bridge.{piBridgeSource}
 use usage.{recordContextUsageWithHub, recordUsageWithHubWithPromptTokens}
 use accounts.{shouldRetryTransientCliError, FailAuth, FailOther, FailRateLimit, classifyProviderFailure, formatAgyRecoverySummary, inspectAccounts, isCorruptedResumeSessionError, isExecutorConstructError, isModelUnavailableError, isTransientNetworkFailure, isUpstreamNotFoundEntityError, parseAgyStructuredError, shouldResetResumeSessionError}
 use provider.{detectCliNoticeError}
-use handover.{checkHandoverTrigger, checkHandoverTriggerWithWindow}
+use handover.{checkHandoverTrigger, checkHandoverTriggerWithWindow, effectiveLivePromptTokens, liveWindow}
 use cli_worker.{EngineAgy, finalizeCliWorkerSuccess, renderAgyRouterAgentMarkdown, routerCliPromptVersion, selectCliRouterDeltaMessages, runCliRouterTurnForSpaceWithHub, runCliWorkerEx}
 use worker_mcp.{workerSendMessageCore, workerWaitCore}
 use daemon.{emitAsyncTaskCompletion}
-use router.{appendRouterUserMessageInSpace, createChildTaskFromCallerWithOptions, deliverTaskMessageWithSource}
+use router.{TurnTriggerUser, appendRouterUserMessageInSpace, collectUnansweredTurnUsers, createChildTaskFromCallerWithOptions, deliverTaskMessageWithSource, detectInterruptedRouterTurn, maybePostTurnAutoHandoverRouterForSpace, resolveActiveTurnTopicTrigger}
 use loom_wire.{ConfigDto}
 use web_sdr.core.{call}
 use web_sdr.test.{testClient, testGet, testPutJson}
@@ -3022,6 +3022,161 @@ def testRouterNativeReadOnlyWebSearchAllowlists(): Void = {
 }
 
 
+def testPostTurnAutoHandoverQueuedTurnsAndCliCompactionFallback(): Void = {
+    let dir = freshDir("post_turn_handover");
+    let _ = ensureLayout(dir);
+    let hub = newStandaloneHub();
+    let baseCfg = defaultConfig(dir);
+    let agyCfg = LoomConfig { ..baseCfg, providerKind: ProviderAgyCli, model: "gemini-4-neon", contextSoftCap: 0 };
+
+    // 1. `effectiveLivePromptTokens` SSOT: measured live CLI occupancy supersedes inflated local JSONL estimate,
+    //    while unmeasured sessions use `max(lastPromptTokens, estPromptTokens)`.
+    let stubMeasured = SessionState {
+        sessionId: "router",
+        generation: 129,
+        compactedThrough: 19170,
+        lastCallAtMs: 1000,
+        lastModel: "gemini-4-neon-medium",
+        lastPromptTokens: 153251,
+        estPromptTokens: 475254,
+        entries: Nil,
+        lastHandover: None,
+    };
+    assert(effectiveLivePromptTokens(stubMeasured, 1048576, true) == 153251);
+    assert(effectiveLivePromptTokens(stubMeasured, 1048576, false) == 475254);
+
+    // 2. `loadRouterContext` generalizes measured context to Codex as well as Agy.
+    let _ = bindRouterTarget(dir, "router", 1, "gpt-6.2-sol", false);
+    let _ = saveRouterCliSession(dir, "router", RouterCliSession {
+        cliSessionId: "cx-thread-1",
+        provider: "codex",
+        accountId: "acc-codex",
+        generation: 1,
+        syncedSeq: 2,
+        promptVersion: "v1",
+        contextHash: "h1",
+    });
+    recordContextUsageWithHub(agyCfg, hub, "router", 140000, 500000, 1500);
+    let (_, cxWin, cxMeasured) = loadRouterContext(dir, "router", 1);
+    assert(cxWin == 500000 && cxMeasured);
+
+    // 3. Post-turn auto-handover with a queued unanswered user message arrived mid-turn:
+    //    Turn 1 (seq 1..2) finishes over the 85% handover cap while seq 3 (`RoleUser`) arrived mid-turn.
+    //    Post-turn handover MUST advance generation to 2, clear CLI session, archive strictly <= 2,
+    //    and keep seq 3 live in `liveWindow`, `collectUnansweredTurnUsers`, `resolveActiveTurnTopicTrigger`,
+    //    and `detectInterruptedRouterTurn`.
+    let _ = bindRouterTarget(dir, "router", 1, agyCfg.model, true);
+    let s1 = match appendSessionEntry(dir, loadSession(dir, "router"), plainEntry(1, 1000, 1, RoleUser, "Turn 1 user prompt", "", "")) {
+        Ok(s) -> s, Err(e) -> panic(e),
+    };
+    let s2 = match appendSessionEntry(dir, s1, plainEntry(2, 1100, 1, RoleAssistant, "Turn 1 visible reply", "send_message", "")) {
+        Ok(s) -> s, Err(e) -> panic(e),
+    };
+    let _ = match appendSessionEntry(dir, s2, TranscriptEntry {
+        ..plainEntry(3, 1200, 1, RoleUser, "Queued mid-turn user follow-up", "", ""),
+        topicIds: ["topic-q"],
+    }) {
+        Ok(s) -> s, Err(e) -> panic(e),
+    };
+    let _ = saveRouterCliSession(dir, "router", RouterCliSession {
+        cliSessionId: "agy-sess-overcap",
+        provider: "agy",
+        accountId: "acc1",
+        generation: 1,
+        syncedSeq: 2,
+        promptVersion: "v1",
+        contextHash: "h1",
+    });
+    recordContextUsageWithHub(agyCfg, hub, "router", 900000, 1048576, 1250);
+    assert(!loadRouterCliCompacted(dir, "router", 1));
+
+    let didHo1 = match maybePostTurnAutoHandoverRouterForSpace(agyCfg, hub, "main", Nil, 2, 1300) {
+        Ok(b) -> b, Err(e) -> panic(e),
+    };
+    assert(didHo1);
+    let after1 = loadSession(dir, "router");
+    assert(after1.generation == 2);
+    assert(after1.compactedThrough == 2);
+    assert(after1.lastPromptTokens == 0);
+    assert(loadRouterCliSession(dir, "router").cliSessionId == "");
+    // Queued user message #3 MUST remain live across all downstream turn-routing & recovery helpers!
+    assert(listAny(liveWindow(after1), (e: TranscriptEntry) -> e.seq == 3 && e.role == RoleUser));
+    let unanswered = collectUnansweredTurnUsers(after1.entries, 0, 2);
+    assert(listLen(unanswered) == 1);
+    assert(match resolveActiveTurnTopicTrigger(after1.entries) {
+        TurnTriggerUser { seq, topicIds } -> seq == 3 && listLen(topicIds) == 1,
+        _ -> false,
+    });
+    assert(match detectInterruptedRouterTurn(after1.entries, after1.compactedThrough, 2, 2000) {
+        Some((sq, _)) -> sq == 3,
+        None -> false,
+    });
+
+    // 4. Unexpected upstream CLI compaction detection (`515k -> 35k` sharp drop on the same Router session)
+    //    latches `cliCompacted = true` across post-compaction steps (`35k -> 38k`), triggers immediate
+    //    fallback Zero-LLM handover on `maybePostTurnAutoHandoverRouterForSpace` even though live tokens
+    //    are now 38k (well below 85%), and clears `cliCompacted` afterwards.
+    let s4 = match appendSessionEntry(dir, after1, plainEntry(5, 2100, 2, RoleAssistant, "Turn 2 reply", "send_message", "")) {
+        Ok(s) -> s, Err(e) -> panic(e),
+    };
+    let _ = s4;
+    let _ = saveRouterCliSession(dir, "router", RouterCliSession {
+        cliSessionId: "agy-sess-compacted",
+        provider: "agy",
+        accountId: "acc1",
+        generation: 2,
+        syncedSeq: 5,
+        promptVersion: "v1",
+        contextHash: "h2",
+    });
+    recordContextUsageWithHub(agyCfg, hub, "router", 515000, 1048576, 2200);
+    assert(!loadRouterCliCompacted(dir, "router", 2));
+    // Upstream CLI unexpectedly compacts 515k -> 35k, then grows slightly to 38k before turn ends
+    recordContextUsageWithHub(agyCfg, hub, "router", 35000, 1048576, 2300);
+    assert(loadRouterCliCompacted(dir, "router", 2));
+    recordContextUsageWithHub(agyCfg, hub, "router", 38000, 1048576, 2400);
+    assert(loadRouterCliCompacted(dir, "router", 2));
+
+    let didHo2 = match maybePostTurnAutoHandoverRouterForSpace(agyCfg, hub, "main", Nil, 5, 2500) {
+        Ok(b) -> b, Err(e) -> panic(e),
+    };
+    assert(didHo2);
+    let after2 = loadSession(dir, "router");
+    assert(after2.generation == 3);
+    assert(after2.compactedThrough == 5);
+    assert(after2.lastPromptTokens == 0);
+    assert(!loadRouterCliCompacted(dir, "router", 3));
+    assert(loadRouterCliSession(dir, "router").cliSessionId == "");
+
+    // 5. `/api/execution?target=router` returns live measured occupancy (`153251`) instead of inflated local estimate.
+    let _ = saveRouterCliSession(dir, "router", RouterCliSession {
+        cliSessionId: "agy-sess-live",
+        provider: "agy",
+        accountId: "acc1",
+        generation: 3,
+        syncedSeq: 6,
+        promptVersion: "v1",
+        contextHash: "h3",
+    });
+    recordContextUsageWithHub(agyCfg, hub, "router", 153251, 1048576, 2600);
+    let wst = newWebState(dir, false);
+    let app = match buildWebRouter(wst) {
+        Ok(rt) -> rt,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let client = testClient(app);
+    let execResp = testGet(client, "/api/execution?target=router");
+    let execVal: Result Value DecodeErr = testRespJson(execResp);
+    let execJson = match execVal { Ok(v) -> jsonStringify(v), Err(e) -> panic("execution json decode failed") };
+    assert(strContains(execJson, "\"estPromptTokens\":153251"));
+    assert(strContains(execJson, "\"lastPromptTokens\":153251"));
+
+    closeAllPersistentSessions(hub);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testPostTurnAutoHandoverQueuedTurnsAndCliCompactionFallback")
+}
+
+
 def runTests(): Void = {
     testShimStartupDiagnostics();
     testCliWorkerStreamParsingAndExecution();
@@ -3036,5 +3191,6 @@ def runTests(): Void = {
     testAllProtocolRouterSilentStallReaper();
     testRouterCompactionDisableAndCliLastPromptTokensHandover();
     testRouterNativeReadOnlyWebSearchAllowlists();
+    testPostTurnAutoHandoverQueuedTurnsAndCliCompactionFallback();
     printLn("ALL PERSISTENT_CLI_TEST PASSED")
 }

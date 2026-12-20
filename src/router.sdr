@@ -14,7 +14,7 @@ use std.list.{listAny, listAppend, listFilter, listFold, listLen, listMap, listR
 use std.map.{Map, mapContains, mapEntries, mapGet, mapInsert, mapNew, mapValues}
 use std.vec.{vecToList}
 use std.path.{pathJoin}
-use std.str.{intToStr, strContains, strJoin, strStartsWith, strTrim}
+use std.str.{intToStr, parseInt, strContains, strJoin, strStartsWith, strTrim}
 use sys.fs.{fileExists, fileSize, isDir, removeDirAll}
 use sys.io.{eprintLn}
 use sys.time.{monotonicMs}
@@ -23,7 +23,7 @@ use codec.{JsonSchema, JsonStrMap, LenientFromVal, findUnknownKeys, fromVal, jso
 use types.*
 use util.{compactText, sortBy, toLowerAscii}
 use schedule.{parseTzOffsetMin, validateCronExpr}
-use handover.{checkHandoverTrigger, checkHandoverTriggerWithWindow, liveWindow, nextSeq, performHandover, performHandoverWithTopics}
+use handover.{checkHandoverTrigger, checkHandoverTriggerWithWindow, liveWindow, nextSeq, performHandover, performHandoverWithTopics, performHandoverWithTopicsBefore}
 use store.{
     addSessionUsage, addTopicOpenItem, addTopicOpenItemWithCard, addTopicTask, addTopicTurns, addTopicUserTurn, allocateSemanticTaskId, allocateTopicId,
     appendSessionEntry, appendTopicSummary, batchUpdateSessionEntryTopicIds, classifyWakeOrigin,
@@ -34,7 +34,7 @@ use store.{
     findSpace, findTopicIdsForTasks, formatActiveTopicsBoard, formatActiveTopicsBoardWithActiveTasks, formatCardForImText, formatExternalMemoriesSection, formatTopicContextForSearch, formatTopicTurnTags,
     isVisibleTopicTurnEntry, listChildTasks, listOpenTasks, listOpenTasksForSpace,
     listPendingCardsForSpace, listTasks, listTopicsForSpace, listUntoldExternalEventsForSpace, loadExternalMemoriesForSpace, loadMemory, loadRouterCliSession,
-    loadRouterHandledSeqForSession, loadSession, loadRouterContext, bindRouterTarget, loadSpaceMemory, loadSpaces, loadTask, loadTopic, markExternalEventsTold,
+    loadRouterHandledSeqForSession, loadSession, loadRouterContext, loadRouterCliCompacted, bindRouterTarget, loadSpaceMemory, loadSpaces, loadTask, loadTopic, markExternalEventsTold,
     markPendingTaskCardsReplied, markTopicRead, mergeTopicRecords, newTopicRecord, parseCardOptionsList,
     partitionSpaceTasks, recordExternalStateEvent, remapSessionEntryTopicId, removeSessionEntryTopicIds, removeTopicTask, removeTopicTurns, resolveCardById, resolveDeterministicTurnTopicIds,
     resolveTopicOpenItem, resolveTopicOpenItems, resolveTopicOpenItemsForCard, resolveTriggerTargetConfig,
@@ -1256,6 +1256,32 @@ def appendRouterEntryLockedForSpace(
     })
 }
 
+/// Archive boundary (`compactedThrough`) encoded on a `RoleHandover` entry.
+/// Using the archived boundary rather than `e.seq` ensures a post-turn handover that occurs
+/// while an unanswered user/wake message is already queued (`boundary < queued.seq < handover.seq`)
+/// never marks that queued message as terminated or answered.
+def handoverBoundarySeq(e: TranscriptEntry): Int =
+    match parseInt(strTrim(e.toolCallId)) {
+        Ok(b) if (b > 0 && b <= e.seq) -> b,
+        _ -> e.seq,
+    }
+
+/// Find the earliest unanswered `RoleUser` or `system_wake` seq strictly after `minSeqExclusive`.
+/// Returns `0` when no newer unanswered turn trigger exists after `minSeqExclusive`.
+def findFirstUnansweredAfterSeq(entries: List TranscriptEntry, minSeqExclusive: Int): Int = {
+    let lastVisibleReplySeq = listFold(entries, 0, (best: Int, e: TranscriptEntry) ->
+        if (e.role == RoleAssistant && e.toolName == "send_message" && e.seq > best) e.seq else best
+    );
+    let floor = if (lastVisibleReplySeq > minSeqExclusive) lastVisibleReplySeq else minSeqExclusive;
+    listFold(entries, 0, (earliest: Int, e: TranscriptEntry) ->
+        if (e.seq > floor && (e.role == RoleUser || (e.role == RoleSystem && e.toolName == "system_wake"))) {
+            if (earliest == 0 || e.seq < earliest) e.seq else earliest
+        } else {
+            earliest
+        }
+    )
+}
+
 /// Check and perform automatic Zero-LLM handover on a Space's Router session if needed (caller must hold `spaceSessionLock`).
 /// Skips auto-handover while a Router turn is actively running in `spaceId` so in-flight turns are never torn mid-stream.
 /// Returns `Ok((sessionState, didHandover))`; callers must dispose any idle persistent CLI session outside `spaceSessionLock` when `didHandover` is `true`.
@@ -1275,7 +1301,13 @@ def maybeAutoHandoverRouterUnlockedForSpace(
         let sp = findSpace(cfg.dataDir, sid);
         let effCfg = resolveRouterTarget(cfg, sp);
         let (target, obsWin, measured) = loadRouterContext(cfg.dataDir, sessId, sess0.generation);
-        match checkHandoverTriggerWithWindow(sess0, target, nowMs, effCfg, obsWin, measured) {
+        let cliCompacted = loadRouterCliCompacted(cfg.dataDir, sessId, sess0.generation);
+        let reasonOpt = if (cliCompacted) {
+            Some(ReasonContextLimit)
+        } else {
+            checkHandoverTriggerWithWindow(sess0, target, nowMs, effCfg, obsWin, measured)
+        };
+        match reasonOpt {
             None -> Ok((sess0, false)),
             Some(reason) -> {
                 let activeTopics = listTopicsForSpace(cfg.dataDir, sid, false);
@@ -1286,6 +1318,57 @@ def maybeAutoHandoverRouterUnlockedForSpace(
             },
         }
     }
+}
+
+/// Post-turn automatic Zero-LLM handover for a Space's Router right after a turn finishes cleanly.
+/// Closes the queued-turn handover gap (when newer user/wake messages arrived mid-turn and skipped
+/// pre-append handover) and ensures both threshold-crossing turns and unexpected upstream CLI
+/// compactions immediately roll into a fresh Loom generation before any follow-up turn runs.
+pub def maybePostTurnAutoHandoverRouterForSpace(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    openTasks: List TaskRecord,
+    turnDeliveredSeq: Int,
+    nowMs: Int
+): Result Bool String = {
+    let sid = normalizeSpaceId(spaceId);
+    let sessId = routerSessionIdForSpace(sid);
+    let didHo = withSpaceSessionLock(hub, sid, () -> {
+        let sess0 = loadSession(cfg.dataDir, sessId);
+        let sp = findSpace(cfg.dataDir, sid);
+        let effCfg = resolveRouterTarget(cfg, sp);
+        let (target, obsWin, measured) = loadRouterContext(cfg.dataDir, sessId, sess0.generation);
+        let cliCompacted = loadRouterCliCompacted(cfg.dataDir, sessId, sess0.generation);
+        let reasonOpt = if (cliCompacted) {
+            Some(ReasonContextLimit)
+        } else {
+            checkHandoverTriggerWithWindow(sess0, target, nowMs, effCfg, obsWin, measured)
+        };
+        match reasonOpt {
+            None -> Ok(false),
+            Some(reason) -> {
+                let firstUnanswered = findFirstUnansweredAfterSeq(sess0.entries, turnDeliveredSeq);
+                let activeTopics = listTopicsForSpace(cfg.dataDir, sid, false);
+                let (handed, hEntry) = performHandoverWithTopicsBefore(
+                    sess0, reason, openTasks, activeTopics, "", firstUnanswered, nowMs
+                );
+                if (handed.compactedThrough <= sess0.compactedThrough && !cliCompacted) {
+                    Ok(false)
+                } else {
+                    let _ = appendSessionEntry(cfg.dataDir, sess0, hEntry)?;
+                    let _ = bindRouterTarget(cfg.dataDir, sessId, handed.generation, effCfg.model, true)?;
+                    Ok(true)
+                }
+            },
+        }
+    })?;
+    if (didHo) {
+        let _ = disposePersistentSession(hub, sessId);
+        let _ = bumpHubVersion(hub);
+        ()
+    };
+    Ok(didHo)
 }
 
 /// Resolve effective Worker `(backend, model, thinkingLevel)` for a new Task or Trigger in `sp`.
@@ -2119,14 +2202,19 @@ def latestNonSendBoundarySeq(entries: List TranscriptEntry): Int =
 /// `system_wake`, or `minSeqExclusive` (e.g. `handledSeq` from a prior silent turn), optionally bounded
 /// by `maxUserSeq` when `maxUserSeq > 0`, sorted ascending.
 pub def collectUnansweredTurnUsers(entries: List TranscriptEntry, maxUserSeq: Int, minSeqExclusive: Int): List TurnUserMsg = {
-    let lastBoundary = listFold(entries, minSeqExclusive, (best: Int, e: TranscriptEntry) ->
-        if (
-            ((e.role == RoleAssistant && e.toolName == "send_message")
-                || e.role == RoleHandover
-                || (e.role == RoleSystem && e.toolName == "system_wake"))
-                && e.seq > best
-        ) e.seq else best
-    );
+    let lastBoundary = listFold(entries, minSeqExclusive, (best: Int, e: TranscriptEntry) -> {
+        let bSeq = if (e.role == RoleHandover) {
+            handoverBoundarySeq(e)
+        } else if (
+            (e.role == RoleAssistant && e.toolName == "send_message")
+            || (e.role == RoleSystem && e.toolName == "system_wake")
+        ) {
+            e.seq
+        } else {
+            0
+        };
+        if (bSeq > best) bSeq else best
+    });
     let picked = listFilter(entries, (e: TranscriptEntry) ->
         e.role == RoleUser
             && e.seq > lastBoundary
@@ -2186,8 +2274,11 @@ pub def resolveActiveTurnTopicTrigger(entries: List TranscriptEntry): TurnTopicT
     let lastWake: Cell (Option TranscriptEntry) = cell None;
     let lastTerminalSeq = cell 0;
     forEach(entries, (e: TranscriptEntry) -> {
-        if ((e.role == RoleAssistant && e.toolName == "send_message") || e.role == RoleHandover) {
+        if (e.role == RoleAssistant && e.toolName == "send_message") {
             if (e.seq > @lastTerminalSeq) { lastTerminalSeq <- e.seq }
+        } else if (e.role == RoleHandover) {
+            let bSeq = handoverBoundarySeq(e);
+            if (bSeq > @lastTerminalSeq) { lastTerminalSeq <- bSeq }
         } else if (e.role == RoleUser) {
             match @lastUser {
                 None -> lastUser <- Some(e),
@@ -4221,6 +4312,10 @@ def runRouterPendingTurnForSpaceCoreWithTrigger(
                     }
                 };
                 finishPersistentShimAfterSave(effCfg, hub, sessId, isSpaceRouterAborted(hub, sid));
+                if (!isSpaceRouterAborted(hub, sid)) {
+                    let _ = maybePostTurnAutoHandoverRouterForSpace(effCfg, hub, sid, openTasks, @turnDeliveredSeq, nowMs);
+                    ()
+                };
                 Ok(strJoin(listRev(@visibleReplies), "\n\n"))
             },
         }
@@ -4252,9 +4347,11 @@ pub def detectInterruptedRouterTurn(
             } else if (
                 (e.role == RoleAssistant && e.toolName == "send_message")
                 || (e.role == RoleSystem && (e.toolName == "aborted" || e.toolName == "error"))
-                || e.role == RoleHandover
             ) {
                 if (e.seq > @lastTerminalSeq) { lastTerminalSeq <- e.seq }
+            } else if (e.role == RoleHandover) {
+                let bSeq = handoverBoundarySeq(e);
+                if (bSeq > @lastTerminalSeq) { lastTerminalSeq <- bSeq }
             }
         }
     });
