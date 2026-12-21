@@ -1,0 +1,361 @@
+/// Core Vault types, SecretProvider abstraction, URI -> `allowed_hosts` extraction,
+/// host allowlist matching, and strict secret-free serialization boundaries (`vault.types`).
+///
+/// Security invariants:
+/// - `SecretMeta` contains ONLY non-secret metadata (`id`, `provider`, `label`, `fields` names,
+///   `allowedHosts`, `hasTotp`) — structurally incapable of carrying secret plaintext or sessions.
+/// - `SecretValue` is an opaque wrapper that does NOT implement `Show`, `ToVal`, or `Encode`;
+///   host-side callers (Phase 2 HTTP/Worker broker, Phase 3 browser blind-fill) must explicitly
+///   unwrap it via `exposeSecretForHost`.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{VArr, VBool, VInt, VObj, VStr, Value}
+use std.list.{listAny, listFilter, listLen, listMap, listRev}
+use std.str.{strContains, strEndsWith, strIndexOfByte, strStartsWith, strTrim}
+use util.{findSubstrIdx, toLowerAscii}
+
+/// Opaque wrapper around a retrieved secret plaintext (field value or TOTP code).
+/// Intentionally does not implement `ToVal` / `Encode` / `Show` so it cannot be accidentally
+/// serialized into Agent tool outputs or transcripts.
+pub opaque data SecretValue {
+    SecretValue(String),
+}
+
+/// Construct a `SecretValue` inside a Vault provider implementation.
+pub def makeSecretValue(raw: String): SecretValue = SecretValue(raw)
+
+/// Explicitly unwrap a `SecretValue` on the trusted host side (Phase 2 broker / Phase 3 blind-fill).
+/// NEVER call this from Agent-facing read-only directory tools.
+pub def exposeSecretForHost(sv: SecretValue): String = match sv {
+    SecretValue(raw) -> raw,
+}
+
+/// Read-only, secret-free metadata entry for one credential item.
+pub data SecretMeta {
+    id: String,
+    provider: String,
+    label: String,
+    fields: List String,
+    allowedHosts: List String,
+    hasTotp: Bool,
+} : Eq
+
+/// Minimal pluggable `SecretProvider` interface: exactly 3 core operations.
+pub data SecretProvider {
+    name: String,
+    kind: String,
+    listMeta: () -> Result (List SecretMeta) String,
+    getField: (String, String) -> Result SecretValue String,
+    getTotp: (String) -> Result SecretValue String,
+}
+
+/// Per-provider health / summary status returned alongside read-only directory listings.
+pub data VaultProviderStatus {
+    name: String,
+    kind: String,
+    ok: Bool,
+    count: Int,
+    error: String,
+} : Eq
+
+/// Aggregated read-only directory response from the Vault Registry.
+pub data VaultDirectory {
+    items: List SecretMeta,
+    providers: List VaultProviderStatus,
+} : Eq
+
+/// Serialize a `SecretMeta` to JSON Value containing ONLY allowed read-only metadata keys.
+pub def secretMetaToValue(m: SecretMeta): Value = VObj([
+    ("id", VStr(m.id)),
+    ("provider", VStr(m.provider)),
+    ("label", VStr(m.label)),
+    ("fields", VArr(listMap(m.fields, (f: String) -> VStr(f)))),
+    ("allowed_hosts", VArr(listMap(m.allowedHosts, (h: String) -> VStr(h)))),
+    ("has_totp", VBool(m.hasTotp)),
+])
+
+/// Serialize a `VaultProviderStatus` to JSON Value.
+pub def vaultProviderStatusToValue(st: VaultProviderStatus): Value = {
+    let base = [
+        ("name", VStr(st.name)),
+        ("kind", VStr(st.kind)),
+        ("ok", VBool(st.ok)),
+        ("count", VInt(st.count)),
+    ];
+    if (st.error != "") {
+        VObj([
+            ("name", VStr(st.name)),
+            ("kind", VStr(st.kind)),
+            ("ok", VBool(st.ok)),
+            ("count", VInt(st.count)),
+            ("error", VStr(st.error)),
+        ])
+    } else {
+        VObj(base)
+    }
+}
+
+/// Serialize a complete read-only `VaultDirectory` for Agent tools / API responses.
+pub def vaultDirectoryToValue(dir: VaultDirectory): Value = VObj([
+    ("items", VArr(listMap(dir.items, secretMetaToValue))),
+    ("providers", VArr(listMap(dir.providers, vaultProviderStatusToValue))),
+])
+
+/// Deduplicate a list of non-empty trimmed strings preserving first-seen order.
+pub def dedupNonEmpty(xs: List String): List String = {
+    let acc = cell Nil;
+    for raw in xs {
+        let t = strTrim(raw);
+        if (t != "" && !listAny(@acc, (e: String) -> e == t)) {
+            acc <- Cons(t, @acc)
+        }
+    };
+    listRev(@acc)
+}
+
+/// Replace all occurrences of `needle` in `hay` with `replacement`.
+pub def replaceAllSubstr(hay: String, needle: String, replacement: String): String = {
+    let nn = strLen(needle);
+    if (nn == 0 || !strContains(hay, needle)) {
+        hay
+    } else {
+        let b = bytesNew();
+        let rest = cell hay;
+        let done = cell false;
+        while (!@done) {
+            let cur = @rest;
+            let idx = findSubstrIdx(cur, needle);
+            if (idx < 0) {
+                let _ = bytesPushStr(b, cur);
+                done <- true
+            } else {
+                if (idx > 0) {
+                    let _ = bytesPushStr(b, strSlice(cur, 0, idx));
+                    ()
+                };
+                let _ = bytesPushStr(b, replacement);
+                rest <- strSlice(cur, idx + nn, strLen(cur))
+            }
+        };
+        bytesToString(b)
+    }
+}
+
+/// Scrub any sensitive token values (e.g. `BW_SESSION`, master keys) from diagnostic/error strings.
+pub def sanitizeVaultError(err: String, sensitiveTokens: List String): String = {
+    let out = cell strTrim(err);
+    for tokRaw in sensitiveTokens {
+        let tok = strTrim(tokRaw);
+        if (strLen(tok) >= 4) {
+            out <- replaceAllSubstr(@out, tok, "[REDACTED]")
+        }
+    };
+    @out
+}
+
+// ---------------------------------------------------------------------------
+// URI -> `allowed_hosts` Extraction & Host Allowlist Matching
+// ---------------------------------------------------------------------------
+
+def isAllowedUriScheme(schemeLower: String): Bool =
+    schemeLower == "http"
+        || schemeLower == "https"
+        || schemeLower == "ws"
+        || schemeLower == "wss"
+        || schemeLower == "ssh"
+        || schemeLower == "ftp"
+        || schemeLower == "ftps"
+
+def isValidHostChar(c: Int): Bool =
+    (c >= 97 && c <= 122)      // a-z
+        || (c >= 48 && c <= 57) // 0-9
+        || c == 45              // -
+        || c == 46              // .
+        || c == 58              // : (IPv6)
+
+def validateNormalizedHost(rawHost: String): Option String = {
+    let h0 = toLowerAscii(strTrim(rawHost));
+    // Strip trailing dot on FQDN if present
+    let h1 = if (strLen(h0) > 1 && strEndsWith(h0, ".")) {
+        strSlice(h0, 0, strLen(h0) - 1)
+    } else {
+        h0
+    };
+    let n = strLen(h1);
+    if (n == 0 || n > 253) {
+        None
+    } else if (strStartsWith(h1, "*.")) {
+        let suffix = strSlice(h1, 2, n);
+        match validateNormalizedHost(suffix) {
+            Some(validSuffix) if (strContains(validSuffix, ".")) -> Some("*." + validSuffix),
+            _ -> None,
+        }
+    } else if (strStartsWith(h1, "[") && strEndsWith(h1, "]") && n >= 4) {
+        let inner = strSlice(h1, 1, n - 1);
+        let ok = cell true;
+        let i = cell 0;
+        let m = strLen(inner);
+        while (@i < m && @ok) {
+            let c = strByteAt(inner, @i) & 255;
+            if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || c == 58)) {
+                ok <- false
+            };
+            i <- @i + 1
+        };
+        if (@ok && strContains(inner, ":")) Some(inner) else None
+    } else {
+        // Reject leading/trailing dots/hyphens or consecutive dots or invalid chars
+        let first = strByteAt(h1, 0) & 255;
+        let last = strByteAt(h1, n - 1) & 255;
+        if (first == 46 || last == 46 || first == 45 || last == 45 || strContains(h1, "..")) {
+            None
+        } else {
+            let ok = cell true;
+            let i = cell 0;
+            while (@i < n && @ok) {
+                let c = strByteAt(h1, @i) & 255;
+                if (!isValidHostChar(c)) {
+                    ok <- false
+                };
+                i <- @i + 1
+            };
+            if (@ok) Some(h1) else None
+        }
+    }
+}
+
+/// Normalize a bare host or wildcard host pattern (e.g. `"GitHub.com"` -> `Some("github.com")`,
+/// `"*.stripe.com"` -> `Some("*.stripe.com")`). Also accepts full URLs cleanly.
+pub def normalizeAllowedHost(raw: String): Option String =
+    extractAllowedHostFromUri(raw)
+
+/// Extract a normalized lowercase hostname (or `*.domain` wildcard) from a Bitwarden/web URI.
+/// Returns `None` for non-host app schemes (`androidapp://`, `iosapp://`, `mailto:`, `javascript:`),
+/// regex patterns, or invalid hostnames.
+pub def extractAllowedHostFromUri(rawUri: String): Option String = {
+    let trimmed = strTrim(rawUri);
+    if (trimmed == "") {
+        None
+    } else {
+        let lower = toLowerAscii(trimmed);
+        // Check for explicit scheme `scheme://...`
+        let schemeSep = findSubstrIdx(lower, "://");
+        let afterSchemeOpt = if (schemeSep >= 0) {
+            let scheme = strSlice(lower, 0, schemeSep);
+            if (isAllowedUriScheme(scheme)) {
+                Some(strSlice(lower, schemeSep + 3, strLen(lower)))
+            } else {
+                None
+            }
+        } else {
+            // Reject non-hierarchical schemes like `mailto:foo@bar` or `javascript:...` or `data:...`
+            // while still allowing `host:port` (where everything after `:` before `/` is digits).
+            match strIndexOfByte(lower, 58, 0) { // ':'
+                Some(colonIdx) -> {
+                    let slashIdx = match strIndexOfByte(lower, 47, 0) { Some(si) -> si, None -> strLen(lower) };
+                    if (colonIdx < slashIdx) {
+                        let afterColon = strSlice(lower, colonIdx + 1, slashIdx);
+                        // Check if it looks like IPv6 `[...]` or numeric `:port`
+                        if (strStartsWith(lower, "[")) {
+                            Some(lower)
+                        } else if (strLen(afterColon) > 0) {
+                            let allDigits = cell true;
+                            let k = cell 0;
+                            while (@k < strLen(afterColon) && @allDigits) {
+                                let ch = strByteAt(afterColon, @k) & 255;
+                                if (ch < 48 || ch > 57) { allDigits <- false };
+                                k <- @k + 1
+                            };
+                            if (@allDigits) Some(lower) else None
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(lower)
+                    }
+                },
+                None -> Some(lower),
+            }
+        };
+        match afterSchemeOpt {
+            None -> None,
+            Some(rest) -> {
+                // Cut authority at first `/`, `?`, or `#`
+                let rlen = strLen(rest);
+                let endAuth = cell rlen;
+                let i = cell 0;
+                while (@i < rlen && @endAuth == rlen) {
+                    let ch = strByteAt(rest, @i) & 255;
+                    if (ch == 47 || ch == 63 || ch == 35) { // '/', '?', '#'
+                        endAuth <- @i
+                    };
+                    i <- @i + 1
+                };
+                let auth0 = strSlice(rest, 0, @endAuth);
+                // Strip optional `user:pass@` userinfo (take substring after last `@`)
+                let atPos = cell (-1);
+                let j = cell 0;
+                while (@j < strLen(auth0)) {
+                    if (strByteAt(auth0, @j) == 64) { atPos <- @j };
+                    j <- @j + 1
+                };
+                let auth1 = if (@atPos >= 0) strSlice(auth0, @atPos + 1, strLen(auth0)) else auth0;
+                // Handle bracketed IPv6 `[::1]:8080` vs standard `host:port`
+                let hostPart = if (strStartsWith(auth1, "[")) {
+                    match strIndexOfByte(auth1, 93, 0) { // ']'
+                        Some(closeIdx) -> strSlice(auth1, 0, closeIdx + 1),
+                        None -> "",
+                    }
+                } else {
+                    match strIndexOfByte(auth1, 58, 0) { // ':'
+                        Some(cIdx) -> strSlice(auth1, 0, cIdx),
+                        None -> auth1,
+                    }
+                };
+                validateNormalizedHost(hostPart)
+            },
+        }
+    }
+}
+
+/// Extract normalized, deduplicated `allowed_hosts` from a list of URIs or host strings.
+pub def extractAllowedHostsFromUris(uris: List String): List String = {
+    let acc = cell Nil;
+    for u in uris {
+        match extractAllowedHostFromUri(u) {
+            Some(h) -> if (!listAny(@acc, (e: String) -> e == h)) {
+                acc <- Cons(h, @acc)
+            },
+            None -> (),
+        }
+    };
+    listRev(@acc)
+}
+
+/// Check whether `targetHost` (a hostname or URL) is permitted by `allowedHosts`.
+/// Supports exact matches and wildcard patterns (`*.example.com` matches `api.example.com`
+/// and `a.b.example.com`, but NOT `example.com` itself or `evil-example.com`).
+/// Fails closed when `allowedHosts` is empty or `targetHost` is invalid.
+pub def isHostAllowed(allowedHosts: List String, targetHost: String): Bool =
+    match extractAllowedHostFromUri(targetHost) {
+        None -> false,
+        Some(target) -> listAny(allowedHosts, (patRaw: String) ->
+            match validateNormalizedHost(patRaw) {
+                None -> false,
+                Some(pat) ->
+                    if (pat == target) {
+                        true
+                    } else if (strStartsWith(pat, "*.")) {
+                        let base = strSlice(pat, 2, strLen(pat));
+                        let suffix = "." + base;
+                        strLen(target) > strLen(suffix) && strEndsWith(target, suffix)
+                    } else {
+                        false
+                    },
+            }
+        ),
+    }
+
+/// Check whether a `SecretMeta` allows use on `targetHost`.
+pub def isSecretAllowedForHost(meta: SecretMeta, targetHost: String): Bool =
+    isHostAllowed(meta.allowedHosts, targetHost)

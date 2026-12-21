@@ -1,0 +1,375 @@
+/// Bitwarden / Vaultwarden (`bw` CLI) pluggable SecretProvider (`vault.bitwarden`):
+/// - Minimum-privilege scope filtering by `folder`/`folders` or `collection`/`collections`
+///   (unauthorized items are completely invisible to `listMeta`, `getField`, and `getTotp`).
+/// - Automatic `allowed_hosts` extraction from Bitwarden `login.uris` (skipping `match == 4` regex
+///   and `match == 5` never-match entries).
+/// - `BW_SESSION` hosted strictly by the Loom host process (env var or macOS Keychain),
+///   passed only via child `cmdEnv` (never CLI argv) and scrubbed from all error messages.
+
+use std.codec.{VArr, VInt, VObj, VStr, Value}
+use std.control.{findMap}
+use std.list.{listAny, listFilter, listLen, listMap, listRev}
+use std.str.{intToStr, strContains, strTrim}
+use sys.env.{getEnv}
+use sys.proc.{Exited, Null, Output, Piped, cmdEnv, cmdOwnGroup, cmdStdio, command, runTimeout}
+use json_sdr.{parse as jsonParse}
+use store.{valField, valInt, valStr, valStrList}
+use types.{VaultProviderConfig}
+use util.{listFilterMap, stripChildEnvVars, stripSidraThreadEnv, toLowerAscii}
+use vault.local.{readMacOsKeychainSecret}
+use vault.core.{SecretMeta, SecretProvider, SecretValue, dedupNonEmpty, extractAllowedHostsFromUris, makeSecretValue, sanitizeVaultError}
+
+/// Resolved Bitwarden authorization scope (resolved folder IDs and/or collection IDs).
+data BwResolvedScope {
+    allowAll: Bool,
+    allowedFolderIds: List String,
+    allowedCollectionIds: List String,
+}
+
+def resolveBitwardenSession(cfg: VaultProviderConfig): (String, List String) = {
+    let envName = if (strTrim(cfg.sessionEnv) != "") strTrim(cfg.sessionEnv) else "BW_SESSION";
+    let fromEnv = match getEnv(envName) {
+        Some(v) -> strTrim(v),
+        None -> "",
+    };
+    if (fromEnv != "") {
+        (fromEnv, [fromEnv])
+    } else if (strTrim(cfg.sessionKeychainService) != "") {
+        match readMacOsKeychainSecret(cfg.sessionKeychainService, cfg.sessionKeychainAccount) {
+            Ok(Some(v)) if (strTrim(v) != "") -> (strTrim(v), [strTrim(v)]),
+            _ -> ("", Nil),
+        }
+    } else {
+        ("", Nil)
+    }
+}
+
+def isLockedMessage(msg: String): Bool = {
+    let low = toLowerAscii(msg);
+    strContains(low, "vault is locked")
+        || strContains(low, "not logged in")
+        || strContains(low, "unauthenticated")
+        || strContains(low, "master password")
+        || strContains(low, "invalid session")
+}
+
+def formatLockedError(cfg: VaultProviderConfig): String = {
+    let envName = if (strTrim(cfg.sessionEnv) != "") strTrim(cfg.sessionEnv) else "BW_SESSION";
+    let kcHint = if (strTrim(cfg.sessionKeychainService) != "") {
+        " or store it in macOS Keychain service `" + strTrim(cfg.sessionKeychainService) + "`"
+    } else {
+        ""
+    };
+    "bitwarden vault is locked or unauthenticated: run `bw unlock --raw` and set `" + envName + "`" + kcHint
+}
+
+/// Execute `bw <args...> --nointeraction` with `BW_SESSION` passed ONLY via environment variable.
+def runBwCli(cfg: VaultProviderConfig, args: List String): Result String String = {
+    let bin = if (strTrim(cfg.bwBin) != "") strTrim(cfg.bwBin) else "bw";
+    let timeoutMs = if (cfg.timeoutMs >= 1000) cfg.timeoutMs else 15000;
+    let (sessionTok, redactTokens) = resolveBitwardenSession(cfg);
+    let fullArgs = std.list.listAppend(args, ["--nointeraction"]);
+    let base0 = cmdStdio(cmdOwnGroup(command(bin, fullArgs), true), Null, Piped, Piped);
+    let base1 = stripSidraThreadEnv(base0);
+    let cmd = if (sessionTok != "") {
+        cmdEnv(base1, [("BW_SESSION", sessionTok)])
+    } else {
+        stripChildEnvVars(base1, ["BW_SESSION"])
+    };
+    match runTimeout(cmd, timeoutMs) {
+        Err(e) -> Err("bitwarden CLI `" + bin + "` launch failed: " + sanitizeVaultError(e, redactTokens)),
+        Ok(None) -> Err("bitwarden CLI `" + bin + "` timed out after " + intToStr(timeoutMs) + "ms"),
+        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> Ok(stdout),
+        Ok(Some(Output { status: Exited(code), stdout, stderr })) -> {
+            let combined = strTrim(stderr) + (if (strTrim(stdout) != "") " " + strTrim(stdout) else "");
+            if (isLockedMessage(combined) || sessionTok == "") {
+                Err(formatLockedError(cfg))
+            } else {
+                let clean = sanitizeVaultError(combined, redactTokens);
+                Err("bitwarden CLI exited " + intToStr(code) + (if (clean != "") ": " + clean else ""))
+            }
+        },
+        Ok(Some(Output { status: _, stdout: _, stderr })) ->
+            Err("bitwarden CLI terminated by signal: " + sanitizeVaultError(stderr, redactTokens)),
+    }
+}
+
+def parseBwJson(raw: String, label: String): Result Value String =
+    match jsonParse(strTrim(raw)) {
+        Ok(v) -> Ok(v),
+        Err(e) -> Err("failed to parse bitwarden " + label + " JSON: " + e),
+    }
+
+def resolveMatchingIds(entries: List Value, wanted: List String): List String = {
+    let acc = cell Nil;
+    for entry in entries {
+        let eid = strTrim(valStr(entry, "id", ""));
+        let ename = strTrim(valStr(entry, "name", ""));
+        if (eid != "") {
+            let matched = listAny(wanted, (w: String) -> {
+                let tw = strTrim(w);
+                tw != "" && (tw == eid || tw == ename)
+            });
+            if (matched && !listAny(@acc, (x: String) -> x == eid)) {
+                acc <- Cons(eid, @acc)
+            }
+        }
+    };
+    listRev(@acc)
+}
+
+def resolveBwScope(cfg: VaultProviderConfig): Result BwResolvedScope String = {
+    let hasFolders = match cfg.folders { Nil -> false, Cons(_, _) -> true };
+    let hasColls = match cfg.collections { Nil -> false, Cons(_, _) -> true };
+    if (!hasFolders && !hasColls) {
+        if (cfg.allowAll) {
+            Ok(BwResolvedScope { allowAll: true, allowedFolderIds: Nil, allowedCollectionIds: Nil })
+        } else {
+            Err("bitwarden provider `" + cfg.name + "` requires at least one `folder` or `collection` scope (or explicit `allow_all = true`)")
+        }
+    } else {
+        let folderIds = if (hasFolders) {
+            let raw = runBwCli(cfg, ["list", "folders"])?;
+            match parseBwJson(raw, "folders")? {
+                VArr(items) -> resolveMatchingIds(items, cfg.folders),
+                _ -> Err("unexpected bitwarden folders response (expected JSON array)")?,
+            }
+        } else {
+            Nil
+        };
+        let collIds = if (hasColls) {
+            let raw = runBwCli(cfg, ["list", "collections"])?;
+            match parseBwJson(raw, "collections")? {
+                VArr(items) -> resolveMatchingIds(items, cfg.collections),
+                _ -> Err("unexpected bitwarden collections response (expected JSON array)")?,
+            }
+        } else {
+            Nil
+        };
+        Ok(BwResolvedScope {
+            allowAll: false,
+            allowedFolderIds: folderIds,
+            allowedCollectionIds: collIds,
+        })
+    }
+}
+
+def bwItemMatchesScope(item: Value, scope: BwResolvedScope): Bool =
+    if (scope.allowAll) {
+        true
+    } else {
+        let fid = strTrim(valStr(item, "folderId", ""));
+        let folderOk = fid != "" && listAny(scope.allowedFolderIds, (x: String) -> x == fid);
+        let itemColls = valStrList(item, "collectionIds");
+        let collOk = listAny(itemColls, (cid: String) ->
+            listAny(scope.allowedCollectionIds, (x: String) -> x == cid)
+        );
+        folderOk || collOk
+    }
+
+/// Extract `allowed_hosts` from a Bitwarden item's `login.uris` array.
+/// Skips `match == 4` (regex) and `match == 5` (never autofill) entries.
+pub def extractBitwardenItemAllowedHosts(item: Value): List String =
+    match valField(item, "login") {
+        Some(loginObj) -> match valField(loginObj, "uris") {
+            Some(VArr(uriEntries)) -> {
+                let rawUris = listFilterMap(uriEntries, (uObj: Value) -> {
+                    let matchType = valInt(uObj, "match", 0);
+                    if (matchType == 4 || matchType == 5) {
+                        None
+                    } else {
+                        let u = strTrim(valStr(uObj, "uri", ""));
+                        if (u != "") Some(u) else None
+                    }
+                });
+                extractAllowedHostsFromUris(rawUris)
+            },
+            _ -> Nil,
+        },
+        None -> Nil,
+    }
+
+/// Convert one raw Bitwarden item JSON object into strictly secret-free `SecretMeta`.
+/// Secret values (`password`, `username`, custom field `value`, `notes`, `totp` seed) are NEVER copied.
+pub def bitwardenItemToMeta(providerName: String, item: Value): Option SecretMeta = {
+    let id = strTrim(valStr(item, "id", ""));
+    if (id == "") {
+        None
+    } else {
+        let name0 = strTrim(valStr(item, "name", ""));
+        let label = if (name0 != "") name0 else id;
+        let fieldNamesRev = cell Nil;
+        let hasTotp = cell false;
+        match valField(item, "login") {
+            Some(loginObj) -> {
+                if (strTrim(valStr(loginObj, "username", "")) != "") {
+                    fieldNamesRev <- Cons("username", @fieldNamesRev)
+                };
+                if (strTrim(valStr(loginObj, "password", "")) != "") {
+                    fieldNamesRev <- Cons("password", @fieldNamesRev)
+                };
+                if (strTrim(valStr(loginObj, "totp", "")) != "") {
+                    hasTotp <- true
+                }
+            },
+            None -> (),
+        };
+        match valField(item, "fields") {
+            Some(VArr(customFields)) -> {
+                for fObj in customFields {
+                    let fn = strTrim(valStr(fObj, "name", ""));
+                    if (fn != "") {
+                        fieldNamesRev <- Cons(fn, @fieldNamesRev)
+                    }
+                }
+            },
+            _ -> (),
+        };
+        if (strTrim(valStr(item, "notes", "")) != "") {
+            fieldNamesRev <- Cons("notes", @fieldNamesRev)
+        };
+        Some(SecretMeta {
+            id: id,
+            provider: providerName,
+            label: label,
+            fields: dedupNonEmpty(listRev(@fieldNamesRev)),
+            allowedHosts: extractBitwardenItemAllowedHosts(item),
+            hasTotp: @hasTotp,
+        })
+    }
+}
+
+def extractBitwardenField(item: Value, field: String): Option String = {
+    let target = strTrim(field);
+    let low = toLowerAscii(target);
+    let loginVal = (key: String) -> match valField(item, "login") {
+        Some(loginObj) -> match valField(loginObj, key) {
+            Some(VStr(s)) if (s != "") -> Some(s),
+            _ -> None,
+        },
+        None -> None,
+    };
+    if (low == "username") {
+        loginVal("username")
+    } else if (low == "password") {
+        loginVal("password")
+    } else if (low == "notes") {
+        match valField(item, "notes") {
+            Some(VStr(s)) if (s != "") -> Some(s),
+            _ -> None,
+        }
+    } else {
+        match valField(item, "fields") {
+            Some(VArr(customFields)) -> {
+                let exact = findMap(customFields, (fObj: Value) ->
+                    if (strTrim(valStr(fObj, "name", "")) == target) {
+                        match valField(fObj, "value") {
+                            Some(VStr(v)) -> Some(v),
+                            _ -> None,
+                        }
+                    } else {
+                        None
+                    }
+                );
+                match exact {
+                    Some(v) -> Some(v),
+                    None -> findMap(customFields, (fObj: Value) ->
+                        if (toLowerAscii(strTrim(valStr(fObj, "name", ""))) == low) {
+                            match valField(fObj, "value") {
+                                Some(VStr(v)) -> Some(v),
+                                _ -> None,
+                            }
+                        } else {
+                            None
+                        }
+                    ),
+                }
+            },
+            _ -> None,
+        }
+    }
+}
+
+def bwListMetaImpl(cfg: VaultProviderConfig): Result (List SecretMeta) String = {
+    let scope = resolveBwScope(cfg)?;
+    let noMatchPossible = !scope.allowAll
+        && listLen(scope.allowedFolderIds) == 0
+        && listLen(scope.allowedCollectionIds) == 0;
+    if (noMatchPossible) {
+        Ok(Nil)
+    } else {
+        let listArgs = match (scope.allowAll, scope.allowedFolderIds, scope.allowedCollectionIds) {
+            (false, Cons(singleFid, Nil), Nil) -> ["list", "items", "--folderid", singleFid],
+            (false, Nil, Cons(singleCid, Nil)) -> ["list", "items", "--collectionid", singleCid],
+            _ -> ["list", "items"],
+        };
+        let raw = runBwCli(cfg, listArgs)?;
+        match parseBwJson(raw, "items")? {
+            VArr(items) -> {
+                let authorized = listFilter(items, (it: Value) -> bwItemMatchesScope(it, scope));
+                Ok(listFilterMap(authorized, (it: Value) -> bitwardenItemToMeta(cfg.name, it)))
+            },
+            _ -> Err("unexpected bitwarden items response (expected JSON array)"),
+        }
+    }
+}
+
+def bwGetAuthorizedItem(cfg: VaultProviderConfig, rawId: String): Result Value String = {
+    let id = strTrim(rawId);
+    if (id == "") {
+        Err("secret id is required")
+    } else {
+        let scope = resolveBwScope(cfg)?;
+        let noMatchPossible = !scope.allowAll
+            && listLen(scope.allowedFolderIds) == 0
+            && listLen(scope.allowedCollectionIds) == 0;
+        if (noMatchPossible) {
+            Err("bitwarden item not found or outside authorized scope: " + id)
+        } else {
+            let raw = runBwCli(cfg, ["get", "item", id])?;
+            let item = parseBwJson(raw, "item")?;
+            if (!bwItemMatchesScope(item, scope)) {
+                Err("bitwarden item not found or outside authorized scope: " + id)
+            } else {
+                Ok(item)
+            }
+        }
+    }
+}
+
+/// Construct a pluggable `SecretProvider` backed by Bitwarden / Vaultwarden CLI (`bw`).
+pub def makeBitwardenSecretProvider(cfg: VaultProviderConfig): SecretProvider = SecretProvider {
+    name: cfg.name,
+    kind: "bitwarden",
+    listMeta: () -> bwListMetaImpl(cfg),
+    getField: (id: String, field: String) -> {
+        let targetField = strTrim(field);
+        if (targetField == "") {
+            Err("field name is required")
+        } else {
+            let item = bwGetAuthorizedItem(cfg, id)?;
+            match extractBitwardenField(item, targetField) {
+                Some(v) -> Ok(makeSecretValue(v)),
+                None -> Err("field `" + targetField + "` not found on bitwarden item `" + strTrim(id) + "`"),
+            }
+        }
+    },
+    getTotp: (id: String) -> {
+        let item = bwGetAuthorizedItem(cfg, id)?;
+        let hasTotp = match valField(item, "login") {
+            Some(loginObj) -> strTrim(valStr(loginObj, "totp", "")) != "",
+            None -> false,
+        };
+        if (!hasTotp) {
+            Err("bitwarden item `" + strTrim(id) + "` has no TOTP configured")
+        } else {
+            let raw = runBwCli(cfg, ["get", "totp", strTrim(id)])?;
+            let code = strTrim(raw);
+            if (code == "") {
+                Err("bitwarden returned empty TOTP code for item `" + strTrim(id) + "`")
+            } else {
+                Ok(makeSecretValue(code))
+            }
+        }
+    },
+}
