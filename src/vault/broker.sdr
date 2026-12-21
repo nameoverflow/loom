@@ -1,0 +1,875 @@
+/// Host-side HTTP Credential Broker (`vault.broker`):
+/// - Resolves `vault:<id>:<field>` / `vault:<id>:totp` / `{{vault:...}}` placeholders and
+///   optional structured `auth` config (`bearer` / `basic` / `header` / `query` + optional `totp_header`).
+/// - Enforces strict `allowed_hosts` allowlist via `registryGetFieldForHost` / `registryGetTotpForHost`
+///   BEFORE any network I/O.
+/// - Passes resolved URL, headers, and body to `curl -K -` via stdin pipe (ZERO secrets in CLI argv / `ps`).
+/// - Manually drives redirect hops (up to 5) WITHOUT `curl -L` and strips ALL sensitive / Vault-injected
+///   headers & credentials on any cross-host redirect or HTTPS->HTTP downgrade.
+/// - Registers every injected secret (raw + URL-encoded + Base64 + Basic Auth Base64 + JSON-escaped)
+///   into `vault.redact` BEFORE sending and redacts both responses and errors on return.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{VObj, Value}
+use std.conc.{await, spawn}
+use std.list.{listAny, listAppend, listFilter, listLen, listMap, listRev}
+use std.str.{intToStr, parseInt, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.proc.{Exited, Piped, SigKill, Signaled, childSignal, childStderr, childStdin, childStdout, childWait, childWaitTimeout, cmdOwnGroup, cmdStdio, command, pipeClose, pipeReadAll, pipeWrite, spawn as procSpawn}
+use dev_tools.{httpRequestTool, isLoopbackHttpUrl}
+use store.{valField, valStr}
+use types.{LoomConfig}
+use util.{findSubstrIdx, stripSidraThreadEnv, toLowerAscii}
+use vault.core.{exposeSecretForHost, extractAllowedHostFromUri}
+use vault.redact.{base64EncodeString, redactActiveSecrets, registerBasicAuthForRedaction, registerSecretForRedaction, urlEncodeComponent}
+use vault.registry.{VaultRegistry, buildVaultRegistryForConfig, registryGetFieldForHost, registryGetTotpForHost}
+
+/// Optional structured authentication block for `http_request` / `loom_http_request`.
+pub data BrokerAuthConfig {
+    authType: String,
+    secretId: String,
+    field: String,
+    usernameField: String,
+    passwordField: String,
+    headerName: String,
+    queryParam: String,
+    totpHeader: String,
+} : Eq
+
+pub def emptyBrokerAuth(): BrokerAuthConfig = BrokerAuthConfig {
+    authType: "",
+    secretId: "",
+    field: "",
+    usernameField: "username",
+    passwordField: "password",
+    headerName: "",
+    queryParam: "",
+    totpHeader: "",
+}
+
+/// Parse optional structured `auth` JSON object from tool arguments.
+pub def parseBrokerAuthFromValue(v: Value): Option BrokerAuthConfig = match v {
+    VObj(_) -> {
+        let aType = toLowerAscii(strTrim(valStr(v, "type", valStr(v, "kind", ""))));
+        let sid = strTrim(valStr(v, "secret_id", valStr(v, "id", "")));
+        if (aType == "" && sid == "") {
+            None
+        } else {
+            let uField0 = strTrim(valStr(v, "username_field", "username"));
+            let pField0 = strTrim(valStr(v, "password_field", "password"));
+            Some(BrokerAuthConfig {
+                authType: aType,
+                secretId: sid,
+                field: strTrim(valStr(v, "field", "")),
+                usernameField: if (uField0 != "") uField0 else "username",
+                passwordField: if (pField0 != "") pField0 else "password",
+                headerName: strTrim(valStr(v, "header_name", valStr(v, "header", ""))),
+                queryParam: strTrim(valStr(v, "query_param", valStr(v, "param", ""))),
+                totpHeader: strTrim(valStr(v, "totp_header", "")),
+            })
+        }
+    },
+    _ -> None,
+}
+
+/// Input specification for a brokered HTTP request.
+pub data BrokerHttpRequest {
+    method: String,
+    url: String,
+    headers: List (String, String),
+    body: String,
+    timeoutMs: Int,
+    auth: Option BrokerAuthConfig,
+    scopeKey: String,
+}
+
+// ---------------------------------------------------------------------------
+// Vault Reference Parsing & Host-Checked Secret Resolution
+// ---------------------------------------------------------------------------
+
+def isVaultRefChar(c: Int): Bool =
+    (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || (c >= 48 && c <= 57)
+        || c == 45  // '-'
+        || c == 46  // '.'
+        || c == 47  // '/'
+        || c == 58  // ':'
+        || c == 95  // '_'
+
+/// Parse `"<id>:<field>"` from the suffix right after `"vault:"`.
+def splitVaultIdAndField(specRaw: String): Result (String, String) String = {
+    let spec = strTrim(specRaw);
+    match strIndexOfByte(spec, 58, 0) { // ':'
+        None -> Err("invalid vault reference `vault:" + spec + "` (expected `vault:<id>:<field>` or `vault:<id>:totp`)"),
+        Some(idx) -> {
+            let sid = strTrim(strSlice(spec, 0, idx));
+            let field = strTrim(strSlice(spec, idx + 1, strLen(spec)));
+            if (sid == "" || field == "") {
+                Err("invalid vault reference `vault:" + spec + "` (empty secret id or field)")
+            } else {
+                Ok((sid, field))
+            }
+        },
+    }
+}
+
+/// Resolve a single `vault:<id>:<field>` or `vault:<id>:totp` reference against `targetHost`,
+/// enforcing `allowed_hosts` and registering the resolved secret in `vault.redact`.
+def resolveVaultRefForHost(
+    reg: VaultRegistry,
+    scopeKey: String,
+    targetHost: String,
+    spec: String
+): Result String String = {
+    let (sid, field) = splitVaultIdAndField(spec)?;
+    let sv = if (toLowerAscii(field) == "totp") {
+        registryGetTotpForHost(reg, sid, targetHost)?
+    } else {
+        registryGetFieldForHost(reg, sid, field, targetHost)?
+    };
+    let raw = exposeSecretForHost(sv);
+    registerSecretForRedaction(scopeKey, raw);
+    Ok(raw)
+}
+
+/// Resolve `Basic vault:<id>` or `Basic vault:<id>:<userField>:<passField>` into `"Basic <base64>"`.
+def resolveBasicShorthand(
+    reg: VaultRegistry,
+    scopeKey: String,
+    targetHost: String,
+    restSpec: String
+): Result String String = {
+    let trimmed = strTrim(restSpec);
+    let parts = strSplitChar(trimmed, ':');
+    let (sid, uField, pField) = match parts {
+        Cons(id0, Nil) -> (strTrim(id0), "username", "password"),
+        Cons(id0, Cons(uf, Cons(pf, Nil))) -> (strTrim(id0), strTrim(uf), strTrim(pf)),
+        _ -> Err("invalid Basic vault reference `vault:" + trimmed + "` (expected `vault:<id>` or `vault:<id>:<user_field>:<pass_field>`)")?,
+    };
+    if (sid == "" || uField == "" || pField == "") {
+        Err("invalid Basic vault reference: secret id and field names must be non-empty")
+    } else {
+        let uSv = registryGetFieldForHost(reg, sid, uField, targetHost)?;
+        let pSv = if (toLowerAscii(pField) == "totp") {
+            registryGetTotpForHost(reg, sid, targetHost)?
+        } else {
+            registryGetFieldForHost(reg, sid, pField, targetHost)?
+        };
+        let uRaw = exposeSecretForHost(uSv);
+        let pRaw = exposeSecretForHost(pSv);
+        registerSecretForRedaction(scopeKey, uRaw);
+        registerBasicAuthForRedaction(scopeKey, uRaw, pRaw);
+        Ok("Basic " + base64EncodeString(uRaw + ":" + pRaw))
+    }
+}
+
+/// Replace all `{{vault:<id>:<field>}}` templates in `input`, optionally URL-encoding each injected value.
+/// Returns `(resolvedText, didInject)`.
+def resolveBracedTemplates(
+    reg: VaultRegistry,
+    scopeKey: String,
+    targetHost: String,
+    input: String,
+    urlEncodeValues: Bool
+): Result (String, Bool) String = {
+    if (!strContains(input, "{{vault:")) {
+        Ok((input, false))
+    } else {
+        let b = bytesNew();
+        let rest = cell input;
+        let injected = cell false;
+        let errOpt: Cell (Option String) = cell None;
+        let done = cell false;
+        while (!@done && @errOpt == None) {
+            let cur = @rest;
+            let start = findSubstrIdx(cur, "{{vault:");
+            if (start < 0) {
+                let _ = bytesPushStr(b, cur);
+                done <- true
+            } else {
+                if (start > 0) {
+                    let _ = bytesPushStr(b, strSlice(cur, 0, start));
+                    ()
+                };
+                let afterOpen = strSlice(cur, start + 8, strLen(cur));
+                let closeIdx = findSubstrIdx(afterOpen, "}}");
+                if (closeIdx < 0) {
+                    errOpt <- Some("unclosed `{{vault:...}}` placeholder")
+                } else {
+                    let spec = strSlice(afterOpen, 0, closeIdx);
+                    match resolveVaultRefForHost(reg, scopeKey, targetHost, spec) {
+                        Err(e) -> errOpt <- Some(e),
+                        Ok(val) -> {
+                            let effVal = if (urlEncodeValues) urlEncodeComponent(val) else val;
+                            let _ = bytesPushStr(b, effVal);
+                            injected <- true;
+                            rest <- strSlice(afterOpen, closeIdx + 2, strLen(afterOpen))
+                        },
+                    }
+                }
+            }
+        };
+        match @errOpt {
+            Some(e) -> Err(e),
+            None -> Ok((bytesToString(b), @injected)),
+        }
+    }
+}
+
+/// Replace bare `vault:<id>:<field>` tokens in a header or query string, optionally URL-encoding values.
+/// Returns `(resolvedText, didInject)`.
+def resolveBareVaultRefs(
+    reg: VaultRegistry,
+    scopeKey: String,
+    targetHost: String,
+    input: String,
+    urlEncodeValues: Bool
+): Result (String, Bool) String = {
+    if (!strContains(input, "vault:")) {
+        Ok((input, false))
+    } else {
+        let b = bytesNew();
+        let rest = cell input;
+        let injected = cell false;
+        let errOpt: Cell (Option String) = cell None;
+        let done = cell false;
+        while (!@done && @errOpt == None) {
+            let cur = @rest;
+            let start = findSubstrIdx(cur, "vault:");
+            if (start < 0) {
+                let _ = bytesPushStr(b, cur);
+                done <- true
+            } else {
+                // Only treat as a bare reference at string start or right after a delimiter (` `, `=`, `:`, `,`, `&`, `?`)
+                let validBoundary = if (start == 0) {
+                    true
+                } else {
+                    let prev = strByteAt(cur, start - 1) & 255;
+                    prev == 32 || prev == 61 || prev == 58 || prev == 44 || prev == 38 || prev == 63 || prev == 9
+                };
+                if (!validBoundary) {
+                    let _ = bytesPushStr(b, strSlice(cur, 0, start + 6));
+                    rest <- strSlice(cur, start + 6, strLen(cur))
+                } else {
+                    if (start > 0) {
+                        let _ = bytesPushStr(b, strSlice(cur, 0, start));
+                        ()
+                    };
+                    let after = strSlice(cur, start + 6, strLen(cur));
+                    let alen = strLen(after);
+                    let end = cell 0;
+                    while (@end < alen && isVaultRefChar(strByteAt(after, @end) & 255)) {
+                        end <- @end + 1
+                    };
+                    let spec = strSlice(after, 0, @end);
+                    match resolveVaultRefForHost(reg, scopeKey, targetHost, spec) {
+                        Err(e) -> errOpt <- Some(e),
+                        Ok(val) -> {
+                            let effVal = if (urlEncodeValues) urlEncodeComponent(val) else val;
+                            let _ = bytesPushStr(b, effVal);
+                            injected <- true;
+                            rest <- strSlice(after, @end, alen)
+                        },
+                    }
+                }
+            }
+        };
+        match @errOpt {
+            Some(e) -> Err(e),
+            None -> Ok((bytesToString(b), @injected)),
+        }
+    }
+}
+
+/// Resolve vault placeholders in a single HTTP header `(name, value)`.
+/// Special-cases `Authorization: Basic vault:...` and `Authorization: Basic {{vault:...}}:{{vault:...}}`
+/// so Basic Auth payloads are Base64-encoded and registered in `vault.redact`.
+def resolveHeaderValue(
+    reg: VaultRegistry,
+    scopeKey: String,
+    targetHost: String,
+    headerName: String,
+    rawVal: String
+): Result (String, Bool) String = {
+    let lowName = toLowerAscii(strTrim(headerName));
+    let trimmedVal = strTrim(rawVal);
+    let lowVal = toLowerAscii(trimmedVal);
+    if (lowName == "authorization" && strStartsWith(lowVal, "basic ")) {
+        let afterBasic = strTrim(strSlice(trimmedVal, 6, strLen(trimmedVal)));
+        if (strStartsWith(afterBasic, "vault:")) {
+            let res = resolveBasicShorthand(reg, scopeKey, targetHost, strSlice(afterBasic, 6, strLen(afterBasic)))?;
+            Ok((res, true))
+        } else if (strContains(afterBasic, "{{vault:") || strContains(afterBasic, "vault:")) {
+            let (s1, inj1) = resolveBracedTemplates(reg, scopeKey, targetHost, afterBasic, false)?;
+            let (s2, inj2) = resolveBareVaultRefs(reg, scopeKey, targetHost, s1, false)?;
+            if (inj1 || inj2) {
+                match strIndexOfByte(s2, 58, 0) { // ':' -> raw user:pass, Base64 encode it!
+                    Some(cIdx) -> {
+                        let u = strSlice(s2, 0, cIdx);
+                        let p = strSlice(s2, cIdx + 1, strLen(s2));
+                        registerBasicAuthForRedaction(scopeKey, u, p);
+                        Ok(("Basic " + base64EncodeString(s2), true))
+                    },
+                    None -> Ok(("Basic " + s2, true)),
+                }
+            } else {
+                Ok((rawVal, false))
+            }
+        } else {
+            Ok((rawVal, false))
+        }
+    } else {
+        let (s1, inj1) = resolveBracedTemplates(reg, scopeKey, targetHost, rawVal, false)?;
+        let (s2, inj2) = resolveBareVaultRefs(reg, scopeKey, targetHost, s1, false)?;
+        Ok((s2, inj1 || inj2))
+    }
+}
+
+/// Resolve vault placeholders ONLY inside the URL's query string (`?...`), rejecting any `vault:`
+/// placeholder in the scheme/authority/path portion to prevent SSRF host substitution.
+def resolveUrlQueryPlaceholders(
+    reg: VaultRegistry,
+    scopeKey: String,
+    targetHost: String,
+    url: String
+): Result (String, Bool) String = {
+    match strIndexOfByte(url, 63, 0) { // '?'
+        None -> {
+            if (strContains(url, "vault:")) {
+                Err("vault placeholders in URLs are only allowed in query parameters, not host or path")
+            } else {
+                Ok((url, false))
+            }
+        },
+        Some(qIdx) -> {
+            let base = strSlice(url, 0, qIdx);
+            if (strContains(base, "vault:")) {
+                Err("vault placeholders in URLs are only allowed in query parameters, not host or path")
+            } else {
+                let tail = strSlice(url, qIdx + 1, strLen(url));
+                let (queryPart, fragPart) = match strIndexOfByte(tail, 35, 0) { // '#'
+                    Some(fIdx) -> (strSlice(tail, 0, fIdx), strSlice(tail, fIdx, strLen(tail))),
+                    None -> (tail, ""),
+                };
+                let (q1, inj1) = resolveBracedTemplates(reg, scopeKey, targetHost, queryPart, true)?;
+                let (q2, inj2) = resolveBareVaultRefs(reg, scopeKey, targetHost, q1, true)?;
+                Ok((base + "?" + q2 + fragPart, inj1 || inj2))
+            }
+        },
+    }
+}
+
+def appendQueryParam(url: String, paramName: String, encodedValue: String): String = {
+    let (mainPart, fragPart) = match strIndexOfByte(url, 35, 0) { // '#'
+        Some(fIdx) -> (strSlice(url, 0, fIdx), strSlice(url, fIdx, strLen(url))),
+        None -> (url, ""),
+    };
+    let sep = if (strContains(mainPart, "?")) "&" else "?";
+    mainPart + sep + urlEncodeComponent(paramName) + "=" + encodedValue + fragPart
+}
+
+def requestUsesVault(req: BrokerHttpRequest): Bool = {
+    let hasAuth = match req.auth { Some(_) -> true, None -> false };
+    let hasUrl = strContains(req.url, "vault:");
+    let hasBody = strContains(req.body, "{{vault:");
+    let hasHdr = listAny(req.headers, (kv: (String, String)) -> match kv {
+        (_, v) -> strContains(v, "vault:"),
+    });
+    hasAuth || hasUrl || hasBody || hasHdr
+}
+
+// ---------------------------------------------------------------------------
+// Single-Hop `curl -K -` Execution & Host-Controlled Redirect Loop
+// ---------------------------------------------------------------------------
+
+def normalizeBrokerMethod(raw: String): Option String = {
+    let m = toLowerAscii(strTrim(raw));
+    if (m == "" || m == "get") Some("GET")
+    else if (m == "post") Some("POST")
+    else if (m == "put") Some("PUT")
+    else if (m == "patch") Some("PATCH")
+    else if (m == "delete") Some("DELETE")
+    else if (m == "head") Some("HEAD")
+    else None
+}
+
+def hasCrOrLf(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let bad = cell false;
+    while (@i < n && !@bad) {
+        let c = strByteAt(s, @i) & 255;
+        if (c == 10 || c == 13 || c == 0) { bad <- true };
+        i <- @i + 1
+    };
+    @bad
+}
+
+def escapeCurlConfigString(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i) & 255;
+        if (c == 92) {
+            bytesPushStr(b, "\\\\")
+        } else if (c == 34) {
+            bytesPushStr(b, "\\\"")
+        } else if (c == 10) {
+            bytesPushStr(b, "\\n")
+        } else if (c == 13) {
+            bytesPushStr(b, "\\r")
+        } else if (c == 9) {
+            bytesPushStr(b, "\\t")
+        } else {
+            bytesPushByte(b, c)
+        };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def buildCurlStdinConfig(
+    url: String,
+    headers: List (String, String),
+    method: String,
+    body: String
+): Result String String = {
+    if (hasCrOrLf(url)) {
+        Err("invalid control character in URL")
+    } else {
+        let b = bytesNew();
+        let _ = bytesPushStr(b, "url = \"" + escapeCurlConfigString(url) + "\"\n");
+        let errOpt: Cell (Option String) = cell None;
+        for kv in headers {
+            if (@errOpt == None) {
+                let (k0, v) = kv;
+                let k = strTrim(k0);
+                if (k != "") {
+                    if (hasCrOrLf(k) || hasCrOrLf(v)) {
+                        errOpt <- Some("invalid newline/control character in HTTP header `" + k + "`")
+                    } else {
+                        let _ = bytesPushStr(b, "header = \"" + escapeCurlConfigString(k + ": " + v) + "\"\n");
+                        ()
+                    }
+                }
+            }
+        };
+        match @errOpt {
+            Some(e) -> Err(e),
+            None -> {
+                if (body != "" && method != "GET" && method != "HEAD") {
+                    let _ = bytesPushStr(b, "data-raw = \"" + escapeCurlConfigString(body) + "\"\n");
+                    ()
+                };
+                Ok(bytesToString(b))
+            },
+        }
+    }
+}
+
+/// Execute ONE HTTP hop via `curl -K -` (zero URL/headers/body in process argv; NO `-L` auto-redirect).
+def executeSingleHopCurl(
+    method: String,
+    url: String,
+    headers: List (String, String),
+    body: String,
+    timeoutMs: Int
+): Result String String = {
+    let clampedMs = if (timeoutMs < 1000) 15000 else if (timeoutMs > 120000) 120000 else timeoutMs;
+    let maxSecs = intToStr((clampedMs + 999) / 1000);
+    let cfgText = buildCurlStdinConfig(url, headers, method, body)?;
+    let baseArgs0 = [
+        "-sS",
+        "-i",
+        "--max-time", maxSecs,
+        "-X", method,
+        "-K", "-",
+    ];
+    let fullArgs = if (isLoopbackHttpUrl(url)) {
+        listAppend(["--noproxy", "*"], baseArgs0)
+    } else {
+        baseArgs0
+    };
+    let cmd = stripSidraThreadEnv(cmdStdio(cmdOwnGroup(command("curl", fullArgs), true), Piped, Piped, Piped));
+    match procSpawn(cmd) {
+        Err(e) -> Err("http_request launch failed: " + e),
+        Ok(child) -> {
+            let outTask = spawn(() -> match childStdout(child) {
+                Some(p) -> {
+                    let s = match pipeReadAll(p) { Ok(txt) -> txt, Err(_) -> "" };
+                    pipeClose(p);
+                    s
+                },
+                None -> "",
+            });
+            let errTask = spawn(() -> match childStderr(child) {
+                Some(p) -> {
+                    let s = match pipeReadAll(p) { Ok(txt) -> txt, Err(_) -> "" };
+                    pipeClose(p);
+                    s
+                },
+                None -> "",
+            });
+            match childStdin(child) {
+                Some(inPipe) -> {
+                    let _ = pipeWrite(inPipe, cfgText);
+                    pipeClose(inPipe)
+                },
+                None -> (),
+            };
+            match childWaitTimeout(child, clampedMs + 2000) {
+                Ok(None) -> {
+                    let _ = childSignal(child, SigKill);
+                    let _ = childWait(child);
+                    let _ = await(outTask);
+                    let _ = await(errTask);
+                    Err("http_request timed out after " + intToStr(clampedMs) + "ms")
+                },
+                Err(e) -> {
+                    let _ = childSignal(child, SigKill);
+                    let _ = await(outTask);
+                    let _ = await(errTask);
+                    Err("http_request wait failed: " + e)
+                },
+                Ok(Some(status)) -> {
+                    let stdout = await(outTask);
+                    let stderr = await(errTask);
+                    match status {
+                        Exited(0) -> Ok(stdout),
+                        Exited(code) -> {
+                            let msg = strTrim(stderr);
+                            if (msg != "") Err("curl exit=" + intToStr(code) + ": " + msg)
+                            else Err("curl exit=" + intToStr(code) + ": " + strTrim(stdout))
+                        },
+                        Signaled(sig) -> Err("curl killed by signal " + intToStr(sig)),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Extract HTTP status code and optional `Location` header from the first HTTP response header block.
+/// Skips `100 Continue` interim response blocks if present.
+def parseHttpStatusAndLocation(rawResp: String): (Int, Option String) = {
+    let blockStart = cell 0;
+    let totalLen = strLen(rawResp);
+    let finalCode = cell 0;
+    let finalLoc: Cell (Option String) = cell None;
+    let scanning = cell true;
+    while (@scanning && @blockStart < totalLen) {
+        let cur = strSlice(rawResp, @blockStart, totalLen);
+        let sepCrLf = findSubstrIdx(cur, "\r\n\r\n");
+        let sepLf = findSubstrIdx(cur, "\n\n");
+        let (hdrBlock, nextOff) = if (sepCrLf >= 0 && (sepLf < 0 || sepCrLf < sepLf)) {
+            (strSlice(cur, 0, sepCrLf), @blockStart + sepCrLf + 4)
+        } else if (sepLf >= 0) {
+            (strSlice(cur, 0, sepLf), @blockStart + sepLf + 2)
+        } else {
+            (cur, totalLen)
+        };
+        let lines = strSplitChar(hdrBlock, '\n');
+        let code = match lines {
+            Cons(firstLine, _) -> {
+                let parts = strSplitChar(strTrim(firstLine), ' ');
+                match parts {
+                    Cons(_, Cons(codeStr, _)) -> match parseInt(strTrim(codeStr)) {
+                        Ok(n) -> n,
+                        Err(_) -> 0,
+                    },
+                    _ -> 0,
+                }
+            },
+            Nil -> 0,
+        };
+        if (code == 100 && nextOff < totalLen) {
+            blockStart <- nextOff
+        } else {
+            finalCode <- code;
+            let loc: Cell (Option String) = cell None;
+            let restLines = match lines { Cons(_, tl) -> tl, Nil -> Nil };
+            for line in restLines {
+                if (@loc == None) {
+                    let t = strTrim(line);
+                    match strIndexOfByte(t, 58, 0) { // ':'
+                        Some(cIdx) -> {
+                            let hName = toLowerAscii(strTrim(strSlice(t, 0, cIdx)));
+                            if (hName == "location") {
+                                let hVal = strTrim(strSlice(t, cIdx + 1, strLen(t)));
+                                if (hVal != "") { loc <- Some(hVal) }
+                            }
+                        },
+                        None -> (),
+                    }
+                }
+            };
+            finalLoc <- @loc;
+            scanning <- false
+        }
+    };
+    (@finalCode, @finalLoc)
+}
+
+def extractUrlSchemeAndOrigin(url: String): (String, String) = {
+    let sep = findSubstrIdx(url, "://");
+    if (sep < 0) {
+        ("", "")
+    } else {
+        let scheme = toLowerAscii(strSlice(url, 0, sep));
+        let rest = strSlice(url, sep + 3, strLen(url));
+        let rlen = strLen(rest);
+        let authEnd = cell rlen;
+        let i = cell 0;
+        while (@i < rlen && @authEnd == rlen) {
+            let c = strByteAt(rest, @i) & 255;
+            if (c == 47 || c == 63 || c == 35) { authEnd <- @i };
+            i <- @i + 1
+        };
+        let origin = strSlice(url, 0, sep + 3 + @authEnd);
+        (scheme, origin)
+    }
+}
+
+/// Resolve a `Location` redirect target (absolute, protocol-relative, root-relative, or path-relative)
+/// against `currentUrl`.
+pub def resolveRedirectUrl(currentUrl: String, locationRaw: String): Result String String = {
+    let loc = strTrim(locationRaw);
+    let low = toLowerAscii(loc);
+    if (strStartsWith(low, "http://") || strStartsWith(low, "https://")) {
+        Ok(loc)
+    } else if (strStartsWith(loc, "//")) {
+        let (scheme, _) = extractUrlSchemeAndOrigin(currentUrl);
+        if (scheme == "http" || scheme == "https") Ok(scheme + ":" + loc)
+        else Err("cannot resolve protocol-relative redirect from non-HTTP URL")
+    } else if (strStartsWith(loc, "/")) {
+        let (_, origin) = extractUrlSchemeAndOrigin(currentUrl);
+        if (origin != "") Ok(origin + loc)
+        else Err("cannot resolve root-relative redirect")
+    } else if (loc != "") {
+        let (_, origin) = extractUrlSchemeAndOrigin(currentUrl);
+        if (origin != "") Ok(origin + "/" + loc)
+        else Err("cannot resolve relative redirect")
+    } else {
+        Err("empty redirect Location header")
+    }
+}
+
+def isSensitiveHeaderForRedirect(headerNameLower: String, injectedHeaderNamesLower: List String): Bool =
+    headerNameLower == "authorization"
+        || headerNameLower == "proxy-authorization"
+        || headerNameLower == "cookie"
+        || listAny(injectedHeaderNamesLower, (n: String) -> n == headerNameLower)
+
+def isRedirectStatus(code: Int): Bool =
+    code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+
+/// Execute a brokered HTTP request against `reg` with full Vault placeholder/auth resolution,
+/// host allowlist hard-checks, cross-host redirect credential stripping, and full output/error redaction.
+pub def brokerHttpRequestWithRegistry(reg: VaultRegistry, req: BrokerHttpRequest): Result String String = {
+    let rawUrl = strTrim(req.url);
+    let lowUrl = toLowerAscii(rawUrl);
+    if (!strStartsWith(lowUrl, "http://") && !strStartsWith(lowUrl, "https://")) {
+        Err("url must start with http:// or https://")
+    } else match normalizeBrokerMethod(req.method) {
+        None -> Err("unsupported HTTP method: " + req.method),
+        Some(method) -> {
+            let scope = if (strTrim(req.scopeKey) != "") strTrim(req.scopeKey) else "global";
+            if (!requestUsesVault(req)) {
+                // Fast-path for plain requests with zero Vault references: still redact active secrets!
+                match httpRequestTool(method, rawUrl, req.headers, req.body, req.timeoutMs) {
+                    Ok(resp) -> Ok(redactActiveSecrets(resp)),
+                    Err(e) -> Err(redactActiveSecrets(e)),
+                }
+            } else {
+                let targetHost = match extractAllowedHostFromUri(rawUrl) {
+                    Some(h) -> h,
+                    None -> Err("cannot extract valid target host from URL for Vault authorization")?,
+                };
+                // 1. Resolve URL query placeholders (rejects vault: in host/path).
+                let (url1, _) = match resolveUrlQueryPlaceholders(reg, scope, targetHost, rawUrl) {
+                    Ok(pair) -> pair,
+                    Err(e) -> Err(redactActiveSecrets(e))?,
+                };
+                // 2. Resolve header placeholders & record injected header names.
+                let resolvedHdrsRev: Cell (List (String, String)) = cell Nil;
+                let injectedHdrNamesRev: Cell (List String) = cell Nil;
+                let hdrErr: Cell (Option String) = cell None;
+                for kv in req.headers {
+                    if (@hdrErr == None) {
+                        let (k, v) = kv;
+                        match resolveHeaderValue(reg, scope, targetHost, k, v) {
+                            Err(e) -> hdrErr <- Some(e),
+                            Ok((rv, didInj)) -> {
+                                resolvedHdrsRev <- Cons((k, rv), @resolvedHdrsRev);
+                                if (didInj) {
+                                    injectedHdrNamesRev <- Cons(toLowerAscii(strTrim(k)), @injectedHdrNamesRev)
+                                }
+                            },
+                        }
+                    }
+                };
+                match @hdrErr {
+                    Some(e) -> Err(redactActiveSecrets(e))?,
+                    None -> (),
+                };
+                // 3. Apply optional structured `auth` block.
+                let curUrl = cell url1;
+                match req.auth {
+                    None -> (),
+                    Some(a) -> {
+                        let aType = toLowerAscii(strTrim(a.authType));
+                        let sid = strTrim(a.secretId);
+                        if (sid == "") {
+                            Err("auth.secret_id is required when `auth` is provided")?
+                        };
+                        if (aType == "bearer") {
+                            let f = if (strTrim(a.field) != "") strTrim(a.field) else "password";
+                            let sv = if (toLowerAscii(f) == "totp") {
+                                registryGetTotpForHost(reg, sid, targetHost)?
+                            } else {
+                                registryGetFieldForHost(reg, sid, f, targetHost)?
+                            };
+                            let raw = exposeSecretForHost(sv);
+                            registerSecretForRedaction(scope, raw);
+                            resolvedHdrsRev <- Cons(("Authorization", "Bearer " + raw), @resolvedHdrsRev);
+                            injectedHdrNamesRev <- Cons("authorization", @injectedHdrNamesRev)
+                        } else if (aType == "basic") {
+                            let uf = if (strTrim(a.usernameField) != "") strTrim(a.usernameField) else "username";
+                            let pf = if (strTrim(a.passwordField) != "") strTrim(a.passwordField) else "password";
+                            let uSv = registryGetFieldForHost(reg, sid, uf, targetHost)?;
+                            let pSv = if (toLowerAscii(pf) == "totp") {
+                                registryGetTotpForHost(reg, sid, targetHost)?
+                            } else {
+                                registryGetFieldForHost(reg, sid, pf, targetHost)?
+                            };
+                            let uRaw = exposeSecretForHost(uSv);
+                            let pRaw = exposeSecretForHost(pSv);
+                            registerSecretForRedaction(scope, uRaw);
+                            registerBasicAuthForRedaction(scope, uRaw, pRaw);
+                            resolvedHdrsRev <- Cons(("Authorization", "Basic " + base64EncodeString(uRaw + ":" + pRaw)), @resolvedHdrsRev);
+                            injectedHdrNamesRev <- Cons("authorization", @injectedHdrNamesRev)
+                        } else if (aType == "header") {
+                            let hName = strTrim(a.headerName);
+                            if (hName == "") {
+                                Err("auth.header_name is required for auth.type=\"header\"")?
+                            };
+                            let f = if (strTrim(a.field) != "") strTrim(a.field) else "password";
+                            let sv = if (toLowerAscii(f) == "totp") {
+                                registryGetTotpForHost(reg, sid, targetHost)?
+                            } else {
+                                registryGetFieldForHost(reg, sid, f, targetHost)?
+                            };
+                            let raw = exposeSecretForHost(sv);
+                            registerSecretForRedaction(scope, raw);
+                            resolvedHdrsRev <- Cons((hName, raw), @resolvedHdrsRev);
+                            injectedHdrNamesRev <- Cons(toLowerAscii(hName), @injectedHdrNamesRev)
+                        } else if (aType == "query") {
+                            let qParam = strTrim(a.queryParam);
+                            if (qParam == "") {
+                                Err("auth.query_param is required for auth.type=\"query\"")?
+                            };
+                            let f = if (strTrim(a.field) != "") strTrim(a.field) else "password";
+                            let sv = if (toLowerAscii(f) == "totp") {
+                                registryGetTotpForHost(reg, sid, targetHost)?
+                            } else {
+                                registryGetFieldForHost(reg, sid, f, targetHost)?
+                            };
+                            let raw = exposeSecretForHost(sv);
+                            registerSecretForRedaction(scope, raw);
+                            curUrl <- appendQueryParam(@curUrl, qParam, urlEncodeComponent(raw))
+                        } else {
+                            Err("unsupported auth.type `" + a.authType + "` (expected bearer|basic|header|query)")?
+                        };
+                        let totpHdr = strTrim(a.totpHeader);
+                        if (totpHdr != "") {
+                            let tSv = registryGetTotpForHost(reg, sid, targetHost)?;
+                            let tRaw = exposeSecretForHost(tSv);
+                            registerSecretForRedaction(scope, tRaw);
+                            resolvedHdrsRev <- Cons((totpHdr, tRaw), @resolvedHdrsRev);
+                            injectedHdrNamesRev <- Cons(toLowerAscii(totpHdr), @injectedHdrNamesRev)
+                        }
+                    },
+                };
+                // 4. Resolve `{{vault:...}}` templates in request body.
+                let (resolvedBody, _) = match resolveBracedTemplates(reg, scope, targetHost, req.body, false) {
+                    Ok(pair) -> pair,
+                    Err(e) -> Err(redactActiveSecrets(e))?,
+                };
+
+                // 5. Execute hop-by-hop (max 5 redirects), stripping ALL credentials on cross-host redirects.
+                let curMethod = cell method;
+                let curHdrs = cell listRev(@resolvedHdrsRev);
+                let curBody = cell resolvedBody;
+                let injectedNames = @injectedHdrNamesRev;
+                let hops = cell 0;
+                let done = cell false;
+                let resultCell: Cell (Result String String) = cell Err("http_request did not execute");
+                while (!@done) {
+                    match executeSingleHopCurl(@curMethod, @curUrl, @curHdrs, @curBody, req.timeoutMs) {
+                        Err(e) -> {
+                            resultCell <- Err(redactActiveSecrets(e));
+                            done <- true
+                        },
+                        Ok(rawResp) -> {
+                            let (statusCode, locOpt) = parseHttpStatusAndLocation(rawResp);
+                            match locOpt {
+                                Some(loc) if (isRedirectStatus(statusCode)) -> {
+                                    if (@hops >= 5) {
+                                        resultCell <- Err("http_request exceeded maximum redirects (5)");
+                                        done <- true
+                                    } else {
+                                        match resolveRedirectUrl(@curUrl, loc) {
+                                            Err(e) -> {
+                                                resultCell <- Err(redactActiveSecrets(e));
+                                                done <- true
+                                            },
+                                            Ok(nextUrl) -> {
+                                                let (prevScheme, _) = extractUrlSchemeAndOrigin(@curUrl);
+                                                let (nextScheme, _) = extractUrlSchemeAndOrigin(nextUrl);
+                                                let nextHost = match extractAllowedHostFromUri(nextUrl) {
+                                                    Some(h) -> h,
+                                                    None -> "",
+                                                };
+                                                let crossHost = nextHost == ""
+                                                    || nextHost != targetHost
+                                                    || (prevScheme == "https" && nextScheme == "http");
+                                                if (crossHost) {
+                                                    curHdrs <- listFilter(@curHdrs, (kv: (String, String)) -> match kv {
+                                                        (k, _) -> !isSensitiveHeaderForRedirect(toLowerAscii(strTrim(k)), injectedNames),
+                                                    })
+                                                };
+                                                if ((statusCode == 301 || statusCode == 302 || statusCode == 303)
+                                                    && @curMethod != "GET" && @curMethod != "HEAD") {
+                                                    curMethod <- "GET";
+                                                    curBody <- "";
+                                                    curHdrs <- listFilter(@curHdrs, (kv: (String, String)) -> match kv {
+                                                        (k, _) -> {
+                                                            let lk = toLowerAscii(strTrim(k));
+                                                            lk != "content-type" && lk != "content-length"
+                                                        },
+                                                    })
+                                                };
+                                                curUrl <- nextUrl;
+                                                hops <- @hops + 1
+                                            },
+                                        }
+                                    }
+                                },
+                                _ -> {
+                                    resultCell <- Ok(redactActiveSecrets(rawResp));
+                                    done <- true
+                                },
+                            }
+                        },
+                    }
+                };
+                @resultCell
+            }
+        },
+    }
+}
+
+/// Convenience entry point resolving `VaultRegistry` directly from `cfg: LoomConfig`.
+pub def brokerHttpRequestForConfig(cfg: LoomConfig, req: BrokerHttpRequest): Result String String =
+    brokerHttpRequestWithRegistry(buildVaultRegistryForConfig(cfg), req)

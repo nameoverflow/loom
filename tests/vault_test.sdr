@@ -10,25 +10,31 @@
 use std.codec.{VArr, VBool, VObj, VStr, Value}
 use std.list.{listAny, listLen}
 use std.path.{pathJoin}
-use std.str.{strContains, strTrim}
+use std.str.{intToStr, strContains, strTrim}
 use sys.fs.{chmod, fileExists, mkdirAll, readFile, removeDirAll, writeFileAtomic}
-use sys.proc.{Exited, Output, cmdEnv, command, runTimeout}
+use sys.proc.{Exited, Null, Output, SigKill, childSignal, childWait, cmdEnv, cmdOwnGroup, cmdStdio, command, runTimeout, spawn as procSpawn}
+use sys.time.{sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use types.*
 use util.{stripChildEnvVars, stripSidraThreadEnv}
-use store.{ensureLayout, loadConfig, valBool, valField, valStr}
+use store.{appendNotification, appendSessionEntry, appendSessionEntryWithCursor, ensureLayout, loadConfig, loadSession, loadTask, newSessionAppendCursor, saveTask, spillArtifact, valBool, valField, valStr}
 use vault.{
-    SecretMeta, SecretProvider, buildVaultRegistryForConfig, exposeSecretForHost,
-    extractAllowedHostFromUri, extractAllowedHostsFromUris, generateTotpAt, isHostAllowed,
-    localVaultDeleteItem, localVaultUpsertItem, makeBitwardenSecretProvider,
-    makeCommandSecretProvider, makeLocalSecretProvider, makeSecretValue, newVaultRegistry,
-    registryGetField, registryGetFieldForHost, registryGetTotp, registryGetTotpForHost,
-    registryListDirectory, registryListMeta, sanitizeVaultError, sensitiveVaultEnvVars,
-    vaultListToolJson,
+    BrokerAuthConfig, BrokerHttpRequest, SecretMeta, SecretProvider, activeRedactionPatternCount,
+    base64EncodeString, brokerHttpRequestForConfig, brokerHttpRequestWithRegistry,
+    buildVaultRegistryForConfig, clearAllActiveRedactions, clearScopedRedactions,
+    emptyBrokerAuth, exposeSecretForHost, extractAllowedHostFromUri, extractAllowedHostsFromUris,
+    generateTotpAt, isHostAllowed, localVaultDeleteItem, localVaultUpsertItem,
+    makeBitwardenSecretProvider, makeCommandSecretProvider, makeLocalSecretProvider,
+    makeSecretValue, newVaultRegistry, redactActiveSecrets, redactedVaultMarker,
+    registerBasicAuthForRedaction, registerSecretForRedaction, registryGetField,
+    registryGetFieldForHost, registryGetTotp, registryGetTotpForHost, registryListDirectory,
+    registryListMeta, sanitizeVaultError, sensitiveVaultEnvVars, urlEncodeComponent,
+    urlEncodeComponentLower, vaultListToolJson,
 }
+use cli_worker.{finalizeCliWorkerSuccess}
 use router.{executeRouterToolDirectInSpace}
 use runtime.{newStandaloneHub}
-use worker_mcp.{dispatchWorkerMcpToolWithForward, workerMcpToolListValue}
+use worker_mcp.{dispatchWorkerMcpToolWithForward, workerAskHumanCore, workerMcpToolListValue, workerPostUpdateCore, workerSendMessageCore}
 use web_sdr.test.{testClient, testClientWithHeader, testDelete, testGet, testPostJson}
 use webui.{buildWebRouter, newWebState}
 use test_support.{freshDir, testRespJson}
@@ -841,6 +847,478 @@ def testMultiProviderRegistryTomlToolsApiAndEnvIsolation(): Void = {
     printLn("PASS: testMultiProviderRegistryTomlToolsApiAndEnvIsolation")
 }
 
+def testSecretRedactorVariantsAndLongestFirst(): Void = {
+    clearAllActiveRedactions();
+    assert(activeRedactionPatternCount() == 0);
+    assert(redactActiveSecrets("clean output") == "clean output");
+
+    let secret = "p@ss/w+rd=99\"\\end";
+    let basicUser = "alice-svc";
+    let basicPass = "B@sicPass#42";
+    let totpCode = "287082";
+
+    registerSecretForRedaction("scope:a", secret);
+    registerBasicAuthForRedaction("scope:a", basicUser, basicPass);
+    registerSecretForRedaction("scope:b", totpCode);
+    assert(activeRedactionPatternCount() > 0);
+
+    let basicB64 = base64EncodeString(basicUser + ":" + basicPass);
+    let urlUp = urlEncodeComponent(secret);
+    let urlLo = urlEncodeComponentLower(secret);
+    let rawB64 = base64EncodeString(secret);
+    let jsonEsc = "p@ss/w+rd=99\\\"\\\\end";
+
+    let sample = "raw=" + secret
+        + " | urlUp=" + urlUp
+        + " | urlLo=" + urlLo
+        + " | b64=" + rawB64
+        + " | json=" + jsonEsc
+        + " | basic=Basic " + basicB64
+        + " | basicRaw=" + basicPass
+        + " | otp=" + totpCode;
+
+    let redacted = redactActiveSecrets(sample);
+    assert(strContains(redacted, redactedVaultMarker()));
+    assert(!strContains(redacted, secret));
+    assert(!strContains(redacted, urlUp));
+    assert(!strContains(redacted, urlLo));
+    assert(!strContains(redacted, rawB64));
+    assert(!strContains(redacted, jsonEsc));
+    assert(!strContains(redacted, basicB64));
+    assert(!strContains(redacted, basicPass));
+    assert(!strContains(redacted, totpCode));
+
+    // Scoped cleanup leaves other scope intact
+    clearScopedRedactions("scope:a");
+    let afterClearA = redactActiveSecrets("otp=" + totpCode + " raw=" + secret);
+    assert(!strContains(afterClearA, totpCode));
+    assert(strContains(afterClearA, secret));
+
+    clearAllActiveRedactions();
+    assert(activeRedactionPatternCount() == 0);
+    printLn("PASS: testSecretRedactorVariantsAndLongestFirst")
+}
+
+def mockBrokerHttpServerSource(): String =
+    "#!/usr/bin/env python3\n"
+    + "import json, os, sys, threading\n"
+    + "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+    + "from urllib.parse import urlparse, parse_qs\n"
+    + "ready_file = sys.argv[1]\n"
+    + "audit_a = sys.argv[2]\n"
+    + "audit_b = sys.argv[3]\n"
+    + "port_b_box = [0]\n"
+    + "def append_log(path, obj):\n"
+    + "    with open(path, 'a', encoding='utf-8') as f:\n"
+    + "        f.write(json.dumps(obj) + '\\n')\n"
+    + "class HandlerA(BaseHTTPRequestHandler):\n"
+    + "    def log_message(self, *args): pass\n"
+    + "    def _handle(self):\n"
+    + "        length = int(self.headers.get('Content-Length', '0') or '0')\n"
+    + "        body = self.rfile.read(length).decode('utf-8', 'replace') if length > 0 else ''\n"
+    + "        parsed = urlparse(self.path)\n"
+    + "        hdrs = {k.lower(): v for k, v in self.headers.items()}\n"
+    + "        append_log(audit_a, {'method': self.command, 'path': self.path, 'headers': hdrs, 'body': body})\n"
+    + "        if parsed.path == '/redirect-cross':\n"
+    + "            self.send_response(302)\n"
+    + "            self.send_header('Location', f'http://localhost:{port_b_box[0]}/land')\n"
+    + "            self.end_headers()\n"
+    + "            return\n"
+    + "        if parsed.path == '/redirect-same':\n"
+    + "            self.send_response(302)\n"
+    + "            self.send_header('Location', '/echo')\n"
+    + "            self.end_headers()\n"
+    + "            return\n"
+    + "        payload = json.dumps({'ok': True, 'method': self.command, 'path': self.path, 'headers': hdrs, 'body': body})\n"
+    + "        self.send_response(200)\n"
+    + "        self.send_header('Content-Type', 'application/json')\n"
+    + "        if 'authorization' in hdrs:\n"
+    + "            self.send_header('X-Echo-Auth', hdrs['authorization'])\n"
+    + "        self.end_headers()\n"
+    + "        self.wfile.write(payload.encode('utf-8'))\n"
+    + "    def do_GET(self): self._handle()\n"
+    + "    def do_POST(self): self._handle()\n"
+    + "class HandlerB(BaseHTTPRequestHandler):\n"
+    + "    def log_message(self, *args): pass\n"
+    + "    def _handle(self):\n"
+    + "        length = int(self.headers.get('Content-Length', '0') or '0')\n"
+    + "        body = self.rfile.read(length).decode('utf-8', 'replace') if length > 0 else ''\n"
+    + "        hdrs = {k.lower(): v for k, v in self.headers.items()}\n"
+    + "        append_log(audit_b, {'method': self.command, 'path': self.path, 'headers': hdrs, 'body': body})\n"
+    + "        self.send_response(200)\n"
+    + "        self.send_header('Content-Type', 'text/plain')\n"
+    + "        self.end_headers()\n"
+    + "        self.wfile.write(b'landed-on-B')\n"
+    + "    def do_GET(self): self._handle()\n"
+    + "    def do_POST(self): self._handle()\n"
+    + "srv_b = HTTPServer(('127.0.0.1', 0), HandlerB)\n"
+    + "port_b_box[0] = srv_b.server_address[1]\n"
+    + "srv_a = HTTPServer(('127.0.0.1', 0), HandlerA)\n"
+    + "port_a = srv_a.server_address[1]\n"
+    + "threading.Thread(target=srv_b.serve_forever, daemon=True).start()\n"
+    + "threading.Thread(target=srv_a.serve_forever, daemon=True).start()\n"
+    + "with open(ready_file, 'w', encoding='utf-8') as f:\n"
+    + "    f.write(f'{port_a},{port_b_box[0]}\\n')\n"
+    + "try:\n"
+    + "    threading.Event().wait(60)\n"
+    + "except KeyboardInterrupt:\n"
+    + "    pass\n"
+
+def testHttpBrokerMockServerRedirectsAndFullChainRedaction(): Void = {
+    clearAllActiveRedactions();
+    let dir = freshDir("vault_broker_p2");
+    let _ = ensureLayout(dir);
+
+    let srvScript = pathJoin(dir, "mock_http_servers.py");
+    let readyFile = pathJoin(dir, "ready.txt");
+    let auditA = pathJoin(dir, "audit_a.jsonl");
+    let auditB = pathJoin(dir, "audit_b.jsonl");
+    writeExecutableScript(srvScript, mockBrokerHttpServerSource());
+
+    let srvCmd = stripSidraThreadEnv(cmdStdio(cmdOwnGroup(command("python3", [srvScript, readyFile, auditA, auditB]), true), Null, Null, Null));
+    let srvChild = match procSpawn(srvCmd) {
+        Ok(c) -> c,
+        Err(e) -> panic("failed to spawn mock HTTP servers: " + e),
+    };
+
+    // Wait up to 5s for mock servers to publish ephemeral ports
+    let tries = cell 0;
+    while (!fileExists(readyFile) && @tries < 100) {
+        sleepMs(50);
+        tries <- @tries + 1
+    };
+    if (!fileExists(readyFile)) {
+        let _ = childSignal(srvChild, SigKill);
+        let _ = childWait(srvChild);
+        panic("mock HTTP servers did not become ready")
+    };
+    let readyLine = match readFile(readyFile) {
+        Ok(s) -> strTrim(s),
+        Err(e) -> {
+            let _ = childSignal(srvChild, SigKill);
+            let _ = childWait(srvChild);
+            panic("failed reading ready file: " + e)
+        },
+    };
+    let (portA, portB) = match std.str.strSplitChar(readyLine, ',') {
+        Cons(a, Cons(b, _)) -> (strTrim(a), strTrim(b)),
+        _ -> {
+            let _ = childSignal(srvChild, SigKill);
+            let _ = childWait(srvChild);
+            panic("unexpected ready line: " + readyLine)
+        },
+    };
+
+    // Set up local encrypted Vault containing a credential authorized ONLY for `127.0.0.1` (NOT `localhost`!)
+    let localEnc = pathJoin(pathJoin(dir, "vault"), "local.enc");
+    let localKey = pathJoin(pathJoin(dir, "vault"), "local.key");
+    let toml = "provider = \"mock\"\n"
+        + "\n[vault]\n"
+        + "enabled = true\n"
+        + "default_provider = \"local\"\n"
+        + "\n[[vault.providers]]\n"
+        + "name = \"local\"\n"
+        + "kind = \"local\"\n"
+        + "path = \"" + localEnc + "\"\n"
+        + "key_file = \"" + localKey + "\"\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), toml);
+
+    let cfg = loadConfig(dir);
+    let localCfg = match cfg.vault.providers {
+        Cons(lc, _) -> lc,
+        _ -> panic("expected local vault provider"),
+    };
+    let secretUser = "broker-alice";
+    let secretPass = "BrokerPass/2026+secret=1!";
+    let secretBearer = "tok_live_BROKER_BEARER_987654";
+    let secretQuery = "qsec/a+b=c&d";
+    let totpSeed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let _ = match localVaultUpsertItem(
+        localCfg,
+        "api",
+        "Loopback Test API",
+        ["127.0.0.1"],
+        [
+            ("username", secretUser),
+            ("password", secretPass),
+            ("api_token", secretBearer),
+            ("query_secret", secretQuery),
+        ],
+        totpSeed
+    ) {
+        Ok(m) -> m,
+        Err(e) -> panic("localVaultUpsertItem failed: " + e),
+    };
+
+    let basicB64 = base64EncodeString(secretUser + ":" + secretPass);
+    let queryEncoded = urlEncodeComponent(secretQuery);
+
+    let assertZeroSecretLeak = (text: String, tag: String) -> {
+        assert(!strContains(text, secretPass));
+        assert(!strContains(text, secretBearer));
+        assert(!strContains(text, secretQuery));
+        assert(!strContains(text, queryEncoded));
+        assert(!strContains(text, basicB64));
+        assert(!strContains(text, base64EncodeString(secretBearer)));
+        let _ = tag;
+        ()
+    };
+
+    // 1. Authorized host (127.0.0.1): Bearer + TOTP header + URL query + body template injection + auto-redaction
+    let urlA = "http://127.0.0.1:" + portA + "/echo?k=vault:local/api:query_secret";
+    let resp1 = match brokerHttpRequestForConfig(cfg, BrokerHttpRequest {
+        method: "POST",
+        url: urlA,
+        headers: [
+            ("Authorization", "Bearer vault:local/api:api_token"),
+            ("X-OTP", "vault:local/api:totp"),
+            ("Content-Type", "application/json"),
+        ],
+        body: "{\"token\":\"{{vault:local/api:api_token}}\"}",
+        timeoutMs: 10000,
+        auth: None,
+        scopeKey: "test:p2",
+    }) {
+        Ok(r) -> r,
+        Err(e) -> {
+            let _ = childSignal(srvChild, SigKill);
+            let _ = childWait(srvChild);
+            panic("authorized broker HTTP POST failed: " + e)
+        },
+    };
+    assert(strContains(resp1, "200"));
+    assert(strContains(resp1, redactedVaultMarker()));
+    assertZeroSecretLeak(resp1, "bearer+totp+query+body response");
+
+    // Verify Server A ACTUALLY received the real plaintext secrets on the wire!
+    let logA1 = match readFile(auditA) { Ok(s) -> s, Err(e) -> panic("read auditA failed: " + e) };
+    assert(strContains(logA1, "Bearer " + secretBearer));
+    assert(strContains(logA1, queryEncoded));
+    assert(strContains(logA1, "\"x-otp\": \""));
+    assert(strContains(logA1, secretBearer));
+
+    // 2. Basic Auth (inline shorthand `Basic vault:local/api` AND structured `auth` with `totp_header`)
+    let respBasic = match brokerHttpRequestForConfig(cfg, BrokerHttpRequest {
+        method: "GET",
+        url: "http://127.0.0.1:" + portA + "/echo",
+        headers: [("Authorization", "Basic vault:local/api")],
+        body: "",
+        timeoutMs: 10000,
+        auth: None,
+        scopeKey: "test:p2",
+    }) {
+        Ok(r) -> r,
+        Err(e) -> panic("Basic shorthand broker request failed: " + e),
+    };
+    assert(strContains(respBasic, "Basic [REDACTED:vault]"));
+    assertZeroSecretLeak(respBasic, "basic shorthand response");
+    let logA2 = match readFile(auditA) { Ok(s) -> s, Err(e) -> panic("read auditA2 failed: " + e) };
+    assert(strContains(logA2, "Basic " + basicB64));
+
+    let respStructBasic = match brokerHttpRequestForConfig(cfg, BrokerHttpRequest {
+        method: "GET",
+        url: "http://127.0.0.1:" + portA + "/echo",
+        headers: Nil,
+        body: "",
+        timeoutMs: 10000,
+        auth: Some(BrokerAuthConfig {
+            ..emptyBrokerAuth(),
+            authType: "basic",
+            secretId: "local/api",
+            totpHeader: "X-Auth-Otp",
+        }),
+        scopeKey: "test:p2",
+    }) {
+        Ok(r) -> r,
+        Err(e) -> panic("structured basic auth broker request failed: " + e),
+    };
+    assert(strContains(respStructBasic, "200"));
+    assertZeroSecretLeak(respStructBasic, "structured basic auth response");
+
+    // 3. Unauthorized host (`localhost` != `127.0.0.1`) MUST be hard-rejected BEFORE hitting network!
+    match brokerHttpRequestForConfig(cfg, BrokerHttpRequest {
+        method: "GET",
+        url: "http://localhost:" + portB + "/land",
+        headers: [("Authorization", "Bearer vault:local/api:api_token")],
+        body: "",
+        timeoutMs: 10000,
+        auth: None,
+        scopeKey: "test:p2",
+    }) {
+        Err(e) -> assert(strContains(e, "not allowed")),
+        Ok(_) -> panic("unauthorized host `localhost` MUST be rejected"),
+    };
+    assert(!fileExists(auditB));
+
+    // 4. URL host/path SSRF vault placeholder MUST be rejected BEFORE hitting network!
+    match brokerHttpRequestForConfig(cfg, BrokerHttpRequest {
+        method: "GET",
+        url: "http://127.0.0.1:" + portA + "/vault:local/api:api_token",
+        headers: Nil,
+        body: "",
+        timeoutMs: 10000,
+        auth: None,
+        scopeKey: "test:p2",
+    }) {
+        Err(e) -> assert(strContains(e, "only allowed in query")),
+        Ok(_) -> panic("vault placeholder in URL path MUST be rejected"),
+    };
+
+    // 5. 302 Cross-host redirect (127.0.0.1 -> localhost) MUST strip ALL credentials (Authorization, X-Api-Key, X-OTP)
+    let respCross = match brokerHttpRequestForConfig(cfg, BrokerHttpRequest {
+        method: "POST",
+        url: "http://127.0.0.1:" + portA + "/redirect-cross",
+        headers: [
+            ("Authorization", "Bearer vault:local/api:api_token"),
+            ("X-Api-Key", "vault:local/api:api_token"),
+            ("X-OTP", "vault:local/api:totp"),
+            ("X-Safe-Header", "keep-me-visible"),
+        ],
+        body: "{\"hello\":\"world\"}",
+        timeoutMs: 10000,
+        auth: None,
+        scopeKey: "test:p2",
+    }) {
+        Ok(r) -> r,
+        Err(e) -> panic("302 cross-host redirect request failed: " + e),
+    };
+    assert(strContains(respCross, "landed-on-B"));
+    let logB = match readFile(auditB) { Ok(s) -> s, Err(e) -> panic("expected Server B audit log: " + e) };
+    assert(strContains(logB, "\"x-safe-header\": \"keep-me-visible\""));
+    assert(!strContains(logB, "authorization"));
+    assert(!strContains(logB, "x-api-key"));
+    assert(!strContains(logB, "x-otp"));
+    assertZeroSecretLeak(logB, "Server B cross-host redirect audit");
+
+    // 6. Same-host 302 redirect (127.0.0.1 -> 127.0.0.1/echo) preserves credentials on same host & redacts echo
+    let respSame = match brokerHttpRequestForConfig(cfg, BrokerHttpRequest {
+        method: "GET",
+        url: "http://127.0.0.1:" + portA + "/redirect-same",
+        headers: [("Authorization", "Bearer vault:local/api:api_token")],
+        body: "",
+        timeoutMs: 10000,
+        auth: None,
+        scopeKey: "test:p2",
+    }) {
+        Ok(r) -> r,
+        Err(e) -> panic("same-host 302 redirect failed: " + e),
+    };
+    assert(strContains(respSame, "200"));
+    assert(strContains(respSame, "Bearer [REDACTED:vault]"));
+    assertZeroSecretLeak(respSame, "same-host redirect response");
+
+    // 7. Router `http_request` tool & Worker MCP `loom_http_request` (offline + live `/api/worker/http-request`)
+    let hub = newStandaloneHub();
+    let rHttpOut = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "hr1", "http_request",
+        VObj([
+            ("method", VStr("GET")),
+            ("url", VStr("http://127.0.0.1:" + portA + "/echo")),
+            ("auth", VObj([("type", VStr("bearer")), ("secret_id", VStr("local/api")), ("field", VStr("api_token"))])),
+        ]),
+        1000, None
+    );
+    assert(rHttpOut.ok);
+    assert(strContains(rHttpOut.output, redactedVaultMarker()));
+    assertZeroSecretLeak(rHttpOut.output, "router http_request tool");
+
+    // Verify `loom_http_request` is advertised in workerMcpToolListValue()
+    assert(strContains(jsonStringify(workerMcpToolListValue()), "\"loom_http_request\""));
+
+    let (wHttpOut, wHttpErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_http_request",
+        VObj([
+            ("method", VStr("GET")),
+            ("url", VStr("http://127.0.0.1:" + portA + "/echo")),
+            ("headers", VObj([("X-Api-Key", VStr("vault:local/api:api_token"))])),
+        ]),
+        1000,
+        (_, _, _) -> None
+    );
+    assert(!wHttpErr);
+    assert(strContains(wHttpOut, redactedVaultMarker()));
+    assertZeroSecretLeak(wHttpOut, "worker loom_http_request offline");
+
+    // Live `/api/worker/http-request` HTTP endpoint
+    let st = newWebState(dir, false);
+    let webRouter = match buildWebRouter(st) { Ok(r) -> r, Err(e) -> panic(e) };
+    let workerClient = testClientWithHeader(testClient(webRouter), "X-Loom-Worker", st.workerToken);
+    let rLiveHttp = testPostJson(workerClient, "/api/worker/http-request", jsonStringify(VObj([
+        ("task_id", VStr("t_live")),
+        ("method", VStr("GET")),
+        ("url", VStr("http://127.0.0.1:" + portA + "/echo")),
+        ("auth", VObj([("type", VStr("header")), ("secret_id", VStr("local/api")), ("header_name", VStr("X-Custom-Key")), ("field", VStr("api_token"))])),
+    ])));
+    assert(rLiveHttp.status == 200);
+    assert(strContains(rLiveHttp.bodyText, redactedVaultMarker()));
+    assertZeroSecretLeak(rLiveHttp.bodyText, "POST /api/worker/http-request");
+
+    // 8. Full-chain automatic redaction across transcripts, cursor appends, tasks, artifacts, notifications,
+    //    worker_message, loom_post, loom_ask_human, and finalizeCliWorkerSuccess!
+    let leakedLine = "leaked bearer=" + secretBearer + " basic=" + basicB64 + " q=" + queryEncoded;
+
+    // 8a. Router transcript (`appendSessionEntry`)
+    let rSess = loadSession(dir, "router");
+    let _ = match appendSessionEntry(dir, rSess, plainEntry(1, 1000, 1, RoleAssistant, leakedLine, "", "")) {
+        Ok(s) -> s,
+        Err(e) -> panic("appendSessionEntry failed: " + e),
+    };
+    let routerDisk = match readFile(pathJoin(pathJoin(dir, "sessions"), "router.jsonl")) { Ok(s) -> s, Err(e) -> panic(e) };
+    assert(strContains(routerDisk, redactedVaultMarker()));
+    assertZeroSecretLeak(routerDisk, "sessions/router.jsonl");
+
+    // 8b. Task record (`saveTask`), `worker_message`, `loom_post`, `loom_ask_human`, cursor append, and CLI finalizer
+    let t0 = newJobTask("t_redact", "Redact Check", "test", CliWorker("agy"), dir, 1000);
+    let _ = match saveTask(dir, withTaskStatusAndResult(t0, TaskRunning, leakedLine, 1000)) {
+        Ok(_) -> (),
+        Err(e) -> panic("saveTask failed: " + e),
+    };
+    let taskDisk = match readFile(pathJoin(pathJoin(dir, "tasks"), "t_redact.json")) { Ok(s) -> s, Err(e) -> panic(e) };
+    assert(strContains(taskDisk, redactedVaultMarker()));
+    assertZeroSecretLeak(taskDisk, "tasks/t_redact.json");
+
+    let cur = newSessionAppendCursor();
+    let _ = match appendSessionEntryWithCursor(dir, "task_t_redact", cur, (sq, gn) ->
+        plainEntry(sq, 1001, gn, RoleAssistant, leakedLine, "", "")
+    ) {
+        Ok(e) -> assertZeroSecretLeak(e.content, "cursor entry"),
+        Err(e) -> panic("appendSessionEntryWithCursor failed: " + e),
+    };
+    let _ = match workerSendMessageCore(dir, Some(hub), "t_redact", "msg " + leakedLine, "both", "progress", Nil, false, 1002) {
+        Ok((_, e, _, _)) -> assertZeroSecretLeak(e.content, "worker_message"),
+        Err(e) -> panic("workerSendMessageCore failed: " + e),
+    };
+    let _ = match workerPostUpdateCore(dir, Some(hub), "t_redact", "post " + leakedLine, Nil, 1003) {
+        Ok((e, _)) -> assertZeroSecretLeak(e.content, "loom_post"),
+        Err(e) -> panic("workerPostUpdateCore failed: " + e),
+    };
+    let _ = match finalizeCliWorkerSuccess(cfg, hub, t0, "agy", "stdout " + leakedLine, "", 1004) {
+        Ok(doneT) -> assertZeroSecretLeak(doneT.lastResult, "finalizeCliWorkerSuccess"),
+        Err(e) -> panic("finalizeCliWorkerSuccess failed: " + e),
+    };
+    let taskTxDisk = match readFile(pathJoin(pathJoin(dir, "sessions"), "task_t_redact.jsonl")) { Ok(s) -> s, Err(e) -> panic(e) };
+    assert(strContains(taskTxDisk, redactedVaultMarker()));
+    assertZeroSecretLeak(taskTxDisk, "sessions/task_t_redact.jsonl");
+
+    // 8c. Artifact spill (`spillArtifact`) & Notifications (`appendNotification`)
+    let artPath = match spillArtifact(dir, "t_redact", "sp1", leakedLine) { Ok(p) -> p, Err(e) -> panic(e) };
+    let artDisk = match readFile(artPath) { Ok(s) -> s, Err(e) -> panic(e) };
+    assert(strContains(artDisk, redactedVaultMarker()));
+    assertZeroSecretLeak(artDisk, "artifacts spill");
+
+    let _ = match appendNotification(dir, 1005, "worker_message", leakedLine) { Ok(_) -> (), Err(e) -> panic(e) };
+    let notifDisk = match readFile(pathJoin(dir, "notifications.jsonl")) { Ok(s) -> s, Err(e) -> panic(e) };
+    assert(strContains(notifDisk, redactedVaultMarker()));
+    assertZeroSecretLeak(notifDisk, "notifications.jsonl");
+
+    // Shutdown mock HTTP servers & clean up
+    let _ = childSignal(srvChild, SigKill);
+    let _ = childWait(srvChild);
+    clearAllActiveRedactions();
+    let _ = removeDirAll(dir);
+    printLn("PASS: testHttpBrokerMockServerRedirectsAndFullChainRedaction")
+}
+
 pub def main(): Void = {
     testUriExtractionAndHostAllowlist();
     testTotpRfc6238Vectors();
@@ -848,5 +1326,7 @@ pub def main(): Void = {
     testBitwardenMockCliScopeUriTotpAndLocked();
     testCommandProviderJsonProtocol();
     testMultiProviderRegistryTomlToolsApiAndEnvIsolation();
+    testSecretRedactorVariantsAndLongestFirst();
+    testHttpBrokerMockServerRedirectsAndFullChainRedaction();
     printLn("ALL VAULT TESTS PASSED")
 }

@@ -1,0 +1,299 @@
+/// Host-side in-memory Secret Redactor (`vault.redact`).
+///
+/// Architectural boundary:
+/// - Depends ONLY on `std.*` and `util` (zero dependency on `store`, `types`, `runtime`, or `media`),
+///   so every persistence and egress funnel (`store.session`, `store.tasks`, `store.io`, `runtime`,
+///   `worker_mcp`, `cli_worker`, `vault.broker`) can call `redactActiveSecrets` directly with zero cycles.
+/// - Fast-path zero-cost when no secrets have been injected (`atomicLoad(activeCount) == 0`).
+/// - Automatically expands each injected secret into raw, RFC 3986 URL-encoded (upper & lower hex),
+///   form `+` URL-encoded, standard Base64, URL-safe Base64, JSON-escaped, and HTTP Basic Auth Base64
+///   variants, replacing longest-first with `[REDACTED:vault]`.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.conc.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake}
+use std.list.{listAny, listFilter, listLen, listMap, listRev}
+use std.str.{strContains, strTrim}
+use util.{findSubstrIdx, hexDigitLower, sortBy, takeFirstN}
+
+/// Canonical marker replacing any leaked secret plaintext or encoded variant.
+pub def redactedVaultMarker(): String = "[REDACTED:vault]"
+
+// ---------------------------------------------------------------------------
+// Pure Encoding Helpers (RFC 3986 URL-encode, RFC 4648 Base64, JSON-escape)
+// ---------------------------------------------------------------------------
+
+def hexDigitUpper(n: Int): Int = {
+    let d = n & 15;
+    if (d < 10) 48 + d else 55 + d
+}
+
+def isUnreservedUriByte(c: Int): Bool =
+    (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || (c >= 48 && c <= 57)
+        || c == 45  // '-'
+        || c == 46  // '.'
+        || c == 95  // '_'
+        || c == 126 // '~'
+
+def urlEncodeWith(s: String, upperHex: Bool, spaceAsPlus: Bool): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i) & 255;
+        if (isUnreservedUriByte(c)) {
+            bytesPushByte(b, c)
+        } else if (spaceAsPlus && c == 32) {
+            bytesPushByte(b, 43) // '+'
+        } else {
+            bytesPushByte(b, 37); // '%'
+            if (upperHex) {
+                bytesPushByte(b, hexDigitUpper((c >>> 4) & 15));
+                bytesPushByte(b, hexDigitUpper(c & 15))
+            } else {
+                bytesPushByte(b, hexDigitLower((c >>> 4) & 15));
+                bytesPushByte(b, hexDigitLower(c & 15))
+            }
+        };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+/// RFC 3986 percent-encoding using uppercase hex (`%2F`, `%20`, etc.).
+pub def urlEncodeComponent(s: String): String = urlEncodeWith(s, true, false)
+
+/// RFC 3986 percent-encoding using lowercase hex (`%2f`, `%20`, etc.).
+pub def urlEncodeComponentLower(s: String): String = urlEncodeWith(s, false, false)
+
+/// `application/x-www-form-urlencoded` variant (spaces as `+`).
+pub def urlEncodeForm(s: String): String = urlEncodeWith(s, true, true)
+
+def base64EncodeWith(s: String, alpha: String, pad: Bool): String = {
+    let n = strLen(s);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b0 = strByteAt(s, @i) & 255;
+        let has1 = (@i + 1) < n;
+        let has2 = (@i + 2) < n;
+        let b1 = if (has1) (strByteAt(s, @i + 1) & 255) else 0;
+        let b2 = if (has2) (strByteAt(s, @i + 2) & 255) else 0;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        bytesPushByte(out, strByteAt(alpha, (triple >>> 18) & 63));
+        bytesPushByte(out, strByteAt(alpha, (triple >>> 12) & 63));
+        if (has1) {
+            bytesPushByte(out, strByteAt(alpha, (triple >>> 6) & 63))
+        } else if (pad) {
+            bytesPushByte(out, 61)
+        };
+        if (has2) {
+            bytesPushByte(out, strByteAt(alpha, triple & 63))
+        } else if (pad) {
+            bytesPushByte(out, 61)
+        };
+        i <- @i + 3
+    };
+    bytesToString(out)
+}
+
+/// Standard RFC 4648 Base64 encoding over raw string bytes (with `=` padding).
+pub def base64EncodeString(s: String): String =
+    base64EncodeWith(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true)
+
+/// URL-safe RFC 4648 Base64 encoding without `=` padding.
+pub def base64UrlEncodeStringNoPad(s: String): String =
+    base64EncodeWith(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", false)
+
+def jsonEscapeInner(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i) & 255;
+        if (c == 34) {
+            bytesPushStr(b, "\\\"")
+        } else if (c == 92) {
+            bytesPushStr(b, "\\\\")
+        } else if (c == 10) {
+            bytesPushStr(b, "\\n")
+        } else if (c == 13) {
+            bytesPushStr(b, "\\r")
+        } else if (c == 9) {
+            bytesPushStr(b, "\\t")
+        } else {
+            bytesPushByte(b, c)
+        };
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def dedupStringsLocal(xs: List String): List String = {
+    let acc = cell Nil;
+    for s in xs {
+        if (strLen(s) >= 4 && !listAny(@acc, (e: String) -> e == s)) {
+            acc <- Cons(s, @acc)
+        }
+    };
+    listRev(@acc)
+}
+
+/// Expand a single secret plaintext (`>= 4` bytes) into its raw + encoded redaction variants.
+pub def expandSecretRedactionVariants(raw: String): List String =
+    if (strLen(raw) < 4) {
+        Nil
+    } else {
+        let uUpper = urlEncodeComponent(raw);
+        let uLower = urlEncodeComponentLower(raw);
+        let uForm = urlEncodeForm(raw);
+        let b64Std = base64EncodeString(raw);
+        let b64Url = base64UrlEncodeStringNoPad(raw);
+        let jEsc = jsonEscapeInner(raw);
+        dedupStringsLocal([raw, uUpper, uLower, uForm, b64Std, b64Url, jEsc])
+    }
+
+/// Expand HTTP Basic Auth credentials (`user:pass`) into raw + Base64 + URL-encoded variants.
+pub def expandBasicAuthRedactionVariants(user: String, pass: String): List String = {
+    let pair = user + ":" + pass;
+    let pairVariants = expandSecretRedactionVariants(pair);
+    let passVariants = expandSecretRedactionVariants(pass);
+    let acc = cell Nil;
+    for v in pairVariants {
+        if (!listAny(@acc, (e: String) -> e == v)) { acc <- Cons(v, @acc) }
+    };
+    for v in passVariants {
+        if (!listAny(@acc, (e: String) -> e == v)) { acc <- Cons(v, @acc) }
+    };
+    listRev(@acc)
+}
+
+// ---------------------------------------------------------------------------
+// Process-Wide Active Redaction Registry (Bounded Ring, O(1) Empty Fast-Path)
+// ---------------------------------------------------------------------------
+
+data RedactEntry {
+    scopeKey: String,
+    pattern: String,
+}
+
+def maxRedactionPatterns(): Int = 512
+
+def redactionBox: MVar (List RedactEntry) = mvarNew(Nil)
+def activeSecretCountAtom: AtomicInt = atomicNew(0)
+
+def sortEntriesLongestFirst(entries: List RedactEntry): List RedactEntry =
+    sortBy(entries, (a: RedactEntry, b: RedactEntry) -> strLen(a.pattern) > strLen(b.pattern))
+
+def registerPatternsInternal(scopeRaw: String, patterns: List String): Void =
+    match patterns {
+        Nil -> (),
+        Cons(_, _) -> {
+            let scope = if (strTrim(scopeRaw) != "") strTrim(scopeRaw) else "global";
+            let cur = mvarTake(redactionBox);
+            let next = cell cur;
+            for pat in patterns {
+                if (strLen(pat) >= 4) {
+                    let exists = listAny(@next, (e: RedactEntry) -> e.pattern == pat && e.scopeKey == scope);
+                    if (!exists) {
+                        next <- Cons(RedactEntry { scopeKey: scope, pattern: pat }, @next)
+                    }
+                }
+            };
+            let bounded = sortEntriesLongestFirst(takeFirstN(@next, maxRedactionPatterns()));
+            atomicStore(activeSecretCountAtom, listLen(bounded));
+            mvarPut(redactionBox, bounded)
+        },
+    }
+
+/// Register a secret plaintext (and its URL/Base64/JSON-escaped variants) in the host redactor.
+pub def registerSecretForRedaction(scopeKey: String, raw: String): Void =
+    registerPatternsInternal(scopeKey, expandSecretRedactionVariants(raw))
+
+/// Register HTTP Basic Auth (`user`, `pass`) and its Base64 `user:pass` header payload in the host redactor.
+pub def registerBasicAuthForRedaction(scopeKey: String, user: String, pass: String): Void =
+    registerPatternsInternal(scopeKey, expandBasicAuthRedactionVariants(user, pass))
+
+/// Remove patterns registered under `scopeKey` (e.g. after a task/test completes).
+pub def clearScopedRedactions(scopeKey: String): Void = {
+    let scope = strTrim(scopeKey);
+    if (scope != "") {
+        let cur = mvarTake(redactionBox);
+        let kept = listFilter(cur, (e: RedactEntry) -> e.scopeKey != scope);
+        atomicStore(activeSecretCountAtom, listLen(kept));
+        mvarPut(redactionBox, kept)
+    }
+}
+
+/// Clear all active redaction patterns (intended for isolated unit tests).
+pub def clearAllActiveRedactions(): Void = {
+    let _ = mvarTake(redactionBox);
+    atomicStore(activeSecretCountAtom, 0);
+    mvarPut(redactionBox, Nil)
+}
+
+/// Current number of active registered redaction patterns.
+pub def activeRedactionPatternCount(): Int = atomicLoad(activeSecretCountAtom)
+
+def replaceAllExact(hay: String, needle: String, replacement: String): String = {
+    let nn = strLen(needle);
+    if (nn == 0 || !strContains(hay, needle)) {
+        hay
+    } else {
+        let b = bytesNew();
+        let rest = cell hay;
+        let done = cell false;
+        while (!@done) {
+            let cur = @rest;
+            let idx = findSubstrIdx(cur, needle);
+            if (idx < 0) {
+                let _ = bytesPushStr(b, cur);
+                done <- true
+            } else {
+                if (idx > 0) {
+                    let _ = bytesPushStr(b, strSlice(cur, 0, idx));
+                    ()
+                };
+                let _ = bytesPushStr(b, replacement);
+                rest <- strSlice(cur, idx + nn, strLen(cur))
+            }
+        };
+        bytesToString(b)
+    }
+}
+
+/// Pure redaction helper: replaces every pattern in `patterns` (sorted longest-first)
+/// with `[REDACTED:vault]`.
+pub def redactTextWithPatterns(text: String, patterns: List String): String =
+    if (strLen(text) == 0) {
+        text
+    } else {
+        let sorted = sortBy(patterns, (a: String, b: String) -> strLen(a) > strLen(b));
+        let marker = redactedVaultMarker();
+        let out = cell text;
+        for pat in sorted {
+            if (strLen(pat) >= 4 && strContains(@out, pat)) {
+                out <- replaceAllExact(@out, pat, marker)
+            }
+        };
+        @out
+    }
+
+/// Redact all currently active host-injected Vault secrets (and their encoded variants) from `text`.
+/// Zero-cost O(1) atomic fast-path when no secrets have been injected.
+pub def redactActiveSecrets(text: String): String =
+    if (strLen(text) == 0 || atomicLoad(activeSecretCountAtom) == 0) {
+        text
+    } else {
+        let snap = mvarTake(redactionBox);
+        mvarPut(redactionBox, snap);
+        let marker = redactedVaultMarker();
+        let out = cell text;
+        for entry in snap {
+            if (strContains(@out, entry.pattern)) {
+                out <- replaceAllExact(@out, entry.pattern, marker)
+            }
+        };
+        @out
+    }
