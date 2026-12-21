@@ -3004,13 +3004,17 @@ void loom_rendezvous_close(int64_t handle) {
     pthread_cond_t _cond;
     BOOL _opened;
     BOOL _closed;
+    NSURL *_url;
+    NSError *_lastError;
+    NSURLResponse *_lastResponse;
+    NSURLSessionWebSocketCloseCode _lastCloseCode;
     NSMutableArray<LoomRelayFrame *> *_rxQueue;
     dispatch_source_t _pingTimer;
 }
 @property(nonatomic,strong) NSURLSession *session;
 @property(nonatomic,strong) NSURLSessionWebSocketTask *socket;
 - (instancetype)initWithUrl:(NSURL *)url;
-- (BOOL)waitUntilOpenTimeoutMs:(int32_t)timeoutMs;
+- (BOOL)waitUntilOpenTimeoutMs:(int32_t)timeoutMs outErr:(uint8_t **)outErr outErrLen:(int32_t *)outErrLen;
 - (int32_t)sendBinary:(BOOL)isBinary bytes:(const uint8_t *)bytes len:(int32_t)len;
 - (int32_t)recvTimeoutMs:(int32_t)timeoutMs outKind:(int32_t *)outKind outBuf:(uint8_t **)outBuf outLen:(int32_t *)outLen;
 - (void)close;
@@ -3023,6 +3027,8 @@ void loom_rendezvous_close(int64_t handle) {
     if (!self) return nil;
     pthread_mutex_init(&_mu, NULL);
     pthread_cond_init(&_cond, NULL);
+    _url = url;
+    _lastCloseCode = NSURLSessionWebSocketCloseCodeInvalid;
     _rxQueue = [[NSMutableArray alloc] init];
     NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.HTTPCookieStorage = nil;
@@ -3066,9 +3072,11 @@ didOpenWithProtocol:(NSString *)protocol {
      webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask
   didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode
             reason:(NSData *)reason {
-    (void)session; (void)webSocketTask; (void)closeCode;
+    (void)session;
     pthread_mutex_lock(&_mu);
     if (!_closed) {
+        _lastCloseCode = closeCode;
+        if (webSocketTask.response) _lastResponse = webSocketTask.response;
         LoomRelayFrame *f = [[LoomRelayFrame alloc] init];
         f.kind = 3;
         f.payload = reason ?: [NSData data];
@@ -3082,8 +3090,10 @@ didOpenWithProtocol:(NSString *)protocol {
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error {
-    (void)session; (void)task; (void)error;
+    (void)session;
     pthread_mutex_lock(&_mu);
+    if (error && !_lastError) _lastError = error;
+    if (task.response && !_lastResponse) _lastResponse = task.response;
     _closed = YES;
     pthread_cond_broadcast(&_cond);
     pthread_mutex_unlock(&_mu);
@@ -3129,14 +3139,43 @@ didCompleteWithError:(NSError *)error {
     }];
 }
 
-- (BOOL)waitUntilOpenTimeoutMs:(int32_t)timeoutMs {
+- (NSString *)formatFailureDetailTimedOut:(BOOL)timedOut
+                                    error:(NSError *)error
+                                 response:(NSURLResponse *)resp
+                                closeCode:(NSURLSessionWebSocketCloseCode)closeCode {
+    NSString *host = _url.host ?: @"relay";
+    NSHTTPURLResponse *http = [resp isKindOfClass:NSHTTPURLResponse.class]
+        ? (NSHTTPURLResponse *)resp : nil;
+    if (http && http.statusCode >= 300) {
+        return [NSString stringWithFormat:@"%@ · HTTP %ld", host, (long)http.statusCode];
+    }
+    if (closeCode != NSURLSessionWebSocketCloseCodeInvalid) {
+        return [NSString stringWithFormat:@"%@ · WS %ld", host, (long)closeCode];
+    }
+    if (error) {
+        return [NSString stringWithFormat:@"%@ · %@ %ld", host, error.domain, (long)error.code];
+    }
+    if (timedOut) {
+        return [NSString stringWithFormat:@"%@ · timeout", host];
+    }
+    return host;
+}
+
+- (BOOL)waitUntilOpenTimeoutMs:(int32_t)timeoutMs outErr:(uint8_t **)outErr outErrLen:(int32_t *)outErrLen {
     int64_t effMs = timeoutMs > 0 ? (int64_t)timeoutMs : 6000;
     uint64_t deadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)effMs * 1000000ULL;
     BOOL ok = NO;
+    BOOL timedOut = NO;
+    NSError *err = nil;
+    NSURLResponse *resp = nil;
+    NSURLSessionWebSocketCloseCode closeCode = NSURLSessionWebSocketCloseCodeInvalid;
     pthread_mutex_lock(&_mu);
     while (!_opened && !_closed) {
         uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (nowNs >= deadlineNs) break;
+        if (nowNs >= deadlineNs) {
+            timedOut = YES;
+            break;
+        }
         uint64_t remNs = deadlineNs - nowNs;
         struct timespec ts;
         ts.tv_sec = (time_t)(remNs / 1000000000ULL);
@@ -3144,8 +3183,18 @@ didCompleteWithError:(NSError *)error {
         pthread_cond_timedwait_relative_np(&_cond, &_mu, &ts);
     }
     ok = _opened && !_closed;
+    if (!ok) {
+        err = _lastError;
+        resp = _lastResponse ?: _socket.response;
+        closeCode = (_lastCloseCode != NSURLSessionWebSocketCloseCodeInvalid)
+            ? _lastCloseCode : _socket.closeCode;
+    }
     pthread_mutex_unlock(&_mu);
     if (!ok) {
+        if (outErr && outErrLen) {
+            NSString *detail = [self formatFailureDetailTimedOut:timedOut error:err response:resp closeCode:closeCode];
+            loom_copy_nsstring_out(detail, outErr, outErrLen);
+        }
         [self close];
         return NO;
     }
@@ -3293,20 +3342,28 @@ static pthread_mutex_t g_relay_ws_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSNumber *, LoomRelaySocket *> *g_relay_ws_map = nil;
 static int64_t g_next_relay_ws_handle = 1;
 
-int64_t loom_relay_ws_open(const char *raw_url, int32_t timeout_ms) {
+int64_t loom_relay_ws_open_ex(const char *raw_url, int32_t timeout_ms, uint8_t **out_err, int32_t *out_err_len) {
+    if (out_err) *out_err = NULL;
+    if (out_err_len) *out_err_len = 0;
     if (!raw_url || raw_url[0] == '\0') return 0;
     @autoreleasepool {
         NSString *uStr = [NSString stringWithUTF8String:raw_url];
         NSURL *url = uStr ? [NSURL URLWithString:uStr] : nil;
-        if (!url || !url.host.length || url.user || url.password) return 0;
+        if (!url || !url.host.length || url.user || url.password) {
+            if (out_err && out_err_len) loom_copy_nsstring_out(@"invalid relay URL", out_err, out_err_len);
+            return 0;
+        }
         BOOL isWss = [url.scheme isEqualToString:@"wss"];
         BOOL isLoopbackWs = [url.scheme isEqualToString:@"ws"]
             && ([url.host isEqualToString:@"127.0.0.1"] || [url.host isEqualToString:@"localhost"]);
-        if (!isWss && !isLoopbackWs) return 0;
+        if (!isWss && !isLoopbackWs) {
+            if (out_err && out_err_len) loom_copy_nsstring_out(@"unsupported relay scheme", out_err, out_err_len);
+            return 0;
+        }
 
         LoomRelaySocket *ws = [[LoomRelaySocket alloc] initWithUrl:url];
         if (!ws) return 0;
-        if (![ws waitUntilOpenTimeoutMs:timeout_ms]) return 0;
+        if (![ws waitUntilOpenTimeoutMs:timeout_ms outErr:out_err outErrLen:out_err_len]) return 0;
 
         pthread_mutex_lock(&g_relay_ws_mu);
         if (!g_relay_ws_map) g_relay_ws_map = [[NSMutableDictionary alloc] init];
@@ -3315,6 +3372,10 @@ int64_t loom_relay_ws_open(const char *raw_url, int32_t timeout_ms) {
         pthread_mutex_unlock(&g_relay_ws_mu);
         return h;
     }
+}
+
+int64_t loom_relay_ws_open(const char *raw_url, int32_t timeout_ms) {
+    return loom_relay_ws_open_ex(raw_url, timeout_ms, NULL, NULL);
 }
 
 int32_t loom_relay_ws_send(int64_t handle, int32_t is_binary, const uint8_t *buf, int32_t len) {
