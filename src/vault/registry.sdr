@@ -1,0 +1,321 @@
+/// Multi-provider Vault Registry (`vault.registry`):
+/// Composes `bitwarden`, `command`, and `local` SecretProviders under canonical `<provider>/<id>`
+/// routing with partial-failure isolation and host-allowlist guarded retrieval.
+
+use std.control.{findMap}
+use std.list.{listAny, listFilter, listLen, listMap, listRev}
+use std.str.{strContains, strIndexOfByte, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use json_sdr.{stringifyPretty as jsonStringifyPretty}
+use types.{LoomConfig, VaultBitwarden, VaultCommand, VaultConfig, VaultLocal, VaultProviderConfig}
+use util.{toLowerAscii}
+use vault.core.{
+    SecretMeta, SecretProvider, SecretValue, VaultDirectory, VaultProviderStatus,
+    dedupNonEmpty, extractAllowedHostsFromUris, isSecretAllowedForHost,
+    sanitizeVaultError, vaultDirectoryToValue,
+}
+use vault.local.{defaultLocalVaultProviderConfig, makeLocalSecretProvider}
+use vault.bitwarden.{makeBitwardenSecretProvider}
+use vault.command.{makeCommandSecretProvider}
+
+/// Unified multi-provider Vault Registry routing `listMeta`, `getField`, and `getTotp`.
+pub data VaultRegistry {
+    providers: List SecretProvider,
+    defaultProvider: String,
+    sensitiveEnvVars: List String,
+}
+
+/// Construct a `VaultRegistry` directly from pluggable `SecretProvider` instances (ideal for tests & custom composition).
+pub def newVaultRegistry(providers: List SecretProvider, defaultProvider: String): VaultRegistry = VaultRegistry {
+    providers: providers,
+    defaultProvider: strTrim(defaultProvider),
+    sensitiveEnvVars: ["BW_SESSION"],
+}
+
+/// Collect all host-only vault environment variable names (such as `BW_SESSION` and any configured
+/// `session_env` / `key_env`) that MUST be stripped from Agent/Worker/Router/Job child processes.
+pub def sensitiveVaultEnvVars(cfg: VaultConfig): List String = {
+    let acc = cell ["BW_SESSION"];
+    for p in cfg.providers {
+        let se = strTrim(p.sessionEnv);
+        if (se != "") { acc <- Cons(se, @acc) };
+        let ke = strTrim(p.keyEnv);
+        if (ke != "") { acc <- Cons(ke, @acc) }
+    };
+    dedupNonEmpty(listRev(@acc))
+}
+
+def buildProviderFromConfig(pc: VaultProviderConfig): SecretProvider = match pc.kind {
+    VaultBitwarden -> makeBitwardenSecretProvider(pc),
+    VaultCommand -> makeCommandSecretProvider(pc),
+    VaultLocal -> makeLocalSecretProvider(pc),
+}
+
+/// Build a live `VaultRegistry` from `VaultConfig` (`loom.toml` `[vault]` / `[[vault.providers]]`).
+pub def buildVaultRegistry(vcfg: VaultConfig): VaultRegistry = {
+    let sens = sensitiveVaultEnvVars(vcfg);
+    if (!vcfg.enabled) {
+        VaultRegistry {
+            providers: Nil,
+            defaultProvider: "",
+            sensitiveEnvVars: sens,
+        }
+    } else {
+        let enabledCfgs = listFilter(vcfg.providers, (p: VaultProviderConfig) -> p.enabled);
+        let built = listMap(enabledCfgs, buildProviderFromConfig);
+        VaultRegistry {
+            providers: built,
+            defaultProvider: strTrim(vcfg.defaultProvider),
+            sensitiveEnvVars: sens,
+        }
+    }
+}
+
+/// Build a `VaultRegistry` from `LoomConfig`.
+pub def buildVaultRegistryForConfig(cfg: LoomConfig): VaultRegistry =
+    buildVaultRegistry(cfg.vault)
+
+/// Resolve the configured `local` VaultProviderConfig (by optional name, or first `local` provider,
+/// or default `<dataDir>/vault/local.enc` fallback so CLI/API management works out of the box).
+pub def resolveLocalVaultConfig(cfg: LoomConfig, providerNameOpt: String): VaultProviderConfig = {
+    let wantName = strTrim(providerNameOpt);
+    let locals = listFilter(cfg.vault.providers, (p: VaultProviderConfig) -> p.kind == VaultLocal);
+    let matched = if (wantName != "") {
+        findMap(locals, (p: VaultProviderConfig) -> if (p.name == wantName) Some(p) else None)
+    } else {
+        match locals {
+            Cons(first, _) -> Some(first),
+            Nil -> None,
+        }
+    };
+    match matched {
+        Some(pc) -> pc,
+        None -> defaultLocalVaultProviderConfig(cfg.dataDir),
+    }
+}
+
+def currentSensitiveTokens(envNames: List String): List String = {
+    let acc = cell Nil;
+    for name in envNames {
+        match getEnv(name) {
+            Some(v) if (strLen(strTrim(v)) >= 4) -> acc <- Cons(strTrim(v), @acc),
+            _ -> (),
+        }
+    };
+    listRev(@acc)
+}
+
+/// Format a canonical composite secret ID `<provider>/<rawId>` (avoiding double-prefixing).
+pub def canonicalSecretId(providerName: String, rawId: String): String = {
+    let p = strTrim(providerName);
+    let r = strTrim(rawId);
+    let prefix = p + "/";
+    if (p == "" || strStartsWith(r, prefix)) r else prefix + r
+}
+
+def canonicalizeMeta(providerName: String, m: SecretMeta): SecretMeta = SecretMeta {
+    id: canonicalSecretId(providerName, m.id),
+    provider: providerName,
+    label: if (strTrim(m.label) != "") strTrim(m.label) else m.id,
+    fields: dedupNonEmpty(m.fields),
+    allowedHosts: extractAllowedHostsFromUris(m.allowedHosts),
+    hasTotp: m.hasTotp,
+}
+
+def metaMatchesQuery(m: SecretMeta, queryLower: String): Bool =
+    if (queryLower == "") {
+        true
+    } else {
+        strContains(toLowerAscii(m.id), queryLower)
+            || strContains(toLowerAscii(m.label), queryLower)
+            || strContains(toLowerAscii(m.provider), queryLower)
+            || listAny(m.allowedHosts, (h: String) -> strContains(toLowerAscii(h), queryLower))
+    }
+
+/// Query all matching providers in `reg` and return a strictly secret-free `VaultDirectory`.
+/// One failing/locked provider never blocks healthy providers from returning metadata.
+pub def registryListDirectory(
+    reg: VaultRegistry,
+    providerFilterRaw: String,
+    hostFilterRaw: String,
+    queryFilterRaw: String
+): VaultDirectory = {
+    let provFilter = toLowerAscii(strTrim(providerFilterRaw));
+    let hostFilter = strTrim(hostFilterRaw);
+    let queryLower = toLowerAscii(strTrim(queryFilterRaw));
+    let redactToks = currentSensitiveTokens(reg.sensitiveEnvVars);
+    let selectedProviders = if (provFilter == "") {
+        reg.providers
+    } else {
+        listFilter(reg.providers, (p: SecretProvider) ->
+            toLowerAscii(p.name) == provFilter || toLowerAscii(p.kind) == provFilter
+        )
+    };
+    let allItemsRev: Cell (List SecretMeta) = cell Nil;
+    let statusesRev: Cell (List VaultProviderStatus) = cell Nil;
+    for p in selectedProviders {
+        match (p.listMeta)() {
+            Ok(rawMetas) -> {
+                let canon = listMap(rawMetas, (m: SecretMeta) -> canonicalizeMeta(p.name, m));
+                let filtered = listFilter(canon, (m: SecretMeta) ->
+                    (hostFilter == "" || isSecretAllowedForHost(m, hostFilter))
+                        && metaMatchesQuery(m, queryLower)
+                );
+                let cnt = listLen(filtered);
+                for item in filtered {
+                    allItemsRev <- Cons(item, @allItemsRev)
+                };
+                statusesRev <- Cons(VaultProviderStatus {
+                    name: p.name,
+                    kind: p.kind,
+                    ok: true,
+                    count: cnt,
+                    error: "",
+                }, @statusesRev)
+            },
+            Err(e) -> {
+                statusesRev <- Cons(VaultProviderStatus {
+                    name: p.name,
+                    kind: p.kind,
+                    ok: false,
+                    count: 0,
+                    error: sanitizeVaultError(e, redactToks),
+                }, @statusesRev)
+            },
+        }
+    };
+    VaultDirectory {
+        items: listRev(@allItemsRev),
+        providers: listRev(@statusesRev),
+    }
+}
+
+/// Convenience wrapper returning the aggregated read-only metadata list (fails only if every
+/// configured provider fails; succeeds with empty list if no providers are configured).
+pub def registryListMeta(reg: VaultRegistry): Result (List SecretMeta) String = {
+    let dir = registryListDirectory(reg, "", "", "");
+    let anyOk = listAny(dir.providers, (st: VaultProviderStatus) -> st.ok);
+    if (listLen(dir.providers) == 0 || anyOk) {
+        Ok(dir.items)
+    } else {
+        let firstErr = match dir.providers {
+            Cons(st, _) -> st.error,
+            Nil -> "no vault providers available",
+        };
+        Err(firstErr)
+    }
+}
+
+def findProviderByName(reg: VaultRegistry, name: String): Option SecretProvider =
+    findMap(reg.providers, (p: SecretProvider) -> if (p.name == name) Some(p) else None)
+
+/// Resolve a routable secret ID (`"<provider>/<rawId>"` or unqualified `"<rawId>"`) to `(SecretProvider, rawId)`.
+def routeSecretId(reg: VaultRegistry, fullIdRaw: String): Result (SecretProvider, String) String = {
+    let fullId = strTrim(fullIdRaw);
+    if (fullId == "") {
+        Err("secret id is required")
+    } else if (listLen(reg.providers) == 0) {
+        Err("no vault providers configured")
+    } else {
+        match strIndexOfByte(fullId, 47, 0) { // '/'
+            Some(slashIdx) if (slashIdx > 0 && slashIdx + 1 < strLen(fullId)) -> {
+                let provName = strSlice(fullId, 0, slashIdx);
+                let rawId = strSlice(fullId, slashIdx + 1, strLen(fullId));
+                match findProviderByName(reg, provName) {
+                    Some(p) -> Ok((p, rawId)),
+                    None -> Err("unknown vault provider `" + provName + "` in secret id `" + fullId + "`"),
+                }
+            },
+            _ -> match reg.providers {
+                Cons(only, Nil) -> Ok((only, fullId)),
+                _ -> if (reg.defaultProvider != "") {
+                    match findProviderByName(reg, reg.defaultProvider) {
+                        Some(p) -> Ok((p, fullId)),
+                        None -> Err("configured vault default_provider `" + reg.defaultProvider + "` not found"),
+                    }
+                } else {
+                    Err("ambiguous secret id `" + fullId + "`: prefix with `<provider>/<id>` or configure `vault.default_provider`")
+                },
+            },
+        }
+    }
+}
+
+/// Host-side API: fetch a secret field by routable ID (`"<provider>/<id>"` or unqualified when unambiguous).
+/// NEVER expose the returned `SecretValue` directly to Agent tools.
+pub def registryGetField(reg: VaultRegistry, id: String, field: String): Result SecretValue String = {
+    let (p, rawId) = routeSecretId(reg, id)?;
+    let redactToks = currentSensitiveTokens(reg.sensitiveEnvVars);
+    match (p.getField)(rawId, field) {
+        Ok(sv) -> Ok(sv),
+        Err(e) -> Err(sanitizeVaultError(e, redactToks)),
+    }
+}
+
+/// Host-side API: fetch a TOTP code by routable ID.
+/// NEVER expose the returned `SecretValue` directly to Agent tools.
+pub def registryGetTotp(reg: VaultRegistry, id: String): Result SecretValue String = {
+    let (p, rawId) = routeSecretId(reg, id)?;
+    let redactToks = currentSensitiveTokens(reg.sensitiveEnvVars);
+    match (p.getTotp)(rawId) {
+        Ok(sv) -> Ok(sv),
+        Err(e) -> Err(sanitizeVaultError(e, redactToks)),
+    }
+}
+
+/// Phase 2/3 Host Broker primitive: verify `targetHost` is in the credential's `allowed_hosts`
+/// allowlist BEFORE fetching `field` from the owning provider.
+pub def registryGetFieldForHost(
+    reg: VaultRegistry,
+    id: String,
+    field: String,
+    targetHost: String
+): Result SecretValue String = {
+    let (p, rawId) = routeSecretId(reg, id)?;
+    let metas = (p.listMeta)()?;
+    let targetMetaOpt = findMap(metas, (m: SecretMeta) ->
+        if (m.id == rawId || canonicalSecretId(p.name, m.id) == canonicalSecretId(p.name, rawId)) Some(m) else None
+    );
+    match targetMetaOpt {
+        None -> Err("secret `" + strTrim(id) + "` not found in provider `" + p.name + "`"),
+        Some(meta) -> if (!isSecretAllowedForHost(meta, targetHost)) {
+            Err("host `" + strTrim(targetHost) + "` is not allowed for secret `" + canonicalSecretId(p.name, rawId) + "`")
+        } else {
+            registryGetField(reg, id, field)
+        },
+    }
+}
+
+/// Phase 2/3 Host Broker primitive: verify `targetHost` is in the credential's `allowed_hosts`
+/// allowlist BEFORE generating/fetching a TOTP code.
+pub def registryGetTotpForHost(
+    reg: VaultRegistry,
+    id: String,
+    targetHost: String
+): Result SecretValue String = {
+    let (p, rawId) = routeSecretId(reg, id)?;
+    let metas = (p.listMeta)()?;
+    let targetMetaOpt = findMap(metas, (m: SecretMeta) ->
+        if (m.id == rawId || canonicalSecretId(p.name, m.id) == canonicalSecretId(p.name, rawId)) Some(m) else None
+    );
+    match targetMetaOpt {
+        None -> Err("secret `" + strTrim(id) + "` not found in provider `" + p.name + "`"),
+        Some(meta) -> if (!isSecretAllowedForHost(meta, targetHost)) {
+            Err("host `" + strTrim(targetHost) + "` is not allowed for secret `" + canonicalSecretId(p.name, rawId) + "`")
+        } else {
+            registryGetTotp(reg, id)
+        },
+    }
+}
+
+/// Render the read-only Vault metadata directory as strictly sanitized JSON text for Agent tools.
+pub def vaultListToolJson(
+    cfg: LoomConfig,
+    providerFilter: String,
+    hostFilter: String,
+    queryFilter: String
+): String = {
+    let reg = buildVaultRegistryForConfig(cfg);
+    let dir = registryListDirectory(reg, providerFilter, hostFilter, queryFilter);
+    jsonStringifyPretty(vaultDirectoryToValue(dir))
+}
