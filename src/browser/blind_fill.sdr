@@ -1,0 +1,343 @@
+/// Host-side Browser Blind-Fill engine (`browser.blind_fill`):
+/// - Reads the authoritative browser page origin directly via CDP (`Page.getNavigationHistory`
+///   cross-checked with `Runtime.evaluate(location.href)`) — NEVER trusts any Agent-supplied host!
+/// - Rejects non-HTTP(S) pages, cross-origin iframe focus (`<iframe>`/`<frame>`), mismatched
+///   navigation vs DOM origins, and cross-host `<form action="...">` hijacks.
+/// - Fetches credentials via `registryGetFieldForHost` / `registryGetTotpForHost` enforcing
+///   `allowed_hosts` BEFORE unwrapping or typing.
+/// - Registers every injected secret in `vault.redact` BEFORE calling CDP `Input.insertText`,
+///   and returns ONLY strictly secret-free metadata (`filled`, `secret_id`, `field`, `host`,
+///   `submitted`, `length_bucket`).
+
+use std.codec.{VArr, VBool, VInt, VObj, VStr, Value}
+use std.list.{listNth}
+use std.str.{strStartsWith, strTrim}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify, stringifyPretty as jsonStringifyPretty}
+use store.{valBool, valField, valInt, valStr}
+use types.{BrowserConfig, LoomConfig}
+use util.{toLowerAscii}
+use vault.core.{SecretMeta, exposeSecretForHost, extractAllowedHostFromUri, isSecretAllowedForHost}
+use vault.redact.{redactActiveSecrets, registerSecretForRedaction}
+use vault.registry.{VaultRegistry, buildVaultRegistryForConfig, registryGetFieldForHost, registryGetTotpForHost, registryListDirectory}
+use browser.cdp.{CdpClient, cdpClose, cdpConnectWs, cdpResolveTargetWsUrl, cdpSendCommand}
+
+/// Request parameters for host-side `browser_fill_secret`.
+pub data BrowserFillSecretReq {
+    secretId: String,
+    field: String,
+    totp: Bool,
+    selector: String,
+    elementRef: String,
+    clear: Bool,
+    submit: Bool,
+    targetId: String,
+    scopeKey: String,
+} : Eq
+
+/// Strictly secret-free result returned to Agent/UI callers after a blind-fill operation.
+pub data BrowserFillSecretResult {
+    filled: Bool,
+    secretId: String,
+    field: String,
+    host: String,
+    submitted: Bool,
+    lengthBucket: String,
+} : Eq
+
+/// Serialize `BrowserFillSecretResult` to JSON Value (structurally incapable of carrying secret plaintext).
+pub def browserFillResultToValue(r: BrowserFillSecretResult): Value = VObj([
+    ("filled", VBool(r.filled)),
+    ("secret_id", VStr(r.secretId)),
+    ("field", VStr(r.field)),
+    ("host", VStr(r.host)),
+    ("submitted", VBool(r.submitted)),
+    ("length_bucket", VStr(r.lengthBucket)),
+])
+
+pub def coarseLengthBucket(n: Int): String =
+    if (n <= 8) "short"
+    else if (n <= 24) "medium"
+    else "long"
+
+/// Extract authoritative browser navigation URL from CDP `Page.getNavigationHistory` result.
+pub def extractNavHistoryUrl(histResult: Value): Option String = {
+    let idx = valInt(histResult, "currentIndex", -1);
+    if (idx < 0) {
+        None
+    } else match valField(histResult, "entries") {
+        Some(VArr(entries)) -> match listNth(entries, idx) {
+            Some(entry) -> {
+                let u = strTrim(valStr(entry, "url", ""));
+                if (u != "") Some(u) else None
+            },
+            None -> None,
+        },
+        _ -> None,
+    }
+}
+
+def extractEvalString(evalRes: Value): Result String String =
+    match valField(evalRes, "exceptionDetails") {
+        Some(ex) -> Err("page script error: " + strTrim(valStr(ex, "text", "evaluation exception"))),
+        None -> match valField(evalRes, "result") {
+            Some(rObj) -> match valField(rObj, "value") {
+                Some(VStr(s)) -> Ok(s),
+                _ -> Err("CDP Runtime.evaluate did not return a string value"),
+            },
+            None -> Err("CDP Runtime.evaluate missing result object"),
+        },
+    }
+
+/// Verify authoritative page host via CDP `Page.getNavigationHistory` cross-checked against `location.href`.
+def verifyAuthoritativePageHost(cli: CdpClient): Result (String, String) String = {
+    let navUrlOpt = match cdpSendCommand(cli, "Page.getNavigationHistory", VObj([])) {
+        Ok(hist) -> extractNavHistoryUrl(hist),
+        Err(_) -> None,
+    };
+    let evalRes = cdpSendCommand(cli, "Runtime.evaluate", VObj([
+        ("expression", VStr("JSON.stringify({href: String(window.location && window.location.href || '')})")),
+        ("returnByValue", VBool(true)),
+    ]))?;
+    let domJsonStr = extractEvalString(evalRes)?;
+    let domHref = match jsonParse(domJsonStr) {
+        Ok(v) -> strTrim(valStr(v, "href", "")),
+        Err(e) -> Err("failed to parse page location JSON: " + e)?,
+    };
+
+    let isHttpUrl = (u: String) -> {
+        let low = toLowerAscii(strTrim(u));
+        strStartsWith(low, "http://") || strStartsWith(low, "https://")
+    };
+
+    let domHostOpt = if (isHttpUrl(domHref)) extractAllowedHostFromUri(domHref) else None;
+    match (navUrlOpt, domHostOpt) {
+        (Some(navUrl), Some(domHost)) -> {
+            if (!isHttpUrl(navUrl)) {
+                Err("refusing blind-fill on non-HTTP(S) navigation page `" + navUrl + "`")
+            } else match extractAllowedHostFromUri(navUrl) {
+                None -> Err("cannot extract valid host from browser navigation URL"),
+                Some(navHost) -> if (navHost != domHost) {
+                    Err("page origin mismatch between navigation history (`" + navHost + "`) and DOM (`" + domHost + "`)")
+                } else {
+                    Ok((navHost, navUrl))
+                },
+            }
+        },
+        (Some(navUrl), None) -> Err("refusing blind-fill: DOM location is not a valid HTTP(S) page (navigation=`" + navUrl + "`)"),
+        (None, Some(domHost)) -> Ok((domHost, domHref)),
+        (None, None) -> Err("refusing blind-fill on non-HTTP(S) or blank browser page"),
+    }
+}
+
+/// Build the secret-free JS expression that locates, validates, focuses, and optionally clears
+/// the target input element (rejecting cross-origin iframes and non-editable nodes).
+def buildFocusAndValidateJs(selector: String, elementRef: String, clearField: Bool): String = {
+    let selJson = jsonStringify(VStr(strTrim(selector)));
+    let refJson = jsonStringify(VStr(strTrim(elementRef)));
+    let clearStr = if (clearField) "true" else "false";
+    "(() => {"
+    + "const sel = " + selJson + ";"
+    + "const ref = " + refJson + ";"
+    + "const doClear = " + clearStr + ";"
+    + "let el = null;"
+    + "if (sel) { el = document.querySelector(sel); }"
+    + "else if (ref) {"
+    + "  el = document.querySelector('[data-loom-ref=' + JSON.stringify(ref) + ']') "
+    + "    || document.querySelector('[data-ref=' + JSON.stringify(ref) + ']') "
+    + "    || document.getElementById(ref) "
+    + "    || document.querySelector('[name=' + JSON.stringify(ref) + ']') "
+    + "    || document.querySelector('[aria-label=' + JSON.stringify(ref) + ']');"
+    + "} else { el = document.activeElement; }"
+    + "if (!el) return JSON.stringify({ok:false, error:'target input element not found'});"
+    + "const tag = String(el.tagName || '').toUpperCase();"
+    + "if (tag === 'IFRAME' || tag === 'FRAME' || tag === 'OBJECT' || tag === 'EMBED') {"
+    + "  return JSON.stringify({ok:false, error:'refusing blind-fill into embedded iframe/frame element'});"
+    + "}"
+    + "const editable = tag === 'INPUT' || tag === 'TEXTAREA' || Boolean(el.isContentEditable);"
+    + "if (!editable) {"
+    + "  return JSON.stringify({ok:false, error:'target element <' + tag.toLowerCase() + '> is not an editable input'});"
+    + "}"
+    + "if (el.disabled || el.readOnly) {"
+    + "  return JSON.stringify({ok:false, error:'target input element is disabled or readOnly'});"
+    + "}"
+    + "const ownerHref = String((el.ownerDocument && el.ownerDocument.location && el.ownerDocument.location.href) || '');"
+    + "let formAction = '';"
+    + "try {"
+    + "  if (el.form) {"
+    + "    const rawAct = el.form.getAttribute('action');"
+    + "    if (rawAct && rawAct.trim() !== '') { formAction = String(el.form.action || ''); }"
+    + "  }"
+    + "} catch (_) {}"
+    + "el.focus();"
+    + "if (doClear) {"
+    + "  if (tag === 'INPUT' || tag === 'TEXTAREA') {"
+    + "    const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+    + "    const desc = Object.getOwnPropertyDescriptor(proto, 'value');"
+    + "    if (desc && desc.set) { desc.set.call(el, ''); } else { el.value = ''; }"
+    + "    el.dispatchEvent(new Event('input', {bubbles: true}));"
+    + "  } else if (el.isContentEditable) {"
+    + "    el.textContent = '';"
+    + "    el.dispatchEvent(new Event('input', {bubbles: true}));"
+    + "  }"
+    + "}"
+    + "return JSON.stringify({ok:true, tag:tag, ownerHref:ownerHref, formAction:formAction});"
+    + "})()"
+}
+
+/// Dispatch non-secret change notification on the active input after `Input.insertText`
+/// (ensures React/Vue/Angular forms see the updated value without ever reading `el.value`).
+def triggerChangeEventJs(): String =
+    "(() => {"
+    + "const el = document.activeElement;"
+    + "if (el) { el.dispatchEvent(new Event('change', {bubbles: true})); }"
+    + "return 'ok';"
+    + "})()"
+
+/// Execute host-side blind-fill against a connected `CdpClient` and `VaultRegistry`.
+/// Exported so both live browser sessions and pure-Sidra mock CDP tests exercise the exact same code path.
+pub def browserFillSecretOnCdp(
+    cli: CdpClient,
+    reg: VaultRegistry,
+    req: BrowserFillSecretReq
+): Result BrowserFillSecretResult String = {
+    let sid = strTrim(req.secretId);
+    let rawField = strTrim(req.field);
+    let useTotp = req.totp || toLowerAscii(rawField) == "totp";
+    let effField = if (useTotp) "totp" else rawField;
+    let scope = if (strTrim(req.scopeKey) != "") strTrim(req.scopeKey) else "browser";
+    if (sid == "") {
+        Err("secret_id is required")
+    } else if (!useTotp && effField == "") {
+        Err("field is required (or set `totp: true`)")
+    } else {
+        // 1. Authoritatively verify current browser page host via CDP (NEVER trust Agent-supplied host).
+        let (pageHost, _) = verifyAuthoritativePageHost(cli)?;
+
+        // 2. Locate, validate (rejecting iframes/non-editable/disabled), focus, and optionally clear target element.
+        let focusEval = cdpSendCommand(cli, "Runtime.evaluate", VObj([
+            ("expression", VStr(buildFocusAndValidateJs(req.selector, req.elementRef, req.clear))),
+            ("returnByValue", VBool(true)),
+        ]))?;
+        let focusJsonStr = extractEvalString(focusEval)?;
+        let focusObj = match jsonParse(focusJsonStr) {
+            Ok(v) -> v,
+            Err(e) -> Err("failed to parse focus validation result: " + e)?,
+        };
+        if (!valBool(focusObj, "ok", false)) {
+            Err(strTrim(valStr(focusObj, "error", "failed to focus target input element")))?
+        };
+        let ownerHref = strTrim(valStr(focusObj, "ownerHref", ""));
+        if (ownerHref != "") {
+            match extractAllowedHostFromUri(ownerHref) {
+                Some(ownerHost) if (ownerHost == pageHost) -> (),
+                Some(ownerHost) -> Err("refusing blind-fill: input owner document host `" + ownerHost + "` does not match page host `" + pageHost + "`")?,
+                None -> Err("refusing blind-fill: input owner document has no valid HTTP(S) host")?,
+            }
+        };
+
+        // 3. Re-verify authoritative page host right after focus (guards against concurrent navigation/redirect!).
+        let (postFocusHost, _) = verifyAuthoritativePageHost(cli)?;
+        if (postFocusHost != pageHost) {
+            Err("refusing blind-fill: page navigated from `" + pageHost + "` to `" + postFocusHost + "` during focus")?
+        };
+
+        // 4. If enclosing <form action="..."> targets another HTTP(S) host, enforce allowlist on formActionHost too!
+        let formAction = strTrim(valStr(focusObj, "formAction", ""));
+        let formActionLow = toLowerAscii(formAction);
+        if (strStartsWith(formActionLow, "http://") || strStartsWith(formActionLow, "https://")) {
+            match extractAllowedHostFromUri(formAction) {
+                Some(actHost) if (actHost != pageHost) -> {
+                    // Verify the credential explicitly allows the form submission target host as well!
+                    let dir = registryListDirectory(reg, "", actHost, "");
+                    let allowedOnAction = std.list.listAny(dir.items, (m: SecretMeta) ->
+                        (m.id == sid || std.str.strEndsWith(m.id, "/" + sid)) && isSecretAllowedForHost(m, actHost)
+                    );
+                    if (!allowedOnAction) {
+                        Err("refusing blind-fill: form action host `" + actHost + "` is not allowed for secret `" + sid + "`")?
+                    }
+                },
+                _ -> (),
+            }
+        };
+
+        // 5. Host-side allowlist-enforced credential lookup (fails closed if `pageHost` not in `allowed_hosts`).
+        let sv = if (useTotp) {
+            registryGetTotpForHost(reg, sid, pageHost)?
+        } else {
+            registryGetFieldForHost(reg, sid, effField, pageHost)?
+        };
+
+        // 6. Register in full-chain SecretRedactor BEFORE unwrapping/typing into CDP!
+        let rawSecret = exposeSecretForHost(sv);
+        registerSecretForRedaction(scope, rawSecret);
+        let secretLen = strLen(rawSecret);
+
+        // 7. Inject via trusted CDP `Input.insertText` (never touches JS source or Agent context).
+        let _ = match cdpSendCommand(cli, "Input.insertText", VObj([("text", VStr(rawSecret))])) {
+            Ok(v) -> v,
+            Err(e) -> Err(redactActiveSecrets(e))?,
+        };
+        let _ = cdpSendCommand(cli, "Runtime.evaluate", VObj([
+            ("expression", VStr(triggerChangeEventJs())),
+            ("returnByValue", VBool(true)),
+        ]));
+
+        // 8. Optional Enter submission via trusted CDP key events.
+        if (req.submit) {
+            let _ = cdpSendCommand(cli, "Input.dispatchKeyEvent", VObj([
+                ("type", VStr("rawKeyDown")),
+                ("key", VStr("Enter")),
+                ("code", VStr("Enter")),
+                ("windowsVirtualKeyCode", VInt(13)),
+                ("nativeVirtualKeyCode", VInt(13)),
+            ]))?;
+            let _ = cdpSendCommand(cli, "Input.dispatchKeyEvent", VObj([
+                ("type", VStr("keyUp")),
+                ("key", VStr("Enter")),
+                ("code", VStr("Enter")),
+                ("windowsVirtualKeyCode", VInt(13)),
+                ("nativeVirtualKeyCode", VInt(13)),
+            ]))?;
+            ()
+        };
+
+        Ok(BrowserFillSecretResult {
+            filled: true,
+            secretId: sid,
+            field: effField,
+            host: pageHost,
+            submitted: req.submit,
+            lengthBucket: coarseLengthBucket(secretLen),
+        })
+    }
+}
+
+/// Top-level host entry point: resolves target CDP WebSocket from `browserCfg` (host-owned),
+/// connects, runs `browserFillSecretOnCdp`, closes cleanly, and guarantees zero leaked secrets in errors.
+pub def browserFillSecretWithRegistry(
+    browserCfg: BrowserConfig,
+    reg: VaultRegistry,
+    req: BrowserFillSecretReq
+): Result BrowserFillSecretResult String = {
+    let (wsUrl, _) = cdpResolveTargetWsUrl(
+        browserCfg.cdpUrl,
+        req.targetId,
+        browserCfg.timeoutMs,
+        browserCfg.allowRemoteCdp
+    )?;
+    let cli = cdpConnectWs(wsUrl, browserCfg.timeoutMs, browserCfg.allowRemoteCdp)?;
+    let res = browserFillSecretOnCdp(cli, reg, req);
+    cdpClose(cli);
+    match res {
+        Ok(r) -> Ok(r),
+        Err(e) -> Err(redactActiveSecrets(e)),
+    }
+}
+
+/// Convenience entry point resolving both `BrowserConfig` and `VaultRegistry` from `cfg: LoomConfig`.
+pub def browserFillSecretForConfig(cfg: LoomConfig, req: BrowserFillSecretReq): Result BrowserFillSecretResult String =
+    browserFillSecretWithRegistry(cfg.browser, buildVaultRegistryForConfig(cfg), req)
+
+/// Format a `BrowserFillSecretResult` as clean JSON for Agent tool responses.
+pub def formatBrowserFillResultJson(res: BrowserFillSecretResult): String =
+    jsonStringifyPretty(browserFillResultToValue(res))

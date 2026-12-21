@@ -1,0 +1,255 @@
+/// Pure-Sidra Chrome DevTools Protocol (CDP) HTTP discovery & WebSocket client (`browser.cdp`).
+///
+/// Designed as the shared host-side CDP transport for:
+/// - Phase 3: `browser_fill_secret` (authoritative navigation origin check + `Input.insertText` blind-fill)
+/// - Phase 4: Managed Chrome Profile + backpressured 8–10 FPS `Page.startScreencast` / `Page.screencastFrameAck`
+///            + local input dispatch (`Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`).
+
+use std.codec.{VArr, VInt, VObj, VStr, Value}
+use std.control.{findMap}
+use std.list.{listFilter}
+use std.str.{intToStr, strStartsWith, strTrim}
+use sys.net.{TcpStream, tcpClose, tcpConnectTimeout, tcpSetReadTimeout, tcpSetWriteTimeout}
+use sys.time.{monotonicMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use net_sdr.http.{HttpResponse, MkHttpResponse, MkParsedUrl, httpRequestOn, parseUrl}
+use net_sdr.ws.{WsClose, WsConn, WsPing, WsPong, WsText, wsClientFrame, wsClose, wsRecvBounded, wsUpgradeWithKey}
+use crypto_box.{randomBytes}
+use store.{valField, valInt, valStr}
+use util.{listFilterMap, toLowerAscii}
+use vault.redact.{base64EncodeString}
+
+/// One CDP target returned by Chrome's `/json/list` discovery endpoint.
+pub data CdpTarget {
+    id: String,
+    targetType: String,
+    title: String,
+    url: String,
+    webSocketDebuggerUrl: String,
+} : Eq
+
+/// Live bidirectional CDP WebSocket session handle.
+pub data CdpClient {
+    ws: WsConn TcpStream,
+    nextId: Cell Int,
+    timeoutMs: Int,
+}
+
+def isLoopbackHost(hostRaw: String): Bool = {
+    let h = toLowerAscii(strTrim(hostRaw));
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Validate a CDP URL (`http://` or `ws://`) and return `(scheme, host, port, path)`.
+/// Enforces loopback-only endpoints unless `allowRemote` is explicitly enabled in `[browser]`.
+pub def parseAndValidateCdpUrl(rawUrl: String, allowRemote: Bool): Result (String, String, Int, String) String = {
+    let trimmed = strTrim(rawUrl);
+    let low = toLowerAscii(trimmed);
+    let isWs = strStartsWith(low, "ws://");
+    let isHttp = strStartsWith(low, "http://");
+    if (!isWs && !isHttp) {
+        Err("CDP url must use ws:// or http:// scheme (got `" + trimmed + "`)")
+    } else {
+        // net_sdr.http.parseUrl handles http:// cleanly; map ws:// -> http:// for URL parsing
+        let parseInput = if (isWs) "http://" + strSlice(trimmed, 5, strLen(trimmed)) else trimmed;
+        match parseUrl(parseInput) {
+            Err(e) -> Err("invalid CDP url `" + trimmed + "`: " + e),
+            Ok(MkParsedUrl { scheme: _, host, port, path }) -> {
+                if (!allowRemote && !isLoopbackHost(host)) {
+                    Err("refusing non-loopback CDP endpoint `" + host + "` (set `[browser] allow_remote_cdp = true` to override)")
+                } else {
+                    Ok((if (isWs) "ws" else "http", host, port, path))
+                }
+            },
+        }
+    }
+}
+
+/// Discover open CDP targets from Chrome's `http://<host>:<port>/json/list` endpoint.
+pub def cdpListTargets(httpCdpUrl: String, timeoutMs: Int, allowRemote: Bool): Result (List CdpTarget) String = {
+    let (_, host, port, _) = parseAndValidateCdpUrl(httpCdpUrl, allowRemote)?;
+    let effTimeout = if (timeoutMs >= 1000 && timeoutMs <= 60000) timeoutMs else 10000;
+    let stream = tcpConnectTimeout(host, port, effTimeout)?;
+    let _ = tcpSetReadTimeout(stream, effTimeout);
+    let _ = tcpSetWriteTimeout(stream, effTimeout);
+    let respRes = httpRequestOn(stream, "GET", host, port, 80, "/json/list", Nil, "");
+    tcpClose(stream);
+    match respRes {
+        Err(e) -> Err("CDP /json/list HTTP request failed: " + e),
+        Ok(MkHttpResponse { status, headers: _, body }) ->
+            if (status < 200 || status >= 300) {
+                Err("CDP /json/list returned HTTP " + intToStr(status))
+            } else match jsonParse(strTrim(body)) {
+                Err(e) -> Err("CDP /json/list returned invalid JSON: " + e),
+                Ok(VArr(items)) -> Ok(listFilterMap(items, (it: Value) -> {
+                    let id = strTrim(valStr(it, "id", ""));
+                    let wsUrl = strTrim(valStr(it, "webSocketDebuggerUrl", ""));
+                    if (id != "" && wsUrl != "") {
+                        Some(CdpTarget {
+                            id: id,
+                            targetType: strTrim(valStr(it, "type", "")),
+                            title: strTrim(valStr(it, "title", "")),
+                            url: strTrim(valStr(it, "url", "")),
+                            webSocketDebuggerUrl: wsUrl,
+                        })
+                    } else {
+                        None
+                    }
+                })),
+                Ok(_) -> Err("CDP /json/list expected JSON array"),
+            },
+    }
+}
+
+/// Resolve a host-configured `cdpUrl` (direct `ws://...` or HTTP discovery `http://127.0.0.1:9222`)
+/// plus optional `targetIdOpt` into a validated page WebSocket URL `(wsUrl, targetHintUrl)`.
+pub def cdpResolveTargetWsUrl(
+    cdpUrl: String,
+    targetIdOpt: String,
+    timeoutMs: Int,
+    allowRemote: Bool
+): Result (String, String) String = {
+    let (scheme, baseHost, basePort, _) = parseAndValidateCdpUrl(cdpUrl, allowRemote)?;
+    if (scheme == "ws") {
+        Ok((strTrim(cdpUrl), ""))
+    } else {
+        let targets = cdpListTargets(cdpUrl, timeoutMs, allowRemote)?;
+        let pages = listFilter(targets, (t: CdpTarget) -> t.targetType == "page" || t.targetType == "");
+        let wantId = strTrim(targetIdOpt);
+        let chosenOpt = if (wantId != "") {
+            findMap(pages, (t: CdpTarget) -> if (t.id == wantId) Some(t) else None)
+        } else {
+            let webPage = findMap(pages, (t: CdpTarget) -> {
+                let u = toLowerAscii(strTrim(t.url));
+                if (strStartsWith(u, "https://") || strStartsWith(u, "http://")) Some(t) else None
+            });
+            match webPage {
+                Some(t) -> Some(t),
+                None -> match pages {
+                    Cons(first, _) -> Some(first),
+                    Nil -> None,
+                },
+            }
+        };
+        match chosenOpt {
+            None -> if (wantId != "") {
+                Err("CDP page target `" + wantId + "` not found on " + strTrim(cdpUrl))
+            } else {
+                Err("no open CDP page targets found on " + strTrim(cdpUrl))
+            },
+            Some(target) -> {
+                // Validate the discovered WebSocket URL stays on the same authorized CDP endpoint!
+                let (wsScheme, wsHost, wsPort, _) = parseAndValidateCdpUrl(target.webSocketDebuggerUrl, allowRemote)?;
+                if (wsScheme != "ws" || toLowerAscii(wsHost) != toLowerAscii(baseHost) || wsPort != basePort) {
+                    Err("CDP target webSocketDebuggerUrl host/port mismatch (security refusal)")
+                } else {
+                    Ok((target.webSocketDebuggerUrl, target.url))
+                }
+            },
+        }
+    }
+}
+
+/// Open a live CDP WebSocket connection to `wsUrl` with bounded connect/read/write timeouts.
+pub def cdpConnectWs(wsUrl: String, timeoutMs: Int, allowRemote: Bool): Result CdpClient String = {
+    let (scheme, host, port, path) = parseAndValidateCdpUrl(wsUrl, allowRemote)?;
+    if (scheme != "ws") {
+        Err("cdpConnectWs requires ws:// URL")
+    } else {
+        let effTimeout = if (timeoutMs >= 1000 && timeoutMs <= 60000) timeoutMs else 10000;
+        let stream = tcpConnectTimeout(host, port, effTimeout)?;
+        let _ = tcpSetReadTimeout(stream, effTimeout);
+        let _ = tcpSetWriteTimeout(stream, effTimeout);
+        let nonce16 = match randomBytes(16) {
+            Ok(b) -> b,
+            Err(e) -> {
+                tcpClose(stream);
+                Err(e)?
+            },
+        };
+        let wsKey = base64EncodeString(nonce16);
+        let hostHeader = host + ":" + intToStr(port);
+        match wsUpgradeWithKey(stream, hostHeader, path, "", wsKey) {
+            Err(e) -> {
+                tcpClose(stream);
+                Err("CDP WebSocket handshake failed: " + e)
+            },
+            Ok(ws) -> Ok(CdpClient {
+                ws: ws,
+                nextId: cell 1,
+                timeoutMs: effTimeout,
+            }),
+        }
+    }
+}
+
+/// Close a live CDP WebSocket connection cleanly.
+pub def cdpClose(cli: CdpClient): Void = wsClose(cli.ws)
+
+/// Send one CDP JSON-RPC command and await its matching response frame (skipping async events).
+/// Uses a fresh CSPRNG RFC 6455 client mask on every frame.
+pub def cdpSendCommand(cli: CdpClient, method: String, params: Value): Result Value String = {
+    let reqId = @(cli.nextId);
+    cli.nextId <- reqId + 1;
+    let payload = jsonStringify(VObj([
+        ("id", VInt(reqId)),
+        ("method", VStr(method)),
+        ("params", params),
+    ]));
+    let mask = randomBytes(4)?;
+    let _ = wsClientFrame(cli.ws, payload, false, mask)?;
+    let deadline = monotonicMs() + cli.timeoutMs;
+    let resultCell: Cell (Option (Result Value String)) = cell None;
+    let done = cell false;
+    while (!@done) {
+        if (monotonicMs() > deadline) {
+            resultCell <- Some(Err("CDP command `" + method + "` timed out after " + intToStr(cli.timeoutMs) + "ms"));
+            done <- true
+        } else {
+            match wsRecvBounded(cli.ws, 4194304) {
+                Err(e) -> {
+                    resultCell <- Some(Err("CDP WebSocket read failed during `" + method + "`: " + e));
+                    done <- true
+                },
+                Ok(WsClose(code, reason)) -> {
+                    resultCell <- Some(Err("CDP WebSocket closed (code=" + intToStr(code) + (if (reason != "") ": " + reason else "") + ")"));
+                    done <- true
+                },
+                Ok(WsPing(pingPayload)) -> {
+                    let pMask = match randomBytes(4) { Ok(m) -> m, Err(_) -> "1234" };
+                    let _ = wsClientFrame(cli.ws, pingPayload, true, pMask);
+                    ()
+                },
+                Ok(WsPong(_)) -> (),
+                Ok(WsText(txt)) -> match jsonParse(txt) {
+                    Err(_) -> (),
+                    Ok(frame) -> match valField(frame, "id") {
+                        Some(VInt(fid)) if (fid == reqId) -> {
+                            match valField(frame, "error") {
+                                Some(errObj) -> {
+                                    let msg = strTrim(valStr(errObj, "message", "unknown CDP error"));
+                                    resultCell <- Some(Err("CDP `" + method + "` failed: " + msg));
+                                    done <- true
+                                },
+                                None -> {
+                                    let resVal = match valField(frame, "result") {
+                                        Some(rv) -> rv,
+                                        None -> VObj([]),
+                                    };
+                                    resultCell <- Some(Ok(resVal));
+                                    done <- true
+                                },
+                            }
+                        },
+                        _ -> (), // async CDP event or unrelated frame; keep waiting
+                    },
+                },
+                Ok(_) -> (),
+            }
+        }
+    };
+    match @resultCell {
+        Some(r) -> r,
+        None -> Err("CDP command `" + method + "` returned no result"),
+    }
+}

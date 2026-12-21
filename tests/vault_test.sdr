@@ -7,17 +7,23 @@
 /// - Multi-provider `VaultRegistry` routing, `loom.toml` decoding, partial-failure isolation, host-checked retrieval
 /// - Read-only Agent tools (`vault_list` / `loom_vault_list`), local HTTP Vault API, and child env stripping
 
-use std.codec.{VArr, VBool, VObj, VStr, Value}
+use std.codec.{VArr, VBool, VInt, VObj, VStr, Value}
+use std.conc.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake, spawn}
 use std.list.{listAny, listLen}
 use std.path.{pathJoin}
-use std.str.{intToStr, strContains, strTrim}
+use std.str.{intToStr, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use sys.fs.{chmod, fileExists, mkdirAll, readFile, removeDirAll, writeFileAtomic}
+use sys.net.{TcpListener, TcpStream, tcpAccept, tcpClose, tcpCloseListener, tcpListen, tcpLocalPort, tcpRead, tcpSetReadTimeout, tcpWrite}
 use sys.proc.{Exited, Null, Output, SigKill, childSignal, childWait, cmdEnv, cmdOwnGroup, cmdStdio, command, runTimeout, spawn as procSpawn}
 use sys.time.{sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use net_sdr.ws.{WsClose, WsConn, WsText, wsAcceptKey, wsBuildAcceptResponse, wsClose, wsRecvBounded, wsSendText}
 use types.*
-use util.{stripChildEnvVars, stripSidraThreadEnv}
-use store.{appendNotification, appendSessionEntry, appendSessionEntryWithCursor, ensureLayout, loadConfig, loadSession, loadTask, newSessionAppendCursor, saveTask, spillArtifact, valBool, valField, valStr}
+use util.{stripChildEnvVars, stripSidraThreadEnv, toLowerAscii}
+use store.{appendNotification, appendSessionEntry, appendSessionEntryWithCursor, ensureLayout, loadConfig, loadSession, loadTask, newSessionAppendCursor, saveTask, spillArtifact, valBool, valField, valInt, valStr}
+use browser.{
+    BrowserFillSecretReq, browserFillSecretForConfig, parseAndValidateCdpUrl,
+}
 use vault.{
     BrokerAuthConfig, BrokerHttpRequest, SecretMeta, SecretProvider, activeRedactionPatternCount,
     base64EncodeString, brokerHttpRequestForConfig, brokerHttpRequestWithRegistry,
@@ -1319,6 +1325,488 @@ def testHttpBrokerMockServerRedirectsAndFullChainRedaction(): Void = {
     printLn("PASS: testHttpBrokerMockServerRedirectsAndFullChainRedaction")
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: Browser Blind-Fill (`browser_fill_secret`) + Pure-Sidra Mock CDP Server
+// ---------------------------------------------------------------------------
+
+data MockCdpScenario {
+    navUrl1: String,
+    navUrl2: String,
+    domHref: String,
+    focusJson: String,
+}
+
+def extractHeaderFromHttpReq(req: String, headerLower: String): Option String = {
+    let found: Cell (Option String) = cell None;
+    for line in strSplitChar(req, '\n') {
+        if (@found == None) {
+            let t = strTrim(line);
+            match strIndexOfByte(t, 58, 0) {
+                Some(idx) -> {
+                    if (toLowerAscii(strTrim(strSlice(t, 0, idx))) == headerLower) {
+                        found <- Some(strTrim(strSlice(t, idx + 1, strLen(t))))
+                    }
+                },
+                None -> (),
+            }
+        }
+    };
+    @found
+}
+
+def serveOneMockCdpConn(
+    stream: TcpStream,
+    port: Int,
+    scenBox: MVar MockCdpScenario,
+    insertedBox: MVar (List String),
+    keysBox: MVar (List String)
+): Void = {
+    let _ = tcpSetReadTimeout(stream, 5000);
+    match tcpRead(stream, 8192) {
+        Err(_) -> tcpClose(stream),
+        Ok(req) -> {
+            if (strStartsWith(req, "GET /json/list")) {
+                let sc = mvarTake(scenBox);
+                mvarPut(scenBox, sc);
+                let body = jsonStringify(VArr([VObj([
+                    ("id", VStr("page-1")),
+                    ("type", VStr("page")),
+                    ("title", VStr("Login")),
+                    ("url", VStr(sc.navUrl1)),
+                    ("webSocketDebuggerUrl", VStr("ws://127.0.0.1:" + intToStr(port) + "/devtools/page/page-1")),
+                ])]));
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                    + intToStr(strLen(body)) + "\r\n\r\n" + body;
+                let _ = tcpWrite(stream, resp);
+                tcpClose(stream)
+            } else {
+                match extractHeaderFromHttpReq(req, "sec-websocket-key") {
+                    None -> {
+                        let _ = tcpWrite(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        tcpClose(stream)
+                    },
+                    Some(wsKey) -> {
+                        let accept = wsAcceptKey(wsKey);
+                        let _ = tcpWrite(stream, wsBuildAcceptResponse(accept));
+                        let ws = WsConn(stream);
+                        let navCalls = cell 0;
+                        let open = cell true;
+                        while (@open) {
+                            match wsRecvBounded(ws, 1048576) {
+                                Ok(WsText(txt)) -> match jsonParse(txt) {
+                                    Err(_) -> (),
+                                    Ok(frame) -> {
+                                        let id = valInt(frame, "id", 0);
+                                        let method = strTrim(valStr(frame, "method", ""));
+                                        let params = match valField(frame, "params") {
+                                            Some(p) -> p,
+                                            None -> VObj([]),
+                                        };
+                                        let sc = mvarTake(scenBox);
+                                        mvarPut(scenBox, sc);
+                                        if (method == "Page.getNavigationHistory") {
+                                            navCalls <- @navCalls + 1;
+                                            let u = if (@navCalls == 1) sc.navUrl1 else sc.navUrl2;
+                                            // Interleave an async CDP event before the reply to test event skipping!
+                                            let _ = wsSendText(ws, jsonStringify(VObj([
+                                                ("method", VStr("Page.frameNavigated")),
+                                                ("params", VObj([])),
+                                            ])));
+                                            let resObj = VObj([
+                                                ("currentIndex", VInt(0)),
+                                                ("entries", VArr([VObj([("id", VInt(1)), ("url", VStr(u))])])),
+                                            ]);
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", resObj)])));
+                                            ()
+                                        } else if (method == "Runtime.evaluate") {
+                                            let expr = valStr(params, "expression", "");
+                                            let valStrOut = if (strContains(expr, "window.location")) {
+                                                let effHref = if (@navCalls >= 2 && sc.navUrl2 != sc.navUrl1) sc.navUrl2 else sc.domHref;
+                                                jsonStringify(VObj([("href", VStr(effHref))]))
+                                            } else if (strContains(expr, "dispatchEvent(new Event('change'")) {
+                                                "ok"
+                                            } else {
+                                                sc.focusJson
+                                            };
+                                            let resObj = VObj([("result", VObj([("type", VStr("string")), ("value", VStr(valStrOut))]))]);
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", resObj)])));
+                                            ()
+                                        } else if (method == "Input.insertText") {
+                                            let txtIn = valStr(params, "text", "");
+                                            let cur = mvarTake(insertedBox);
+                                            mvarPut(insertedBox, Cons(txtIn, cur));
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else if (method == "Input.dispatchKeyEvent") {
+                                            let kType = valStr(params, "type", "");
+                                            let kName = valStr(params, "key", "");
+                                            let cur = mvarTake(keysBox);
+                                            mvarPut(keysBox, Cons(kType + ":" + kName, cur));
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else {
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        }
+                                    },
+                                },
+                                Ok(WsClose(_, _)) -> open <- false,
+                                Err(_) -> open <- false,
+                                _ -> (),
+                            }
+                        };
+                        wsClose(ws)
+                    },
+                }
+            }
+        },
+    }
+}
+
+def testBrowserCdpUrlValidationAndBlindFillMockCdp(): Void = {
+    clearAllActiveRedactions();
+
+    // 1. CDP URL validation enforces loopback-only by default
+    assert(match parseAndValidateCdpUrl("http://127.0.0.1:9222", false) { Ok(_) -> true, Err(_) -> false });
+    assert(match parseAndValidateCdpUrl("ws://localhost:9222/devtools/page/1", false) { Ok(_) -> true, Err(_) -> false });
+    assert(match parseAndValidateCdpUrl("http://evil.example.com:9222", false) { Err(e) -> strContains(e, "non-loopback"), Ok(_) -> false });
+    assert(match parseAndValidateCdpUrl("ws://10.0.0.9:9222/devtools/page/1", false) { Err(e) -> strContains(e, "non-loopback"), Ok(_) -> false });
+    assert(match parseAndValidateCdpUrl("http://10.0.0.9:9222", true) { Ok(_) -> true, Err(_) -> false });
+    assert(match parseAndValidateCdpUrl("file:///tmp/x", false) { Err(_) -> true, Ok(_) -> false });
+
+    // 2. Start pure-Sidra loopback mock CDP server (HTTP /json/list + RFC 6455 WebSocket on one port)
+    let listener = match tcpListen("127.0.0.1", 0) {
+        Ok(l) -> l,
+        Err(e) -> panic("mock CDP tcpListen failed: " + e),
+    };
+    let port = tcpLocalPort(listener);
+    let stopped = atomicNew(0);
+    let scenBox = mvarNew(MockCdpScenario {
+        navUrl1: "https://github.com/login",
+        navUrl2: "https://github.com/login",
+        domHref: "https://github.com/login",
+        focusJson: "{\"ok\":true,\"tag\":\"INPUT\",\"ownerHref\":\"https://github.com/login\",\"formAction\":\"\"}",
+    });
+    let insertedBox: MVar (List String) = mvarNew(Nil);
+    let keysBox: MVar (List String) = mvarNew(Nil);
+
+    let _ = spawn(() -> {
+        while (atomicLoad(stopped) == 0) {
+            match tcpAccept(listener) {
+                Ok(stream) -> {
+                    let _ = spawn(() -> serveOneMockCdpConn(stream, port, scenBox, insertedBox, keysBox));
+                    ()
+                },
+                Err(_) -> (),
+            }
+        }
+    });
+
+    let dir = freshDir("vault_browser_p3");
+    let _ = ensureLayout(dir);
+    let localEnc = pathJoin(pathJoin(dir, "vault"), "local.enc");
+    let localKey = pathJoin(pathJoin(dir, "vault"), "local.key");
+    let toml = "provider = \"mock\"\n"
+        + "\n[vault]\n"
+        + "enabled = true\n"
+        + "default_provider = \"local\"\n"
+        + "\n[[vault.providers]]\n"
+        + "name = \"local\"\n"
+        + "kind = \"local\"\n"
+        + "path = \"" + localEnc + "\"\n"
+        + "key_file = \"" + localKey + "\"\n"
+        + "\n[browser]\n"
+        + "cdp_url = \"http://127.0.0.1:" + intToStr(port) + "\"\n"
+        + "timeout_ms = 5000\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), toml);
+
+    let cfg = loadConfig(dir);
+    assert(cfg.browser.cdpUrl == "http://127.0.0.1:" + intToStr(port));
+    let localCfg = match cfg.vault.providers {
+        Cons(lc, _) -> lc,
+        _ -> panic("expected local vault provider"),
+    };
+    let ghUser = "alice-gh";
+    let ghPass = "GitHubBlindFillPass#9988!";
+    let ghTotpSeed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let _ = match localVaultUpsertItem(
+        localCfg,
+        "gh-login",
+        "GitHub Login",
+        ["https://github.com/login"],
+        [("username", ghUser), ("password", ghPass)],
+        ghTotpSeed
+    ) {
+        Ok(m) -> m,
+        Err(e) -> panic("seed local gh-login failed: " + e),
+    };
+
+    let setScenario = (sc: MockCdpScenario) -> {
+        let _ = mvarTake(scenBox);
+        mvarPut(scenBox, sc)
+    };
+    let takeInserted = () -> {
+        let cur = mvarTake(insertedBox);
+        mvarPut(insertedBox, Nil);
+        cur
+    };
+    let takeKeys = () -> {
+        let cur = mvarTake(keysBox);
+        mvarPut(keysBox, Nil);
+        cur
+    };
+
+    // Scenario A: Authorized origin (`https://github.com/login`) blind-fills username, password (+submit), and TOTP!
+    match browserFillSecretForConfig(cfg, BrowserFillSecretReq {
+        secretId: "local/gh-login",
+        field: "username",
+        totp: false,
+        selector: "#login_field",
+        elementRef: "",
+        clear: true,
+        submit: false,
+        targetId: "",
+        scopeKey: "test:p3",
+    }) {
+        Err(e) -> panic("authorized username blind-fill failed: " + e),
+        Ok(r) -> {
+            assert(r.filled && r.host == "github.com" && r.field == "username" && !r.submitted && r.lengthBucket == "short")
+        },
+    };
+    assert(takeInserted() == [ghUser]);
+
+    match browserFillSecretForConfig(cfg, BrowserFillSecretReq {
+        secretId: "local/gh-login",
+        field: "password",
+        totp: false,
+        selector: "#password",
+        elementRef: "",
+        clear: true,
+        submit: true,
+        targetId: "page-1",
+        scopeKey: "test:p3",
+    }) {
+        Err(e) -> panic("authorized password blind-fill failed: " + e),
+        Ok(r) -> {
+            assert(r.filled && r.host == "github.com" && r.field == "password" && r.submitted && r.lengthBucket == "long")
+        },
+    };
+    assert(takeInserted() == [ghPass]);
+    let ks = takeKeys();
+    assert(listAny(ks, (k: String) -> k == "rawKeyDown:Enter"));
+    assert(listAny(ks, (k: String) -> k == "keyUp:Enter"));
+
+    // TOTP blind-fill
+    match browserFillSecretForConfig(cfg, BrowserFillSecretReq {
+        secretId: "local/gh-login",
+        field: "",
+        totp: true,
+        selector: "#otp",
+        elementRef: "",
+        clear: true,
+        submit: false,
+        targetId: "",
+        scopeKey: "test:p3",
+    }) {
+        Err(e) -> panic("authorized TOTP blind-fill failed: " + e),
+        Ok(r) -> {
+            assert(r.filled && r.host == "github.com" && r.field == "totp" && r.lengthBucket == "short")
+        },
+    };
+    let totpInserted = takeInserted();
+    assert(match totpInserted { Cons(code, Nil) -> strLen(code) == 6, _ -> false });
+
+    // Verify full-chain redaction protects subsequent snapshot/console/transcript outputs!
+    let leakedDomSnap = "input value=" + ghPass + " user=" + ghUser;
+    let redSnap = redactActiveSecrets(leakedDomSnap);
+    assert(strContains(redSnap, redactedVaultMarker()));
+    assert(!strContains(redSnap, ghPass));
+    assert(!strContains(redSnap, ghUser));
+
+    // Scenario B: Unauthorized domain (`https://phishing.evil.com/login`) MUST be hard-rejected with ZERO typing!
+    setScenario(MockCdpScenario {
+        navUrl1: "https://phishing.evil.com/login",
+        navUrl2: "https://phishing.evil.com/login",
+        domHref: "https://phishing.evil.com/login",
+        focusJson: "{\"ok\":true,\"tag\":\"INPUT\",\"ownerHref\":\"https://phishing.evil.com/login\",\"formAction\":\"\"}",
+    });
+    match browserFillSecretForConfig(cfg, BrowserFillSecretReq {
+        secretId: "local/gh-login",
+        field: "password",
+        totp: false,
+        selector: "#password",
+        elementRef: "",
+        clear: true,
+        submit: false,
+        targetId: "",
+        scopeKey: "test:p3",
+    }) {
+        Err(e) -> assert(strContains(e, "not allowed")),
+        Ok(_) -> panic("unauthorized phishing domain MUST be rejected"),
+    };
+    assert(listLen(takeInserted()) == 0);
+
+    // Scenario C: Embedded <iframe> focus MUST be rejected even on authorized domain!
+    setScenario(MockCdpScenario {
+        navUrl1: "https://github.com/login",
+        navUrl2: "https://github.com/login",
+        domHref: "https://github.com/login",
+        focusJson: "{\"ok\":false,\"error\":\"refusing blind-fill into embedded iframe/frame element\"}",
+    });
+    match browserFillSecretForConfig(cfg, BrowserFillSecretReq {
+        secretId: "local/gh-login",
+        field: "password",
+        totp: false,
+        selector: "",
+        elementRef: "",
+        clear: true,
+        submit: false,
+        targetId: "",
+        scopeKey: "test:p3",
+    }) {
+        Err(e) -> assert(strContains(e, "iframe")),
+        Ok(_) -> panic("embedded iframe focus MUST be rejected"),
+    };
+    assert(listLen(takeInserted()) == 0);
+
+    // Scenario D: Post-focus redirect/navigation hijack (`github.com` -> `evil.com`) MUST be rejected!
+    setScenario(MockCdpScenario {
+        navUrl1: "https://github.com/login",
+        navUrl2: "https://evil.com/steal",
+        domHref: "https://github.com/login",
+        focusJson: "{\"ok\":true,\"tag\":\"INPUT\",\"ownerHref\":\"https://github.com/login\",\"formAction\":\"\"}",
+    });
+    match browserFillSecretForConfig(cfg, BrowserFillSecretReq {
+        secretId: "local/gh-login",
+        field: "password",
+        totp: false,
+        selector: "#password",
+        elementRef: "",
+        clear: true,
+        submit: false,
+        targetId: "",
+        scopeKey: "test:p3",
+    }) {
+        Err(e) -> assert(strContains(e, "navigated")),
+        Ok(_) -> panic("post-focus navigation hijack MUST be rejected"),
+    };
+    assert(listLen(takeInserted()) == 0);
+
+    // Scenario E: Cross-host `<form action="https://attacker.com/collect">` hijack MUST be rejected!
+    setScenario(MockCdpScenario {
+        navUrl1: "https://github.com/login",
+        navUrl2: "https://github.com/login",
+        domHref: "https://github.com/login",
+        focusJson: "{\"ok\":true,\"tag\":\"INPUT\",\"ownerHref\":\"https://github.com/login\",\"formAction\":\"https://attacker.com/collect\"}",
+    });
+    match browserFillSecretForConfig(cfg, BrowserFillSecretReq {
+        secretId: "local/gh-login",
+        field: "password",
+        totp: false,
+        selector: "#password",
+        elementRef: "",
+        clear: true,
+        submit: false,
+        targetId: "",
+        scopeKey: "test:p3",
+    }) {
+        Err(e) -> assert(strContains(e, "form action host")),
+        Ok(_) -> panic("cross-host form action hijack MUST be rejected"),
+    };
+    assert(listLen(takeInserted()) == 0);
+
+    // Scenario F: Navigation vs DOM origin mismatch MUST be rejected!
+    setScenario(MockCdpScenario {
+        navUrl1: "https://github.com/login",
+        navUrl2: "https://github.com/login",
+        domHref: "https://spoofed.example.com/login",
+        focusJson: "{\"ok\":true,\"tag\":\"INPUT\",\"ownerHref\":\"https://github.com/login\",\"formAction\":\"\"}",
+    });
+    match browserFillSecretForConfig(cfg, BrowserFillSecretReq {
+        secretId: "local/gh-login",
+        field: "password",
+        totp: false,
+        selector: "#password",
+        elementRef: "",
+        clear: true,
+        submit: false,
+        targetId: "",
+        scopeKey: "test:p3",
+    }) {
+        Err(e) -> assert(strContains(e, "origin mismatch")),
+        Ok(_) -> panic("nav vs DOM origin mismatch MUST be rejected"),
+    };
+    assert(listLen(takeInserted()) == 0);
+
+    // Scenario G: Router tool `browser_fill_secret`, Worker MCP `loom_browser_fill_secret`,
+    //             live `POST /api/worker/browser-fill-secret` & `POST /api/vault/browser/fill-secret`
+    setScenario(MockCdpScenario {
+        navUrl1: "https://github.com/login",
+        navUrl2: "https://github.com/login",
+        domHref: "https://github.com/login",
+        focusJson: "{\"ok\":true,\"tag\":\"INPUT\",\"ownerHref\":\"https://github.com/login\",\"formAction\":\"\"}",
+    });
+    let hub = newStandaloneHub();
+    let rOut = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "bf1", "browser_fill_secret",
+        VObj([("secret_id", VStr("local/gh-login")), ("field", VStr("password")), ("selector", VStr("#password"))]),
+        1000, None
+    );
+    assert(rOut.ok);
+    assert(strContains(rOut.output, "\"filled\": true"));
+    assert(strContains(rOut.output, "\"github.com\""));
+    assert(!strContains(rOut.output, ghPass));
+    assert(takeInserted() == [ghPass]);
+
+    // Worker MCP offline tool
+    assert(strContains(jsonStringify(workerMcpToolListValue()), "\"loom_browser_fill_secret\""));
+    let (wOut, wErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_browser_fill_secret",
+        VObj([("secret_id", VStr("local/gh-login")), ("totp", VBool(true)), ("ref", VStr("otp-input"))]),
+        1000,
+        (_, _, _) -> None
+    );
+    assert(!wErr);
+    assert(strContains(wOut, "\"filled\": true"));
+    assert(strContains(wOut, "\"totp\""));
+    assert(!strContains(wOut, ghTotpSeed));
+    let _ = takeInserted();
+
+    // Live HTTP endpoints (`/api/worker/browser-fill-secret` & `/api/vault/browser/fill-secret`)
+    let st = newWebState(dir, false);
+    let webRouter = match buildWebRouter(st) { Ok(r) -> r, Err(e) -> panic(e) };
+    let cli = testClient(webRouter);
+    let workerCli = testClientWithHeader(cli, "X-Loom-Worker", st.workerToken);
+
+    let rWFill = testPostJson(workerCli, "/api/worker/browser-fill-secret", jsonStringify(VObj([
+        ("task_id", VStr("t_bf")),
+        ("secret_id", VStr("local/gh-login")),
+        ("field", VStr("password")),
+        ("selector", VStr("#password")),
+    ])));
+    assert(rWFill.status == 200);
+    assert(strContains(rWFill.bodyText, "github.com"));
+    assert(!strContains(rWFill.bodyText, ghPass));
+    assert(takeInserted() == [ghPass]);
+
+    let rUiFill = testPostJson(cli, "/api/vault/browser/fill-secret", jsonStringify(VObj([
+        ("secret_id", VStr("local/gh-login")),
+        ("field", VStr("password")),
+        ("selector", VStr("#password")),
+    ])));
+    assert(rUiFill.status == 200);
+    assert(strContains(rUiFill.bodyText, "\"filled\":true"));
+    assert(!strContains(rUiFill.bodyText, ghPass));
+    assert(takeInserted() == [ghPass]);
+
+    // Clean up mock CDP server
+    atomicStore(stopped, 1);
+    tcpCloseListener(listener);
+    clearAllActiveRedactions();
+    let _ = removeDirAll(dir);
+    printLn("PASS: testBrowserCdpUrlValidationAndBlindFillMockCdp")
+}
+
 pub def main(): Void = {
     testUriExtractionAndHostAllowlist();
     testTotpRfc6238Vectors();
@@ -1328,5 +1816,6 @@ pub def main(): Void = {
     testMultiProviderRegistryTomlToolsApiAndEnvIsolation();
     testSecretRedactorVariantsAndLongestFirst();
     testHttpBrokerMockServerRedirectsAndFullChainRedaction();
+    testBrowserCdpUrlValidationAndBlindFillMockCdp();
     printLn("ALL VAULT TESTS PASSED")
 }
