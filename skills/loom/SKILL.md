@@ -7,7 +7,7 @@ description: 当用户询问 Loom 的使用、配置（loom.toml）、部署、C
 
 数据目录默认 ~/.loom（可用 loom --data <dir> 覆盖）。源码 ~/code/loom，构建与测试见 AGENTS.md。
 
-- loom.toml 常用键包括 provider、model、thinking_level、default_worker_backend、search_cli、cli_worker_timeout_ms、context_soft_cap、cache_ttl_ms、cold_cache_token_threshold、ui_lang、auth_token。数组段有 accounts、im_channels、mcp_servers、external_memories、external_skills；插件化凭证库见 `[vault]` / `[[vault.providers]]`（支持 `bitwarden` / `command` / `local`，仅元数据对 Agent 可见）。
+- loom.toml 常用键包括 provider、model、thinking_level、default_worker_backend、search_cli、cli_worker_timeout_ms、context_soft_cap、cache_ttl_ms、cold_cache_token_threshold、ui_lang、auth_token。数组段有 accounts、im_channels、mcp_servers、external_memories、external_skills；插件化凭证库与浏览器盲填见 `[vault]` / `[[vault.providers]]`（`bitwarden` / `command` / `local`）与 `[browser]`（`cdp_url`）。
 - WORKSPACE_MEMORY.md 和 spaces/<id>/MEMORY.md 保存记忆。会话见 sessions/*.jsonl，任务见 tasks/*.json，技能见 skills/<id>/SKILL.md。工作目录、附件和后台任务分别在 workspaces/、artifacts/、jobs/。
 - 首次运行 `loom init` 或 `loom serve` 会自动探测本机 CLI/API Key 生成最小配置并默认启用 `[remote]`（`signal_url = "wss://signal.loomd.dev/v1/ws"`，可改自建 `cf-signal/`，可选 `stun_urls`、`relay_enabled`、`relay_url`、`relay_urls`、`relay_secret`、`relay_max_transfer_bytes`）。节点持有 `identity/` 与 `devices.json`，一起备份，勿复制私钥到其他在线节点。独立 HTTPS 与加密中继部署见 README / `deploy/loom-relay/`。
 
