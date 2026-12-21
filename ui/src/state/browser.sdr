@@ -1,0 +1,495 @@
+// Loom WebUI Managed Browser View & Backpressured 8-10 FPS CDP Screencast State Actions (`state.browser`).
+//
+// Invariants:
+// - Zero plaintext secrets ever enter UI state: `vaultItems` stores strictly read-only `BrowserVaultItemDto`
+//   metadata (`id`, `provider`, `label`, `fields`, `hasTotp`), and one-click fill calls `POST /api/vault/browser/fill-secret`.
+// - Strictly <= 1 screencast frame in flight: each `GET /api/browser/screencast/frame` ACKs the prior
+//   `cdp_session_id` in the same RTT; closing Browser View aborts in-flight polls and sends
+//   `POST /api/browser/screencast/stop` immediately.
+// - O(1) GPU texture footprint: alternates between two fixed image keys (`loom-browser-frame-0` / `-1`).
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.list.{listFilter, listMap}
+use std.str.{intToStr, strTrim}
+use std.codec.{Value, VBool, VFloat, VInt, VObj, VStr}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use carafe.signal.{peek, (:=)}
+use carafe.async.{httpAbort, httpRequest, setTimeout, uploadImage}
+use i18n.{i18nPeek, fmt2}
+use model.{valArr, valBool, valInt, valStr, valStrList, urlEncode}
+use state.types.{
+    AppStore, BrowserTabDto, BrowserVaultItemDto, apiUrl, clearTimerCell, showToast
+}
+
+/// Compute `FitContain` destination rectangle `(ox, oy, rw, rh)` inside a `(canvasW, canvasH)` viewport
+/// for a `(frameW, frameH)` screencast frame.
+pub def browserFitContainRect(canvasW: Float, canvasH: Float, frameW: Float, frameH: Float): (Float, Float, Float, Float) = {
+    if (canvasW <= 0.0 || canvasH <= 0.0 || frameW <= 0.0 || frameH <= 0.0) {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        let sx = canvasW / frameW;
+        let sy = canvasH / frameH;
+        let sc = if (sx < sy) sx else sy;
+        let rw = frameW * sc;
+        let rh = frameH * sc;
+        let ox = (canvasW - rw) * 0.5;
+        let oy = (canvasH - rh) * 0.5;
+        (ox, oy, rw, rh)
+    }
+}
+
+/// Map a local pointer coordinate `(lx, ly)` on the Browser View canvas to Chrome CSS/device pixel coordinates `(cx, cy)`.
+/// Returns `None` when `(lx, ly)` falls outside the letterboxed `FitContain` image bounds.
+pub def browserMapCanvasPoint(
+    canvasW: Float,
+    canvasH: Float,
+    frameW: Int,
+    frameH: Int,
+    lx: Float,
+    ly: Float
+): Option (Float, Float) = {
+    if (frameW <= 0 || frameH <= 0) {
+        None
+    } else {
+        let fw = intToFloat(frameW);
+        let fh = intToFloat(frameH);
+        let (ox, oy, rw, rh) = browserFitContainRect(canvasW, canvasH, fw, fh);
+        if (rw <= 0.0 || rh <= 0.0) {
+            None
+        } else if (lx < ox || lx > ox + rw || ly < oy || ly > oy + rh) {
+            None
+        } else {
+            let cx = ((lx - ox) / rw) * fw;
+            let cy = ((ly - oy) / rh) * fh;
+            Some((cx, cy))
+        }
+    }
+}
+
+def extractErrorMsg(body: String, fallback: String): String =
+    match jsonParse(body) {
+        Ok(v) -> {
+            let e = strTrim(valStr(v, "error", ""));
+            if (strLen(e) > 0) e else fallback
+        },
+        Err(_) -> {
+            let t = strTrim(body);
+            if (strLen(t) > 0 && strLen(t) <= 180) t else fallback
+        },
+    }
+
+def parseTabsList(v: Value): List BrowserTabDto =
+    listMap(valArr(v, "tabs"), (tv: Value) -> BrowserTabDto {
+        id: valStr(tv, "id", ""),
+        title: valStr(tv, "title", ""),
+        url: valStr(tv, "url", ""),
+        host: valStr(tv, "host", ""),
+    })
+
+def parseVaultItemsList(v: Value): List BrowserVaultItemDto =
+    listMap(valArr(v, "items"), (iv: Value) -> BrowserVaultItemDto {
+        id: valStr(iv, "id", ""),
+        provider: valStr(iv, "provider", ""),
+        label: valStr(iv, "label", ""),
+        fields: valStrList(iv, "fields"),
+        hasTotp: valBool(iv, "has_totp", false),
+    })
+
+def abortBrowserFramePoll(st: AppStore): Void = {
+    st.browser.pollGen <- @(st.browser.pollGen) + 1;
+    clearTimerCell(st.browser.pollTimerId);
+    let rid = @(st.browser.pollReqId);
+    if (rid >= 0) {
+        st.browser.pollReqId <- -1;
+        httpAbort(rid)
+    }
+}
+
+pub def browserRefreshTabs(st: AppStore): Void = {
+    let _ = httpRequest("GET", apiUrl(st, "/api/browser/tabs"), "{}", "", (status, body) -> {
+        if (status >= 200 && status < 300) {
+            match jsonParse(body) {
+                Ok(v) -> st.browser.tabs := parseTabsList(v),
+                Err(_) -> (),
+            }
+        }
+    });
+    ()
+}
+
+pub def browserRefreshVaultMatches(st: AppStore): Void = {
+    let tid = strTrim(peek(st.browser.activeTargetId));
+    let qs = if (strLen(tid) > 0) "?target_id=" + urlEncode(tid) else "";
+    st.browser.vaultLoading := true;
+    let _ = httpRequest("GET", apiUrl(st, "/api/browser/vault-matches" + qs), "{}", "", (status, body) -> {
+        st.browser.vaultLoading := false;
+        if (status >= 200 && status < 300) {
+            match jsonParse(body) {
+                Ok(v) -> {
+                    let h = strTrim(valStr(v, "host", ""));
+                    let u = strTrim(valStr(v, "url", ""));
+                    if (strLen(h) > 0) {
+                        st.browser.currentHost := h;
+                        st.browser.lastVaultHost <- h
+                    };
+                    if (strLen(u) > 0 && strLen(peek(st.browser.currentUrl)) == 0) {
+                        st.browser.currentUrl := u;
+                        st.browser.urlInput := u
+                    };
+                    st.browser.vaultItems := parseVaultItemsList(v)
+                },
+                Err(_) -> (),
+            }
+        }
+    });
+    ()
+}
+
+def scheduleNextFramePoll(st: AppStore, gen: Int, delayMs: Int): Void = {
+    if (@(st.browser.pollGen) == gen && peek(st.browser.open) && peek(st.browser.streaming)) {
+        if (delayMs <= 0) {
+            pollNextScreencastFrame(st, gen)
+        } else {
+            clearTimerCell(st.browser.pollTimerId);
+            st.browser.pollTimerId <- setTimeout(delayMs, () -> {
+                st.browser.pollTimerId <- -1;
+                if (@(st.browser.pollGen) == gen && peek(st.browser.open) && peek(st.browser.streaming)) {
+                    pollNextScreencastFrame(st, gen)
+                }
+            })
+        }
+    }
+}
+
+def pollNextScreencastFrame(st: AppStore, gen: Int): Void = {
+    let sid = strTrim(peek(st.browser.sessionId));
+    if (@(st.browser.pollGen) != gen || !peek(st.browser.open) || !peek(st.browser.streaming) || strLen(sid) == 0) {
+        ()
+    } else {
+        let afterSeq = peek(st.browser.frameSeq);
+        let ackCdp = @(st.browser.frameCdpSid);
+        let url = apiUrl(
+            st,
+            "/api/browser/screencast/frame?session_id=" + urlEncode(sid)
+                + "&after_seq=" + intToStr(afterSeq)
+                + "&ack_cdp_session_id=" + intToStr(ackCdp)
+                + "&wait_ms=1500"
+        );
+        // Clear pending ACK once dispatched so retries never double-ACK the same CDP frame ID.
+        if (ackCdp > 0) {
+            st.browser.frameCdpSid <- 0
+        };
+        let rid = httpRequest("GET", url, "{}", "", (status, body) -> {
+            st.browser.pollReqId <- -1;
+            if (@(st.browser.pollGen) != gen || !peek(st.browser.open)) {
+                ()
+            } else if (status >= 200 && status < 300) {
+                match jsonParse(body) {
+                    Ok(v) -> {
+                        let hasFrame = valBool(v, "has_frame", false);
+                        let fUrl = strTrim(valStr(v, "url", ""));
+                        let fHost = strTrim(valStr(v, "host", ""));
+                        if (strLen(fUrl) > 0 && fUrl != peek(st.browser.currentUrl)) {
+                            st.browser.currentUrl := fUrl;
+                            st.browser.urlInput := fUrl
+                        };
+                        if (strLen(fHost) > 0 && fHost != @(st.browser.lastVaultHost)) {
+                            st.browser.currentHost := fHost;
+                            st.browser.lastVaultHost <- fHost;
+                            browserRefreshVaultMatches(st)
+                        };
+                        if (hasFrame) {
+                            let sq = valInt(v, "seq", afterSeq);
+                            let cdpSid = valInt(v, "cdp_session_id", 0);
+                            let b64 = strTrim(valStr(v, "data_b64", ""));
+                            let fw = valInt(v, "device_width", 1280);
+                            let fh = valInt(v, "device_height", 800);
+                            if (strLen(b64) > 0) {
+                                // Ping-pong between 2 fixed GPU texture keys -> O(1) memory & zero flicker.
+                                let imgKey = "loom-browser-frame-" + intToStr(sq % 2);
+                                uploadImage(imgKey, b64);
+                                st.browser.frameImgKey := imgKey
+                            };
+                            st.browser.frameSeq := sq;
+                            if (fw > 0) { st.browser.frameW := fw };
+                            if (fh > 0) { st.browser.frameH := fh };
+                            st.browser.frameCdpSid <- cdpSid;
+                            scheduleNextFramePoll(st, gen, 0)
+                        } else {
+                            scheduleNextFramePoll(st, gen, 40)
+                        }
+                    },
+                    Err(_) -> scheduleNextFramePoll(st, gen, 250),
+                }
+            } else {
+                st.browser.streaming := false;
+                st.browser.error := extractErrorMsg(body, "Screencast interrupted");
+                ()
+            }
+        });
+        st.browser.pollReqId <- rid
+    }
+}
+
+pub def startBrowserScreencastUi(st: AppStore, targetIdOpt: String): Void = {
+    abortBrowserFramePoll(st);
+    let gen = @(st.browser.pollGen);
+    st.browser.busy := true;
+    st.browser.error := "";
+    st.browser.frameSeq := 0;
+    st.browser.frameCdpSid <- 0;
+    let payload = jsonStringify(VObj([
+        ("target_id", VStr(strTrim(targetIdOpt))),
+        ("max_width", VInt(1280)),
+        ("max_height", VInt(800)),
+        ("quality", VInt(68)),
+        ("max_fps", VInt(10)),
+    ]));
+    let _ = httpRequest("POST", apiUrl(st, "/api/browser/screencast/start"), "{\"Content-Type\":\"application/json\"}", payload, (status, body) -> {
+        st.browser.busy := false;
+        if (@(st.browser.pollGen) != gen || !peek(st.browser.open)) {
+            ()
+        } else if (status >= 200 && status < 300) {
+            match jsonParse(body) {
+                Ok(v) -> {
+                    let sid = strTrim(valStr(v, "session_id", ""));
+                    let tid = strTrim(valStr(v, "target_id", targetIdOpt));
+                    let u = strTrim(valStr(v, "url", ""));
+                    let h = strTrim(valStr(v, "host", ""));
+                    st.browser.running := true;
+                    st.browser.streaming := true;
+                    st.browser.sessionId := sid;
+                    st.browser.activeTargetId := tid;
+                    if (strLen(u) > 0) {
+                        st.browser.currentUrl := u;
+                        st.browser.urlInput := u
+                    };
+                    st.browser.currentHost := h;
+                    st.browser.lastVaultHost <- h;
+                    browserRefreshTabs(st);
+                    browserRefreshVaultMatches(st);
+                    scheduleNextFramePoll(st, gen, 0)
+                },
+                Err(_) -> {
+                    st.browser.error := "Invalid screencast start response";
+                    ()
+                },
+            }
+        } else {
+            st.browser.streaming := false;
+            st.browser.error := extractErrorMsg(body, "Failed to start browser screencast");
+            ()
+        }
+    });
+    ()
+}
+
+pub def openBrowserView(st: AppStore): Void = {
+    st.browser.open := true;
+    st.browser.vaultOpen := false;
+    startBrowserScreencastUi(st, peek(st.browser.activeTargetId))
+}
+
+pub def closeBrowserView(st: AppStore): Void = {
+    let wasStreaming = peek(st.browser.streaming) || strLen(peek(st.browser.sessionId)) > 0;
+    abortBrowserFramePoll(st);
+    st.browser.vaultOpen := false;
+    st.browser.open := false;
+    st.browser.streaming := false;
+    st.browser.sessionId := "";
+    st.browser.frameCdpSid <- 0;
+    if (wasStreaming) {
+        let _ = httpRequest("POST", apiUrl(st, "/api/browser/screencast/stop"), "{\"Content-Type\":\"application/json\"}", "{}", (_s, _b) -> ());
+        ()
+    }
+}
+
+pub def stopManagedBrowserUi(st: AppStore): Void = {
+    abortBrowserFramePoll(st);
+    st.browser.vaultOpen := false;
+    st.browser.streaming := false;
+    st.browser.sessionId := "";
+    st.browser.frameCdpSid <- 0;
+    st.browser.busy := true;
+    let _ = httpRequest("POST", apiUrl(st, "/api/browser/stop"), "{\"Content-Type\":\"application/json\"}", "{}", (status, _body) -> {
+        st.browser.busy := false;
+        if (status >= 200 && status < 300) {
+            st.browser.running := false;
+            st.browser.tabs := Nil;
+            st.browser.frameImgKey := "";
+            st.browser.currentUrl := "";
+            st.browser.currentHost := "";
+            st.browser.lastVaultHost <- "";
+            st.browser.vaultItems := Nil
+        }
+    });
+    ()
+}
+
+pub def browserSelectTabUi(st: AppStore, targetId: String): Void = {
+    let tid = strTrim(targetId);
+    if (strLen(tid) > 0 && tid != peek(st.browser.activeTargetId)) {
+        st.browser.activeTargetId := tid;
+        startBrowserScreencastUi(st, tid)
+    }
+}
+
+pub def browserNavigateUi(st: AppStore, action: String, rawUrl: String): Void = {
+    let tid = strTrim(peek(st.browser.activeTargetId));
+    let payload = jsonStringify(VObj([
+        ("target_id", VStr(tid)),
+        ("action", VStr(action)),
+        ("url", VStr(strTrim(rawUrl))),
+    ]));
+    let _ = httpRequest("POST", apiUrl(st, "/api/browser/navigate"), "{\"Content-Type\":\"application/json\"}", payload, (status, body) -> {
+        if (status >= 200 && status < 300) {
+            match jsonParse(body) {
+                Ok(v) -> {
+                    let u = strTrim(valStr(v, "url", ""));
+                    let h = strTrim(valStr(v, "host", ""));
+                    if (strLen(u) > 0) {
+                        st.browser.currentUrl := u;
+                        st.browser.urlInput := u
+                    };
+                    if (strLen(h) > 0) {
+                        st.browser.currentHost := h;
+                        st.browser.lastVaultHost <- h
+                    };
+                    browserRefreshVaultMatches(st);
+                    browserRefreshTabs(st)
+                },
+                Err(_) -> (),
+            }
+        } else {
+            st.browser.error := extractErrorMsg(body, "Navigation failed");
+            ()
+        }
+    });
+    ()
+}
+
+pub def browserClickCanvasAt(st: AppStore, lx: Float, ly: Float): Void = {
+    match browserMapCanvasPoint(
+        @(st.browser.canvasW),
+        @(st.browser.canvasH),
+        peek(st.browser.frameW),
+        peek(st.browser.frameH),
+        lx,
+        ly
+    ) {
+        None -> (),
+        Some((cx, cy)) -> {
+            let payload = jsonStringify(VObj([
+                ("target_id", VStr(strTrim(peek(st.browser.activeTargetId)))),
+                ("action", VStr("click")),
+                ("x", VFloat(cx)),
+                ("y", VFloat(cy)),
+                ("button", VStr("left")),
+                ("click_count", VInt(1)),
+            ]));
+            let _ = httpRequest("POST", apiUrl(st, "/api/browser/input/mouse"), "{\"Content-Type\":\"application/json\"}", payload, (_s, _b) -> ());
+            ()
+        },
+    }
+}
+
+pub def browserWheelCanvasAt(st: AppStore, lx: Float, ly: Float, dx: Float, dy: Float): Bool = {
+    match browserMapCanvasPoint(
+        @(st.browser.canvasW),
+        @(st.browser.canvasH),
+        peek(st.browser.frameW),
+        peek(st.browser.frameH),
+        lx,
+        ly
+    ) {
+        None -> false,
+        Some((cx, cy)) -> {
+            let payload = jsonStringify(VObj([
+                ("target_id", VStr(strTrim(peek(st.browser.activeTargetId)))),
+                ("action", VStr("wheel")),
+                ("x", VFloat(cx)),
+                ("y", VFloat(cy)),
+                ("delta_x", VFloat(dx)),
+                ("delta_y", VFloat(dy)),
+            ]));
+            let _ = httpRequest("POST", apiUrl(st, "/api/browser/input/mouse"), "{\"Content-Type\":\"application/json\"}", payload, (_s, _b) -> ());
+            true
+        },
+    }
+}
+
+pub def browserSendKeyUi(st: AppStore, key: String): Void = {
+    let payload = jsonStringify(VObj([
+        ("target_id", VStr(strTrim(peek(st.browser.activeTargetId)))),
+        ("key", VStr(key)),
+        ("modifiers", VInt(0)),
+    ]));
+    let _ = httpRequest("POST", apiUrl(st, "/api/browser/input/key"), "{\"Content-Type\":\"application/json\"}", payload, (_s, _b) -> ());
+    ()
+}
+
+/// Whole-string local input injection (`Input.insertText`): zero per-keystroke 5G relay lag,
+/// full CJK IME & iOS OTP autofill support.
+pub def browserSendLocalTextUi(st: AppStore, submit: Bool): Void = {
+    let txt = peek(st.browser.localTextInput);
+    if (strLen(txt) == 0 && !submit) {
+        ()
+    } else {
+        st.browser.localTextInput := "";
+        let payload = jsonStringify(VObj([
+            ("target_id", VStr(strTrim(peek(st.browser.activeTargetId)))),
+            ("text", VStr(txt)),
+            ("submit", VBool(submit)),
+        ]));
+        let _ = httpRequest("POST", apiUrl(st, "/api/browser/input/text"), "{\"Content-Type\":\"application/json\"}", payload, (status, body) -> {
+            if (status < 200 || status >= 300) {
+                st.browser.error := extractErrorMsg(body, "Failed to send text to browser");
+                ()
+            }
+        });
+        ()
+    }
+}
+
+pub def browserToggleVaultMenu(st: AppStore): Void = {
+    let next = !peek(st.browser.vaultOpen);
+    st.browser.vaultOpen := next;
+    if (next) {
+        browserRefreshVaultMatches(st)
+    }
+}
+
+/// One-click host-side blind-fill (`POST /api/vault/browser/fill-secret`).
+/// Zero secret plaintext ever enters UI state, network payloads, or toast notifications.
+pub def browserFillVaultSecretUi(st: AppStore, secretId: String, field: String, isTotp: Bool): Void = {
+    st.browser.vaultOpen := false;
+    let payload = jsonStringify(VObj([
+        ("secret_id", VStr(secretId)),
+        ("field", VStr(if (isTotp) "" else field)),
+        ("totp", VBool(isTotp)),
+        ("target_id", VStr(strTrim(peek(st.browser.activeTargetId)))),
+        ("clear", VBool(true)),
+        ("submit", VBool(false)),
+    ]));
+    let _ = httpRequest("POST", apiUrl(st, "/api/vault/browser/fill-secret"), "{\"Content-Type\":\"application/json\"}", payload, (status, body) -> {
+        let tr = i18nPeek().browser;
+        if (status >= 200 && status < 300) {
+            let host = match jsonParse(body) {
+                Ok(v) -> {
+                    let h = strTrim(valStr(v, "host", ""));
+                    if (strLen(h) > 0) h else peek(st.browser.currentHost)
+                },
+                Err(_) -> peek(st.browser.currentHost),
+            };
+            let fieldLbl = if (isTotp) tr.fieldTotp
+                else if (field == "password") tr.fieldPassword
+                else if (field == "username") tr.fieldUsername
+                else field;
+            showToast(st, fmt2(tr.filledToast, fieldLbl, host), false)
+        } else {
+            showToast(st, extractErrorMsg(body, "Blind-fill failed"), true)
+        }
+    });
+    ()
+}

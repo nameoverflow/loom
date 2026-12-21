@@ -1,0 +1,720 @@
+/// Backpressured 8–10 FPS On-Demand CDP Screencast & Interaction Bridge (`browser.screencast`).
+///
+/// Key invariants:
+/// - **On-demand only**: zero CDP screencast overhead until `startBrowserScreencast` is called;
+///   `stopBrowserScreencast` (or automatic idle watchdog after 15s without client ACK/poll)
+///   immediately sends `Page.stopScreencast` and closes the WebSocket.
+/// - **True end-to-end ACK backpressure**: Chrome does NOT receive `Page.screencastFrameAck`
+///   until the frontend explicitly ACKs the delivered frame (`ack_cdp_session_id`), and every ACK
+///   is rate-paced to `<= maxFps` (default 10 FPS, clamped `1..10`) so 5G/relay links never queue
+///   stale frames.
+/// - **Host-only interaction & Vault matching**: mouse/wheel/key/`Input.insertText`/navigate/tabs
+///   run over CDP; `getBrowserVaultMatches` reads the authoritative page host from CDP and returns
+///   ONLY read-only `SecretMeta` entries matching `pageHost` (zero secret plaintext).
+
+use std.codec.{VArr, VBool, VFloat, VInt, VObj, VStr, Value}
+use std.conc.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanClose, chanRecv, chanSend, chanTryRecv, chanUnbounded, mvarNew, mvarPut, mvarTake, spawn}
+use std.list.{listFilter, listLen, listMap}
+use std.str.{intToStr, strStartsWith, strTrim}
+use sys.net.{TcpStream}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use net_sdr.ws.{WsClose, WsConn, WsPing, WsPong, WsText, wsClientFrame, wsClose, wsRecvBounded}
+use crypto_box.{randomBytes}
+use store.{valField, valFloat, valInt, valStr}
+use types.{BrowserConfig, LoomConfig}
+use util.{toLowerAscii}
+use vault.core.{SecretMeta, extractAllowedHostFromUri, secretMetaToValue}
+use vault.registry.{buildVaultRegistryForConfig, registryListDirectory}
+use browser.cdp.{CdpClient, CdpTarget, cdpClose, cdpConnectWs, cdpListTargets, cdpResolveTargetWsUrl, cdpSendCommand}
+use browser.blind_fill.{extractNavHistoryUrl}
+use browser.profile.{effectiveBrowserConfig, startManagedBrowser}
+
+/// One JPEG frame delivered from CDP `Page.screencastFrame`.
+pub data ScreencastFrame {
+    seq: Int,
+    cdpSessionId: Int,
+    dataB64: String,
+    deviceWidth: Int,
+    deviceHeight: Int,
+    pageUrl: String,
+    pageHost: String,
+    tsMs: Int,
+} : Eq
+
+pub def screencastFrameToValue(sessionId: String, f: ScreencastFrame): Value = VObj([
+    ("ok", VBool(true)),
+    ("has_frame", VBool(true)),
+    ("session_id", VStr(sessionId)),
+    ("seq", VInt(f.seq)),
+    ("cdp_session_id", VInt(f.cdpSessionId)),
+    ("data_b64", VStr(f.dataB64)),
+    ("device_width", VInt(f.deviceWidth)),
+    ("device_height", VInt(f.deviceHeight)),
+    ("url", VStr(f.pageUrl)),
+    ("host", VStr(f.pageHost)),
+    ("ts_ms", VInt(f.tsMs)),
+])
+
+/// Active screencast session handle with strict single-frame-in-flight backpressure.
+data ActiveScreencast {
+    sessionId: String,
+    targetId: String,
+    wsUrl: String,
+    ws: WsConn TcpStream,
+    writeLock: MVar Void,
+    nextRpcId: AtomicInt,
+    maxFps: Int,
+    minIntervalMs: Int,
+    idleTimeoutMs: Int,
+    stopFlag: AtomicInt,
+    inFlight: AtomicInt,
+    pendingAckCdpId: MVar (Option Int),
+    lastDeliveredMonoMs: AtomicInt,
+    lastActivityMonoMs: AtomicInt,
+    latestSeq: AtomicInt,
+    latestFrame: MVar (Option ScreencastFrame),
+    currentUrlBox: MVar String,
+    frameWakeCh: Chan Void,
+}
+
+def screencastSessionSeq: AtomicInt = atomicNew(0)
+def activeScreencastBox: MVar (Option ActiveScreencast) = mvarNew(None)
+
+def sendCdpFrameLocked(s: ActiveScreencast, method: String, params: Value): Result Int String = {
+    let id = atomicAdd(s.nextRpcId, 1) + 1;
+    let payload = jsonStringify(VObj([
+        ("id", VInt(id)),
+        ("method", VStr(method)),
+        ("params", params),
+    ]));
+    let mask = randomBytes(4)?;
+    let _ = mvarTake(s.writeLock);
+    let res = wsClientFrame(s.ws, payload, false, mask);
+    mvarPut(s.writeLock, ());
+    match res {
+        Ok(_) -> Ok(id),
+        Err(e) -> Err(e),
+    }
+}
+
+def sendStopScreencastBestEffort(s: ActiveScreencast): Void = {
+    if (atomicLoad(s.stopFlag) == 0) {
+        atomicStore(s.stopFlag, 1);
+        let _ = sendCdpFrameLocked(s, "Page.stopScreencast", VObj([]));
+        wsClose(s.ws);
+        let _ = chanSend(s.frameWakeCh, ());
+        chanClose(s.frameWakeCh)
+    }
+}
+
+/// Stop any active CDP screencast session immediately (sends `Page.stopScreencast` and closes WebSocket).
+pub def stopBrowserScreencast(): Bool = {
+    let cur = mvarTake(activeScreencastBox);
+    mvarPut(activeScreencastBox, None);
+    match cur {
+        None -> false,
+        Some(s) -> {
+            sendStopScreencastBestEffort(s);
+            true
+        },
+    }
+}
+
+/// Active screencast session ID if currently streaming, else `""`.
+pub def activeScreencastSessionId(): String = {
+    let cur = mvarTake(activeScreencastBox);
+    let sid = match cur {
+        Some(s) if (atomicLoad(s.stopFlag) == 0) -> s.sessionId,
+        _ -> "",
+    };
+    mvarPut(activeScreencastBox, cur);
+    sid
+}
+
+def wakeFrameWaiters(s: ActiveScreencast): Void = {
+    // Drain any stale token then push one fresh wakeup signal (non-blocking)
+    let _ = chanTryRecv(s.frameWakeCh);
+    let _ = chanSend(s.frameWakeCh, ());
+    ()
+}
+
+def startScreencastReaderLoop(s: ActiveScreencast): Void = {
+    let _ = spawn(() -> {
+        while (atomicLoad(s.stopFlag) == 0) {
+            match wsRecvBounded(s.ws, 4194304) {
+                Err(_) -> {
+                    sendStopScreencastBestEffort(s)
+                },
+                Ok(WsClose(_, _)) -> {
+                    sendStopScreencastBestEffort(s)
+                },
+                Ok(WsPing(p)) -> {
+                    let mask = match randomBytes(4) { Ok(m) -> m, Err(_) -> "1234" };
+                    let _ = mvarTake(s.writeLock);
+                    let _ = wsClientFrame(s.ws, p, true, mask);
+                    mvarPut(s.writeLock, ())
+                },
+                Ok(WsPong(_)) -> (),
+                Ok(WsText(txt)) -> match jsonParse(txt) {
+                    Err(_) -> (),
+                    Ok(frame) -> {
+                        let method = strTrim(valStr(frame, "method", ""));
+                        if (method == "Page.frameNavigated") {
+                            match valField(frame, "params") {
+                                Some(p) -> match valField(p, "frame") {
+                                    Some(fObj) -> {
+                                        let parentId = strTrim(valStr(fObj, "parentId", ""));
+                                        let navU = strTrim(valStr(fObj, "url", ""));
+                                        if (parentId == "" && navU != "") {
+                                            let _ = mvarTake(s.currentUrlBox);
+                                            mvarPut(s.currentUrlBox, navU)
+                                        }
+                                    },
+                                    None -> (),
+                                },
+                                None -> (),
+                            }
+                        } else if (method == "Page.screencastFrame") {
+                            match valField(frame, "params") {
+                                Some(p) -> {
+                                    let dataB64 = strTrim(valStr(p, "data", ""));
+                                    let cdpSid = valInt(p, "sessionId", 0);
+                                    let (devW, devH) = match valField(p, "metadata") {
+                                        Some(m) -> (
+                                            valInt(m, "deviceWidth", 1280),
+                                            valInt(m, "deviceHeight", 800)
+                                        ),
+                                        None -> (1280, 800),
+                                    };
+                                    if (dataB64 != "" && cdpSid > 0) {
+                                        let curUrl = mvarTake(s.currentUrlBox);
+                                        mvarPut(s.currentUrlBox, curUrl);
+                                        let curHost = match extractAllowedHostFromUri(curUrl) {
+                                            Some(h) -> h,
+                                            None -> "",
+                                        };
+                                        let nextSq = atomicAdd(s.latestSeq, 1) + 1;
+                                        let f = ScreencastFrame {
+                                            seq: nextSq,
+                                            cdpSessionId: cdpSid,
+                                            dataB64: dataB64,
+                                            deviceWidth: if (devW > 0) devW else 1280,
+                                            deviceHeight: if (devH > 0) devH else 800,
+                                            pageUrl: curUrl,
+                                            pageHost: curHost,
+                                            tsMs: nowMs(),
+                                        };
+                                        // Store latest frame & hold CDP ACK strictly until frontend ACKs!
+                                        let _ = mvarTake(s.latestFrame);
+                                        mvarPut(s.latestFrame, Some(f));
+                                        let _ = mvarTake(s.pendingAckCdpId);
+                                        mvarPut(s.pendingAckCdpId, Some(cdpSid));
+                                        atomicStore(s.inFlight, 1);
+                                        atomicStore(s.lastDeliveredMonoMs, monotonicMs());
+                                        wakeFrameWaiters(s)
+                                    }
+                                },
+                                None -> (),
+                            }
+                        }
+                    },
+                },
+                Ok(_) -> (),
+            }
+        }
+    });
+    // Idle disconnect watchdog: if no client pulls/ACKs for `idleTimeoutMs`, stop screencast cleanly!
+    let _ = spawn(() -> {
+        while (atomicLoad(s.stopFlag) == 0) {
+            sleepMs(250);
+            if (atomicLoad(s.stopFlag) == 0) {
+                let elapsed = monotonicMs() - atomicLoad(s.lastActivityMonoMs);
+                if (elapsed >= s.idleTimeoutMs) {
+                    let cur = mvarTake(activeScreencastBox);
+                    match cur {
+                        Some(curS) if (curS.sessionId == s.sessionId) -> mvarPut(activeScreencastBox, None),
+                        other -> mvarPut(activeScreencastBox, other),
+                    };
+                    sendStopScreencastBestEffort(s)
+                }
+            }
+        }
+    });
+    ()
+}
+
+/// Start an on-demand backpressured CDP screencast (`Page.startScreencast`) on `bcfg`
+/// (with optional `targetId`, `maxWidth`, `maxHeight`, `quality`, `maxFps`, `idleTimeoutMs`).
+pub def startBrowserScreencastWithConfig(
+    bcfg: BrowserConfig,
+    targetIdOpt: String,
+    maxWidthRaw: Int,
+    maxHeightRaw: Int,
+    qualityRaw: Int,
+    maxFpsRaw: Int,
+    idleTimeoutMsRaw: Int
+): Result Value String = {
+    let _ = stopBrowserScreencast();
+    let (wsUrl, hintUrl) = cdpResolveTargetWsUrl(bcfg.cdpUrl, targetIdOpt, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let cli = cdpConnectWs(wsUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let effFps = if (maxFpsRaw >= 1 && maxFpsRaw <= 10) maxFpsRaw
+        else if (bcfg.maxFps >= 1 && bcfg.maxFps <= 10) bcfg.maxFps
+        else 10;
+    let effMinInterval = 1000 / effFps;
+    let effW = if (maxWidthRaw >= 320 && maxWidthRaw <= 1920) maxWidthRaw else 1280;
+    let effH = if (maxHeightRaw >= 240 && maxHeightRaw <= 1200) maxHeightRaw else 800;
+    let effQ = if (qualityRaw >= 20 && qualityRaw <= 95) qualityRaw else 65;
+    let effIdle = if (idleTimeoutMsRaw >= 500 && idleTimeoutMsRaw <= 300000) idleTimeoutMsRaw else 20000;
+
+    // Fetch authoritative current URL before enabling screencast
+    let initUrl = match cdpSendCommand(cli, "Page.getNavigationHistory", VObj([])) {
+        Ok(hist) -> match extractNavHistoryUrl(hist) {
+            Some(u) -> u,
+            None -> hintUrl,
+        },
+        Err(_) -> hintUrl,
+    };
+    let _ = cdpSendCommand(cli, "Page.enable", VObj([]));
+    let startParams = VObj([
+        ("format", VStr("jpeg")),
+        ("quality", VInt(effQ)),
+        ("maxWidth", VInt(effW)),
+        ("maxHeight", VInt(effH)),
+        ("everyNthFrame", VInt(1)),
+    ]);
+    match cdpSendCommand(cli, "Page.startScreencast", startParams) {
+        Err(e) -> {
+            cdpClose(cli);
+            Err(e)
+        },
+        Ok(_) -> {
+            let sid = "sc_" + intToStr(atomicAdd(screencastSessionSeq, 1) + 1) + "_" + intToStr(nowMs());
+            let nowMono = monotonicMs();
+            let sess = ActiveScreencast {
+                sessionId: sid,
+                targetId: strTrim(targetIdOpt),
+                wsUrl: wsUrl,
+                ws: cli.ws,
+                writeLock: mvarNew(()),
+                nextRpcId: atomicNew(@(cli.nextId) + 10),
+                maxFps: effFps,
+                minIntervalMs: effMinInterval,
+                idleTimeoutMs: effIdle,
+                stopFlag: atomicNew(0),
+                inFlight: atomicNew(0),
+                pendingAckCdpId: mvarNew(None),
+                lastDeliveredMonoMs: atomicNew(0),
+                lastActivityMonoMs: atomicNew(nowMono),
+                latestSeq: atomicNew(0),
+                latestFrame: mvarNew(None),
+                currentUrlBox: mvarNew(initUrl),
+                frameWakeCh: chanUnbounded(),
+            };
+            let prev = mvarTake(activeScreencastBox);
+            mvarPut(activeScreencastBox, Some(sess));
+            match prev { Some(old) -> sendStopScreencastBestEffort(old), None -> () };
+            startScreencastReaderLoop(sess);
+            let curHost = match extractAllowedHostFromUri(initUrl) { Some(h) -> h, None -> "" };
+            Ok(VObj([
+                ("ok", VBool(true)),
+                ("session_id", VStr(sid)),
+                ("target_id", VStr(strTrim(targetIdOpt))),
+                ("url", VStr(initUrl)),
+                ("host", VStr(curHost)),
+                ("max_fps", VInt(effFps)),
+                ("min_interval_ms", VInt(effMinInterval)),
+            ]))
+        },
+    }
+}
+
+/// Start screencast for `cfg` (auto-starting managed Chrome if no browser is running yet).
+pub def startBrowserScreencastForConfig(
+    cfg: LoomConfig,
+    targetIdOpt: String,
+    maxWidthRaw: Int,
+    maxHeightRaw: Int,
+    qualityRaw: Int,
+    maxFpsRaw: Int
+): Result Value String = {
+    let bcfg0 = effectiveBrowserConfig(cfg);
+    // Ensure a browser is running (reuses external CDP or launches managed Chrome on demand).
+    let _ = match cdpListTargets(bcfg0.cdpUrl, 800, bcfg0.allowRemoteCdp) {
+        Ok(Cons(_, _)) -> Ok(()),
+        _ -> match startManagedBrowser(cfg, "") {
+            Ok(_) -> Ok(()),
+            Err(e) -> Err(e),
+        },
+    }?;
+    let bcfg = effectiveBrowserConfig(cfg);
+    startBrowserScreencastWithConfig(bcfg, targetIdOpt, maxWidthRaw, maxHeightRaw, qualityRaw, maxFpsRaw, 20000)
+}
+
+/// Explicitly ACK a delivered CDP screencast frame (`sessionId`), enforcing the 8–10 FPS rate ceiling
+/// before sending `Page.screencastFrameAck` to Chrome so slow links never build a backlog.
+pub def ackBrowserScreencastFrame(sessionIdRaw: String, cdpSessionId: Int): Result Bool String = {
+    let wantSid = strTrim(sessionIdRaw);
+    let cur = mvarTake(activeScreencastBox);
+    mvarPut(activeScreencastBox, cur);
+    match cur {
+        None -> Err("no active screencast session"),
+        Some(s) -> if (atomicLoad(s.stopFlag) != 0) {
+            Err("screencast session stopped")
+        } else if (wantSid != "" && wantSid != s.sessionId) {
+            Err("screencast session_id mismatch")
+        } else {
+            let nowMono = monotonicMs();
+            atomicStore(s.lastActivityMonoMs, nowMono);
+            let targetAckId = if (cdpSessionId > 0) {
+                cdpSessionId
+            } else {
+                let pend = mvarTake(s.pendingAckCdpId);
+                mvarPut(s.pendingAckCdpId, pend);
+                match pend { Some(id) -> id, None -> 0 }
+            };
+            if (targetAckId <= 0) {
+                Ok(false)
+            } else {
+                // Enforce 8–10 FPS minimum frame pacing before releasing next frame from Chrome!
+                let elapsed = nowMono - atomicLoad(s.lastDeliveredMonoMs);
+                if (elapsed >= 0 && elapsed < s.minIntervalMs) {
+                    sleepMs(s.minIntervalMs - elapsed)
+                };
+                if (atomicLoad(s.stopFlag) != 0) {
+                    Ok(false)
+                } else {
+                    let _ = mvarTake(s.pendingAckCdpId);
+                    mvarPut(s.pendingAckCdpId, None);
+                    atomicStore(s.inFlight, 0);
+                    let _ = sendCdpFrameLocked(s, "Page.screencastFrameAck", VObj([("sessionId", VInt(targetAckId))]))?;
+                    Ok(true)
+                }
+            }
+        },
+    }
+}
+
+/// Pull the next Screencast JPEG frame (`seq > afterSeq`), optionally ACKing `ackCdpSessionId`
+/// in the same single-RTT call and waiting up to `waitMs` (clamped `0..3000ms`) for the next frame.
+pub def pollBrowserScreencastFrame(
+    sessionIdRaw: String,
+    afterSeq: Int,
+    ackCdpSessionId: Int,
+    waitMsRaw: Int
+): Result Value String = {
+    let wantSid = strTrim(sessionIdRaw);
+    let cur = mvarTake(activeScreencastBox);
+    mvarPut(activeScreencastBox, cur);
+    match cur {
+        None -> Err("no active screencast session"),
+        Some(s) -> if (atomicLoad(s.stopFlag) != 0) {
+            Err("screencast session stopped")
+        } else if (wantSid != "" && wantSid != s.sessionId) {
+            Err("screencast session_id mismatch")
+        } else {
+            atomicStore(s.lastActivityMonoMs, monotonicMs());
+            if (ackCdpSessionId > 0) {
+                let _ = ackBrowserScreencastFrame(s.sessionId, ackCdpSessionId)?;
+                ()
+            };
+            let waitMs = if (waitMsRaw < 0) 0 else if (waitMsRaw > 3000) 3000 else waitMsRaw;
+            let deadline = monotonicMs() + waitMs;
+            let got: Cell (Option ScreencastFrame) = cell None;
+            let done = cell false;
+            while (!@done) {
+                let fOpt = mvarTake(s.latestFrame);
+                mvarPut(s.latestFrame, fOpt);
+                match fOpt {
+                    Some(f) if (f.seq > afterSeq) -> {
+                        got <- Some(f);
+                        done <- true
+                    },
+                    _ -> if (atomicLoad(s.stopFlag) != 0 || monotonicMs() >= deadline) {
+                        done <- true
+                    } else {
+                        sleepMs(25)
+                    },
+                }
+            };
+            atomicStore(s.lastActivityMonoMs, monotonicMs());
+            match @got {
+                Some(f) -> Ok(screencastFrameToValue(s.sessionId, f)),
+                None -> {
+                    let curUrl = mvarTake(s.currentUrlBox);
+                    mvarPut(s.currentUrlBox, curUrl);
+                    let curHost = match extractAllowedHostFromUri(curUrl) { Some(h) -> h, None -> "" };
+                    Ok(VObj([
+                        ("ok", VBool(true)),
+                        ("has_frame", VBool(false)),
+                        ("session_id", VStr(s.sessionId)),
+                        ("seq", VInt(atomicLoad(s.latestSeq))),
+                        ("url", VStr(curUrl)),
+                        ("host", VStr(curHost)),
+                    ]))
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-Side Interactive CDP Controls (Mouse, Wheel, Key, InsertText, Nav, Tabs, Vault Matches)
+// ---------------------------------------------------------------------------
+
+def withPageCdp(bcfg: BrowserConfig, targetIdOpt: String, fn: (CdpClient) -> Result a String): Result a String = {
+    let (wsUrl, _) = cdpResolveTargetWsUrl(bcfg.cdpUrl, targetIdOpt, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let cli = cdpConnectWs(wsUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let res = fn(cli);
+    cdpClose(cli);
+    res
+}
+
+/// Dispatch mouse click/move/down/up/wheel directly via CDP `Input.dispatchMouseEvent`.
+pub def browserDispatchMouseWithConfig(
+    bcfg: BrowserConfig,
+    targetIdOpt: String,
+    actionRaw: String,
+    x: Float,
+    y: Float,
+    buttonRaw: String,
+    deltaX: Float,
+    deltaY: Float,
+    clickCountRaw: Int
+): Result Void String = {
+    let act = toLowerAscii(strTrim(actionRaw));
+    let btn = {
+        let b = toLowerAscii(strTrim(buttonRaw));
+        if (b == "right" || b == "middle") b else "left"
+    };
+    let clicks = if (clickCountRaw >= 1 && clickCountRaw <= 3) clickCountRaw else 1;
+    withPageCdp(bcfg, targetIdOpt, (cli: CdpClient) -> {
+        if (act == "click") {
+            let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+                ("type", VStr("mouseMoved")), ("x", VFloat(x)), ("y", VFloat(y)),
+            ]))?;
+            let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+                ("type", VStr("mousePressed")), ("x", VFloat(x)), ("y", VFloat(y)),
+                ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+            ]))?;
+            let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+                ("type", VStr("mouseReleased")), ("x", VFloat(x)), ("y", VFloat(y)),
+                ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+            ]))?;
+            Ok(())
+        } else if (act == "move") {
+            let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+                ("type", VStr("mouseMoved")), ("x", VFloat(x)), ("y", VFloat(y)),
+            ]))?;
+            Ok(())
+        } else if (act == "down") {
+            let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+                ("type", VStr("mousePressed")), ("x", VFloat(x)), ("y", VFloat(y)),
+                ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+            ]))?;
+            Ok(())
+        } else if (act == "up") {
+            let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+                ("type", VStr("mouseReleased")), ("x", VFloat(x)), ("y", VFloat(y)),
+                ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+            ]))?;
+            Ok(())
+        } else if (act == "wheel") {
+            let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+                ("type", VStr("mouseWheel")), ("x", VFloat(x)), ("y", VFloat(y)),
+                ("deltaX", VFloat(deltaX)), ("deltaY", VFloat(deltaY)),
+            ]))?;
+            Ok(())
+        } else {
+            Err("unsupported mouse action `" + actionRaw + "` (expected click|move|down|up|wheel)")
+        }
+    })
+}
+
+def keyCodeForName(key: String): (String, Int) =
+    if (key == "Enter") ("Enter", 13)
+    else if (key == "Backspace") ("Backspace", 8)
+    else if (key == "Tab") ("Tab", 9)
+    else if (key == "Escape") ("Escape", 27)
+    else if (key == "ArrowLeft") ("ArrowLeft", 37)
+    else if (key == "ArrowUp") ("ArrowUp", 38)
+    else if (key == "ArrowRight") ("ArrowRight", 39)
+    else if (key == "ArrowDown") ("ArrowDown", 40)
+    else if (key == "Delete") ("Delete", 46)
+    else if (key == "Space" || key == " ") ("Space", 32)
+    else (key, 0)
+
+/// Dispatch a functional key press (`Enter`, `Backspace`, `Tab`, `Escape`, arrows, etc.) via CDP.
+pub def browserDispatchKeyWithConfig(
+    bcfg: BrowserConfig,
+    targetIdOpt: String,
+    keyRaw: String,
+    modifiers: Int
+): Result Void String = {
+    let key = strTrim(keyRaw);
+    if (key == "") {
+        Err("key is required")
+    } else {
+        let (code, vk) = keyCodeForName(key);
+        withPageCdp(bcfg, targetIdOpt, (cli: CdpClient) -> {
+            let _ = cdpSendCommand(cli, "Input.dispatchKeyEvent", VObj([
+                ("type", VStr("rawKeyDown")),
+                ("key", VStr(key)),
+                ("code", VStr(code)),
+                ("windowsVirtualKeyCode", VInt(vk)),
+                ("nativeVirtualKeyCode", VInt(vk)),
+                ("modifiers", VInt(modifiers)),
+            ]))?;
+            let _ = cdpSendCommand(cli, "Input.dispatchKeyEvent", VObj([
+                ("type", VStr("keyUp")),
+                ("key", VStr(key)),
+                ("code", VStr(code)),
+                ("windowsVirtualKeyCode", VInt(vk)),
+                ("nativeVirtualKeyCode", VInt(vk)),
+                ("modifiers", VInt(modifiers)),
+            ]))?;
+            Ok(())
+        })
+    }
+}
+
+/// Inject a whole string directly into Chrome's currently focused element via CDP `Input.insertText`
+/// (zero per-keystroke latency on 5G relay; native CJK IME & iOS OTP autofill compatible).
+pub def browserInsertTextWithConfig(
+    bcfg: BrowserConfig,
+    targetIdOpt: String,
+    text: String,
+    submit: Bool
+): Result Void String = {
+    if (text == "" && !submit) {
+        Err("text or submit=true is required")
+    } else {
+        withPageCdp(bcfg, targetIdOpt, (cli: CdpClient) -> {
+            if (text != "") {
+                let _ = cdpSendCommand(cli, "Input.insertText", VObj([("text", VStr(text))]))?;
+                ()
+            };
+            if (submit) {
+                let _ = cdpSendCommand(cli, "Input.dispatchKeyEvent", VObj([
+                    ("type", VStr("rawKeyDown")),
+                    ("key", VStr("Enter")),
+                    ("code", VStr("Enter")),
+                    ("windowsVirtualKeyCode", VInt(13)),
+                    ("nativeVirtualKeyCode", VInt(13)),
+                ]))?;
+                let _ = cdpSendCommand(cli, "Input.dispatchKeyEvent", VObj([
+                    ("type", VStr("keyUp")),
+                    ("key", VStr("Enter")),
+                    ("code", VStr("Enter")),
+                    ("windowsVirtualKeyCode", VInt(13)),
+                    ("nativeVirtualKeyCode", VInt(13)),
+                ]))?;
+                ()
+            };
+            Ok(())
+        })
+    }
+}
+
+/// Navigate the active browser page (`goto`, `back`, `forward`, `reload`).
+pub def browserNavigateWithConfig(
+    bcfg: BrowserConfig,
+    targetIdOpt: String,
+    actionRaw: String,
+    urlRaw: String
+): Result Value String = {
+    let act = toLowerAscii(strTrim(actionRaw));
+    withPageCdp(bcfg, targetIdOpt, (cli: CdpClient) -> {
+        if (act == "goto" || act == "") {
+            let u0 = strTrim(urlRaw);
+            let low = toLowerAscii(u0);
+            let effUrl = if (strStartsWith(low, "http://") || strStartsWith(low, "https://")) u0
+                else if (u0 != "") "https://" + u0
+                else "";
+            if (effUrl == "") {
+                Err("url is required for navigate action `goto`")
+            } else {
+                let _ = cdpSendCommand(cli, "Page.navigate", VObj([("url", VStr(effUrl))]))?;
+                let host = match extractAllowedHostFromUri(effUrl) { Some(h) -> h, None -> "" };
+                Ok(VObj([("ok", VBool(true)), ("action", VStr("goto")), ("url", VStr(effUrl)), ("host", VStr(host))]))
+            }
+        } else if (act == "reload") {
+            let _ = cdpSendCommand(cli, "Page.reload", VObj([]))?;
+            Ok(VObj([("ok", VBool(true)), ("action", VStr("reload"))]))
+        } else if (act == "back" || act == "forward") {
+            let hist = cdpSendCommand(cli, "Page.getNavigationHistory", VObj([]))?;
+            let idx = valInt(hist, "currentIndex", 0);
+            let nextIdx = if (act == "back") idx - 1 else idx + 1;
+            match valField(hist, "entries") {
+                Some(VArr(entries)) -> match std.list.listNth(entries, nextIdx) {
+                    Some(entry) -> {
+                        let eid = valInt(entry, "id", 0);
+                        let eUrl = strTrim(valStr(entry, "url", ""));
+                        let _ = cdpSendCommand(cli, "Page.navigateToHistoryEntry", VObj([("entryId", VInt(eid))]))?;
+                        Ok(VObj([("ok", VBool(true)), ("action", VStr(act)), ("url", VStr(eUrl))]))
+                    },
+                    None -> Ok(VObj([("ok", VBool(true)), ("action", VStr(act)), ("noop", VBool(true))])),
+                },
+                _ -> Ok(VObj([("ok", VBool(true)), ("action", VStr(act)), ("noop", VBool(true))])),
+            }
+        } else {
+            Err("unsupported navigate action `" + actionRaw + "` (expected goto|back|forward|reload)")
+        }
+    })
+}
+
+/// List open browser page tabs from the live CDP endpoint.
+pub def browserListTabsWithConfig(bcfg: BrowserConfig): Result Value String = {
+    let targets = cdpListTargets(bcfg.cdpUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let pages = listFilter(targets, (t: CdpTarget) -> t.targetType == "page" || t.targetType == "");
+    let items = listMap(pages, (t: CdpTarget) -> {
+        let host = match extractAllowedHostFromUri(t.url) { Some(h) -> h, None -> "" };
+        VObj([
+            ("id", VStr(t.id)),
+            ("title", VStr(t.title)),
+            ("url", VStr(t.url)),
+            ("host", VStr(host)),
+        ])
+    });
+    Ok(VObj([
+        ("ok", VBool(true)),
+        ("tabs", VArr(items)),
+    ]))
+}
+
+/// Query the authoritative current page host via CDP and return ONLY read-only `SecretMeta`
+/// credentials from configured Vault providers whose `allowed_hosts` match that host (ZERO plaintext).
+pub def browserVaultMatchesForConfig(cfg: LoomConfig, targetIdOpt: String): Result Value String = {
+    let bcfg = effectiveBrowserConfig(cfg);
+    let (pageUrl, pageHost) = withPageCdp(bcfg, targetIdOpt, (cli: CdpClient) -> {
+        let navUrl = match cdpSendCommand(cli, "Page.getNavigationHistory", VObj([])) {
+            Ok(hist) -> match extractNavHistoryUrl(hist) { Some(u) -> u, None -> "" },
+            Err(_) -> "",
+        };
+        let effUrl = if (navUrl != "") {
+            navUrl
+        } else {
+            match cdpSendCommand(cli, "Runtime.evaluate", VObj([
+                ("expression", VStr("String(window.location && window.location.href || '')")),
+                ("returnByValue", VBool(true)),
+            ])) {
+                Ok(ev) -> match valField(ev, "result") { Some(r) -> strTrim(valStr(r, "value", "")), None -> "" },
+                Err(_) -> "",
+            }
+        };
+        let h = match extractAllowedHostFromUri(effUrl) { Some(x) -> x, None -> "" };
+        Ok((effUrl, h))
+    })?;
+    let reg = buildVaultRegistryForConfig(cfg);
+    let matchedItems = if (pageHost != "") {
+        listMap(registryListDirectory(reg, "", pageHost, "").items, secretMetaToValue)
+    } else {
+        Nil
+    };
+    Ok(VObj([
+        ("ok", VBool(true)),
+        ("url", VStr(pageUrl)),
+        ("host", VStr(pageHost)),
+        ("items", VArr(matchedItems)),
+    ]))
+}

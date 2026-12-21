@@ -1,0 +1,351 @@
+/// Managed Chrome Profile lifecycle (`browser.profile`):
+/// - Owns an isolated persistent Chrome profile directory (`~/.loom/browser/profile/`) so login
+///   cookies and sessions persist cleanly across runs.
+/// - Zero-process idle by default: launches Chrome ONLY on demand when the user opens Browser View
+///   or invokes `POST /api/browser/start`, binding a random loopback CDP port.
+/// - Strips `SIDRA_THREADS`, `BW_SESSION`, and all configured Vault env vars from the Chrome child
+///   process so the browser never inherits host Vault session tokens.
+/// - Exposes `effectiveBrowserConfig(cfg)` so Phase 3 `browser_fill_secret` automatically targets
+///   the live managed Chrome instance without manual `cdp_url` configuration.
+
+use std.codec.{VBool, VInt, VObj, VStr, Value}
+use std.conc.{MVar, mvarNew, mvarPut, mvarTake}
+use std.list.{listAppend}
+use std.path.{pathJoin}
+use std.str.{intToStr, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{fileExists, mkdirAll}
+use sys.net.{tcpCloseListener, tcpListen, tcpLocalPort}
+use sys.proc.{
+    Child, Exited, Null, Output, SigKill, SigTerm, childPid, childSignal, childWaitTimeout,
+    cmdOwnGroup, cmdStdio, command, runTimeout, spawn as procSpawn,
+}
+use sys.time.{monotonicMs, sleepMs}
+use types.{BrowserConfig, LoomConfig}
+use util.{stripChildEnvVars, stripSidraThreadEnv, toLowerAscii}
+use vault.registry.{sensitiveVaultEnvVars}
+use browser.cdp.{cdpListTargets}
+
+/// Runtime state of a Loom-managed Chrome process.
+data ManagedChromeProc {
+    child: Child,
+    pid: Int,
+    cdpPort: Int,
+    cdpUrl: String,
+    profileDir: String,
+    headless: Bool,
+}
+
+/// Public JSON-friendly status snapshot for `GET /api/browser/status`.
+pub data BrowserStatusInfo {
+    running: Bool,
+    managed: Bool,
+    cdpUrl: String,
+    profileDir: String,
+    pid: Int,
+    headless: Bool,
+    maxFps: Int,
+    chromeAvailable: Bool,
+    targetCount: Int,
+} : Eq
+
+pub def browserStatusToValue(st: BrowserStatusInfo): Value = VObj([
+    ("running", VBool(st.running)),
+    ("managed", VBool(st.managed)),
+    ("cdp_url", VStr(st.cdpUrl)),
+    ("profile_dir", VStr(st.profileDir)),
+    ("pid", VInt(st.pid)),
+    ("headless", VBool(st.headless)),
+    ("max_fps", VInt(st.maxFps)),
+    ("chrome_available", VBool(st.chromeAvailable)),
+    ("target_count", VInt(st.targetCount)),
+])
+
+def managedChromeBox: MVar (Option ManagedChromeProc) = mvarNew(None)
+
+/// Resolve persistent profile directory (`cfg.browser.profileDir` or `<dataDir>/browser/profile`).
+pub def resolveManagedProfileDir(cfg: LoomConfig): String = {
+    let explicit = strTrim(cfg.browser.profileDir);
+    if (explicit != "") explicit else pathJoin(pathJoin(cfg.dataDir, "browser"), "profile")
+}
+
+/// Auto-discover an installed Chrome/Chromium/Brave binary (honoring `[browser] chrome_bin` / `LOOM_CHROME_BIN`).
+pub def findChromeBinary(cfg: LoomConfig): Option String = {
+    let explicit = strTrim(cfg.browser.chromeBin);
+    if (explicit != "" && fileExists(explicit)) {
+        Some(explicit)
+    } else {
+        let envBin = match getEnv("LOOM_CHROME_BIN") { Some(s) -> strTrim(s), None -> "" };
+        if (envBin != "" && fileExists(envBin)) {
+            Some(envBin)
+        } else {
+            let candidates = [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                "/usr/bin/google-chrome",
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+            ];
+            let found: Cell (Option String) = cell None;
+            for p in candidates {
+                if (@found == None && fileExists(p)) {
+                    found <- Some(p)
+                }
+            };
+            match @found {
+                Some(p) -> Some(p),
+                None -> {
+                    // Fallback PATH lookup on Linux/Homebrew
+                    let probe = (name: String) -> match runTimeout(stripSidraThreadEnv(cmdOwnGroup(command("which", [name]), true)), 1500) {
+                        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) if (strTrim(stdout) != "") -> Some(strTrim(stdout)),
+                        _ -> None,
+                    };
+                    match probe("google-chrome") {
+                        Some(p) -> Some(p),
+                        None -> match probe("chromium") {
+                            Some(p) -> Some(p),
+                            None -> probe("chromium-browser"),
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+def allocateLoopbackPort(): Result Int String = {
+    let l = tcpListen("127.0.0.1", 0)?;
+    let port = tcpLocalPort(l);
+    tcpCloseListener(l);
+    if (port > 0) Ok(port) else Err("failed to allocate loopback CDP port")
+}
+
+def isManagedProcAlive(proc: ManagedChromeProc): Bool =
+    match childWaitTimeout(proc.child, 0) {
+        Ok(None) -> true,
+        _ -> false,
+    }
+
+/// Return the active `BrowserConfig`: if Loom currently owns a live managed Chrome instance,
+/// overrides `cdpUrl` with its loopback CDP endpoint so Phase 3 `browser_fill_secret` and
+/// Phase 4 Screencast share the exact same browser seamlessly.
+pub def effectiveBrowserConfig(cfg: LoomConfig): BrowserConfig = {
+    let cur = mvarTake(managedChromeBox);
+    match cur {
+        Some(proc) -> if (isManagedProcAlive(proc)) {
+            mvarPut(managedChromeBox, Some(proc));
+            BrowserConfig {
+                ..cfg.browser,
+                cdpUrl: proc.cdpUrl,
+                profileDir: proc.profileDir,
+            }
+        } else {
+            mvarPut(managedChromeBox, None);
+            cfg.browser
+        },
+        None -> {
+            mvarPut(managedChromeBox, None);
+            cfg.browser
+        },
+    }
+}
+
+/// Inspect current browser status (works for both managed Chrome and external user-configured CDP).
+pub def getBrowserStatus(cfg: LoomConfig): BrowserStatusInfo = {
+    let profDir = resolveManagedProfileDir(cfg);
+    let chromeAvail = match findChromeBinary(cfg) { Some(_) -> true, None -> false };
+    let cur = mvarTake(managedChromeBox);
+    let liveManaged = match cur {
+        Some(proc) if (isManagedProcAlive(proc)) -> {
+            mvarPut(managedChromeBox, Some(proc));
+            Some(proc)
+        },
+        _ -> {
+            mvarPut(managedChromeBox, None);
+            None
+        },
+    };
+    match liveManaged {
+        Some(proc) -> {
+            let cnt = match cdpListTargets(proc.cdpUrl, 1500, false) {
+                Ok(ts) -> std.list.listLen(ts),
+                Err(_) -> 0,
+            };
+            BrowserStatusInfo {
+                running: true,
+                managed: true,
+                cdpUrl: proc.cdpUrl,
+                profileDir: proc.profileDir,
+                pid: proc.pid,
+                headless: proc.headless,
+                maxFps: cfg.browser.maxFps,
+                chromeAvailable: chromeAvail,
+                targetCount: cnt,
+            }
+        },
+        None -> {
+            // Check if an external user-configured CDP endpoint is reachable (without launching Chrome).
+            let extUrl = strTrim(cfg.browser.cdpUrl);
+            let extTargets = if (extUrl != "" && strStartsWith(toLowerAscii(extUrl), "http://")) {
+                match cdpListTargets(extUrl, 1000, cfg.browser.allowRemoteCdp) {
+                    Ok(ts) -> Some(std.list.listLen(ts)),
+                    Err(_) -> None,
+                }
+            } else {
+                None
+            };
+            match extTargets {
+                Some(cnt) -> BrowserStatusInfo {
+                    running: true,
+                    managed: false,
+                    cdpUrl: extUrl,
+                    profileDir: profDir,
+                    pid: 0,
+                    headless: cfg.browser.headless,
+                    maxFps: cfg.browser.maxFps,
+                    chromeAvailable: chromeAvail,
+                    targetCount: cnt,
+                },
+                None -> BrowserStatusInfo {
+                    running: false,
+                    managed: false,
+                    cdpUrl: extUrl,
+                    profileDir: profDir,
+                    pid: 0,
+                    headless: cfg.browser.headless,
+                    maxFps: cfg.browser.maxFps,
+                    chromeAvailable: chromeAvail,
+                    targetCount: 0,
+                },
+            }
+        },
+    }
+}
+
+/// Start the managed persistent Chrome profile on demand (or reuse if already running / external CDP live).
+pub def startManagedBrowser(cfg: LoomConfig, initialUrlRaw: String): Result BrowserStatusInfo String = {
+    let cur = mvarTake(managedChromeBox);
+    match cur {
+        Some(proc) if (isManagedProcAlive(proc)) -> {
+            mvarPut(managedChromeBox, Some(proc));
+            Ok(getBrowserStatus(cfg))
+        },
+        _ -> {
+            // If an external CDP endpoint is already alive and responding (e.g. user's existing Chrome or test CDP),
+            // do not spawn a duplicate managed browser unless explicitly requested.
+            let extUrl = strTrim(cfg.browser.cdpUrl);
+            let extReachable = extUrl != ""
+                && strStartsWith(toLowerAscii(extUrl), "http://")
+                && match cdpListTargets(extUrl, 800, cfg.browser.allowRemoteCdp) { Ok(_) -> true, Err(_) -> false };
+            if (extReachable) {
+                mvarPut(managedChromeBox, None);
+                Ok(getBrowserStatus(cfg))
+            } else {
+                match findChromeBinary(cfg) {
+                    None -> {
+                        mvarPut(managedChromeBox, None);
+                        Err("Chrome/Chromium binary not found; install Google Chrome or configure `[browser] chrome_bin` / `cdp_url` in loom.toml")
+                    },
+                    Some(chromeBin) -> {
+                        let profDir = resolveManagedProfileDir(cfg);
+                        match mkdirAll(profDir) {
+                            Err(e) -> {
+                                mvarPut(managedChromeBox, None);
+                                Err("failed to create managed browser profile dir `" + profDir + "`: " + e)
+                            },
+                            Ok(_) -> match allocateLoopbackPort() {
+                                Err(e) -> {
+                                    mvarPut(managedChromeBox, None);
+                                    Err(e)
+                                },
+                                Ok(port) -> {
+                                    let cdpUrl = "http://127.0.0.1:" + intToStr(port);
+                                    let initUrl = {
+                                        let u = strTrim(initialUrlRaw);
+                                        let low = toLowerAscii(u);
+                                        if (strStartsWith(low, "http://") || strStartsWith(low, "https://")) u else "about:blank"
+                                    };
+                                    let baseFlags = [
+                                        "--remote-debugging-port=" + intToStr(port),
+                                        "--remote-debugging-address=127.0.0.1",
+                                        "--user-data-dir=" + profDir,
+                                        "--no-first-run",
+                                        "--no-default-browser-check",
+                                        "--disable-background-networking",
+                                        "--disable-sync",
+                                        "--window-size=1280,800",
+                                    ];
+                                    let withHeadless = if (cfg.browser.headless) {
+                                        listAppend(["--headless=new", "--disable-gpu"], baseFlags)
+                                    } else {
+                                        baseFlags
+                                    };
+                                    let finalArgs = listAppend(withHeadless, [initUrl]);
+                                    let rawCmd = cmdStdio(cmdOwnGroup(command(chromeBin, finalArgs), true), Null, Null, Null);
+                                    // Strip Sidra thread vars AND all host Vault secrets (`BW_SESSION`, key env vars)!
+                                    let safeCmd = stripChildEnvVars(stripSidraThreadEnv(rawCmd), sensitiveVaultEnvVars(cfg.vault));
+                                    match procSpawn(safeCmd) {
+                                        Err(e) -> {
+                                            mvarPut(managedChromeBox, None);
+                                            Err("failed to spawn managed Chrome: " + e)
+                                        },
+                                        Ok(child) -> {
+                                            let proc = ManagedChromeProc {
+                                                child: child,
+                                                pid: childPid(child),
+                                                cdpPort: port,
+                                                cdpUrl: cdpUrl,
+                                                profileDir: profDir,
+                                                headless: cfg.browser.headless,
+                                            };
+                                            // Wait up to 8s for Chrome DevTools HTTP endpoint to come online.
+                                            let deadline = monotonicMs() + 8000;
+                                            let ready = cell false;
+                                            while (!@ready && monotonicMs() < deadline && isManagedProcAlive(proc)) {
+                                                match cdpListTargets(cdpUrl, 500, false) {
+                                                    Ok(Cons(_, _)) -> ready <- true,
+                                                    _ -> sleepMs(100),
+                                                }
+                                            };
+                                            if (@ready) {
+                                                mvarPut(managedChromeBox, Some(proc));
+                                                Ok(getBrowserStatus(cfg))
+                                            } else {
+                                                let _ = childSignal(child, SigKill);
+                                                let _ = childWaitTimeout(child, 1000);
+                                                mvarPut(managedChromeBox, None);
+                                                Err("managed Chrome did not expose CDP target on " + cdpUrl + " within 8s")
+                                            }
+                                        },
+                                    }
+                                },
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Gracefully stop the Loom-managed Chrome process (returns `true` if a managed instance was stopped).
+pub def stopManagedBrowser(): Bool = {
+    let cur = mvarTake(managedChromeBox);
+    mvarPut(managedChromeBox, None);
+    match cur {
+        None -> false,
+        Some(proc) -> {
+            let _ = childSignal(proc.child, SigTerm);
+            match childWaitTimeout(proc.child, 2500) {
+                Ok(Some(_)) -> (),
+                _ -> {
+                    let _ = childSignal(proc.child, SigKill);
+                    let _ = childWaitTimeout(proc.child, 1000);
+                    ()
+                },
+            };
+            true
+        },
+    }
+}

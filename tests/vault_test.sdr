@@ -7,22 +7,24 @@
 /// - Multi-provider `VaultRegistry` routing, `loom.toml` decoding, partial-failure isolation, host-checked retrieval
 /// - Read-only Agent tools (`vault_list` / `loom_vault_list`), local HTTP Vault API, and child env stripping
 
-use std.codec.{VArr, VBool, VInt, VObj, VStr, Value}
-use std.conc.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake, spawn}
+use std.codec.{VArr, VBool, VFloat, VInt, VObj, VStr, Value}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake, spawn}
 use std.list.{listAny, listLen}
 use std.path.{pathJoin}
 use std.str.{intToStr, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use sys.fs.{chmod, fileExists, mkdirAll, readFile, removeDirAll, writeFileAtomic}
 use sys.net.{TcpListener, TcpStream, tcpAccept, tcpClose, tcpCloseListener, tcpListen, tcpLocalPort, tcpRead, tcpSetReadTimeout, tcpWrite}
 use sys.proc.{Exited, Null, Output, SigKill, childSignal, childWait, cmdEnv, cmdOwnGroup, cmdStdio, command, runTimeout, spawn as procSpawn}
-use sys.time.{sleepMs}
+use sys.time.{monotonicMs, sleepMs}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use net_sdr.ws.{WsClose, WsConn, WsText, wsAcceptKey, wsBuildAcceptResponse, wsClose, wsRecvBounded, wsSendText}
 use types.*
 use util.{stripChildEnvVars, stripSidraThreadEnv, toLowerAscii}
-use store.{appendNotification, appendSessionEntry, appendSessionEntryWithCursor, ensureLayout, loadConfig, loadSession, loadTask, newSessionAppendCursor, saveTask, spillArtifact, valBool, valField, valInt, valStr}
+use store.{appendNotification, appendSessionEntry, appendSessionEntryWithCursor, ensureLayout, loadConfig, loadSession, loadTask, newSessionAppendCursor, saveTask, spillArtifact, valBool, valField, valFloat, valInt, valStr}
 use browser.{
-    BrowserFillSecretReq, browserFillSecretForConfig, parseAndValidateCdpUrl,
+    BrowserFillSecretReq, activeScreencastSessionId, browserFillSecretForConfig, getBrowserStatus,
+    parseAndValidateCdpUrl, pollBrowserScreencastFrame, resolveManagedProfileDir,
+    startBrowserScreencastWithConfig, stopBrowserScreencast,
 }
 use vault.{
     BrokerAuthConfig, BrokerHttpRequest, SecretMeta, SecretProvider, activeRedactionPatternCount,
@@ -1807,6 +1809,409 @@ def testBrowserCdpUrlValidationAndBlindFillMockCdp(): Void = {
     printLn("PASS: testBrowserCdpUrlValidationAndBlindFillMockCdp")
 }
 
+// ---------------------------------------------------------------------------
+// Phase 4: Managed Profile + Backpressured 8-10 FPS CDP Screencast + Controls
+// ---------------------------------------------------------------------------
+
+data MockScreencastLog {
+    startCount: AtomicInt,
+    stopCount: AtomicInt,
+    ackIds: MVar (List Int),
+    mouseEvents: MVar (List String),
+    keyEvents: MVar (List String),
+    insertedTexts: MVar (List String),
+    navigatedUrls: MVar (List String),
+    currentUrl: MVar String,
+}
+
+def pushLogStr(box: MVar (List String), item: String): Void = {
+    let cur = mvarTake(box);
+    mvarPut(box, Cons(item, cur))
+}
+
+def pushLogInt(box: MVar (List Int), item: Int): Void = {
+    let cur = mvarTake(box);
+    mvarPut(box, Cons(item, cur))
+}
+
+def serveOneMockScreencastConn(stream: TcpStream, port: Int, log: MockScreencastLog): Void = {
+    let _ = tcpSetReadTimeout(stream, 5000);
+    match tcpRead(stream, 8192) {
+        Err(_) -> tcpClose(stream),
+        Ok(req) -> {
+            if (strStartsWith(req, "GET /json/list")) {
+                let u = mvarTake(log.currentUrl);
+                mvarPut(log.currentUrl, u);
+                let body = jsonStringify(VArr([
+                    VObj([
+                        ("id", VStr("tab-1")),
+                        ("type", VStr("page")),
+                        ("title", VStr("GitHub Login")),
+                        ("url", VStr(u)),
+                        ("webSocketDebuggerUrl", VStr("ws://127.0.0.1:" + intToStr(port) + "/devtools/page/tab-1")),
+                    ]),
+                    VObj([
+                        ("id", VStr("tab-2")),
+                        ("type", VStr("page")),
+                        ("title", VStr("Docs")),
+                        ("url", VStr("https://docs.example.com")),
+                        ("webSocketDebuggerUrl", VStr("ws://127.0.0.1:" + intToStr(port) + "/devtools/page/tab-2")),
+                    ]),
+                ]));
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                    + intToStr(strLen(body)) + "\r\n\r\n" + body;
+                let _ = tcpWrite(stream, resp);
+                tcpClose(stream)
+            } else {
+                match extractHeaderFromHttpReq(req, "sec-websocket-key") {
+                    None -> {
+                        let _ = tcpWrite(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        tcpClose(stream)
+                    },
+                    Some(wsKey) -> {
+                        let accept = wsAcceptKey(wsKey);
+                        let _ = tcpWrite(stream, wsBuildAcceptResponse(accept));
+                        let ws = WsConn(stream);
+                        let sendFrame = (cdpSid: Int, tag: String) -> {
+                            let ev = VObj([
+                                ("method", VStr("Page.screencastFrame")),
+                                ("params", VObj([
+                                    ("data", VStr(base64EncodeString("FAKE_JPEG_" + tag))),
+                                    ("sessionId", VInt(cdpSid)),
+                                    ("metadata", VObj([
+                                        ("deviceWidth", VInt(1280)),
+                                        ("deviceHeight", VInt(720)),
+                                    ])),
+                                ])),
+                            ]);
+                            let _ = wsSendText(ws, jsonStringify(ev));
+                            ()
+                        };
+                        let open = cell true;
+                        while (@open) {
+                            match wsRecvBounded(ws, 1048576) {
+                                Ok(WsText(txt)) -> match jsonParse(txt) {
+                                    Err(_) -> (),
+                                    Ok(frame) -> {
+                                        let id = valInt(frame, "id", 0);
+                                        let method = strTrim(valStr(frame, "method", ""));
+                                        let params = match valField(frame, "params") {
+                                            Some(p) -> p,
+                                            None -> VObj([]),
+                                        };
+                                        if (method == "Page.getNavigationHistory") {
+                                            let u = mvarTake(log.currentUrl);
+                                            mvarPut(log.currentUrl, u);
+                                            let resObj = VObj([
+                                                ("currentIndex", VInt(1)),
+                                                ("entries", VArr([
+                                                    VObj([("id", VInt(1)), ("url", VStr("https://github.com/"))]),
+                                                    VObj([("id", VInt(2)), ("url", VStr(u))]),
+                                                ])),
+                                            ]);
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", resObj)])));
+                                            ()
+                                        } else if (method == "Page.startScreencast") {
+                                            assert(valStr(params, "format", "") == "jpeg");
+                                            let _ = atomicAdd(log.startCount, 1);
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            // Emit ONLY Frame #101 immediately; Frame #102 waits for explicit client ACK!
+                                            sendFrame(101, "F1")
+                                        } else if (method == "Page.screencastFrameAck") {
+                                            let ackSid = valInt(params, "sessionId", 0);
+                                            pushLogInt(log.ackIds, ackSid);
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            if (ackSid == 101) {
+                                                sendFrame(102, "F2")
+                                            } else if (ackSid == 102) {
+                                                sendFrame(103, "F3")
+                                            }
+                                        } else if (method == "Page.stopScreencast") {
+                                            let _ = atomicAdd(log.stopCount, 1);
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else if (method == "Input.dispatchMouseEvent") {
+                                            let mt = valStr(params, "type", "");
+                                            let mx = intToStr(floatToInt(valFloat(params, "x", 0.0)));
+                                            let my = intToStr(floatToInt(valFloat(params, "y", 0.0)));
+                                            pushLogStr(log.mouseEvents, mt + "@" + mx + "," + my);
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else if (method == "Input.dispatchKeyEvent") {
+                                            pushLogStr(log.keyEvents, valStr(params, "type", "") + ":" + valStr(params, "key", ""));
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else if (method == "Input.insertText") {
+                                            pushLogStr(log.insertedTexts, valStr(params, "text", ""));
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else if (method == "Page.navigate") {
+                                            let targetU = valStr(params, "url", "");
+                                            let _ = mvarTake(log.currentUrl);
+                                            mvarPut(log.currentUrl, targetU);
+                                            pushLogStr(log.navigatedUrls, "goto:" + targetU);
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else if (method == "Page.reload") {
+                                            pushLogStr(log.navigatedUrls, "reload");
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else if (method == "Page.navigateToHistoryEntry") {
+                                            let eid = valInt(params, "entryId", 0);
+                                            pushLogStr(log.navigatedUrls, "history:" + intToStr(eid));
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        } else {
+                                            let _ = wsSendText(ws, jsonStringify(VObj([("id", VInt(id)), ("result", VObj([]))])));
+                                            ()
+                                        }
+                                    },
+                                },
+                                Ok(WsClose(_, _)) -> open <- false,
+                                Err(_) -> open <- false,
+                                _ -> (),
+                            }
+                        };
+                        wsClose(ws)
+                    },
+                }
+            }
+        },
+    }
+}
+
+def testManagedProfileScreencastBackpressureAndControls(): Void = {
+    let _ = stopBrowserScreencast();
+    let dir = freshDir("vault_browser_p4");
+    let _ = ensureLayout(dir);
+
+    // 1. Start mock CDP Screencast server
+    let listener = match tcpListen("127.0.0.1", 0) {
+        Ok(l) -> l,
+        Err(e) -> panic("mock screencast tcpListen failed: " + e),
+    };
+    let port = tcpLocalPort(listener);
+    let stopped = atomicNew(0);
+    let log = MockScreencastLog {
+        startCount: atomicNew(0),
+        stopCount: atomicNew(0),
+        ackIds: mvarNew(Nil),
+        mouseEvents: mvarNew(Nil),
+        keyEvents: mvarNew(Nil),
+        insertedTexts: mvarNew(Nil),
+        navigatedUrls: mvarNew(Nil),
+        currentUrl: mvarNew("https://github.com/login"),
+    };
+    let _ = spawn(() -> {
+        while (atomicLoad(stopped) == 0) {
+            match tcpAccept(listener) {
+                Ok(stream) -> {
+                    let _ = spawn(() -> serveOneMockScreencastConn(stream, port, log));
+                    ()
+                },
+                Err(_) -> (),
+            }
+        }
+    });
+
+    let localEnc = pathJoin(pathJoin(dir, "vault"), "local.enc");
+    let localKey = pathJoin(pathJoin(dir, "vault"), "local.key");
+    let toml = "provider = \"mock\"\n"
+        + "\n[vault]\n"
+        + "enabled = true\n"
+        + "default_provider = \"local\"\n"
+        + "\n[[vault.providers]]\n"
+        + "name = \"local\"\n"
+        + "kind = \"local\"\n"
+        + "path = \"" + localEnc + "\"\n"
+        + "key_file = \"" + localKey + "\"\n"
+        + "\n[browser]\n"
+        + "cdp_url = \"http://127.0.0.1:" + intToStr(port) + "\"\n"
+        + "max_fps = 8\n"
+        + "headless = true\n"
+        + "timeout_ms = 5000\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), toml);
+
+    let cfg = loadConfig(dir);
+    assert(cfg.browser.maxFps == 8);
+    assert(cfg.browser.headless);
+    assert(resolveManagedProfileDir(cfg) == pathJoin(pathJoin(dir, "browser"), "profile"));
+
+    let localCfg = match cfg.vault.providers {
+        Cons(lc, _) -> lc,
+        _ -> panic("expected local vault provider"),
+    };
+    let ghPass = "SuperSecretGhPass#4455";
+    let stripePass = "SuperSecretStripe#7788";
+    let _ = match localVaultUpsertItem(
+        localCfg, "gh", "GitHub Account", ["https://github.com/login"],
+        [("username", "alice"), ("password", ghPass)], "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    ) {
+        Ok(m) -> m,
+        Err(e) -> panic("seed gh failed: " + e),
+    };
+    let _ = match localVaultUpsertItem(
+        localCfg, "stripe", "Stripe Dashboard", ["https://dashboard.stripe.com"],
+        [("username", "finance"), ("password", stripePass)], ""
+    ) {
+        Ok(m) -> m,
+        Err(e) -> panic("seed stripe failed: " + e),
+    };
+
+    // 2. Test full HTTP API via WebRouter
+    let st = newWebState(dir, false);
+    let webRouter = match buildWebRouter(st) { Ok(r) -> r, Err(e) -> panic(e) };
+    let cli = testClient(webRouter);
+
+    // Status reflects zero managed Chrome spawned + configured external CDP reachable
+    let rStatus = testGet(cli, "/api/browser/status");
+    assert(rStatus.status == 200);
+    assert(strContains(rStatus.bodyText, "\"running\":true"));
+    assert(strContains(rStatus.bodyText, "\"managed\":false"));
+    assert(strContains(rStatus.bodyText, "\"max_fps\":8"));
+    assert(strContains(rStatus.bodyText, "\"screencast_active\":false"));
+
+    let parseRespVal = (body: String) -> match jsonParse(body) { Ok(v) -> v, Err(e) -> panic("bad JSON: " + e) };
+
+    // Start screencast (max_fps = 8 -> min_interval_ms = 125ms)
+    let rStart = testPostJson(cli, "/api/browser/screencast/start", jsonStringify(VObj([
+        ("max_width", VInt(1280)),
+        ("max_height", VInt(720)),
+        ("quality", VInt(70)),
+        ("max_fps", VInt(8)),
+    ])));
+    assert(rStart.status == 200);
+    let startV = parseRespVal(rStart.bodyText);
+    let sid = valStr(startV, "session_id", "");
+    assert(sid != "");
+    assert(valInt(startV, "max_fps", 0) == 8);
+    assert(valInt(startV, "min_interval_ms", 0) == 125);
+    assert(atomicLoad(log.startCount) == 1);
+
+    // Pull Frame #1 (cdp_session_id=101)
+    let t0 = monotonicMs();
+    let rF1 = testGet(cli, "/api/browser/screencast/frame?session_id=" + sid + "&after_seq=0&wait_ms=1000");
+    assert(rF1.status == 200);
+    let f1V = parseRespVal(rF1.bodyText);
+    assert(valBool(f1V, "has_frame", false));
+    assert(valInt(f1V, "seq", 0) == 1);
+    assert(valInt(f1V, "cdp_session_id", 0) == 101);
+    assert(valStr(f1V, "data_b64", "") == base64EncodeString("FAKE_JPEG_F1"));
+    assert(valInt(f1V, "device_width", 0) == 1280);
+    assert(valStr(f1V, "host", "") == "github.com");
+
+    // True end-to-end backpressure: pulling WITHOUT ACKing cdp_session_id=101 MUST NOT receive Frame #2!
+    let rNoAck = testGet(cli, "/api/browser/screencast/frame?session_id=" + sid + "&after_seq=1&wait_ms=120");
+    assert(rNoAck.status == 200);
+    let noAckV = parseRespVal(rNoAck.bodyText);
+    assert(!valBool(noAckV, "has_frame", true));
+
+    // Single-RTT ACK (101) + pull Frame #2 (102): enforces 8 FPS (125ms) pacing!
+    let rF2 = testGet(cli, "/api/browser/screencast/frame?session_id=" + sid + "&after_seq=1&ack_cdp_session_id=101&wait_ms=1000");
+    let elapsedMs = monotonicMs() - t0;
+    assert(rF2.status == 200);
+    let f2V = parseRespVal(rF2.bodyText);
+    assert(valBool(f2V, "has_frame", false));
+    assert(valInt(f2V, "seq", 0) == 2);
+    assert(valInt(f2V, "cdp_session_id", 0) == 102);
+    assert(valStr(f2V, "data_b64", "") == base64EncodeString("FAKE_JPEG_F2"));
+    assert(elapsedMs >= 100);
+    let acksNow = mvarTake(log.ackIds);
+    mvarPut(log.ackIds, acksNow);
+    assert(listAny(acksNow, (x: Int) -> x == 101));
+
+    // Mouse click + wheel forwarding
+    let rClick = testPostJson(cli, "/api/browser/input/mouse", jsonStringify(VObj([
+        ("action", VStr("click")), ("x", VFloat(420.0)), ("y", VFloat(260.0)), ("button", VStr("left")),
+    ])));
+    assert(rClick.status == 200);
+    let rWheel = testPostJson(cli, "/api/browser/input/mouse", jsonStringify(VObj([
+        ("action", VStr("wheel")), ("x", VFloat(420.0)), ("y", VFloat(260.0)), ("delta_x", VFloat(0.0)), ("delta_y", VFloat(180.0)),
+    ])));
+    assert(rWheel.status == 200);
+    let mEvs = mvarTake(log.mouseEvents);
+    mvarPut(log.mouseEvents, mEvs);
+    assert(listAny(mEvs, (s: String) -> s == "mousePressed@420,260"));
+    assert(listAny(mEvs, (s: String) -> s == "mouseReleased@420,260"));
+    assert(listAny(mEvs, (s: String) -> s == "mouseWheel@420,260"));
+
+    // Whole-string local input bar (`Input.insertText` with CJK + OTP + submit) & functional key
+    let rText = testPostJson(cli, "/api/browser/input/text", jsonStringify(VObj([
+        ("text", VStr("中文验证码 842910")), ("submit", VBool(true)),
+    ])));
+    assert(rText.status == 200);
+    let rKey = testPostJson(cli, "/api/browser/input/key", jsonStringify(VObj([("key", VStr("Tab"))])));
+    assert(rKey.status == 200);
+    let insList = mvarTake(log.insertedTexts);
+    mvarPut(log.insertedTexts, insList);
+    assert(listAny(insList, (s: String) -> s == "中文验证码 842910"));
+    let kList = mvarTake(log.keyEvents);
+    mvarPut(log.keyEvents, kList);
+    assert(listAny(kList, (s: String) -> s == "rawKeyDown:Enter"));
+    assert(listAny(kList, (s: String) -> s == "rawKeyDown:Tab"));
+
+    // Tabs list & host-matched Vault metadata (returns ONLY GitHub item, excludes Stripe, ZERO plaintext!)
+    let rTabs = testGet(cli, "/api/browser/tabs");
+    assert(rTabs.status == 200);
+    assert(strContains(rTabs.bodyText, "tab-1") && strContains(rTabs.bodyText, "tab-2"));
+
+    let rMatch = testGet(cli, "/api/browser/vault-matches");
+    assert(rMatch.status == 200);
+    assert(strContains(rMatch.bodyText, "local/gh"));
+    assert(strContains(rMatch.bodyText, "\"has_totp\":true"));
+    assert(!strContains(rMatch.bodyText, "local/stripe"));
+    assert(!strContains(rMatch.bodyText, ghPass));
+    assert(!strContains(rMatch.bodyText, stripePass));
+
+    // Navigation (`goto`, `reload`, `back`)
+    let rGoto = testPostJson(cli, "/api/browser/navigate", jsonStringify(VObj([("action", VStr("goto")), ("url", VStr("dashboard.stripe.com"))])));
+    assert(rGoto.status == 200);
+    assert(strContains(rGoto.bodyText, "https://dashboard.stripe.com"));
+    // Now vault-matches should dynamically switch to Stripe and exclude GitHub!
+    let rMatch2 = testGet(cli, "/api/browser/vault-matches");
+    assert(rMatch2.status == 200);
+    assert(strContains(rMatch2.bodyText, "local/stripe"));
+    assert(!strContains(rMatch2.bodyText, "local/gh"));
+    assert(!strContains(rMatch2.bodyText, stripePass));
+
+    let rReload = testPostJson(cli, "/api/browser/navigate", jsonStringify(VObj([("action", VStr("reload"))])));
+    assert(rReload.status == 200);
+    let rBack = testPostJson(cli, "/api/browser/navigate", jsonStringify(VObj([("action", VStr("back"))])));
+    assert(rBack.status == 200);
+    let navs = mvarTake(log.navigatedUrls);
+    mvarPut(log.navigatedUrls, navs);
+    assert(listAny(navs, (s: String) -> s == "goto:https://dashboard.stripe.com"));
+    assert(listAny(navs, (s: String) -> s == "reload"));
+    assert(listAny(navs, (s: String) -> s == "history:1"));
+
+    // Explicit stop sends `Page.stopScreencast` and clears active session
+    let rStop = testPostJson(cli, "/api/browser/screencast/stop", "{}");
+    assert(rStop.status == 200);
+    assert(strContains(rStop.bodyText, "\"stopped\":true"));
+    assert(activeScreencastSessionId() == "");
+    sleepMs(80);
+    assert(atomicLoad(log.stopCount) >= 1);
+
+    // Idle watchdog: when client stops polling/ACKing for `idleTimeoutMs`, backend auto-sends `Page.stopScreencast`!
+    let prevStops = atomicLoad(log.stopCount);
+    let _ = match startBrowserScreencastWithConfig(cfg.browser, "", 1280, 720, 70, 8, 800) {
+        Ok(v) -> v,
+        Err(e) -> panic("startBrowserScreencastWithConfig idle test failed: " + e),
+    };
+    assert(activeScreencastSessionId() != "");
+    // Wait past idle timeout (watchdog ticks every 250ms)
+    sleepMs(1250);
+    assert(activeScreencastSessionId() == "");
+    assert(atomicLoad(log.stopCount) > prevStops);
+
+    // Cleanup
+    let _ = stopBrowserScreencast();
+    atomicStore(stopped, 1);
+    tcpCloseListener(listener);
+    let _ = removeDirAll(dir);
+    printLn("PASS: testManagedProfileScreencastBackpressureAndControls")
+}
+
 pub def main(): Void = {
     testUriExtractionAndHostAllowlist();
     testTotpRfc6238Vectors();
@@ -1817,5 +2222,6 @@ pub def main(): Void = {
     testSecretRedactorVariantsAndLongestFirst();
     testHttpBrokerMockServerRedirectsAndFullChainRedaction();
     testBrowserCdpUrlValidationAndBlindFillMockCdp();
+    testManagedProfileScreencastBackpressureAndControls();
     printLn("ALL VAULT TESTS PASSED")
 }
