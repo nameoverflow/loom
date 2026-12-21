@@ -1,0 +1,627 @@
+/// Lightweight encrypted Local SecretProvider (`vault.local`):
+/// - Master key (256-bit) hosted in macOS Keychain (with explicit `key_env` / `key_file`
+///   overrides and non-macOS `0o600` keyfile fallback).
+/// - Authenticated encryption via Loom's `crypto_box` (`aes256GcmSeal` / `aes256GcmOpen` + CSPRNG `randomBytes`).
+/// - Atomic `0o600` persistence (`writeFileAtomicMode`) — ZERO plaintext ever written to disk.
+/// - Rejects corrupted JSON, wrong envelope header, tampered nonce/ciphertext/tag, or wrong key cleanly.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.codec.{VArr, VInt, VObj, VStr, Value}
+use std.conc.{MVar, mvarNew, mvarPut, mvarTake}
+use std.control.{findMap}
+use std.list.{listFilter, listMap, listRev}
+use std.path.{pathDirname, pathJoin}
+use std.str.{strTrim}
+use sys.env.{getEnv}
+use sys.fs.{chmod, fileExists, mkdirAll, readFile, writeFileAtomicMode}
+use sys.proc.{Exited, Null, Output, Piped, SigKill, childSignal, childStdin, childStdout, childStderr, childWait, childWaitTimeout, cmdOwnGroup, cmdStdio, command, pipeClose, pipeReadAll, pipeWrite, runTimeout, spawn as procSpawn}
+use json_sdr.{parse as jsonParse, stringifyPretty as jsonStringifyPretty}
+use crypto_box.{aes256GcmOpen, aes256GcmSeal, randomBytes}
+use media.{base64DecodeBytes, base64EncodeBytes}
+use store.{valField, valInt, valStr, valStrList, valStrPairs}
+use types.{VaultLocal, VaultProviderConfig}
+use util.{hexDigitLower, listFilterMap, stripSidraThreadEnv, toLowerAscii}
+use vault.totp.{generateTotpNow}
+use vault.core.{SecretMeta, SecretProvider, SecretValue, dedupNonEmpty, extractAllowedHostsFromUris, makeSecretValue}
+
+/// In-memory representation of one local encrypted credential item.
+/// Never serialized directly to disk in plaintext — only encrypted inside AES-256-GCM envelope.
+pub data LocalVaultItem {
+    id: String,
+    label: String,
+    allowedHosts: List String,
+    fields: List (String, String),
+    totpSecret: String,
+} : Eq
+
+def localVaultFormat(): String = "loom-vault-v1"
+def localVaultAlg(): String = "AES-256-GCM"
+def localVaultAad(): String = "loom-vault-v1:AES-256-GCM"
+
+def localVaultLock: MVar Void = mvarNew(())
+
+def withLocalVaultLock(f: () -> a): a = {
+    let _ = mvarTake(localVaultLock);
+    let res = f();
+    mvarPut(localVaultLock, ());
+    res
+}
+
+/// Default local provider configuration for `<dataDir>/vault/local.enc`.
+pub def defaultLocalVaultProviderConfig(dataDir: String): VaultProviderConfig = VaultProviderConfig {
+    name: "local",
+    kind: VaultLocal,
+    enabled: true,
+    timeoutMs: 15000,
+    bwBin: "bw",
+    folders: Nil,
+    collections: Nil,
+    allowAll: false,
+    sessionEnv: "BW_SESSION",
+    sessionKeychainService: "",
+    sessionKeychainAccount: "",
+    command: "",
+    args: Nil,
+    env: Nil,
+    path: pathJoin(pathJoin(dataDir, "vault"), "local.enc"),
+    keychainService: "loom-local-vault",
+    keychainAccount: "master-key",
+    keyEnv: "",
+    keyFile: "",
+}
+
+// ---------------------------------------------------------------------------
+// Binary-safe Raw String <-> Hex / Base64 helpers (handles embedded 0x00 bytes)
+// ---------------------------------------------------------------------------
+
+def rawStrToImmBytes(s: String): ImmArray Int = {
+    let n = strLen(s);
+    let arr = arrayNew(n, 0);
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(arr, @i, strByteAt(s, @i) & 255);
+        i <- @i + 1
+    };
+    arrayFreeze(arr)
+}
+
+def immBytesToRawStr(bs: ImmArray Int): String = {
+    let n = immArrayLen(bs);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        bytesPushByte(b, immArrayGet(bs, @i) & 255);
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def rawStrToBase64(s: String): String =
+    base64EncodeBytes(rawStrToImmBytes(s))
+
+def base64ToRawStr(b64: String): Result String String =
+    match base64DecodeBytes(b64) {
+        Ok(bs) -> Ok(immBytesToRawStr(bs)),
+        Err(e) -> Err("invalid base64 in vault envelope: " + e),
+    }
+
+def rawStrToHex(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let byte = strByteAt(s, @i) & 255;
+        bytesPushByte(b, hexDigitLower((byte >>> 4) & 15));
+        bytesPushByte(b, hexDigitLower(byte & 15));
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def hexNibble(c: Int): Int =
+    if (c >= 48 && c <= 57) c - 48
+    else if (c >= 97 && c <= 102) c - 87
+    else if (c >= 65 && c <= 70) c - 55
+    else -1
+
+def hexToRawStr(hex: String): Result String String = {
+    let t = strTrim(hex);
+    let n = strLen(t);
+    if (n == 0 || (n % 2) != 0) {
+        Err("invalid hex key length")
+    } else {
+        let b = bytesNew();
+        let i = cell 0;
+        let ok = cell true;
+        while (@i < n && @ok) {
+            let hi = hexNibble(strByteAt(t, @i) & 255);
+            let lo = hexNibble(strByteAt(t, @i + 1) & 255);
+            if (hi < 0 || lo < 0) {
+                ok <- false
+            } else {
+                bytesPushByte(b, (hi << 4) | lo);
+                i <- @i + 2
+            }
+        };
+        if (@ok) Ok(bytesToString(b)) else Err("invalid hex character in key")
+    }
+}
+
+/// Decode a 32-byte AES-256 master key from either 64 hex chars or Base64 encoding.
+pub def decodeMasterKey32(raw: String): Result String String = {
+    let t = strTrim(raw);
+    if (strLen(t) == 64) {
+        let k = hexToRawStr(t)?;
+        if (strLen(k) == 32) Ok(k) else Err("decoded master key must be 32 bytes")
+    } else {
+        let k = base64ToRawStr(t)?;
+        if (strLen(k) == 32) Ok(k) else Err("local vault master key must be 32 bytes (64 hex chars or 32-byte base64)")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS Keychain & Key-File Master Key Management
+// ---------------------------------------------------------------------------
+
+def sanitizeKeychainArg(s: String): Result String String = {
+    let t = strTrim(s);
+    if (t == "") {
+        Err("empty keychain attribute")
+    } else {
+        let ok = cell true;
+        let i = cell 0;
+        let n = strLen(t);
+        while (@i < n && @ok) {
+            let c = strByteAt(t, @i) & 255;
+            if (c < 32 || c == 34 || c == 92 || c == 127) {
+                ok <- false
+            };
+            i <- @i + 1
+        };
+        if (@ok) Ok(t) else Err("invalid control or quote character in keychain attribute")
+    }
+}
+
+/// Read a generic password string from macOS Keychain via `/usr/bin/security`.
+pub def readMacOsKeychainSecret(service: String, account: String): Result (Option String) String = {
+    if (!fileExists("/usr/bin/security")) {
+        Ok(None)
+    } else {
+        let svc = sanitizeKeychainArg(service)?;
+        let acc = strTrim(account);
+        let args = if (acc != "") {
+            let safeAcc = sanitizeKeychainArg(acc)?;
+            ["find-generic-password", "-w", "-s", svc, "-a", safeAcc]
+        } else {
+            ["find-generic-password", "-w", "-s", svc]
+        };
+        let cmd = stripSidraThreadEnv(cmdOwnGroup(command("/usr/bin/security", args), true));
+        match runTimeout(cmd, 5000) {
+            Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+                let v = strTrim(stdout);
+                if (v != "") Ok(Some(v)) else Ok(None)
+            },
+            Ok(Some(Output { status: Exited(44), stdout: _, stderr: _ })) -> Ok(None), // errSecItemNotFound
+            Ok(Some(Output { status: _, stdout: _, stderr })) -> {
+                let low = toLowerAscii(stderr);
+                if (std.str.strContains(low, "could not be found") || std.str.strContains(low, "item could not be found")) {
+                    Ok(None)
+                } else {
+                    Err("macOS Keychain read failed (service=" + svc + ")")
+                }
+            },
+            Ok(None) -> Err("macOS Keychain read timed out (service=" + svc + ")"),
+            Err(e) -> Err("macOS Keychain invocation failed: " + e),
+        }
+    }
+}
+
+/// Store a generic password into macOS Keychain via `security -i` (stdin mode so the secret
+/// NEVER appears in process command-line arguments visible to `ps`).
+pub def writeMacOsKeychainSecret(service: String, account: String, secretHex: String): Result Void String = {
+    if (!fileExists("/usr/bin/security")) {
+        Err("macOS Keychain CLI (/usr/bin/security) unavailable")
+    } else {
+        let svc = sanitizeKeychainArg(service)?;
+        let acc = sanitizeKeychainArg(if (strTrim(account) != "") account else "master-key")?;
+        let sec = sanitizeKeychainArg(secretHex)?;
+        let line = "add-generic-password -U -s \"" + svc + "\" -a \"" + acc + "\" -w \"" + sec + "\"\n";
+        let cmd = stripSidraThreadEnv(cmdStdio(cmdOwnGroup(command("/usr/bin/security", ["-i"]), true), Piped, Piped, Piped));
+        match procSpawn(cmd) {
+            Err(e) -> Err("failed to spawn /usr/bin/security: " + e),
+            Ok(child) -> {
+                match childStdin(child) {
+                    Some(inPipe) -> {
+                        let _ = pipeWrite(inPipe, line);
+                        pipeClose(inPipe)
+                    },
+                    None -> (),
+                };
+                match childWaitTimeout(child, 5000) {
+                    Ok(Some(Exited(0))) -> {
+                        match childStdout(child) { Some(p) -> pipeClose(p), None -> () };
+                        match childStderr(child) { Some(p) -> pipeClose(p), None -> () };
+                        Ok(())
+                    },
+                    Ok(Some(_)) -> {
+                        let errTxt = match childStderr(child) {
+                            Some(p) -> {
+                                let r = match pipeReadAll(p) { Ok(s) -> s, Err(_) -> "" };
+                                pipeClose(p);
+                                r
+                            },
+                            None -> "",
+                        };
+                        match childStdout(child) { Some(p) -> pipeClose(p), None -> () };
+                        Err("macOS Keychain store failed: " + strTrim(errTxt))
+                    },
+                    Ok(None) -> {
+                        let _ = childSignal(child, SigKill);
+                        let _ = childWait(child);
+                        match childStdout(child) { Some(p) -> pipeClose(p), None -> () };
+                        match childStderr(child) { Some(p) -> pipeClose(p), None -> () };
+                        Err("macOS Keychain store timed out")
+                    },
+                    Err(e) -> Err("macOS Keychain wait failed: " + e),
+                }
+            },
+        }
+    }
+}
+
+def resolveKeyFile(keyPath: String, createIfMissing: Bool): Result String String = {
+    if (fileExists(keyPath)) {
+        let raw = readFile(keyPath)?;
+        decodeMasterKey32(raw)
+    } else if (!createIfMissing) {
+        Err("local vault master key file not found: " + keyPath)
+    } else {
+        let dir = pathDirname(keyPath);
+        if (dir != "" && dir != ".") {
+            let _ = mkdirAll(dir)?;
+            let _ = chmod(dir, 0o700);
+            ()
+        };
+        let keyRaw = randomBytes(32)?;
+        let hexKey = rawStrToHex(keyRaw);
+        let _ = writeFileAtomicMode(keyPath, hexKey + "\n", 0o600)?;
+        Ok(keyRaw)
+    }
+}
+
+def resolveLocalMasterKey(cfg: VaultProviderConfig, createIfMissing: Bool): Result String String = {
+    let keyEnvName = strTrim(cfg.keyEnv);
+    let keyFilePath = strTrim(cfg.keyFile);
+    if (keyEnvName != "") {
+        match getEnv(keyEnvName) {
+            Some(v) if (strTrim(v) != "") -> decodeMasterKey32(v),
+            _ -> Err("local vault master key env var `" + keyEnvName + "` is not set"),
+        }
+    } else if (keyFilePath != "") {
+        resolveKeyFile(keyFilePath, createIfMissing)
+    } else if (fileExists("/usr/bin/security")) {
+        let svc = if (strTrim(cfg.keychainService) != "") strTrim(cfg.keychainService) else "loom-local-vault";
+        let acc = if (strTrim(cfg.keychainAccount) != "") strTrim(cfg.keychainAccount) else "master-key";
+        match readMacOsKeychainSecret(svc, acc)? {
+            Some(rawHex) -> decodeMasterKey32(rawHex),
+            None -> if (!createIfMissing) {
+                Err("local vault master key not found in macOS Keychain (service=" + svc + ", account=" + acc + ")")
+            } else {
+                let keyRaw = randomBytes(32)?;
+                let hexKey = rawStrToHex(keyRaw);
+                let _ = writeMacOsKeychainSecret(svc, acc, hexKey)?;
+                Ok(keyRaw)
+            },
+        }
+    } else {
+        let fallbackPath = pathJoin(pathDirname(cfg.path), ".master.key");
+        resolveKeyFile(fallbackPath, createIfMissing)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plaintext Vault Payload Codec (In-Memory Only) & AES-256-GCM Envelope
+// ---------------------------------------------------------------------------
+
+def encodeLocalItem(item: LocalVaultItem): Value = VObj([
+    ("id", VStr(item.id)),
+    ("label", VStr(item.label)),
+    ("allowed_hosts", VArr(listMap(item.allowedHosts, (h: String) -> VStr(h)))),
+    ("fields", VObj(listMap(item.fields, (kv: (String, String)) -> match kv { (k, v) -> (k, VStr(v)) }))),
+    ("totp_secret", VStr(item.totpSecret)),
+])
+
+def decodeLocalItem(v: Value): Result LocalVaultItem String = match v {
+    VObj(_) -> {
+        let id = strTrim(valStr(v, "id", ""));
+        if (id == "") {
+            Err("local vault item missing id")
+        } else {
+            let label0 = strTrim(valStr(v, "label", ""));
+            let label = if (label0 != "") label0 else id;
+            let hosts = extractAllowedHostsFromUris(valStrList(v, "allowed_hosts"));
+            let fields = valStrPairs(v, "fields");
+            let totp = strTrim(valStr(v, "totp_secret", ""));
+            Ok(LocalVaultItem {
+                id: id,
+                label: label,
+                allowedHosts: hosts,
+                fields: fields,
+                totpSecret: totp,
+            })
+        }
+    },
+    _ -> Err("local vault item must be a JSON object"),
+}
+
+def encodeLocalPayloadJson(items: List LocalVaultItem): String =
+    jsonStringifyPretty(VObj([
+        ("version", VInt(1)),
+        ("items", VArr(listMap(items, encodeLocalItem))),
+    ]))
+
+def decodeLocalPayloadJson(raw: String): Result (List LocalVaultItem) String = {
+    let v = match jsonParse(raw) {
+        Ok(parsed) -> parsed,
+        Err(e) -> Err("corrupted local vault plaintext payload: " + e)?,
+    };
+    let ver = valInt(v, "version", 0);
+    if (ver != 1) {
+        Err("unsupported local vault payload version")
+    } else match valField(v, "items") {
+        Some(VArr(rawItems)) -> {
+            let acc: Cell (List LocalVaultItem) = cell Nil;
+            let errOpt: Cell (Option String) = cell None;
+            for itemV in rawItems {
+                if (@errOpt == None) {
+                    match decodeLocalItem(itemV) {
+                        Ok(it) -> acc <- Cons(it, @acc),
+                        Err(e) -> errOpt <- Some(e),
+                    }
+                }
+            };
+            match @errOpt {
+                Some(e) -> Err(e),
+                None -> Ok(listRev(@acc)),
+            }
+        },
+        _ -> Err("corrupted local vault payload: missing items array"),
+    }
+}
+
+/// Seal `items` using AES-256-GCM with a fresh 96-bit CSPRNG nonce into the JSON envelope.
+pub def sealLocalVaultEnvelope(masterKey32: String, items: List LocalVaultItem): Result String String = {
+    let plaintext = encodeLocalPayloadJson(items);
+    let nonce = randomBytes(12)?;
+    let ct = aes256GcmSeal(masterKey32, nonce, localVaultAad(), plaintext)?;
+    Ok(jsonStringifyPretty(VObj([
+        ("format", VStr(localVaultFormat())),
+        ("alg", VStr(localVaultAlg())),
+        ("nonce_b64", VStr(rawStrToBase64(nonce))),
+        ("ciphertext_b64", VStr(rawStrToBase64(ct))),
+    ])) + "\n")
+}
+
+/// Open and authenticate an AES-256-GCM local vault JSON envelope.
+pub def openLocalVaultEnvelope(masterKey32: String, rawEnvelope: String): Result (List LocalVaultItem) String = {
+    let env = match jsonParse(rawEnvelope) {
+        Ok(v) -> v,
+        Err(e) -> Err("corrupted local vault file (invalid JSON): " + e)?,
+    };
+    let fmt = strTrim(valStr(env, "format", ""));
+    let alg = strTrim(valStr(env, "alg", ""));
+    if (fmt != localVaultFormat() || alg != localVaultAlg()) {
+        Err("corrupted local vault envelope header (unexpected format/alg)")
+    } else {
+        let nonceB64 = strTrim(valStr(env, "nonce_b64", ""));
+        let ctB64 = strTrim(valStr(env, "ciphertext_b64", ""));
+        if (nonceB64 == "" || ctB64 == "") {
+            Err("corrupted local vault envelope (missing nonce or ciphertext)")
+        } else {
+            let nonce = base64ToRawStr(nonceB64)?;
+            let ct = base64ToRawStr(ctB64)?;
+            if (strLen(nonce) != 12) {
+                Err("corrupted local vault envelope (invalid nonce length)")
+            } else if (strLen(ct) < 16) {
+                Err("corrupted local vault envelope (truncated ciphertext)")
+            } else {
+                let plaintext = match aes256GcmOpen(masterKey32, nonce, localVaultAad(), ct) {
+                    Ok(pt) -> pt,
+                    Err(_) -> Err("local vault decryption failed (corrupted ciphertext or wrong master key)")?,
+                };
+                decodeLocalPayloadJson(plaintext)
+            }
+        }
+    }
+}
+
+/// Load all items from the encrypted local vault file (empty list if file does not exist yet).
+pub def loadLocalVaultItems(cfg: VaultProviderConfig): Result (List LocalVaultItem) String = {
+    if (!fileExists(cfg.path)) {
+        Ok(Nil)
+    } else {
+        let rawEnvelope = readFile(cfg.path)?;
+        let masterKey = resolveLocalMasterKey(cfg, false)?;
+        openLocalVaultEnvelope(masterKey, rawEnvelope)
+    }
+}
+
+/// Encrypt and atomically write all items to `cfg.path` with mode `0o600`.
+pub def saveLocalVaultItems(cfg: VaultProviderConfig, items: List LocalVaultItem): Result Void String = {
+    let dir = pathDirname(cfg.path);
+    if (dir != "" && dir != ".") {
+        let _ = mkdirAll(dir)?;
+        let _ = chmod(dir, 0o700);
+        ()
+    };
+    let masterKey = resolveLocalMasterKey(cfg, true)?;
+    let envelope = sealLocalVaultEnvelope(masterKey, items)?;
+    writeFileAtomicMode(cfg.path, envelope, 0o600)
+}
+
+/// Convert a `LocalVaultItem` into strictly secret-free `SecretMeta`.
+pub def localItemToMeta(providerName: String, item: LocalVaultItem): SecretMeta = {
+    let fieldNames = dedupNonEmpty(listMap(item.fields, (kv: (String, String)) -> match kv { (k, _) -> k }));
+    SecretMeta {
+        id: item.id,
+        provider: providerName,
+        label: if (strTrim(item.label) != "") strTrim(item.label) else item.id,
+        fields: fieldNames,
+        allowedHosts: item.allowedHosts,
+        hasTotp: strTrim(item.totpSecret) != "",
+    }
+}
+
+/// Validate a local vault item ID (non-empty, no slash/whitespace/control chars).
+pub def validateLocalItemId(raw: String): Result String String = {
+    let id = strTrim(raw);
+    let n = strLen(id);
+    if (n == 0 || n > 128) {
+        Err("local vault item id must be 1..128 characters")
+    } else {
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let c = strByteAt(id, @i) & 255;
+            if (c <= 32 || c == 47 || c == 92 || c >= 127) {
+                ok <- false
+            };
+            i <- @i + 1
+        };
+        if (@ok) Ok(id) else Err("local vault item id must not contain spaces, slashes, or control characters")
+    }
+}
+
+/// Create or update an encrypted local vault item. Returns ONLY sanitized `SecretMeta`.
+pub def localVaultUpsertItem(
+    cfg: VaultProviderConfig,
+    rawId: String,
+    rawLabel: String,
+    rawHosts: List String,
+    rawFields: List (String, String),
+    rawTotpSecret: String
+): Result SecretMeta String = withLocalVaultLock(() -> {
+    let id = validateLocalItemId(rawId)?;
+    let cleanFields = listFilterMap(rawFields, (kv: (String, String)) -> match kv {
+        (k, v) -> {
+            let ck = strTrim(k);
+            if (ck != "") Some((ck, v)) else None
+        },
+    });
+    let existing = loadLocalVaultItems(cfg)?;
+    let prevOpt = findMap(existing, (it: LocalVaultItem) -> if (it.id == id) Some(it) else None);
+    let mergedFields = match prevOpt {
+        None -> cleanFields,
+        Some(prev) -> {
+            let keptPrev = listFilter(prev.fields, (kv: (String, String)) -> match kv {
+                (pk, _) -> !std.list.listAny(cleanFields, (nkv: (String, String)) -> match nkv { (nk, _) -> nk == pk }),
+            });
+            std.list.listAppend(keptPrev, cleanFields)
+        },
+    };
+    let cleanHosts = extractAllowedHostsFromUris(rawHosts);
+    let effHosts = match (cleanHosts, prevOpt) {
+        (Nil, Some(prev)) -> prev.allowedHosts,
+        _ -> cleanHosts,
+    };
+    let cleanLabel = strTrim(rawLabel);
+    let effLabel = if (cleanLabel != "") cleanLabel
+        else match prevOpt {
+            Some(prev) -> prev.label,
+            None -> id,
+        };
+    let cleanTotp = strTrim(rawTotpSecret);
+    let effTotp = if (cleanTotp != "") cleanTotp
+        else match prevOpt {
+            Some(prev) -> prev.totpSecret,
+            None -> "",
+        };
+    let nextItem = LocalVaultItem {
+        id: id,
+        label: effLabel,
+        allowedHosts: effHosts,
+        fields: mergedFields,
+        totpSecret: effTotp,
+    };
+    let others = listFilter(existing, (it: LocalVaultItem) -> it.id != id);
+    let _ = saveLocalVaultItems(cfg, Cons(nextItem, others))?;
+    Ok(localItemToMeta(cfg.name, nextItem))
+})
+
+/// Delete a local encrypted vault item by ID. Returns `Ok(true)` if removed, `Ok(false)` if absent.
+pub def localVaultDeleteItem(cfg: VaultProviderConfig, rawId: String): Result Bool String = withLocalVaultLock(() -> {
+    let id = strTrim(rawId);
+    if (id == "") {
+        Err("local vault item id is required")
+    } else if (!fileExists(cfg.path)) {
+        Ok(false)
+    } else {
+        let existing = loadLocalVaultItems(cfg)?;
+        let kept = listFilter(existing, (it: LocalVaultItem) -> it.id != id);
+        let removed = std.list.listLen(kept) != std.list.listLen(existing);
+        if (removed) {
+            let _ = saveLocalVaultItems(cfg, kept)?;
+            ()
+        };
+        Ok(removed)
+    }
+})
+
+/// Construct a pluggable `SecretProvider` backed by the encrypted local vault.
+pub def makeLocalSecretProvider(cfg: VaultProviderConfig): SecretProvider = SecretProvider {
+    name: cfg.name,
+    kind: "local",
+    listMeta: () -> {
+        let items = loadLocalVaultItems(cfg)?;
+        Ok(listMap(items, (it: LocalVaultItem) -> localItemToMeta(cfg.name, it)))
+    },
+    getField: (id: String, field: String) -> {
+        let targetId = strTrim(id);
+        let targetField = strTrim(field);
+        if (targetId == "" || targetField == "") {
+            Err("secret id and field are required")
+        } else {
+            let items = loadLocalVaultItems(cfg)?;
+            match findMap(items, (it: LocalVaultItem) -> if (it.id == targetId) Some(it) else None) {
+                None -> Err("local vault item not found: " + targetId),
+                Some(it) -> {
+                    let exact = findMap(it.fields, (kv: (String, String)) -> match kv {
+                        (k, v) if (k == targetField) -> Some(v),
+                        _ -> None,
+                    });
+                    let found = match exact {
+                        Some(v) -> Some(v),
+                        None -> {
+                            let lowField = toLowerAscii(targetField);
+                            findMap(it.fields, (kv: (String, String)) -> match kv {
+                                (k, v) if (toLowerAscii(k) == lowField) -> Some(v),
+                                _ -> None,
+                            })
+                        },
+                    };
+                    match found {
+                        Some(v) -> Ok(makeSecretValue(v)),
+                        None -> Err("field `" + targetField + "` not found on local vault item `" + targetId + "`"),
+                    }
+                },
+            }
+        }
+    },
+    getTotp: (id: String) -> {
+        let targetId = strTrim(id);
+        if (targetId == "") {
+            Err("secret id is required")
+        } else {
+            let items = loadLocalVaultItems(cfg)?;
+            match findMap(items, (it: LocalVaultItem) -> if (it.id == targetId) Some(it) else None) {
+                None -> Err("local vault item not found: " + targetId),
+                Some(it) -> if (strTrim(it.totpSecret) == "") {
+                    Err("local vault item `" + targetId + "` has no TOTP configured")
+                } else {
+                    let code = generateTotpNow(it.totpSecret)?;
+                    Ok(makeSecretValue(code))
+                },
+            }
+        }
+    },
+}

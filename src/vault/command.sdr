@@ -1,0 +1,210 @@
+/// Custom external command/script pluggable SecretProvider (`vault.command`).
+///
+/// Minimal JSON stdin/stdout protocol (seamlessly supports 1Password `op`, KeePassXC, `pass`/GPG,
+/// HashiCorp Vault, or any custom adapter script):
+///
+/// - Request on stdin (single JSON line + EOF):
+///   - `{"op":"list_meta"}`
+///   - `{"op":"get_field","id":"<rawId>","field":"<fieldName>"}`
+///   - `{"op":"get_totp","id":"<rawId>"}`
+///
+/// - Response on stdout (JSON):
+///   - Error (any op): `{"ok":false,"error":"..."}` (or non-zero exit status)
+///   - `list_meta`: `{"ok":true,"items":[{"id":"...","label":"...","fields":["username","password"],"allowed_hosts":["example.com"],"uris":["https://example.com"],"has_totp":true}]}`
+///   - `get_field`: `{"ok":true,"value":"..."}`
+///   - `get_totp`:  `{"ok":true,"code":"123456"}` (also accepts `"totp"` or `"value"`)
+
+use std.codec.{VArr, VBool, VObj, VStr, Value}
+use std.conc.{await, spawn}
+use std.list.{listAppend}
+use std.str.{intToStr, strTrim}
+use sys.proc.{Exited, Piped, SigKill, childSignal, childStderr, childStdin, childStdout, childWait, childWaitTimeout, cmdEnv, cmdOwnGroup, cmdStdio, command, pipeClose, pipeReadAll, pipeWrite, spawn as procSpawn}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use store.{valBool, valField, valStr, valStrList}
+use types.{VaultProviderConfig}
+use util.{listFilterMap, stripChildEnvVars, stripSidraThreadEnv}
+use vault.core.{SecretMeta, SecretProvider, SecretValue, dedupNonEmpty, extractAllowedHostsFromUris, makeSecretValue}
+
+/// Invoke external command provider with a JSON request on stdin and decode JSON stdout response.
+def invokeCommandProviderJson(cfg: VaultProviderConfig, reqObj: Value): Result Value String = {
+    let prog = strTrim(cfg.command);
+    if (prog == "") {
+        Err("command vault provider `" + cfg.name + "` is missing `command` path")
+    } else {
+        let timeoutMs = if (cfg.timeoutMs >= 1000) cfg.timeoutMs else 15000;
+        let base0 = cmdStdio(cmdOwnGroup(command(prog, cfg.args), true), Piped, Piped, Piped);
+        let base1 = match cfg.env {
+            Nil -> base0,
+            Cons(_, _) -> cmdEnv(base0, cfg.env),
+        };
+        // Strip Sidra thread vars and Bitwarden session so external adapters never receive host BW_SESSION.
+        let cmd = stripChildEnvVars(stripSidraThreadEnv(base1), ["BW_SESSION"]);
+        let reqLine = jsonStringify(reqObj) + "\n";
+        match procSpawn(cmd) {
+            Err(e) -> Err("command provider `" + cfg.name + "` spawn failed: " + e),
+            Ok(child) -> {
+                // Drain stdout and stderr concurrently to avoid pipe buffer deadlocks.
+                let outTask = spawn(() -> match childStdout(child) {
+                    Some(p) -> {
+                        let s = match pipeReadAll(p) { Ok(txt) -> txt, Err(_) -> "" };
+                        pipeClose(p);
+                        s
+                    },
+                    None -> "",
+                });
+                let errTask = spawn(() -> match childStderr(child) {
+                    Some(p) -> {
+                        let s = match pipeReadAll(p) { Ok(txt) -> txt, Err(_) -> "" };
+                        pipeClose(p);
+                        s
+                    },
+                    None -> "",
+                });
+                match childStdin(child) {
+                    Some(inPipe) -> {
+                        let _ = pipeWrite(inPipe, reqLine);
+                        pipeClose(inPipe)
+                    },
+                    None -> (),
+                };
+                match childWaitTimeout(child, timeoutMs) {
+                    Ok(None) -> {
+                        let _ = childSignal(child, SigKill);
+                        let _ = childWait(child);
+                        let _ = await(outTask);
+                        let _ = await(errTask);
+                        Err("command provider `" + cfg.name + "` timed out after " + intToStr(timeoutMs) + "ms")
+                    },
+                    Err(e) -> {
+                        let _ = childSignal(child, SigKill);
+                        let _ = await(outTask);
+                        let _ = await(errTask);
+                        Err("command provider `" + cfg.name + "` wait failed: " + e)
+                    },
+                    Ok(Some(status)) -> {
+                        let stdout = strTrim(await(outTask));
+                        let stderr = strTrim(await(errTask));
+                        match status {
+                            Exited(0) -> {
+                                if (stdout == "") {
+                                    Err("command provider `" + cfg.name + "` returned empty stdout")
+                                } else match jsonParse(stdout) {
+                                    Err(e) -> Err("command provider `" + cfg.name + "` returned invalid JSON: " + e),
+                                    Ok(v) -> {
+                                        let okFlag = valBool(v, "ok", true);
+                                        let errMsg = strTrim(valStr(v, "error", ""));
+                                        if (!okFlag || errMsg != "") {
+                                            Err(if (errMsg != "") errMsg else "command provider `" + cfg.name + "` returned ok=false")
+                                        } else {
+                                            Ok(v)
+                                        }
+                                    },
+                                }
+                            },
+                            Exited(code) -> {
+                                // Check if stdout still contains a structured JSON error envelope.
+                                let structuredErr = match jsonParse(stdout) {
+                                    Ok(v) -> strTrim(valStr(v, "error", "")),
+                                    Err(_) -> "",
+                                };
+                                let detail = if (structuredErr != "") structuredErr
+                                    else if (stderr != "") stderr
+                                    else stdout;
+                                Err("command provider `" + cfg.name + "` exited " + intToStr(code)
+                                    + (if (detail != "") ": " + detail else ""))
+                            },
+                            _ -> Err("command provider `" + cfg.name + "` terminated by signal"),
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Strictly parse one item from a `command` provider's `list_meta` response into `SecretMeta`.
+/// Any unexpected fields (such as accidental `"value"` or `"password"`) are discarded at parse time.
+def parseCommandMetaItem(providerName: String, item: Value): Option SecretMeta = match item {
+    VObj(_) -> {
+        let id = strTrim(valStr(item, "id", ""));
+        if (id == "") {
+            None
+        } else {
+            let label0 = strTrim(valStr(item, "label", valStr(item, "name", "")));
+            let label = if (label0 != "") label0 else id;
+            let fields = dedupNonEmpty(valStrList(item, "fields"));
+            let rawHosts = listAppend(valStrList(item, "allowed_hosts"), valStrList(item, "uris"));
+            let allowedHosts = extractAllowedHostsFromUris(rawHosts);
+            let hasTotp = valBool(item, "has_totp", valBool(item, "hasTotp", false));
+            Some(SecretMeta {
+                id: id,
+                provider: providerName,
+                label: label,
+                fields: fields,
+                allowedHosts: allowedHosts,
+                hasTotp: hasTotp,
+            })
+        }
+    },
+    _ -> None,
+}
+
+/// Construct a pluggable `SecretProvider` backed by a custom external JSON stdin/stdout command.
+pub def makeCommandSecretProvider(cfg: VaultProviderConfig): SecretProvider = SecretProvider {
+    name: cfg.name,
+    kind: "command",
+    listMeta: () -> {
+        let resp = invokeCommandProviderJson(cfg, VObj([("op", VStr("list_meta"))]))?;
+        let rawItems = match resp {
+            VArr(xs) -> xs,
+            VObj(_) -> match valField(resp, "items") {
+                Some(VArr(xs)) -> xs,
+                _ -> Err("command provider `" + cfg.name + "` list_meta missing `items` array")?,
+            },
+            _ -> Err("command provider `" + cfg.name + "` list_meta returned unexpected JSON type")?,
+        };
+        Ok(listFilterMap(rawItems, (it: Value) -> parseCommandMetaItem(cfg.name, it)))
+    },
+    getField: (id: String, field: String) -> {
+        let tid = strTrim(id);
+        let tf = strTrim(field);
+        if (tid == "" || tf == "") {
+            Err("secret id and field are required")
+        } else {
+            let resp = invokeCommandProviderJson(cfg, VObj([
+                ("op", VStr("get_field")),
+                ("id", VStr(tid)),
+                ("field", VStr(tf)),
+            ]))?;
+            match valField(resp, "value") {
+                Some(VStr(v)) -> Ok(makeSecretValue(v)),
+                _ -> Err("command provider `" + cfg.name + "` get_field response missing string `value`"),
+            }
+        }
+    },
+    getTotp: (id: String) -> {
+        let tid = strTrim(id);
+        if (tid == "") {
+            Err("secret id is required")
+        } else {
+            let resp = invokeCommandProviderJson(cfg, VObj([
+                ("op", VStr("get_totp")),
+                ("id", VStr(tid)),
+            ]))?;
+            let codeOpt = match valField(resp, "code") {
+                Some(VStr(s)) if (strTrim(s) != "") -> Some(strTrim(s)),
+                _ -> match valField(resp, "totp") {
+                    Some(VStr(s)) if (strTrim(s) != "") -> Some(strTrim(s)),
+                    _ -> match valField(resp, "value") {
+                        Some(VStr(s)) if (strTrim(s) != "") -> Some(strTrim(s)),
+                        _ -> None,
+                    },
+                },
+            };
+            match codeOpt {
+                Some(code) -> Ok(makeSecretValue(code)),
+                None -> Err("command provider `" + cfg.name + "` get_totp response missing `code`"),
+            }
+        }
+    },
+}

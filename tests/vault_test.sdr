@@ -1,0 +1,852 @@
+/// Pluggable SecretProvider Vault Phase 1 unit & mock integration tests:
+/// - URI -> `allowed_hosts` extraction & host allowlist matching
+/// - RFC 6238 TOTP vectors
+/// - `local` encrypted provider (AES-256-GCM zero-plaintext on disk, restart reload, tamper/bad-key rejection)
+/// - `bitwarden` provider (mock `bw` CLI: folder/collection scope isolation, URI extraction, TOTP, locked hint, BW_SESSION scrubbing)
+/// - `command` provider (JSON stdin/stdout protocol, accidental plaintext stripping, BW_SESSION isolation)
+/// - Multi-provider `VaultRegistry` routing, `loom.toml` decoding, partial-failure isolation, host-checked retrieval
+/// - Read-only Agent tools (`vault_list` / `loom_vault_list`), local HTTP Vault API, and child env stripping
+
+use std.codec.{VArr, VBool, VObj, VStr, Value}
+use std.list.{listAny, listLen}
+use std.path.{pathJoin}
+use std.str.{strContains, strTrim}
+use sys.fs.{chmod, fileExists, mkdirAll, readFile, removeDirAll, writeFileAtomic}
+use sys.proc.{Exited, Output, cmdEnv, command, runTimeout}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use types.*
+use util.{stripChildEnvVars, stripSidraThreadEnv}
+use store.{ensureLayout, loadConfig, valBool, valField, valStr}
+use vault.{
+    SecretMeta, SecretProvider, buildVaultRegistryForConfig, exposeSecretForHost,
+    extractAllowedHostFromUri, extractAllowedHostsFromUris, generateTotpAt, isHostAllowed,
+    localVaultDeleteItem, localVaultUpsertItem, makeBitwardenSecretProvider,
+    makeCommandSecretProvider, makeLocalSecretProvider, makeSecretValue, newVaultRegistry,
+    registryGetField, registryGetFieldForHost, registryGetTotp, registryGetTotpForHost,
+    registryListDirectory, registryListMeta, sanitizeVaultError, sensitiveVaultEnvVars,
+    vaultListToolJson,
+}
+use router.{executeRouterToolDirectInSpace}
+use runtime.{newStandaloneHub}
+use worker_mcp.{dispatchWorkerMcpToolWithForward, workerMcpToolListValue}
+use web_sdr.test.{testClient, testClientWithHeader, testDelete, testGet, testPostJson}
+use webui.{buildWebRouter, newWebState}
+use test_support.{freshDir, testRespJson}
+
+def writeExecutableScript(path: String, content: String): Void = {
+    match writeFileAtomic(path, content) {
+        Ok(_) -> (),
+        Err(e) -> panic("writeExecutableScript failed: " + e),
+    };
+    match chmod(path, 0o755) {
+        Ok(_) -> (),
+        Err(e) -> panic("chmod 0755 failed: " + e),
+    }
+}
+
+def testUriExtractionAndHostAllowlist(): Void = {
+    assert(extractAllowedHostFromUri("https://GitHub.com/login?next=/settings") == Some("github.com"));
+    assert(extractAllowedHostFromUri("https://app.stripe.com:8443/v1/charges") == Some("app.stripe.com"));
+    assert(extractAllowedHostFromUri("https://user:pass@api.example.com/v2") == Some("api.example.com"));
+    assert(extractAllowedHostFromUri("http://localhost:3000/admin") == Some("localhost"));
+    assert(extractAllowedHostFromUri("http://[::1]:7420/api") == Some("::1"));
+    assert(extractAllowedHostFromUri("https://*.stripe.com/dashboard") == Some("*.stripe.com"));
+    assert(extractAllowedHostFromUri("sub.domain.co.uk:8080/path") == Some("sub.domain.co.uk"));
+    assert(extractAllowedHostFromUri("github.com.") == Some("github.com"));
+
+    // Non-web app / unsafe schemes must be skipped
+    assert(extractAllowedHostFromUri("androidapp://com.github.android") == None);
+    assert(extractAllowedHostFromUri("iosapp://com.example.app") == None);
+    assert(extractAllowedHostFromUri("mailto:alice@example.com") == None);
+    assert(extractAllowedHostFromUri("javascript:alert(1)") == None);
+    assert(extractAllowedHostFromUri("") == None);
+
+    let hosts = extractAllowedHostsFromUris([
+        "https://github.com/login",
+        "https://GITHUB.COM/settings",
+        "androidapp://com.github.android",
+        "https://api.github.com/user",
+    ]);
+    assert(hosts == ["github.com", "api.github.com"]);
+
+    // Host allowlist matching (exact + wildcard + fail-closed)
+    assert(isHostAllowed(["github.com", "*.stripe.com"], "github.com"));
+    assert(isHostAllowed(["github.com", "*.stripe.com"], "https://GITHUB.COM/login"));
+    assert(isHostAllowed(["github.com", "*.stripe.com"], "api.stripe.com"));
+    assert(isHostAllowed(["github.com", "*.stripe.com"], "a.b.stripe.com"));
+    assert(!isHostAllowed(["*.stripe.com"], "stripe.com"));
+    assert(!isHostAllowed(["*.stripe.com"], "evil-stripe.com"));
+    assert(!isHostAllowed(["github.com"], "evilgithub.com"));
+    assert(!isHostAllowed(Nil, "github.com"));
+
+    printLn("PASS: testUriExtractionAndHostAllowlist")
+}
+
+def testTotpRfc6238Vectors(): Void = {
+    // Official RFC 6238 Appendix B SHA-1 test seed "12345678901234567890" (Base32)
+    let seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    assert(generateTotpAt(seed, 59) == Ok("287082"));
+    assert(generateTotpAt(seed, 1111111109) == Ok("081804"));
+    assert(generateTotpAt(seed, 1111111111) == Ok("050471"));
+    assert(generateTotpAt(seed, 1234567890) == Ok("005924"));
+
+    // otpauth:// URI extraction
+    let uri = "otpauth://totp/Loom:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Loom";
+    assert(generateTotpAt(uri, 59) == Ok("287082"));
+
+    // Invalid Base32 rejected
+    match generateTotpAt("INVALID!@#", 59) {
+        Err(_) -> (),
+        Ok(c) -> panic("expected invalid Base32 error, got " + c),
+    };
+    printLn("PASS: testTotpRfc6238Vectors")
+}
+
+def testLocalEncryptedVaultPersistenceAndTamperRejection(): Void = {
+    let dir = freshDir("vault_local");
+    let _ = ensureLayout(dir);
+    let vaultFile = pathJoin(pathJoin(dir, "vault"), "local.enc");
+    let keyFile = pathJoin(pathJoin(dir, "vault"), "test_master.key");
+
+    let cfg = VaultProviderConfig {
+        name: "local",
+        kind: VaultLocal,
+        enabled: true,
+        timeoutMs: 10000,
+        bwBin: "bw",
+        folders: Nil,
+        collections: Nil,
+        allowAll: false,
+        sessionEnv: "BW_SESSION",
+        sessionKeychainService: "",
+        sessionKeychainAccount: "",
+        command: "",
+        args: Nil,
+        env: Nil,
+        path: vaultFile,
+        keychainService: "",
+        keychainAccount: "",
+        keyEnv: "",
+        keyFile: keyFile,
+    };
+
+    // 1. Empty vault lists cleanly before first write
+    let p0 = makeLocalSecretProvider(cfg);
+    match (p0.listMeta)() {
+        Ok(Nil) -> (),
+        Ok(_) -> panic("expected empty local vault initially"),
+        Err(e) -> panic("unexpected empty local vault error: " + e),
+    };
+
+    // 2. Write encrypted credential (zero plaintext on disk!)
+    let secretPw = "SuperSecretLocalPass#2026!";
+    let secretTok = "ghp_LOCAL_ULTRA_SECRET_TOKEN_XYZ";
+    let totpSeed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    match localVaultUpsertItem(
+        cfg,
+        "github-pat",
+        "GitHub Local PAT",
+        ["https://github.com/login", "api.github.com"],
+        [("username", "alice-local"), ("password", secretPw), ("api_token", secretTok)],
+        totpSeed
+    ) {
+        Err(e) -> panic("localVaultUpsertItem failed: " + e),
+        Ok(meta) -> {
+            assert(meta.id == "github-pat");
+            assert(meta.provider == "local");
+            assert(meta.label == "GitHub Local PAT");
+            assert(meta.allowedHosts == ["github.com", "api.github.com"]);
+            assert(meta.hasTotp);
+            assert(listLen(meta.fields) == 3)
+        },
+    };
+
+    assert(fileExists(vaultFile));
+    assert(fileExists(keyFile));
+
+    // Verify raw disk contents contain ZERO plaintext secrets
+    let rawDisk = match readFile(vaultFile) {
+        Ok(s) -> s,
+        Err(e) -> panic("readFile vaultFile failed: " + e),
+    };
+    assert(strContains(rawDisk, "loom-vault-v1"));
+    assert(strContains(rawDisk, "AES-256-GCM"));
+    assert(!strContains(rawDisk, secretPw));
+    assert(!strContains(rawDisk, secretTok));
+    assert(!strContains(rawDisk, totpSeed));
+    assert(!strContains(rawDisk, "alice-local"));
+    assert(!strContains(rawDisk, "GitHub Local PAT"));
+
+    // 3. Reload via a fresh provider instance (simulates daemon restart)
+    let pReload = makeLocalSecretProvider(cfg);
+    match (pReload.listMeta)() {
+        Err(e) -> panic("reload listMeta failed: " + e),
+        Ok(Cons(m, Nil)) -> {
+            assert(m.id == "github-pat");
+            assert(m.hasTotp);
+            assert(m.allowedHosts == ["github.com", "api.github.com"])
+        },
+        Ok(_) -> panic("expected exactly 1 reloaded local vault item"),
+    };
+    match (pReload.getField)("github-pat", "password") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == secretPw),
+        Err(e) -> panic("reload getField password failed: " + e),
+    };
+    match (pReload.getField)("github-pat", "api_token") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == secretTok),
+        Err(e) -> panic("reload getField api_token failed: " + e),
+    };
+    match (pReload.getTotp)("github-pat") {
+        Ok(sv) -> assert(strLen(exposeSecretForHost(sv)) == 6),
+        Err(e) -> panic("reload getTotp failed: " + e),
+    };
+
+    // 4. Reject tampered ciphertext (bit flip in ciphertext_b64)
+    let tampered = match jsonParse(rawDisk) {
+        Ok(env) -> {
+            let ct = valStr(env, "ciphertext_b64", "");
+            let first = strSlice(ct, 0, 1);
+            let flipped = (if (first == "A") "B" else "A") + strSlice(ct, 1, strLen(ct));
+            jsonStringify(VObj([
+                ("format", VStr("loom-vault-v1")),
+                ("alg", VStr("AES-256-GCM")),
+                ("nonce_b64", VStr(valStr(env, "nonce_b64", ""))),
+                ("ciphertext_b64", VStr(flipped)),
+            ]))
+        },
+        Err(e) -> panic("parse rawDisk failed: " + e),
+    };
+    let _ = writeFileAtomic(vaultFile, tampered);
+    match (pReload.listMeta)() {
+        Err(e) -> assert(strContains(e, "decryption failed") || strContains(e, "corrupted")),
+        Ok(_) -> panic("tampered ciphertext MUST be rejected"),
+    };
+
+    // 5. Reject wrong master key even on valid ciphertext
+    let _ = writeFileAtomic(vaultFile, rawDisk);
+    let wrongKeyFile = pathJoin(pathJoin(dir, "vault"), "wrong.key");
+    let _ = writeFileAtomic(wrongKeyFile, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n");
+    let pWrongKey = makeLocalSecretProvider(VaultProviderConfig { ..cfg, keyFile: wrongKeyFile });
+    match (pWrongKey.listMeta)() {
+        Err(e) -> assert(strContains(e, "decryption failed")),
+        Ok(_) -> panic("wrong master key MUST be rejected"),
+    };
+
+    // 6. Reject malformed JSON envelope
+    let _ = writeFileAtomic(vaultFile, "{not valid json");
+    match (pReload.listMeta)() {
+        Err(e) -> assert(strContains(e, "corrupted")),
+        Ok(_) -> panic("corrupted JSON vault file MUST be rejected"),
+    };
+
+    // 7. Restore valid file and verify delete works
+    let _ = writeFileAtomic(vaultFile, rawDisk);
+    match localVaultDeleteItem(cfg, "github-pat") {
+        Ok(true) -> (),
+        other -> panic("expected Ok(true) on localVaultDeleteItem"),
+    };
+    match (pReload.listMeta)() {
+        Ok(Nil) -> (),
+        _ -> panic("expected empty local vault after delete"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testLocalEncryptedVaultPersistenceAndTamperRejection")
+}
+
+def mockBwScriptSource(): String =
+    "#!/usr/bin/env python3\n"
+    + "import json, os, sys\n"
+    + "args = [a for a in sys.argv[1:] if a != '--nointeraction']\n"
+    + "if '--session' in args:\n"
+    + "    sys.stderr.write('FORBIDDEN: session passed via argv\\n')\n"
+    + "    sys.exit(2)\n"
+    + "sess = os.environ.get('BW_SESSION', '')\n"
+    + "if sess == 'ECHO_LEAK_TOKEN_9999':\n"
+    + "    sys.stderr.write('unexpected error with token ' + sess + '\\n')\n"
+    + "    sys.exit(1)\n"
+    + "if sess != 'VALID_MOCK_BW_SESSION_ABC':\n"
+    + "    sys.stderr.write('Vault is locked.\\n')\n"
+    + "    sys.exit(1)\n"
+    + "FOLDERS = [\n"
+    + "    {'id': 'fold-loom', 'name': 'Loom'},\n"
+    + "    {'id': 'fold-personal', 'name': 'Personal'},\n"
+    + "]\n"
+    + "COLLECTIONS = [\n"
+    + "    {'id': 'coll-ops', 'name': 'Ops'},\n"
+    + "    {'id': 'coll-priv', 'name': 'Private'},\n"
+    + "]\n"
+    + "ITEMS = [\n"
+    + "    {\n"
+    + "        'id': 'bw-item-github',\n"
+    + "        'folderId': 'fold-loom',\n"
+    + "        'collectionIds': [],\n"
+    + "        'name': 'GitHub Prod',\n"
+    + "        'notes': 'prod note',\n"
+    + "        'login': {\n"
+    + "            'username': 'bw-alice',\n"
+    + "            'password': 'BW_SECRET_PASSWORD_123',\n"
+    + "            'totp': 'otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP',\n"
+    + "            'uris': [\n"
+    + "                {'match': None, 'uri': 'https://github.com/login'},\n"
+    + "                {'match': 1, 'uri': 'https://api.github.com:443/v3'},\n"
+    + "                {'match': 5, 'uri': 'https://never.example.com'},\n"
+    + "                {'match': 4, 'uri': '^https://.*\\\\.regex\\\\.invalid$'},\n"
+    + "                {'match': 0, 'uri': 'androidapp://com.github.android'},\n"
+    + "            ],\n"
+    + "        },\n"
+    + "        'fields': [\n"
+    + "            {'name': 'api_token', 'value': 'BW_API_TOKEN_SECRET_456', 'type': 1},\n"
+    + "        ],\n"
+    + "    },\n"
+    + "    {\n"
+    + "        'id': 'bw-item-personal',\n"
+    + "        'folderId': 'fold-personal',\n"
+    + "        'collectionIds': [],\n"
+    + "        'name': 'Personal Bank',\n"
+    + "        'login': {\n"
+    + "            'username': 'bank-user',\n"
+    + "            'password': 'PERSONAL_BANK_SECRET_999',\n"
+    + "            'totp': 'JBSWY3DPEHPK3PXP',\n"
+    + "            'uris': [{'match': 0, 'uri': 'https://bank.example.com'}],\n"
+    + "        },\n"
+    + "        'fields': [],\n"
+    + "    },\n"
+    + "    {\n"
+    + "        'id': 'bw-item-ops',\n"
+    + "        'folderId': None,\n"
+    + "        'collectionIds': ['coll-ops'],\n"
+    + "        'name': 'Ops Cloudflare',\n"
+    + "        'login': {\n"
+    + "            'username': 'ops@example.com',\n"
+    + "            'password': 'OPS_CF_SECRET_777',\n"
+    + "            'uris': [{'match': 0, 'uri': 'https://dash.cloudflare.com'}],\n"
+    + "        },\n"
+    + "        'fields': [{'name': 'cf_token', 'value': 'CF_TOK_888', 'type': 1}],\n"
+    + "    },\n"
+    + "]\n"
+    + "if args[:2] == ['list', 'folders']:\n"
+    + "    print(json.dumps(FOLDERS))\n"
+    + "elif args[:2] == ['list', 'collections']:\n"
+    + "    print(json.dumps(COLLECTIONS))\n"
+    + "elif args[:2] == ['list', 'items']:\n"
+    + "    res = ITEMS\n"
+    + "    if '--folderid' in args:\n"
+    + "        fid = args[args.index('--folderid') + 1]\n"
+    + "        res = [it for it in ITEMS if it.get('folderId') == fid]\n"
+    + "    elif '--collectionid' in args:\n"
+    + "        cid = args[args.index('--collectionid') + 1]\n"
+    + "        res = [it for it in ITEMS if cid in (it.get('collectionIds') or [])]\n"
+    + "    print(json.dumps(res))\n"
+    + "elif args[:2] == ['get', 'item'] and len(args) >= 3:\n"
+    + "    tid = args[2]\n"
+    + "    matches = [it for it in ITEMS if it['id'] == tid]\n"
+    + "    if not matches:\n"
+    + "        sys.stderr.write('Not found.\\n')\n"
+    + "        sys.exit(1)\n"
+    + "    print(json.dumps(matches[0]))\n"
+    + "elif args[:2] == ['get', 'totp'] and len(args) >= 3:\n"
+    + "    tid = args[2]\n"
+    + "    if tid == 'bw-item-github':\n"
+    + "        print('654321')\n"
+    + "    else:\n"
+    + "        sys.stderr.write('Not found.\\n')\n"
+    + "        sys.exit(1)\n"
+    + "else:\n"
+    + "    sys.stderr.write('unknown args: ' + ' '.join(args) + '\\n')\n"
+    + "    sys.exit(1)\n"
+
+def mockCommandProviderSource(): String =
+    "#!/usr/bin/env python3\n"
+    + "import json, os, sys\n"
+    + "if os.environ.get('BW_SESSION', '') != '':\n"
+    + "    print(json.dumps({'ok': False, 'error': 'BW_SESSION leaked into command provider'}))\n"
+    + "    sys.exit(1)\n"
+    + "req = json.loads(sys.stdin.read())\n"
+    + "op = req.get('op')\n"
+    + "if op == 'list_meta':\n"
+    + "    print(json.dumps({\n"
+    + "        'ok': True,\n"
+    + "        'items': [\n"
+    + "            {\n"
+    + "                'id': 'stripe-prod',\n"
+    + "                'label': 'Stripe Production',\n"
+    + "                'fields': ['api_key', 'webhook_secret'],\n"
+    + "                'allowed_hosts': ['*.stripe.com'],\n"
+    + "                'uris': ['https://api.stripe.com/v1'],\n"
+    + "                'has_totp': True,\n"
+    + "                'password': 'ACCIDENTAL_CMD_SECRET_MUST_BE_STRIPPED',\n"
+    + "                'value': 'ACCIDENTAL_CMD_VALUE_MUST_BE_STRIPPED',\n"
+    + "            }\n"
+    + "        ]\n"
+    + "    }))\n"
+    + "elif op == 'get_field':\n"
+    + "    if req.get('id') == 'stripe-prod' and req.get('field') == 'api_key':\n"
+    + "        print(json.dumps({'ok': True, 'value': 'sk_live_MOCK_CMD_999'}))\n"
+    + "    else:\n"
+    + "        print(json.dumps({'ok': False, 'error': 'field not found'}))\n"
+    + "elif op == 'get_totp':\n"
+    + "    if req.get('id') == 'stripe-prod':\n"
+    + "        print(json.dumps({'ok': True, 'code': '112233'}))\n"
+    + "    else:\n"
+    + "        print(json.dumps({'ok': False, 'error': 'totp not found'}))\n"
+    + "else:\n"
+    + "    print(json.dumps({'ok': False, 'error': 'unsupported op'}))\n"
+    + "    sys.exit(1)\n"
+
+def testBitwardenMockCliScopeUriTotpAndLocked(): Void = {
+    let dir = freshDir("vault_bw");
+    let _ = ensureLayout(dir);
+    let mockBw = pathJoin(dir, "mock_bw.py");
+    writeExecutableScript(mockBw, mockBwScriptSource());
+
+    // Wrapper binary that injects a valid BW_SESSION ONLY for this test (no global env mutation)
+    let mockBwUnlocked = pathJoin(dir, "mock_bw_unlocked.sh");
+    writeExecutableScript(mockBwUnlocked, "#!/bin/sh\nBW_SESSION=VALID_MOCK_BW_SESSION_ABC exec \"" + mockBw + "\" \"$@\"\n");
+
+    let mockBwLeakErr = pathJoin(dir, "mock_bw_leak.sh");
+    writeExecutableScript(mockBwLeakErr, "#!/bin/sh\nBW_SESSION=ECHO_LEAK_TOKEN_9999 exec \"" + mockBw + "\" \"$@\"\n");
+
+    let baseCfg = VaultProviderConfig {
+        name: "bw",
+        kind: VaultBitwarden,
+        enabled: true,
+        timeoutMs: 10000,
+        bwBin: mockBwUnlocked,
+        folders: ["Loom"],
+        collections: Nil,
+        allowAll: false,
+        sessionEnv: "LOOM_TEST_UNSET_BW_SESSION",
+        sessionKeychainService: "",
+        sessionKeychainAccount: "",
+        command: "",
+        args: Nil,
+        env: Nil,
+        path: "",
+        keychainService: "",
+        keychainAccount: "",
+        keyEnv: "",
+        keyFile: "",
+    };
+
+    // 1. Fail-closed if neither folder nor collection is configured (allow_all=false)
+    let noScopeProv = makeBitwardenSecretProvider(VaultProviderConfig { ..baseCfg, folders: Nil });
+    match (noScopeProv.listMeta)() {
+        Err(e) -> assert(strContains(e, "requires at least one `folder` or `collection`")),
+        Ok(_) -> panic("bitwarden without scope MUST fail closed"),
+    };
+
+    // 2. Folder scope ("Loom"): sees ONLY GitHub Prod, never Personal Bank
+    let folderProv = makeBitwardenSecretProvider(baseCfg);
+    match (folderProv.listMeta)() {
+        Err(e) -> panic("bitwarden folder listMeta failed: " + e),
+        Ok(Cons(m, Nil)) -> {
+            assert(m.id == "bw-item-github");
+            assert(m.provider == "bw");
+            assert(m.label == "GitHub Prod");
+            assert(m.hasTotp);
+            assert(m.allowedHosts == ["github.com", "api.github.com"]);
+            assert(listAny(m.fields, (f: String) -> f == "username"));
+            assert(listAny(m.fields, (f: String) -> f == "password"));
+            assert(listAny(m.fields, (f: String) -> f == "api_token"));
+            assert(listAny(m.fields, (f: String) -> f == "notes"))
+        },
+        Ok(other) -> panic("expected 1 authorized Loom folder item, got " + std.str.intToStr(listLen(other))),
+    };
+
+    // 3. Authorized getField & getTotp succeed
+    match (folderProv.getField)("bw-item-github", "username") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "bw-alice"),
+        Err(e) -> panic("bw getField username failed: " + e),
+    };
+    match (folderProv.getField)("bw-item-github", "password") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "BW_SECRET_PASSWORD_123"),
+        Err(e) -> panic("bw getField password failed: " + e),
+    };
+    match (folderProv.getField)("bw-item-github", "api_token") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "BW_API_TOKEN_SECRET_456"),
+        Err(e) -> panic("bw getField api_token failed: " + e),
+    };
+    match (folderProv.getTotp)("bw-item-github") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "654321"),
+        Err(e) -> panic("bw getTotp failed: " + e),
+    };
+
+    // 4. Unauthorized item ID outside folder scope MUST be denied on getField AND getTotp!
+    match (folderProv.getField)("bw-item-personal", "password") {
+        Err(e) -> assert(strContains(e, "outside authorized scope")),
+        Ok(_) -> panic("unauthorized bitwarden getField MUST be denied"),
+    };
+    match (folderProv.getTotp)("bw-item-personal") {
+        Err(e) -> assert(strContains(e, "outside authorized scope")),
+        Ok(_) -> panic("unauthorized bitwarden getTotp MUST be denied"),
+    };
+
+    // 5. Collection scope ("Ops"): sees ONLY Ops Cloudflare
+    let collProv = makeBitwardenSecretProvider(VaultProviderConfig {
+        ..baseCfg,
+        folders: Nil,
+        collections: ["Ops"],
+    });
+    match (collProv.listMeta)() {
+        Err(e) -> panic("bitwarden collection listMeta failed: " + e),
+        Ok(Cons(m, Nil)) -> {
+            assert(m.id == "bw-item-ops");
+            assert(m.allowedHosts == ["dash.cloudflare.com"]);
+            assert(!m.hasTotp)
+        },
+        Ok(_) -> panic("expected 1 authorized Ops collection item"),
+    };
+    match (collProv.getField)("bw-item-ops", "cf_token") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "CF_TOK_888"),
+        Err(e) -> panic("bw collection getField cf_token failed: " + e),
+    };
+    match (collProv.getField)("bw-item-github", "password") {
+        Err(e) -> assert(strContains(e, "outside authorized scope")),
+        Ok(_) -> panic("item outside Ops collection MUST be denied"),
+    };
+
+    // 6. Locked vault (no BW_SESSION) returns clear actionable unlock hint
+    let lockedProv = makeBitwardenSecretProvider(VaultProviderConfig {
+        ..baseCfg,
+        bwBin: mockBw,
+        sessionKeychainService: "loom-bw-test-nonexistent",
+    });
+    match (lockedProv.listMeta)() {
+        Err(e) -> {
+            assert(strContains(e, "locked"));
+            assert(strContains(e, "bw unlock --raw"))
+        },
+        Ok(_) -> panic("expected locked error when BW_SESSION absent"),
+    };
+
+    // 7. sanitizeVaultError scrubs session tokens if ever echoed in stderr
+    let scrubbed = sanitizeVaultError("bw failed with token ECHO_LEAK_TOKEN_9999 here", ["ECHO_LEAK_TOKEN_9999"]);
+    assert(!strContains(scrubbed, "ECHO_LEAK_TOKEN_9999"));
+    assert(strContains(scrubbed, "[REDACTED]"));
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testBitwardenMockCliScopeUriTotpAndLocked")
+}
+
+def testCommandProviderJsonProtocol(): Void = {
+    let dir = freshDir("vault_cmd");
+    let _ = ensureLayout(dir);
+    let mockCmd = pathJoin(dir, "mock_cmd_provider.py");
+    writeExecutableScript(mockCmd, mockCommandProviderSource());
+
+    let cfg = VaultProviderConfig {
+        name: "op",
+        kind: VaultCommand,
+        enabled: true,
+        timeoutMs: 10000,
+        bwBin: "bw",
+        folders: Nil,
+        collections: Nil,
+        allowAll: false,
+        sessionEnv: "BW_SESSION",
+        sessionKeychainService: "",
+        sessionKeychainAccount: "",
+        command: mockCmd,
+        args: Nil,
+        env: Nil,
+        path: "",
+        keychainService: "",
+        keychainAccount: "",
+        keyEnv: "",
+        keyFile: "",
+    };
+
+    let prov = makeCommandSecretProvider(cfg);
+    match (prov.listMeta)() {
+        Err(e) -> panic("command listMeta failed: " + e),
+        Ok(Cons(m, Nil)) -> {
+            assert(m.id == "stripe-prod");
+            assert(m.provider == "op");
+            assert(m.label == "Stripe Production");
+            assert(m.fields == ["api_key", "webhook_secret"]);
+            assert(m.allowedHosts == ["*.stripe.com", "api.stripe.com"]);
+            assert(m.hasTotp)
+        },
+        Ok(_) -> panic("expected 1 command provider item"),
+    };
+    match (prov.getField)("stripe-prod", "api_key") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "sk_live_MOCK_CMD_999"),
+        Err(e) -> panic("command getField failed: " + e),
+    };
+    match (prov.getTotp)("stripe-prod") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "112233"),
+        Err(e) -> panic("command getTotp failed: " + e),
+    };
+    match (prov.getField)("stripe-prod", "missing") {
+        Err(e) -> assert(strContains(e, "field not found")),
+        Ok(_) -> panic("expected command provider error for missing field"),
+    };
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testCommandProviderJsonProtocol")
+}
+
+def testMultiProviderRegistryTomlToolsApiAndEnvIsolation(): Void = {
+    let dir = freshDir("vault_multi");
+    let _ = ensureLayout(dir);
+
+    let mockBw = pathJoin(dir, "mock_bw.py");
+    writeExecutableScript(mockBw, mockBwScriptSource());
+    let mockBwUnlocked = pathJoin(dir, "mock_bw_unlocked.sh");
+    writeExecutableScript(mockBwUnlocked, "#!/bin/sh\nBW_SESSION=VALID_MOCK_BW_SESSION_ABC exec \"" + mockBw + "\" \"$@\"\n");
+
+    let mockCmd = pathJoin(dir, "mock_cmd_provider.py");
+    writeExecutableScript(mockCmd, mockCommandProviderSource());
+
+    let localEnc = pathJoin(pathJoin(dir, "vault"), "local.enc");
+    let localKey = pathJoin(pathJoin(dir, "vault"), "local.key");
+
+    // 1. Write multi-provider loom.toml (`bitwarden` + `command` + `local`)
+    let toml = "provider = \"mock\"\n"
+        + "\n[vault]\n"
+        + "enabled = true\n"
+        + "default_provider = \"bw\"\n"
+        + "\n[[vault.providers]]\n"
+        + "name = \"bw\"\n"
+        + "kind = \"bitwarden\"\n"
+        + "bw_bin = \"" + mockBwUnlocked + "\"\n"
+        + "folder = \"Loom\"\n"
+        + "session_env = \"LOOM_TEST_UNSET_BW_SESSION\"\n"
+        + "session_keychain_service = \"\"\n"
+        + "\n[[vault.providers]]\n"
+        + "name = \"op\"\n"
+        + "kind = \"command\"\n"
+        + "command = \"" + mockCmd + "\"\n"
+        + "\n[[vault.providers]]\n"
+        + "name = \"local\"\n"
+        + "kind = \"local\"\n"
+        + "path = \"" + localEnc + "\"\n"
+        + "key_file = \"" + localKey + "\"\n"
+        + "key_env = \"\"\n";
+    let _ = writeFileAtomic(pathJoin(dir, "loom.toml"), toml);
+
+    let cfg = loadConfig(dir);
+    assert(cfg.vault.enabled);
+    assert(cfg.vault.defaultProvider == "bw");
+    assert(listLen(cfg.vault.providers) == 3);
+
+    // Seed one item into local encrypted vault via localVaultUpsertItem
+    let localCfg = match cfg.vault.providers {
+        Cons(_, Cons(_, Cons(lc, _))) -> lc,
+        _ -> panic("expected 3rd provider to be local"),
+    };
+    let _ = match localVaultUpsertItem(
+        localCfg,
+        "local-db",
+        "Local Postgres",
+        ["db.internal.local"],
+        [("username", "pgadmin"), ("password", "LOCAL_PG_SECRET_XYZ")],
+        ""
+    ) {
+        Ok(m) -> m,
+        Err(e) -> panic("seed local vault failed: " + e),
+    };
+
+    // 2. Multi-provider VaultRegistry routing & filtering
+    let reg = buildVaultRegistryForConfig(cfg);
+    let allDir = registryListDirectory(reg, "", "", "");
+    assert(listLen(allDir.providers) == 3);
+    assert(listLen(allDir.items) == 3);
+    assert(listAny(allDir.items, (m: SecretMeta) -> m.id == "bw/bw-item-github"));
+    assert(listAny(allDir.items, (m: SecretMeta) -> m.id == "op/stripe-prod"));
+    assert(listAny(allDir.items, (m: SecretMeta) -> m.id == "local/local-db"));
+
+    // Filter by host
+    let stripeOnly = registryListDirectory(reg, "", "checkout.stripe.com", "");
+    assert(listLen(stripeOnly.items) == 1);
+    assert(match stripeOnly.items { Cons(m, Nil) -> m.id == "op/stripe-prod", _ -> false });
+
+    // Route getField across all 3 providers + default_provider unqualified routing
+    match registryGetField(reg, "bw/bw-item-github", "password") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "BW_SECRET_PASSWORD_123"),
+        Err(e) -> panic("registry bw getField failed: " + e),
+    };
+    match registryGetField(reg, "bw-item-github", "username") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "bw-alice"),
+        Err(e) -> panic("registry default_provider unqualified getField failed: " + e),
+    };
+    match registryGetField(reg, "op/stripe-prod", "api_key") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "sk_live_MOCK_CMD_999"),
+        Err(e) -> panic("registry op getField failed: " + e),
+    };
+    match registryGetField(reg, "local/local-db", "password") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "LOCAL_PG_SECRET_XYZ"),
+        Err(e) -> panic("registry local getField failed: " + e),
+    };
+
+    // Phase 2/3 host-allowlist guarded retrieval
+    match registryGetFieldForHost(reg, "op/stripe-prod", "api_key", "https://api.stripe.com/v1/charges") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "sk_live_MOCK_CMD_999"),
+        Err(e) -> panic("allowed host retrieval failed: " + e),
+    };
+    match registryGetFieldForHost(reg, "op/stripe-prod", "api_key", "https://evil.example.com") {
+        Err(e) -> assert(strContains(e, "not allowed")),
+        Ok(_) -> panic("disallowed host retrieval MUST be rejected"),
+    };
+    match registryGetTotpForHost(reg, "bw/bw-item-github", "github.com") {
+        Ok(sv) -> assert(exposeSecretForHost(sv) == "654321"),
+        Err(e) -> panic("allowed host TOTP failed: " + e),
+    };
+    match registryGetTotpForHost(reg, "bw/bw-item-github", "never.example.com") {
+        Err(e) -> assert(strContains(e, "not allowed")),
+        Ok(_) -> panic("disallowed host TOTP MUST be rejected"),
+    };
+
+    // 3. Partial-failure isolation: one failing provider never hides healthy ones
+    let brokenProv = SecretProvider {
+        name: "broken",
+        kind: "bitwarden",
+        listMeta: () -> Err("bitwarden vault is locked"),
+        getField: (_, _) -> Err("locked"),
+        getTotp: (_) -> Err("locked"),
+    };
+    let okProv = SecretProvider {
+        name: "mem",
+        kind: "local",
+        listMeta: () -> Ok([SecretMeta {
+            id: "k1",
+            provider: "mem",
+            label: "In-Memory",
+            fields: ["token"],
+            allowedHosts: ["example.com"],
+            hasTotp: false,
+        }]),
+        getField: (_, _) -> Ok(makeSecretValue("MEM_SECRET_NEVER_IN_LIST")),
+        getTotp: (_) -> Err("no totp"),
+    };
+    let partialReg = newVaultRegistry([brokenProv, okProv], "");
+    let partialDir = registryListDirectory(partialReg, "", "", "");
+    assert(listLen(partialDir.items) == 1);
+    assert(listLen(partialDir.providers) == 2);
+    match registryListMeta(partialReg) {
+        Ok(Cons(m, Nil)) -> assert(m.id == "mem/k1"),
+        _ -> panic("expected healthy items from partial registry"),
+    };
+
+    // 4. Agent read-only tools: Router `vault_list` & Worker MCP `loom_vault_list` NEVER leak secrets!
+    let assertNoSecretsLeaked = (rawText: String, ctxLabel: String) -> {
+        assert(strContains(rawText, "bw/bw-item-github"));
+        assert(strContains(rawText, "op/stripe-prod"));
+        assert(strContains(rawText, "local/local-db"));
+        assert(!strContains(rawText, "BW_SECRET_PASSWORD_123"));
+        assert(!strContains(rawText, "BW_API_TOKEN_SECRET_456"));
+        assert(!strContains(rawText, "PERSONAL_BANK_SECRET_999"));
+        assert(!strContains(rawText, "sk_live_MOCK_CMD_999"));
+        assert(!strContains(rawText, "ACCIDENTAL_CMD_SECRET_MUST_BE_STRIPPED"));
+        assert(!strContains(rawText, "ACCIDENTAL_CMD_VALUE_MUST_BE_STRIPPED"));
+        assert(!strContains(rawText, "LOCAL_PG_SECRET_XYZ"));
+        assert(!strContains(rawText, "VALID_MOCK_BW_SESSION_ABC"));
+        assert(!strContains(rawText, "bw-alice"));
+        let _ = ctxLabel;
+        ()
+    };
+
+    let hub = newStandaloneHub();
+    let rOut = executeRouterToolDirectInSpace(
+        cfg, hub, "main", SourceInternal, None, None, 0, "vl1", "vault_list", VObj([]), 1000, None
+    );
+    assert(rOut.ok);
+    assertNoSecretsLeaked(rOut.output, "router vault_list");
+
+    // Verify `loom_vault_list` is advertised in workerMcpToolListValue()
+    let mcpToolsJson = jsonStringify(workerMcpToolListValue());
+    assert(strContains(mcpToolsJson, "\"loom_vault_list\""));
+
+    // Offline Worker MCP dispatch
+    let (wOut, wErr) = dispatchWorkerMcpToolWithForward(
+        dir, "loom_vault_list", VObj([]), 1000, (_, _, _) -> None
+    );
+    assert(!wErr);
+    assertNoSecretsLeaked(wOut, "worker loom_vault_list offline");
+
+    // 5. Local HTTP Vault API + live Worker MCP forwarding (`/api/worker/vault-list`, `/api/vault/*`)
+    let st = newWebState(dir, false);
+    let router = match buildWebRouter(st) {
+        Ok(r) -> r,
+        Err(e) -> panic("buildWebRouter failed: " + e),
+    };
+    let client = testClient(router);
+    let workerClient = testClientWithHeader(client, "X-Loom-Worker", st.workerToken);
+
+    // GET /api/vault/items returns strictly secret-free directory JSON
+    let rGet = testGet(client, "/api/vault/items");
+    assert(rGet.status == 200);
+    assertNoSecretsLeaked(rGet.bodyText, "GET /api/vault/items");
+
+    // POST /api/worker/vault-list works with X-Loom-Worker token & returns zero secrets
+    let rWApi = testPostJson(workerClient, "/api/worker/vault-list", "{}");
+    assert(rWApi.status == 200);
+    assertNoSecretsLeaked(rWApi.bodyText, "POST /api/worker/vault-list");
+
+    // POST /api/vault/local/items upserts encrypted item & echoes ONLY sanitized metadata
+    let upsertPayload = jsonStringify(VObj([
+        ("id", VStr("api-created")),
+        ("label", VStr("API Created Secret")),
+        ("allowed_hosts", VArr([VStr("https://api.service.dev/v1")])),
+        ("fields", VObj([("token", VStr("API_SECRET_SHOULD_NEVER_ECHO"))])),
+        ("totp_secret", VStr("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")),
+    ]));
+    let rUp = testPostJson(client, "/api/vault/local/items", upsertPayload);
+    assert(rUp.status == 200);
+    assert(strContains(rUp.bodyText, "api-created"));
+    assert(strContains(rUp.bodyText, "api.service.dev"));
+    assert(!strContains(rUp.bodyText, "API_SECRET_SHOULD_NEVER_ECHO"));
+    assert(!strContains(rUp.bodyText, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+
+    // DELETE /api/vault/local/items/api-created removes it cleanly
+    let rDel = testDelete(client, "/api/vault/local/items/api-created");
+    assert(rDel.status == 200);
+    match jsonParse(rDel.bodyText) {
+        Ok(delJson) -> assert(valBool(delJson, "deleted", false)),
+        Err(e) -> panic("DELETE /api/vault/local/items response not JSON: " + e),
+    };
+
+    // 6. Verify child env stripping actually removes BW_SESSION & configured vault envs
+    let dropVars = sensitiveVaultEnvVars(cfg.vault);
+    assert(listAny(dropVars, (v: String) -> v == "BW_SESSION"));
+    assert(listAny(dropVars, (v: String) -> v == "LOOM_TEST_UNSET_BW_SESSION"));
+    let childProbe = cmdEnv(
+        stripChildEnvVars(
+            stripSidraThreadEnv(command("/bin/sh", ["-c", "printf '%s|%s' \"$BW_SESSION\" \"$LOOM_TEST_UNSET_BW_SESSION\""])),
+            dropVars
+        ),
+        [("BW_SESSION", "MUST_BE_STRIPPED"), ("LOOM_TEST_UNSET_BW_SESSION", "ALSO_STRIPPED")]
+    );
+    match runTimeout(childProbe, 5000) {
+        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> assert(stdout == "|"),
+        _ -> panic("expected stripped child probe to succeed with empty vault envs"),
+    };
+
+    // 7. Shorthand single-provider `[vault]` and `enabled = false` decoding
+    let dirShort = freshDir("vault_short");
+    let _ = ensureLayout(dirShort);
+    let _ = writeFileAtomic(pathJoin(dirShort, "loom.toml"), "provider = \"mock\"\n\n[vault]\nprovider = \"local\"\n");
+    let cfgShort = loadConfig(dirShort);
+    assert(cfgShort.vault.enabled);
+    assert(listLen(cfgShort.vault.providers) == 1);
+    let _ = writeFileAtomic(pathJoin(dirShort, "loom.toml"), "provider = \"mock\"\n\n[vault]\nenabled = false\nprovider = \"local\"\n");
+    store.invalidateConfigCache(dirShort);
+    let cfgDis = loadConfig(dirShort);
+    assert(!cfgDis.vault.enabled);
+    assert(listLen(buildVaultRegistryForConfig(cfgDis).providers) == 0);
+    let _ = removeDirAll(dirShort);
+
+    let _ = removeDirAll(dir);
+    printLn("PASS: testMultiProviderRegistryTomlToolsApiAndEnvIsolation")
+}
+
+pub def main(): Void = {
+    testUriExtractionAndHostAllowlist();
+    testTotpRfc6238Vectors();
+    testLocalEncryptedVaultPersistenceAndTamperRejection();
+    testBitwardenMockCliScopeUriTotpAndLocked();
+    testCommandProviderJsonProtocol();
+    testMultiProviderRegistryTomlToolsApiAndEnvIsolation();
+    printLn("ALL VAULT TESTS PASSED")
+}
