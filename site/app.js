@@ -1,883 +1,600 @@
 /* ==========================================================================
-   Loom Homepage — Kinetic Living Loom Canvas + Warp Spine Runtime
-   Strictly flat: zero gradients, zero shadows, zero blur.
+   Loom — loomd.dev runtime
+   Theme, copy, reveal and the paradigm walkthrough. No dependencies.
+   Every animated property is transform / opacity; the walkthrough's clock
+   only advances while it is on screen and the tab is visible.
    ========================================================================== */
 (function () {
   'use strict';
 
-  var prefersReducedMotion =
-    window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var root = document.documentElement;
+  var reduceMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  var reduced = !!(reduceMQ && reduceMQ.matches);
 
-  /* ------------------------------------------------------------------------
-     1. Theme Toggle (Dark-First, Persisted, Syncs Screenshots + Canvas)
-     ------------------------------------------------------------------------ */
-  var rootEl = document.documentElement;
-  var themeToggleBtn = document.getElementById('theme-toggle');
-  var themeLabel = document.getElementById('theme-label');
-  var themeMetaTag = document.querySelector('meta[name="theme-color"]');
-  var palette = {};
+  function $(sel, ctx) { return (ctx || document).querySelector(sel); }
+  function $$(sel, ctx) { return Array.prototype.slice.call((ctx || document).querySelectorAll(sel)); }
 
-  function readPalette() {
-    var cs = getComputedStyle(rootEl);
-    palette = {
-      bg: cs.getPropertyValue('--bg').trim() || '#0A0A0C',
-      line: cs.getPropertyValue('--line').trim() || 'rgba(255, 255, 255, 0.08)',
-      lineStrong: cs.getPropertyValue('--line-strong').trim() || 'rgba(255, 255, 255, 0.14)',
-      spine: cs.getPropertyValue('--spine').trim() || 'rgba(255, 255, 255, 0.11)',
-      ink: cs.getPropertyValue('--ink').trim() || '#F5F5F7',
-      ink2: cs.getPropertyValue('--ink-2').trim() || '#A1A1AA',
-      ink3: cs.getPropertyValue('--ink-3').trim() || '#71717A',
-      run: cs.getPropertyValue('--sig-run').trim() || '#38BDF8',
-      done: cs.getPropertyValue('--sig-done').trim() || '#22C55E',
-      warn: cs.getPropertyValue('--sig-warn').trim() || '#F59E0B'
-    };
-  }
+  /* ---------------------------------------------------------------- Theme */
 
-  function applyShotTheme(theme) {
-    document.querySelectorAll('.shot img').forEach(function (img) {
-      var src = img.dataset[theme];
-      if (!src) return;
-      if (img.getAttribute('src') !== src) img.setAttribute('src', src);
-      if (img.parentElement && img.parentElement.tagName === 'A') {
-        img.parentElement.setAttribute('href', src);
-      }
-    });
+  var themeBtn = $('#theme-toggle');
+  var themeMeta = $('meta[name="theme-color"]');
+
+  function storedTheme() {
+    try {
+      var t = localStorage.getItem('loom-theme');
+      return t === 'light' || t === 'dark' ? t : null;
+    } catch (e) { return null; }
   }
 
   function applyTheme(theme, persist) {
-    var resolved = theme === 'light' ? 'light' : 'dark';
-    rootEl.setAttribute('data-theme', resolved);
-    if (themeLabel) themeLabel.textContent = resolved === 'light' ? 'Light' : 'Dark';
-    if (themeToggleBtn) {
-      themeToggleBtn.setAttribute('aria-pressed', resolved === 'light' ? 'true' : 'false');
-      themeToggleBtn.setAttribute(
-        'aria-label',
-        resolved === 'light' ? 'Switch to dark theme' : 'Switch to light theme'
-      );
-    }
-    if (themeMetaTag) {
-      themeMetaTag.setAttribute('content', resolved === 'light' ? '#FFFFFF' : '#0A0A0C');
-    }
-    applyShotTheme(resolved);
-    readPalette();
-    if (persist) {
-      try { localStorage.setItem('loom-theme', resolved); } catch (e) {}
-    }
+    var t = theme === 'light' ? 'light' : 'dark';
+    root.setAttribute('data-theme', t);
+    if (themeMeta) themeMeta.setAttribute('content', t === 'light' ? '#FAFAF9' : '#0B0B0C');
+    if (themeBtn) themeBtn.setAttribute('aria-label', t === 'light' ? 'Switch to dark theme' : 'Switch to light theme');
+    $$('.shot img').forEach(function (img) {
+      var src = img.getAttribute('data-' + t);
+      if (!src) return;
+      if (img.getAttribute('src') !== src) img.setAttribute('src', src);
+      if (img.parentElement && img.parentElement.tagName === 'A') img.parentElement.setAttribute('href', src);
+    });
+    if (persist) { try { localStorage.setItem('loom-theme', t); } catch (e) {} }
   }
 
-  applyTheme(rootEl.getAttribute('data-theme') || 'dark', false);
+  applyTheme(root.getAttribute('data-theme'), false);
 
-  if (themeToggleBtn) {
-    themeToggleBtn.addEventListener('click', function () {
-      var next = rootEl.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-      applyTheme(next, true);
-      drawSim();
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      applyTheme(root.getAttribute('data-theme') === 'light' ? 'dark' : 'light', true);
+    });
+  }
+  if (window.matchMedia) {
+    var schemeMQ = window.matchMedia('(prefers-color-scheme: light)');
+    var onScheme = function (e) { if (!storedTheme()) applyTheme(e.matches ? 'light' : 'dark', false); };
+    if (schemeMQ.addEventListener) schemeMQ.addEventListener('change', onScheme);
+  }
+
+  /* ---------------------------------------------------------------- Copy */
+
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy') ? resolve() : reject(); } catch (e) { reject(e); }
+      document.body.removeChild(ta);
     });
   }
 
-  document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
-    var resetTimer = null;
+  $$('[data-copy]').forEach(function (btn) {
+    var timer = 0;
     btn.addEventListener('click', function () {
-      var target = document.getElementById(btn.getAttribute('data-copy-target'));
-      var text = target ? (target.textContent || '').trim() : '';
-      if (!text) return;
-      function markCopied() {
-        clearTimeout(resetTimer);
-        btn.textContent = 'Copied';
-        btn.setAttribute('data-copied', '1');
-        resetTimer = setTimeout(function () {
-          btn.textContent = 'Copy';
-          btn.removeAttribute('data-copied');
-        }, 1600);
-      }
-      function fallbackCopy() {
-        try {
-          var ta = document.createElement('textarea');
-          ta.value = text;
-          ta.setAttribute('readonly', '');
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          var ok = document.execCommand('copy');
-          document.body.removeChild(ta);
-          if (ok) markCopied();
-        } catch (e) {}
-      }
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard.writeText(text).then(markCopied, fallbackCopy);
-      } else {
-        fallbackCopy();
-      }
+      var src = document.getElementById(btn.getAttribute('data-copy'));
+      if (!src) return;
+      copyText(src.textContent.trim()).then(function () {
+        btn.classList.add('is-copied');
+        btn.setAttribute('aria-label', 'Copied to clipboard');
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          btn.classList.remove('is-copied');
+          btn.setAttribute('aria-label', 'Copy install command');
+        }, 1800);
+      }, function () {});
     });
   });
 
-  /* ------------------------------------------------------------------------
-     2. HERO KINETIC "LIVING LOOM" CANVAS (1:1 Isotropic, 60fps, Strictly Flat)
-     ------------------------------------------------------------------------ */
-  var stageEl = document.getElementById('loom-stage');
-  var canvas = document.getElementById('loom-canvas');
-  var hintEl = document.getElementById('loom-hint');
+  /* ---------------------------------------------------------------- Topbar */
 
-  var LANES = [
-    { frac: 0.16, name: 'claude' },
-    { frac: 0.33, name: 'codex' },
-    { frac: 0.67, name: 'gemini' },
-    { frac: 0.84, name: 'pi' }
+  var topbar = $('#topbar');
+  var sentinel = $('.top-sentinel');
+  if (topbar && sentinel && 'IntersectionObserver' in window) {
+    new IntersectionObserver(function (entries) {
+      topbar.classList.toggle('is-scrolled', !entries[0].isIntersecting);
+    }).observe(sentinel);
+  }
+
+  /* ---------------------------------------------------------------- Reveal */
+
+  var revealEls = $$('[data-reveal]');
+  if (reduced || !('IntersectionObserver' in window)) {
+    revealEls.forEach(function (el) { el.classList.add('is-in'); });
+  } else {
+    var revealIO = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        entry.target.classList.add('is-in');
+        revealIO.unobserve(entry.target);
+      });
+    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
+    revealEls.forEach(function (el) { revealIO.observe(el); });
+  }
+
+  /* ==================================================================
+     Paradigm walkthrough
+     One chat stream that is never cleared (the point), a fleet of
+     isolated workers, Topics that keep counting, and a blind-fill Vault.
+     ================================================================== */
+
+  var stage = $('#stage');
+  if (!stage) return;
+
+  var chatList = $('#chat-list', stage);
+  var inputBox = $('.chat-input', stage);
+  var inputText = $('#chat-input-text', stage);
+  var msgCountEl = $('#msg-count', stage);
+  var workerCountEl = $('#worker-count', stage);
+  var captionEl = $('#stage-caption', stage);
+  var playBtn = $('#stage-play', stage);
+  var panel = $('#stage-body', stage);
+  var tabs = $$('.stage-tab', stage);
+  var bars = tabs.map(function (t) { return $('.tab-bar i', t); });
+  var vaultBlock = $('.block-vault', stage);
+  var vaultField = $('#vault-field', stage);
+  var vaultNote = $('#vault-note', stage);
+  var vaultDest = $('.vault-dest', stage);
+
+  var lanes = $$('.lane', stage).map(function (el) {
+    return {
+      el: el,
+      dot: $('.lane-dot', el),
+      engine: $('.lane-engine', el),
+      title: $('.lane-title', el),
+      path: $('.lane-path', el),
+      status: $('.lane-status', el),
+      fill: $('.lane-fill', el),
+      topic: null
+    };
+  });
+  var topics = {};
+  $$('.topic', stage).forEach(function (el) {
+    topics[el.getAttribute('data-topic')] = { el: el, n: $('.topic-n b', el), count: parseInt($('.topic-n b', el).textContent, 10) || 0 };
+  });
+
+  var LOCK_SVG = '<svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><rect x="2.2" y="5.2" width="7.6" height="5.3" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4 5.2V3.9a2 2 0 0 1 4 0v1.3" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
+
+  var msgCount = 18402;
+  var clockMin = 9 * 60 + 14;
+  var cycle = 0;
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+  function nextTime() {
+    clockMin += 1 + ((msgCount * 7) % 3);
+    var h = Math.floor(clockMin / 60) % 24;
+    var m = clockMin % 60;
+    return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+  }
+  function ref(state, label) {
+    return '<span class="ref"><i class="dot dot-' + state + '"></i>' + esc(label) + '</span>';
+  }
+
+  /* ---- chat stream: append with a FLIP slide so only transforms animate */
+
+  function pushNode(li) {
+    chatList.appendChild(li);
+    msgCount += 1;
+    msgCountEl.textContent = msgCount.toLocaleString('en-US');
+    if (!reduced) {
+      var h = li.offsetHeight + 16;
+      li.classList.add('is-entering');
+      chatList.style.transition = 'none';
+      chatList.style.transform = 'translate3d(0,' + h + 'px,0)';
+      void chatList.offsetHeight;
+      chatList.style.transition = '';
+      chatList.style.transform = '';
+      requestAnimationFrame(function () { li.classList.remove('is-entering'); });
+    }
+    while (chatList.children.length > 14) chatList.removeChild(chatList.firstElementChild);
+    return li;
+  }
+
+  function userMsg(text) {
+    var li = document.createElement('li');
+    li.className = 'msg msg-user';
+    li.innerHTML = '<p>' + esc(text) + '</p>';
+    return pushNode(li);
+  }
+
+  function loomMsg(html, topic, extra) {
+    var li = document.createElement('li');
+    li.className = 'msg msg-loom';
+    li.innerHTML =
+      '<div class="msg-meta"><span class="msg-name">Loom</span><span class="msg-time">' + nextTime() + '</span>' +
+      (topic ? '<span class="msg-topic">↳ ' + esc(topic) + '</span>' : '') + '</div>' +
+      '<p>' + html + '</p>' + (extra || '');
+    return pushNode(li);
+  }
+
+  function setInput(text) {
+    inputText.textContent = text || 'Message Loom…';
+    inputText.setAttribute('data-empty', text ? 'false' : 'true');
+    inputText.setAttribute('data-typing', text ? 'true' : 'false');
+    inputBox.classList.toggle('has-text', !!text);
+  }
+
+  /* ---- fleet */
+
+  function runningCount() {
+    var n = 0;
+    lanes.forEach(function (l) { if (l.el.getAttribute('data-state') === 'run') n += 1; });
+    workerCountEl.textContent = String(n);
+  }
+
+  function setLane(i, o) {
+    var l = lanes[i];
+    if (o.engine != null) l.engine.textContent = o.engine;
+    if (o.title != null) l.title.textContent = o.title;
+    if (o.path != null) l.path.textContent = o.path;
+    if (o.topic != null) l.topic = o.topic;
+    if (o.state) {
+      l.el.setAttribute('data-state', o.state);
+      if (o.status == null) {
+        o.status = { run: 'running', done: 'done', warn: 'needs you', idle: '' }[o.state];
+      }
+    }
+    if (o.status != null) l.status.textContent = o.status;
+    if (o.progress != null) {
+      if (o.instant) l.fill.style.transition = 'none';
+      l.fill.style.transform = 'scaleX(' + o.progress + ')';
+      if (o.instant) { void l.fill.offsetWidth; l.fill.style.transition = ''; }
+    }
+    runningCount();
+  }
+
+  function clearLanes(instant) {
+    lanes.forEach(function (l, i) { setLane(i, { state: 'idle', progress: 0, instant: instant }); });
+  }
+
+  function bumpTopic(name) {
+    var t = topics[name];
+    if (!t) return;
+    t.count += 1;
+    t.n.textContent = String(t.count);
+    t.el.classList.remove('is-hit');
+    void t.el.offsetWidth;
+    t.el.classList.add('is-hit');
+  }
+
+  function fly(fromEl, toEl, done) {
+    if (reduced || !fromEl || !toEl || !fromEl.animate) { done(); return; }
+    var s = stage.getBoundingClientRect();
+    var a = fromEl.getBoundingClientRect();
+    var b = toEl.getBoundingClientRect();
+    var x0 = a.left - s.left + a.width / 2 - 3.5;
+    var y0 = a.top - s.top + a.height / 2 - 3.5;
+    var x1 = b.left - s.left + b.width / 2 - 3.5;
+    var y1 = b.top - s.top + b.height / 2 - 3.5;
+    var mx = x0 + (x1 - x0) * 0.5;
+    var my = Math.min(y0, y1) + (Math.max(y0, y1) - Math.min(y0, y1)) * 0.35;
+    var dot = document.createElement('i');
+    dot.className = 'fly-dot';
+    stage.appendChild(dot);
+    var anim = dot.animate([
+      { transform: 'translate3d(' + x0 + 'px,' + y0 + 'px,0) scale(0.6)', opacity: 0 },
+      { transform: 'translate3d(' + mx + 'px,' + my + 'px,0) scale(1)', opacity: 1, offset: 0.45 },
+      { transform: 'translate3d(' + x1 + 'px,' + y1 + 'px,0) scale(0.7)', opacity: 1 }
+    ], { duration: 760, easing: 'cubic-bezier(0.55, 0, 0.25, 1)', fill: 'forwards' });
+    anim.onfinish = function () { dot.remove(); done(); };
+    anim.oncancel = function () { dot.remove(); };
+  }
+
+  function finishLane(i) {
+    var l = lanes[i];
+    setLane(i, { state: 'done', progress: 1 });
+    var t = topics[l.topic];
+    fly(l.dot, t && $('.topic-n', t.el), function () { bumpTopic(l.topic); });
+  }
+
+  function setVault(state, field, note) {
+    vaultBlock.setAttribute('data-vault', state);
+    if (field != null) vaultField.textContent = field;
+    if (note != null && vaultNote.textContent !== note) {
+      if (reduced) { vaultNote.textContent = note; return; }
+      vaultNote.classList.add('is-swap');
+      setTimeout(function () { vaultNote.textContent = note; vaultNote.classList.remove('is-swap'); }, 220);
+    }
+  }
+  var VAULT_IDLE_NOTE = 'Secrets are injected host-side. Agents only ever see a reference.';
+
+  /* ---- script builder: absolute-time steps on a pausable clock */
+
+  var CHAR_MS = 26;
+
+  function laneDef(base) {
+    return function (extra) {
+      var o = {};
+      var k;
+      for (k in base) o[k] = base[k];
+      for (k in extra) o[k] = extra[k];
+      return o;
+    };
+  }
+  var LANE_CLAUDE = laneDef({ engine: 'claude', title: 'Fix iOS scroll jump', path: '~/.loom/workspaces/t-1182', topic: 'ios-scroll' });
+  var LANE_CODEX = laneDef({ engine: 'codex', title: 'Batch API queries', path: '~/.loom/workspaces/t-1183', topic: 'api-latency' });
+  var LANE_GEMINI = laneDef({ engine: 'gemini', title: 'Review codex’s PR #412', path: '~/.loom/workspaces/t-1184', topic: 'api-latency' });
+
+  function Script() { this.t = 0; this.steps = []; }
+  Script.prototype.wait = function (ms) { this.t += ms; return this; };
+  Script.prototype.run = function (fn) { this.steps.push({ at: this.t, fn: fn }); return this; };
+  Script.prototype.say = function (text) {
+    var self = this;
+    if (!reduced) {
+      for (var i = 1; i <= text.length; i += 1) {
+        (function (n) { self.steps.push({ at: self.t + n * CHAR_MS, fn: function () { setInput(text.slice(0, n)); } }); })(i);
+      }
+      this.t += text.length * CHAR_MS + 260;
+    }
+    return this.run(function () { setInput(''); userMsg(text); });
+  };
+
+  var VARIANTS = [
+    {
+      ask1: 'Fix the scroll jump on iOS.',
+      ask2: 'And get API p95 under 200 ms.',
+      ask3: 'What did we pick for rollouts back in March?',
+      recall: '5% canary, auto-rollback above 200 ms. <span class="sub">Same thread — that was 3 months ago.</span>'
+    },
+    {
+      ask1: 'The iOS list still jumps on load — again?',
+      ask2: 'Also shave the API p95 a bit more.',
+      ask3: 'Remind me why we dropped the Redis cache?',
+      recall: 'Cold-start misses doubled p99 in October. <span class="sub">Still right here in the thread.</span>'
+    }
   ];
-  var TASK_TAGS = ['trace', 'patch', 'tests', 'review', 'bench', 'canary'];
-  var MAIN_FRAC = 0.50;
 
-  var sim = {
-    w: 0,
-    h: 0,
-    dpr: 1,
-    scaleX: 1,
-    scaleY: 1,
-    seeded: false,
-    scrollOffset: 0,
-    clock: 0,
-    forks: [],
-    mainPulses: [],
-    rings: [],
-    nextSpawnAt: 1.1,
-    userForkCount: 0,
-    gatesReleased: 0,
-    laneCursor: 0,
-    tagCursor: 0,
-    hoverGate: null,
-    hintTouched: false
-  };
-
-  function px(v) {
-    return Math.round(v) + 0.5;
-  }
-
-  function isCompact(w) {
-    return w < 560;
-  }
-
-  function getLeftMargin(w) {
-    return isCompact(w) ? 62 : 82;
-  }
-
-  function updateDefaultHint() {
-    if (!hintEl || sim.hintTouched) return;
-    hintEl.textContent = isCompact(sim.w || window.innerWidth)
-      ? 'Tap to fork a task · tap amber to approve'
-      : 'Click to fork a task · click amber to approve';
-  }
-
-  /**
-   * Synchronize canvas backing store to exact CSS bounding rect * DPR.
-   * Safe to invoke from ResizeObserver, window events, and every draw frame.
-   */
-  function syncCanvasSize() {
-    if (!stageEl || !canvas) return false;
-    var rect = canvas.getBoundingClientRect();
-    var cssW = rect.width;
-    var cssH = rect.height;
-    if (cssW < 10 || cssH < 10) return false;
-
-    var dpr = Math.min(window.devicePixelRatio || 1, 3);
-    var backingW = Math.max(1, Math.round(cssW * dpr));
-    var backingH = Math.max(1, Math.round(cssH * dpr));
-
-    var changed =
-      canvas.width !== backingW ||
-      canvas.height !== backingH ||
-      Math.abs(sim.w - cssW) > 0.5 ||
-      Math.abs(sim.h - cssH) > 0.5;
-
-    if (!changed) return false;
-
-    var prevW = sim.w;
-    var prevLeft = prevW > 0 ? getLeftMargin(prevW) : getLeftMargin(cssW);
-    var nextLeft = getLeftMargin(cssW);
-
-    canvas.width = backingW;
-    canvas.height = backingH;
-
-    sim.w = cssW;
-    sim.h = cssH;
-    sim.dpr = dpr;
-    sim.scaleX = backingW / cssW;
-    sim.scaleY = backingH / cssH;
-
-    if (sim.seeded && prevW > prevLeft + 20 && cssW > nextLeft + 20) {
-      var prevPlot = prevW - prevLeft;
-      var nextPlot = cssW - nextLeft;
-      var ratio = nextPlot / prevPlot;
-      for (var i = 0; i < sim.forks.length; i++) {
-        var f = sim.forks[i];
-        f.startX = nextLeft + (f.startX - prevLeft) * ratio;
-        f.span = f.span * ratio;
+  var SCENES = [
+    {
+      duration: 9200,
+      caption: 'Every idea lands in the same endless thread — a bug, a hunch, a question from three months ago. Loom answers at once, forks the work, and never blocks you.',
+      snapshot: function () { clearLanes(true); setVault('idle', 'empty', VAULT_IDLE_NOTE); },
+      build: function (s, v) {
+        s.wait(400).say(v.ask1)
+          .wait(420).run(function () { setLane(0, LANE_CLAUDE({ state: 'run', progress: 0.08 })); })
+          .wait(260).run(function () { loomMsg('On it — forked ' + ref('run', 'claude') + ' in its own workspace. Keep going.', 'ios-scroll'); })
+          .wait(640).say(v.ask2)
+          .wait(380).run(function () { setLane(1, LANE_CODEX({ state: 'run', progress: 0.06 })); setLane(0, { progress: 0.22 }); })
+          .wait(260).run(function () { loomMsg('Second worker started. Nothing waits on anything.', 'api-latency'); })
+          .wait(640).say(v.ask3)
+          .wait(300).run(function () { setLane(0, { progress: 0.34 }); setLane(1, { progress: 0.2 }); })
+          .wait(260).run(function () { loomMsg(v.recall); });
       }
-      for (var j = 0; j < sim.mainPulses.length; j++) {
-        var p = sim.mainPulses[j];
-        p.x = nextLeft + (p.x - prevLeft) * ratio;
+    },
+    {
+      duration: 8200,
+      caption: 'Each request becomes an isolated CLI worker in its own workspace — Claude Code, Codex and Gemini side by side, one even reviewing another’s pull request.',
+      snapshot: function () {
+        setVault('idle', 'empty', VAULT_IDLE_NOTE);
+        var instant = lanes[0].el.getAttribute('data-state') !== 'run';
+        setLane(0, LANE_CLAUDE({ state: 'run', progress: 0.36, instant: instant }));
+        setLane(1, LANE_CODEX({ state: 'run', progress: 0.22, instant: instant }));
+        setLane(2, { state: 'idle', progress: 0, instant: true });
+      },
+      build: function (s) {
+        s.wait(500).run(function () { setLane(2, LANE_GEMINI({ state: 'run', progress: 0.12 })); })
+          .wait(500).run(function () {
+            loomMsg(ref('run', 'gemini') + ' is reviewing codex’s patch while both keep working.', 'api-latency');
+          })
+          .wait(600).run(function () { setLane(0, { progress: 0.52 }); setLane(1, { progress: 0.4 }); setLane(2, { progress: 0.36 }); })
+          .wait(1700).run(function () { setLane(0, { progress: 0.7 }); setLane(1, { progress: 0.6 }); setLane(2, { progress: 0.62 }); })
+          .wait(1700).run(function () { setLane(0, { progress: 0.86 }); setLane(1, { progress: 0.78 }); setLane(2, { progress: 0.9 }); });
+      }
+    },
+    {
+      duration: 9400,
+      caption: 'Finished runs file themselves into lightweight Topics and hand their context forward. A decision card appears only when your judgment actually matters.',
+      snapshot: function () {
+        setVault('idle', 'empty', VAULT_IDLE_NOTE);
+        var instant = lanes[2].el.getAttribute('data-state') !== 'run';
+        setLane(0, LANE_CLAUDE({ state: 'run', progress: 0.86, instant: instant }));
+        setLane(1, LANE_CODEX({ state: 'run', progress: 0.78, instant: instant }));
+        setLane(2, LANE_GEMINI({ state: 'run', progress: 0.9, instant: instant }));
+      },
+      build: function (s) {
+        var card = null;
+        s.wait(500).run(function () { finishLane(0); })
+          .wait(500).run(function () { loomMsg(ref('done', 'Scroll fix') + ' passed on iPhone. New rows keep your place.', 'ios-scroll'); })
+          .wait(900).run(function () { finishLane(2); })
+          .wait(700).run(function () { setLane(1, { state: 'warn', progress: 1 }); })
+          .wait(300).run(function () {
+            card = loomMsg(
+              ref('done', 'API batch') + ' cut p95 from 480 to 160 ms. Roll out?',
+              'api-latency',
+              '<div class="decide"><div class="opt"><i class="radio"></i><span>Start with 5% of traffic</span><em>Recommended</em></div>' +
+              '<div class="opt"><i class="radio"></i><span>Hold for review</span></div></div>'
+            );
+          })
+          .wait(1700).run(function () {
+            if (!card) return;
+            var d = $('.decide', card);
+            $('.opt', d).classList.add('is-chosen');
+            d.classList.add('is-settled');
+          })
+          .wait(500).run(function () { finishLane(1); })
+          .wait(500).run(function () { loomMsg('5% canary is live. Auto-rollback armed above 200 ms.', 'api-latency'); })
+          .wait(1400).run(function () { clearLanes(false); });
+      }
+    },
+    {
+      duration: 9600,
+      caption: 'When an agent needs a credential, the local encrypted Vault blind-fills it host-side. The secret never appears in plaintext — not in the chat, not in the agent’s context.',
+      snapshot: function () {
+        clearLanes(false);
+        setVault('idle', 'empty', VAULT_IDLE_NOTE);
+      },
+      build: function (s) {
+        var card = null;
+        var secret = '••••••••••••••••••••••••';
+        s.wait(450).run(function () { setLane(0, { engine: 'codex', title: 'Publish release v0.9', path: '~/.loom/workspaces/t-1185', topic: 'release', state: 'warn', status: 'needs secret', progress: 0.42, instant: true }); })
+          .wait(450).run(function () {
+            card = loomMsg(
+              ref('warn', 'Release') + ' needs a GitHub token to publish.',
+              'release',
+              '<div class="secret"><span class="secret-label">GITHUB_TOKEN</span>' +
+              '<div class="secret-field"><span class="secret-val">Paste secret…</span><span class="secret-lock">' + LOCK_SVG + 'Encrypted locally</span></div></div>'
+            );
+          })
+          .wait(700);
+        var steps = 12;
+        for (var i = 1; i <= steps; i += 1) {
+          (function (n) {
+            s.wait(reduced ? 0 : 55).run(function () {
+              var dots = secret.slice(0, Math.round(secret.length * n / steps));
+              if (card) {
+                var f = $('.secret-field', card);
+                f.classList.add('is-filled');
+                $('.secret-val', f).textContent = dots;
+              }
+              setVault('filling', dots);
+            });
+          })(i);
+        }
+        s.wait(400).run(function () {
+          if (card) {
+            $('.secret', card).classList.add('is-sealed');
+            $('.secret-lock', card).innerHTML = LOCK_SVG + 'Saved to Vault';
+          }
+          setVault('sealed', secret, 'Sealed in the local Vault. The agent receives only vault:github/token.');
+        })
+          .wait(900).run(function () {
+            setVault('injected', null, 'Injected host-side into codex’s request. Plaintext never entered its context.');
+            setLane(0, { state: 'run', progress: 0.72 });
+          })
+          .wait(1500).run(function () { finishLane(0); })
+          .wait(500).run(function () { loomMsg(ref('done', 'Release') + ' v0.9 published. Token never left the Vault.', 'release'); })
+          .wait(1500).run(function () { clearLanes(false); setVault('idle', 'empty', VAULT_IDLE_NOTE); });
       }
     }
+  ];
 
-    updateDefaultHint();
-    return true;
+  /* ---- clock */
+
+  var scene = 0;
+  var steps = [];
+  var stepIdx = 0;
+  var elapsed = 0;
+  var duration = 1;
+  var visible = false;
+  var userPaused = reduced;
+  var rafId = 0;
+  var lastTs = 0;
+  var captionTimer = 0;
+
+  function setCaption(text) {
+    if (reduced) { captionEl.textContent = text; return; }
+    captionEl.classList.add('is-swap');
+    clearTimeout(captionTimer);
+    captionTimer = setTimeout(function () {
+      captionEl.textContent = text;
+      captionEl.classList.remove('is-swap');
+    }, 200);
   }
 
-  function createFork(opts) {
-    var w = sim.w || 1140;
-    var left = getLeftMargin(w);
-    var plotW = Math.max(160, w - left);
-    var laneIdx = typeof opts.lane === 'number' ? opts.lane : (sim.laneCursor++ % LANES.length);
-    var tag = opts.tag || TASK_TAGS[sim.tagCursor++ % TASK_TAGS.length];
-    var defaultSpan = isCompact(w)
-      ? Math.min(130, plotW * (0.34 + Math.random() * 0.14))
-      : Math.min(280, plotW * (0.20 + Math.random() * 0.08));
-    var span = typeof opts.span === 'number' ? opts.span : defaultSpan;
-    var startX =
-      typeof opts.startX === 'number'
-        ? opts.startX
-        : left + plotW * (0.16 + Math.random() * 0.48);
-
-    return {
-      lane: laneIdx,
-      label: LANES[laneIdx].name,
-      tag: tag,
-      startX: startX,
-      span: span,
-      progress: typeof opts.progress === 'number' ? opts.progress : 0,
-      speed: opts.speed || (0.21 + Math.random() * 0.07),
-      hasDecision: Boolean(opts.hasDecision),
-      decisionAt: opts.decisionAt || 0.54,
-      decisionTimer: opts.decisionTimer || 0,
-      decisionDuration: 6.2,
-      decisionResolved: Boolean(opts.decisionResolved),
-      mergeProgress: typeof opts.mergeProgress === 'number' ? opts.mergeProgress : 0,
-      state: opts.state || 'running',
-      ageAfterMerge: opts.ageAfterMerge || 0
-    };
+  function setBars() {
+    bars.forEach(function (b, i) {
+      var p = i < scene ? 1 : i === scene ? Math.min(1, elapsed / duration) : 0;
+      b.style.transform = 'scaleX(' + p.toFixed(4) + ')';
+    });
   }
 
-  function seedSimulation() {
-    var w = sim.w || 1140;
-    var left = getLeftMargin(w);
-    var plotW = Math.max(180, w - left);
-    var compact = isCompact(w);
+  function goScene(i, fromUser) {
+    // Jumping mid-scene: land the rest of the current beat first so the
+    // conversation stays coherent (the thread never loses a message).
+    while (stepIdx < steps.length) steps[stepIdx++].fn();
+    $$('.fly-dot', stage).forEach(function (d) { d.remove(); });
+    if (i === 0 && scene === SCENES.length - 1 && !fromUser) cycle += 1;
+    scene = i;
+    stage.setAttribute('data-scene', String(i));
+    panel.setAttribute('aria-labelledby', 'tab-' + i);
+    tabs.forEach(function (t, k) {
+      t.setAttribute('aria-selected', k === i ? 'true' : 'false');
+      t.setAttribute('tabindex', k === i ? '0' : '-1');
+    });
+    setInput('');
+    var def = SCENES[i];
+    setCaption(def.caption);
+    def.snapshot();
+    var s = new Script();
+    def.build(s, VARIANTS[cycle % VARIANTS.length]);
+    steps = s.steps.sort(function (a, b) { return a.at - b.at; });
+    stepIdx = 0;
+    elapsed = 0;
+    duration = def.duration;
+    if (reduced) {
+      // Static, complete states: apply the whole scene at once.
+      while (stepIdx < steps.length) steps[stepIdx++].fn();
+    }
+    setBars();
+  }
 
-    sim.forks = [];
-    sim.mainPulses = [];
-    sim.rings = [];
-    sim.seeded = true;
-
-    if (compact) {
-      /* Curated compact weave for 390px phones — balanced, readable, zero overlap */
-      sim.forks.push(createFork({
-        lane: 0,
-        tag: 'trace',
-        startX: left + plotW * 0.10,
-        span: plotW * 0.27,
-        progress: 1,
-        mergeProgress: 1,
-        state: 'merged',
-        ageAfterMerge: 0.5
-      }));
-      sim.forks.push(createFork({
-        lane: 1,
-        tag: 'canary',
-        startX: left + plotW * 0.25,
-        span: plotW * 0.44,
-        progress: 0.56,
-        hasDecision: true,
-        decisionAt: 0.56,
-        state: 'decision'
-      }));
-      sim.forks.push(createFork({
-        lane: 2,
-        tag: 'patch',
-        startX: left + plotW * 0.14,
-        span: plotW * 0.42,
-        progress: 0.68,
-        state: 'running'
-      }));
-      sim.forks.push(createFork({
-        lane: 3,
-        tag: 'tests',
-        startX: left + plotW * 0.48,
-        span: plotW * 0.38,
-        progress: 0.46,
-        state: 'running'
-      }));
+  function tick(ts) {
+    rafId = 0;
+    if (!visible || userPaused) return;
+    var dt = lastTs ? Math.min(200, ts - lastTs) : 16;
+    lastTs = ts;
+    elapsed += dt;
+    while (stepIdx < steps.length && steps[stepIdx].at <= elapsed) steps[stepIdx++].fn();
+    if (elapsed >= duration) {
+      goScene((scene + 1) % SCENES.length, false);
     } else {
-      /* Rich multi-lane weave for desktop viewports */
-      sim.forks.push(createFork({
-        lane: 0,
-        tag: 'trace',
-        startX: left + plotW * 0.04,
-        span: plotW * 0.22,
-        progress: 1,
-        mergeProgress: 1,
-        state: 'merged',
-        ageAfterMerge: 0.4
-      }));
-      sim.forks.push(createFork({
-        lane: 2,
-        tag: 'patch',
-        startX: left + plotW * 0.15,
-        span: plotW * 0.25,
-        progress: 0.66,
-        state: 'running'
-      }));
-      sim.forks.push(createFork({
-        lane: 1,
-        tag: 'canary',
-        startX: left + plotW * 0.32,
-        span: plotW * 0.26,
-        progress: 0.54,
-        hasDecision: true,
-        decisionAt: 0.54,
-        state: 'decision'
-      }));
-      sim.forks.push(createFork({
-        lane: 3,
-        tag: 'tests',
-        startX: left + plotW * 0.52,
-        span: plotW * 0.22,
-        progress: 0.44,
-        state: 'running'
-      }));
-      sim.forks.push(createFork({
-        lane: 0,
-        tag: 'review',
-        startX: left + plotW * 0.68,
-        span: plotW * 0.20,
-        progress: 0.28,
-        state: 'running'
-      }));
+      setBars();
     }
+    rafId = requestAnimationFrame(tick);
+  }
 
-    var pulseCount = compact ? 3 : 5;
-    for (var i = 0; i < pulseCount; i++) {
-      sim.mainPulses.push({
-        x: left + (plotW / pulseCount) * i + 24,
-        speed: (compact ? 62 : 94) + (i % 2) * 16
-      });
+  function syncClock() {
+    var shouldRun = visible && !userPaused && !document.hidden;
+    if (shouldRun && !rafId) {
+      lastTs = 0;
+      rafId = requestAnimationFrame(tick);
+    } else if (!shouldRun && rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
     }
   }
 
-  function spawnRing(x, y, color) {
-    sim.rings.push({ x: x, y: y, r: 4, maxR: 22, color: color, alpha: 1 });
+  function setPaused(p) {
+    userPaused = p;
+    playBtn.setAttribute('aria-pressed', p ? 'true' : 'false');
+    playBtn.setAttribute('aria-label', p ? 'Play walkthrough' : 'Pause walkthrough');
+    syncClock();
   }
 
-  function stepSim(dt) {
-    var w = sim.w;
-    if (w < 10) return;
-
-    var left = getLeftMargin(w);
-    var plotW = Math.max(160, w - left);
-    var compact = isCompact(w);
-    var mainY = sim.h * MAIN_FRAC;
-    var driftSpeed = compact ? 15 : 26;
-
-    sim.clock += dt;
-    sim.scrollOffset += (compact ? 22 : 34) * dt;
-
-    for (var i = 0; i < sim.mainPulses.length; i++) {
-      var p = sim.mainPulses[i];
-      p.x += p.speed * dt;
-      if (p.x > w + 24) p.x = left - 12;
-    }
-
-    for (var j = sim.forks.length - 1; j >= 0; j--) {
-      var f = sim.forks[j];
-      f.startX -= driftSpeed * dt;
-
-      if (f.state === 'running') {
-        f.progress += f.speed * dt;
-        if (f.hasDecision && !f.decisionResolved && f.progress >= f.decisionAt) {
-          f.progress = f.decisionAt;
-          f.state = 'decision';
-          f.decisionTimer = 0;
-        } else if (f.progress >= 1) {
-          f.progress = 1;
-          f.state = 'merging';
-        }
-      } else if (f.state === 'decision') {
-        f.decisionTimer += dt;
-        if (f.decisionTimer >= f.decisionDuration) {
-          f.decisionResolved = true;
-          f.state = 'running';
-          f.speed = 0.44;
-        }
-      } else if (f.state === 'merging') {
-        f.mergeProgress += 2.8 * dt;
-        if (f.mergeProgress >= 1) {
-          f.mergeProgress = 1;
-          f.state = 'merged';
-          spawnRing(f.startX + f.span, mainY, palette.done);
-        }
-      } else if (f.state === 'merged') {
-        f.ageAfterMerge += dt;
-      }
-
-      if (f.startX + f.span < left - 32 || f.ageAfterMerge > 6.8) {
-        sim.forks.splice(j, 1);
-      }
-    }
-
-    var maxForks = compact ? 5 : 7;
-    sim.nextSpawnAt -= dt;
-    if (sim.nextSpawnAt <= 0 && sim.forks.length < maxForks) {
-      var hasActiveDecision = sim.forks.some(function (fk) {
-        return fk.state === 'decision' || (fk.hasDecision && !fk.decisionResolved);
-      });
-      var spawnLane = sim.laneCursor++ % LANES.length;
-      var sx = left + plotW * (compact ? 0.36 + Math.random() * 0.24 : 0.48 + Math.random() * 0.24);
-      var sp = compact
-        ? plotW * (0.32 + Math.random() * 0.14)
-        : plotW * (0.18 + Math.random() * 0.08);
-      sim.forks.push(createFork({
-        lane: spawnLane,
-        startX: sx,
-        span: sp,
-        hasDecision: !hasActiveDecision && Math.random() < 0.65
-      }));
-      sim.nextSpawnAt = (compact ? 1.9 : 1.55) + Math.random() * 0.85;
-    }
-
-    for (var r = sim.rings.length - 1; r >= 0; r--) {
-      var rg = sim.rings[r];
-      rg.r += 34 * dt;
-      rg.alpha = Math.max(0, 1 - (rg.r - 4) / (rg.maxR - 4));
-      if (rg.alpha <= 0.02) sim.rings.splice(r, 1);
-    }
-  }
-
-  function findDecisionGateAt(cx, cy, radius) {
-    for (var i = 0; i < sim.forks.length; i++) {
-      var f = sim.forks[i];
-      if (f.state === 'decision') {
-        var gx = f.startX + f.span * f.progress;
-        var gy = sim.h * LANES[f.lane].frac;
-        if (Math.hypot(cx - gx, cy - gy) <= radius) {
-          return f;
-        }
-      }
-    }
-    return null;
-  }
-
-  function drawSim() {
-    if (!canvas) return;
-    /* Guard every single frame against any CSS/viewport/bfcache size drift */
-    syncCanvasSize();
-    if (sim.w < 10 || sim.h < 10) return;
-
-    var ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    var w = sim.w;
-    var h = sim.h;
-    var compact = isCompact(w);
-    var leftMargin = getLeftMargin(w);
-    var labelPad = compact ? 10 : 14;
-    var mainY = Math.round(h * MAIN_FRAC);
-
-    ctx.save();
-    /* Exact 1:1 isotropic CSS pixel transform — never stretches on any DPR */
-    ctx.setTransform(sim.scaleX, 0, 0, sim.scaleY, 0, 0);
-
-    /* 0. Flat solid background (zero gradient) */
-    ctx.fillStyle = palette.bg;
-    ctx.fillRect(0, 0, w, h);
-
-    /* 1. Scrolling precision vertical warp markers + edge calibration ticks */
-    var spacing = compact ? 74 : 120;
-    ctx.lineWidth = 1;
-    for (var x = w - (sim.scrollOffset % spacing); x >= leftMargin; x -= spacing) {
-      var sx = px(x);
-      ctx.strokeStyle = palette.line;
-      ctx.globalAlpha = 0.42;
-      ctx.beginPath();
-      ctx.moveTo(sx, 0);
-      ctx.lineTo(sx, h);
-      ctx.stroke();
-
-      /* Subtle 5px precision ruler ticks at top and bottom */
-      ctx.strokeStyle = palette.lineStrong;
-      ctx.globalAlpha = 0.7;
-      ctx.beginPath();
-      ctx.moveTo(sx, 0);
-      ctx.lineTo(sx, 5);
-      ctx.moveTo(sx, h - 5);
-      ctx.lineTo(sx, h);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-
-    /* Subtle left margin rail separator */
-    ctx.strokeStyle = palette.line;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(px(leftMargin), 0);
-    ctx.lineTo(px(leftMargin), h);
-    ctx.stroke();
-
-    /* 2. Quiet parallel agent rails + crisp mono labels */
-    ctx.font = '11px "JetBrains Mono", ui-monospace, monospace';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (var l = 0; l < LANES.length; l++) {
-      var ly = Math.round(h * LANES[l].frac);
-      ctx.strokeStyle = palette.line;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(leftMargin, px(ly));
-      ctx.lineTo(w, px(ly));
-      ctx.stroke();
-
-      /* Micro tick on the left rail */
-      ctx.fillStyle = palette.lineStrong;
-      ctx.fillRect(Math.round(leftMargin) - 1, ly - 1, 3, 3);
-
-      ctx.fillStyle = palette.ink3;
-      ctx.fillText(LANES[l].name, leftMargin - labelPad, ly);
-    }
-
-    /* 3. Orthogonal parallel task forks */
-    for (var fi = 0; fi < sim.forks.length; fi++) {
-      var fk = sim.forks[fi];
-      var laneY = Math.round(h * LANES[fk.lane].frac);
-      var isAbove = laneY < mainY;
-      var x0 = fk.startX;
-      var xEnd = x0 + fk.span;
-      var xHead = x0 + fk.span * fk.progress;
-
-      if (xEnd < leftMargin - 8) continue;
-
-      var alpha = fk.state === 'merged' ? Math.max(0.18, 1 - fk.ageAfterMerge / 6.5) : 1;
-      var col =
-        fk.state === 'merged' || fk.state === 'merging' || fk.decisionResolved
-          ? palette.done
-          : fk.state === 'decision'
-            ? palette.warn
-            : palette.run;
-
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.5;
-
-      /* Fork elbow + horizontal worker run */
-      ctx.beginPath();
-      if (x0 >= leftMargin) {
-        ctx.moveTo(px(x0), mainY);
-        ctx.lineTo(px(x0), px(laneY));
-      } else {
-        ctx.moveTo(leftMargin, px(laneY));
-      }
-      ctx.lineTo(Math.max(leftMargin, xHead), px(laneY));
-
-      /* Return vertical merge leg */
-      if ((fk.state === 'merging' || fk.state === 'merged') && xEnd >= leftMargin) {
-        var retY = laneY + (mainY - laneY) * fk.mergeProgress;
-        ctx.lineTo(px(xEnd), retY);
-      }
-      ctx.stroke();
-
-      /* Fork origin square on main thread */
-      if (x0 >= leftMargin && x0 <= w) {
-        ctx.fillStyle = col;
-        ctx.fillRect(Math.round(x0) - 2.5, mainY - 2.5, 5, 5);
-      }
-
-      /* Active shuttle head, Decision Gate, or Merge node */
-      if (fk.state === 'running' && xHead >= leftMargin && xHead <= w + 4) {
-        ctx.fillStyle = col;
-        ctx.fillRect(Math.round(xHead) - 4, laneY - 4, 8, 8);
-
-        /* Subtle task tag on desktop when unobstructed */
-        if (!compact && xHead > leftMargin + 36 && xHead < w - 36) {
-          ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillStyle = palette.ink3;
-          ctx.fillText(fk.tag, Math.round(xHead), laneY + (isAbove ? -14 : 14));
-        }
-      } else if (fk.state === 'decision' && xHead >= leftMargin && xHead <= w - 8) {
-        /* Vertical dashed tether back to main thread */
-        ctx.save();
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = palette.warn;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(px(xHead), laneY + (isAbove ? 8 : -8));
-        ctx.lineTo(px(xHead), mainY);
-        ctx.stroke();
-        ctx.restore();
-
-        /* Crisp 1px expanding square beacon (zero blur) */
-        if (!prefersReducedMotion) {
-          var beat = (sim.clock * 0.75) % 1;
-          var br = 8 + beat * 10;
-          ctx.save();
-          ctx.globalAlpha = (1 - beat) * 0.55;
-          ctx.strokeStyle = palette.warn;
-          ctx.lineWidth = 1;
-          ctx.strokeRect(px(xHead - br), px(laneY - br), Math.round(br * 2), Math.round(br * 2));
-          ctx.restore();
-        }
-
-        /* Hover bracket when pointer is over gate */
-        if (sim.hoverGate === fk) {
-          ctx.strokeStyle = palette.ink;
-          ctx.lineWidth = 1;
-          ctx.strokeRect(px(xHead - 11), px(laneY - 11), 22, 22);
-        }
-
-        /* Hollow amber gate square + solid center core */
-        ctx.fillStyle = palette.bg;
-        ctx.fillRect(Math.round(xHead) - 7, laneY - 7, 14, 14);
-        ctx.strokeStyle = palette.warn;
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(px(xHead - 7), px(laneY - 7), 14, 14);
-        ctx.fillStyle = palette.warn;
-        ctx.fillRect(Math.round(xHead) - 2.5, laneY - 2.5, 5, 5);
-
-        /* Clamped crisp 1-word callout so it never clips near edges */
-        var labelX = Math.max(leftMargin + 30, Math.min(w - 30, Math.round(xHead)));
-        ctx.font = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = palette.warn;
-        ctx.fillText('approve', labelX, laneY + (isAbove ? -17 : 17));
-
-        /* Amber anchor square on main thread */
-        ctx.fillRect(Math.round(xHead) - 3, mainY - 3, 6, 6);
-      } else if (fk.state === 'merging' && xEnd >= leftMargin && xEnd <= w + 4) {
-        var my = laneY + (mainY - laneY) * fk.mergeProgress;
-        ctx.fillStyle = palette.done;
-        ctx.fillRect(Math.round(xEnd) - 3.5, Math.round(my) - 3.5, 7, 7);
-      } else if (fk.state === 'merged' && xEnd >= leftMargin && xEnd <= w + 4) {
-        ctx.fillStyle = palette.done;
-        ctx.fillRect(Math.round(xEnd) - 3, mainY - 3, 6, 6);
-      }
-
-      ctx.restore();
-    }
-
-    /* 4. Continuous main warp thread (crisp 2px solid ink line) */
-    ctx.fillStyle = palette.ink;
-    ctx.fillRect(leftMargin, mainY - 1, w - leftMargin, 2);
-
-    /* Origin anchor square at main rail junction */
-    ctx.fillRect(Math.round(leftMargin) - 2, mainY - 3, 6, 6);
-
-    ctx.font = (compact ? '600 11px' : '600 11.5px') + ' "JetBrains Mono", ui-monospace, monospace';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = palette.ink;
-    ctx.fillText('thread', leftMargin - labelPad, mainY);
-
-    /* Gliding signal pulses along main warp */
-    for (var pi = 0; pi < sim.mainPulses.length; pi++) {
-      var mp = sim.mainPulses[pi];
-      if (mp.x < leftMargin + 4 || mp.x > w) continue;
-      ctx.fillStyle = palette.ink;
-      ctx.fillRect(Math.round(mp.x) - 3, mainY - 3, 6, 6);
-    }
-
-    /* 5. Crisp 1px expanding arrival squares (zero blur) */
-    for (var ri = 0; ri < sim.rings.length; ri++) {
-      var rg = sim.rings[ri];
-      ctx.save();
-      ctx.globalAlpha = rg.alpha;
-      ctx.strokeStyle = rg.color;
-      ctx.lineWidth = 1;
-      var s = Math.round(rg.r * 2);
-      ctx.strokeRect(px(rg.x - rg.r), px(rg.y - rg.r), s, s);
-      ctx.restore();
-    }
-
-    ctx.restore();
-  }
-
-  /* Pointer interaction: hover highlight + click to approve gate or fork task */
-  if (canvas) {
-    canvas.addEventListener('pointermove', function (ev) {
-      if (ev.pointerType !== 'mouse') return;
-      var rect = canvas.getBoundingClientRect();
-      var cx = ev.clientX - rect.left;
-      var cy = ev.clientY - rect.top;
-      var hit = findDecisionGateAt(cx, cy, 34);
-      sim.hoverGate = hit;
-      if (stageEl) stageEl.classList.toggle('is-gate-hover', Boolean(hit));
+  tabs.forEach(function (t, i) {
+    t.addEventListener('click', function () {
+      goScene(i, true);
+      syncClock();
     });
-
-    canvas.addEventListener('pointerleave', function () {
-      sim.hoverGate = null;
-      if (stageEl) stageEl.classList.remove('is-gate-hover');
+    t.addEventListener('keydown', function (e) {
+      var k = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      if (!k) return;
+      e.preventDefault();
+      var n = (i + k + tabs.length) % tabs.length;
+      tabs[n].focus();
+      goScene(n, true);
+      syncClock();
     });
+  });
 
-    canvas.addEventListener('click', function (ev) {
-      var rect = canvas.getBoundingClientRect();
-      var cx = ev.clientX - rect.left;
-      var cy = ev.clientY - rect.top;
+  playBtn.addEventListener('click', function () { setPaused(!userPaused); });
 
-      /* First check if user clicked an active amber Decision Gate */
-      var gate = findDecisionGateAt(cx, cy, 44);
-      if (gate) {
-        gate.decisionResolved = true;
-        gate.state = 'running';
-        gate.speed = 0.56;
-        sim.gatesReleased++;
-        sim.hoverGate = null;
-        if (stageEl) stageEl.classList.remove('is-gate-hover');
-        var gx = gate.startX + gate.span * gate.progress;
-        var gy = sim.h * LANES[gate.lane].frac;
-        spawnRing(gx, gy, palette.done);
-        sim.hintTouched = true;
-        if (hintEl) hintEl.textContent = 'Approved · ' + gate.label + ' resumed';
-        drawSim();
-        return;
-      }
-
-      /* Otherwise fork a fresh task on the nearest agent rail */
-      var bestLane = 0;
-      var bestDist = Infinity;
-      for (var l = 0; l < LANES.length; l++) {
-        var d = Math.abs(cy - sim.h * LANES[l].frac);
-        if (d < bestDist) {
-          bestDist = d;
-          bestLane = l;
-        }
-      }
-      var left = getLeftMargin(sim.w);
-      var minSpan = isCompact(sim.w) ? 90 : 140;
-      var clampedX = Math.max(left + 8, Math.min(sim.w - minSpan - 16, cx));
-      var newFork = createFork({
-        lane: bestLane,
-        startX: clampedX,
-        span: Math.min(isCompact(sim.w) ? 140 : 250, Math.max(minSpan, sim.w - clampedX - 28)),
-        speed: 0.30,
-        hasDecision: false
-      });
-      sim.forks.push(newFork);
-      sim.userForkCount++;
-      spawnRing(clampedX, sim.h * MAIN_FRAC, palette.run);
-      sim.hintTouched = true;
-      if (hintEl) hintEl.textContent = 'Forked · ' + newFork.label + ' running';
-      drawSim();
-    });
+  if ('IntersectionObserver' in window) {
+    new IntersectionObserver(function (entries) {
+      visible = entries[0].isIntersecting;
+      syncClock();
+    }, { threshold: 0.25 }).observe(stage);
+  } else {
+    visible = true;
   }
+  document.addEventListener('visibilitychange', syncClock);
 
-  /* Read-only diagnostic hook for automated verification */
-  window.__loomCanvasState = function () {
-    var rect = canvas ? canvas.getBoundingClientRect() : { width: 0, height: 0 };
-    var cssRatio = rect.height > 0 ? rect.width / rect.height : 0;
-    var backingRatio = canvas && canvas.height > 0 ? canvas.width / canvas.height : 0;
-    return {
-      w: sim.w,
-      h: sim.h,
-      dpr: sim.dpr,
-      backingW: canvas ? canvas.width : 0,
-      backingH: canvas ? canvas.height : 0,
-      aspectDelta: Math.abs(cssRatio - backingRatio),
-      activeForks: sim.forks.length,
-      userForkCount: sim.userForkCount,
-      gatesReleased: sim.gatesReleased,
-      hasDecisionGate: sim.forks.some(function (f) { return f.state === 'decision'; })
-    };
-  };
-
-  syncCanvasSize();
-  seedSimulation();
-  drawSim();
-
-  /* Observe container box changes directly (catches CSS load, font metrics, iOS toolbar, rotation) */
-  if (typeof ResizeObserver !== 'undefined' && stageEl) {
-    var ro = new ResizeObserver(function () {
-      if (syncCanvasSize()) drawSim();
-    });
-    ro.observe(stageEl);
-  }
-
-  function handleViewportChange() {
-    if (syncCanvasSize()) drawSim();
-  }
-
-  window.addEventListener('resize', handleViewportChange, { passive: true });
-  window.addEventListener('orientationchange', handleViewportChange, { passive: true });
-  window.addEventListener('pageshow', handleViewportChange, { passive: true });
-
-  if (document.fonts && document.fonts.ready) {
-    document.fonts.ready.then(function () {
-      syncCanvasSize();
-      drawSim();
-    });
-  }
-
-  if (!prefersReducedMotion) {
-    var lastTs = performance.now();
-    function frame(ts) {
-      var dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
-      lastTs = ts;
-      stepSim(dt);
-      drawSim();
-      window.requestAnimationFrame(frame);
-    }
-    window.requestAnimationFrame(frame);
-  }
-
-  /* ------------------------------------------------------------------------
-     3. Continuous Warp Spine Scroll Tracker
-     ------------------------------------------------------------------------ */
-  var spineRoot = document.getElementById('spine-root');
-  var spineProgress = document.getElementById('spine-progress');
-  var spineCursor = document.getElementById('spine-cursor');
-  var branches = Array.prototype.slice.call(document.querySelectorAll('.branch'));
-  var navLinks = Array.prototype.slice.call(document.querySelectorAll('.topnav a'));
-
-  function updateSpine() {
-    if (!spineRoot || !branches.length || !spineProgress) return;
-    var rootRect = spineRoot.getBoundingClientRect();
-    var trackHeight = spineProgress.parentElement.offsetHeight;
-    if (trackHeight <= 0) return;
-
-    var focusY = window.innerHeight * 0.36;
-    var active = branches[0];
-    for (var i = 0; i < branches.length; i++) {
-      if (branches[i].getBoundingClientRect().top <= focusY) active = branches[i];
-    }
-
-    var node = active.querySelector('.spine-node');
-    if (node && spineCursor) {
-      var relTop = Math.max(0, Math.min(trackHeight - 7, node.getBoundingClientRect().top - rootRect.top));
-      spineCursor.style.top = Math.round(relTop) + 'px';
-      spineProgress.style.height = Math.max(0, Math.min(100, (relTop / trackHeight) * 100)).toFixed(2) + '%';
-    }
-
-    branches.forEach(function (b) {
-      b.classList.toggle('is-active-node', b === active);
-    });
-    var inSpine = rootRect.top <= focusY;
-    var activeId = inSpine ? active.getAttribute('id') : '';
-    navLinks.forEach(function (a) {
-      a.classList.toggle('is-current', Boolean(activeId) && a.getAttribute('href') === '#' + activeId);
-    });
-  }
-
-  var ticking = false;
-  function onScroll() {
-    if (!ticking) {
-      ticking = true;
-      window.requestAnimationFrame(function () {
-        updateSpine();
-        ticking = false;
-      });
-    }
-  }
-
-  window.addEventListener('scroll', onScroll, { passive: true });
-  window.addEventListener('resize', onScroll, { passive: true });
-  window.addEventListener('load', updateSpine, { passive: true });
-  updateSpine();
+  setPaused(userPaused);
+  goScene(0, true);
+  syncClock();
 })();
