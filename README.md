@@ -1,19 +1,17 @@
 # Loom
 
-**one session. get things done.** your coding agents handle the rest.
+**one continuous mind for your agent fleet.** never blocks. never resets. runs on your machine.
 
-Run AI coding agents in the background on your own machine, and talk to them from your browser, phone, or chat apps. Loom gives you one continuous thread that stays responsive while real CLI agents — Claude Code, Codex, Antigravity (Gemini), and Pi — work in parallel on your repos.
-
-Single native binary, plain local files, no Docker or database.
+Orchestrate Claude Code, Codex, Antigravity (Gemini), and Pi in parallel on your own machine, and stay plugged into the same endless mind from your browser, native iPhone, WeChat, or Telegram. No Docker, no Electron, no cloud relay—just a single native binary and plain local files.
 
 [loomd.dev](https://loomd.dev) · [Web App](https://app.loomd.dev) · [Architecture & Dev Guide](AGENTS.md)
 
 ## How it works
 
-- **One continuous thread, grouped by Topics.** Instead of juggling dozens of forgotten "New Chat" tabs, you talk to Loom in a single ongoing conversation that never blocks. Separate distinct domains into Spaces when needed, and let Topics organize related messages and tasks automatically.
-- **Background tasks with real CLI agents.** Loom runs the coding CLIs already on your machine (`claude`, `codex`, `agy`, `pi`) in parallel, each with its own workspace (`~/.loom/workspaces/<tid>`) or an explicit working directory. Tasks stream live output, pause cleanly when they need a decision, and resume right where they left off. Bring your own subscriptions or configure an optional pay-per-use API fallback.
-- **Connect from anywhere, peer-to-peer.** Open the built-in WebUI locally, or pair [app.loomd.dev](https://app.loomd.dev) and the native iOS/macOS apps directly to your machine with `loom pair`. Traffic goes straight over WebRTC or QUIC — no public IP, port forwarding, or cloud relay.
-- **Chat apps & scheduled triggers.** Steer tasks from WeChat, Telegram, Slack, Feishu, or WeCom, including zero-token slash commands (`/status`, `/tasks`, `/cancel`, `/bind`). Schedule one-shot reminders, cron jobs, or shell-guarded watchers that run a local check at zero token cost and only wake an agent when output changes.
+- **No “New Chat” button. Drop any idea, anytime.** Throw a bug fix, a half-baked idea, or a rollout check into one endless, sessionless thread whenever it hits you. Loom never blocks while agents work, hands over context automatically, and keeps months of decisions, memory, and skills alive as plain Markdown files—with optional Spaces to separate distinct domains.
+- **It takes all the work. You keep your attention.** Loom orchestrates coding, tests, and cross-model review across isolated background workers (`~/.loom/workspaces/<tid>` or an explicit working directory), weaves related runs into Topics, and handles the back-and-forth on its own—surfacing a decision card only when your judgment actually matters.
+- **Run the agents you already own.** Drive your locally installed CLIs (`claude`, `codex`, `agy`, `pi`) side by side with zero vendor lock-in—even having one review another's PR. Automatic fallback on limits (including optional pay-per-use API fallback), blind-fill vault credentials agents never see in plaintext, and zero-token shell-guarded watchers that only wake an agent when output changes.
+- **One native binary. P2P from your pocket.** Run one single binary locally with no Docker, database, or cloud relay. Pair [app.loomd.dev](https://app.loomd.dev) and the 120 Hz native iOS/macOS apps directly over end-to-end encrypted WebRTC/QUIC with `loom pair`, or steer tasks from WeChat, Telegram, Slack, Feishu, and WeCom (including zero-token slash commands like `/status`, `/tasks`, `/cancel`, `/bind`).
 
 ## Quick Start
 
