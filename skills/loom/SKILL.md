@@ -40,6 +40,7 @@ loom handover [note] | skills | memory | trigger-tick
 - **模型目录**：启动时和每 15 分钟后台读取各账号的 CLI 清单或本地缓存。访问 `GET /api/models` 查看可用路由，`POST /api/accounts/refresh` 手动刷新，探测失败沿用上一次结果或内置目录。
 - **Pi / Google AI Ultra**：`loom account-login <id>` 登录或续登，独立凭证位于 `<home>/pi/`。`loom accounts --probe-pi` 对每个启用的 Pi 账号发一次小请求，消耗少量额度；Pi 不返回剩余百分比。
 - **服务状态与日志**：`loom service status`、`curl -s http://127.0.0.1:7420/api/health`、`~/.loom/logs/loom.stderr.log`、`~/.loom/dev_reload.json`（LaunchAgent plist：`~/Library/LaunchAgents/com.loom.agent.plist`）。
+- **`cli:agy` 隔离 `HOME` 与钥匙串软链**：多账号隔离时，`agy` 会话运行在 `<home>/agy` 隔离 `HOME` 下，并强制 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`（OAuth token 留在 `<isolatedHome>/.gemini`）；macOS 上自动将 `<isolatedHome>/Library/Keychains`（及 `Preferences/com.apple.security.plist`）软链到宿主机，避免子进程 `git`/`gh`/`ssh`/`security` 触发 `-60006` 找不到登录钥匙串弹窗。
 - **`loom dev` 热重载**：检测到后端改动后会先编 Staging；由 `loom shim`（`~/.loom/runners/`）托管的活跃 CLI Worker 与 Router 不断活，可直接零等待热切并在新进程按 offset 无缝续接；仅在存在非 shim 阻塞操作时进入 `pending_reload`（可用 `POST /api/dev/reload` 强制切换）。
 - **重启后任务续接与 `NeedsInput` 保护**：`loomd` 重启或热重载后会自动重新挂接存活的 `loom shim` 进程，并正常收口离线期间已完成的任务；仅当 `shim` 进程本身异常失联且无终态、或连续自动恢复超限时才降级为 `NeedsInput` 崩溃保护，续发消息即可通过 `cliSessionId` 恢复。
 - **旧版直达连接**：401 请检查 `auth_token` 或 `LOOM_AUTH_TOKEN`。跨域还需在节点顶层设置 `allowed_web_origins = ["https://app.example.org"]`（壳的精确来源，不带尾斜杠）。
