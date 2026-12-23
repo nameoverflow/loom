@@ -14,12 +14,21 @@
    - **Flat content** must stay frameless and shadow-free. Structure lists, metrics, charts and settings with whitespace, typography and subtle separators. Use solid fills and no gradients anywhere.
    - **Floating surfaces** (popovers, dropdowns, tooltips and modals) use restrained, soft diffuse shadows and a faint translucent hairline. Reuse Carafe’s `floatingSurface` or `drawFloatingSurface` for consistent light and dark themes.
    - Use clean sans-serif typography for non-code UI (status rows, tool execution history, metadata); avoid overusing bold monospace outside code/IDs.
-4. **Framework-First Primitives, 120Hz Compositing & Transition Invariants**:
+4. **Framework-First vNext Primitives, 120Hz Compositing & Transition Invariants**:
+   - Loom `ui/src/` consumes Carafe vNext public primitives directly (**zero `carafe.flex` imports in `ui/src/`**):
+     - Platform capabilities: L1 `LoomPlatform` effects (`ui/src/platform.sdr`) injected by Web and iOS hosts (zero global hook singletons).
+     - Theme & tokens: unified Carafe `Theme` via `palette.loomTheme` + `LT.*` domain token lenses.
+     - Shell & navigation: `carafe.nav.adaptiveSplit` (Settings shell), `carafe.nav.navigationStack` + `navTrackAnimating` + swipe-back (Mobile shell).
+     - Lists & motion: `carafe.list.virtualList` (variable-height + bottom-anchored feeds), `carafe.motion.crossfadeReveal` / `presence` / `enterMotion`, and brand mascot in `ui/src/brand/shuttle.sdr`.
+     - Overlays & focus: `carafe.overlay.{popover, modal, adaptiveSheet}` (with `pointerEvents` disabled during exit and smooth enter/exit motion) + `carafe.focus.{dispatchTopOverlayDismiss, scopedShortcut}`.
    - Reuse or upstream reusable transitions, continuous gestures, page/overlay slides, and scroll-state primitives in Carafe (`~/code/carafe`); never hand-roll per-screen frame-by-frame animation state machines or reactive-signal drag translations in `ui/`.
-   - **Mandatory Smooth Enter/Exit Transitions (Hard Constraint)**: Every newly added or refactored popup menu, floating overlay, drawer, sheet, panel, collapsible section, and visibility toggle in Loom UI MUST wire up unified smooth enter and exit transitions — reusing existing Carafe/Loom GPU-composited motion primitives (`presentOverlay` / `presentAnchoredOverlayWithThreshold` / `loomAnimatedAnchoredPopover` / `present` / `collapseReveal` with `smoothPanelEnterMotion()` & `panelExitMotion()`, animating `opacity` + `offsetY`/`scale` with `pointerEvents` disabled during exit to prevent click-through or double-triggers). Never ship bare conditional mount/unmount hard cuts (`when` or un-animated portals) for interactive surfaces.
+   - **Mandatory Smooth Enter/Exit Transitions (Hard Constraint)**: Every newly added or refactored popup menu, floating overlay, drawer, sheet, panel, collapsible section, and visibility toggle in Loom UI MUST wire up unified smooth enter and exit transitions — reusing Carafe/Loom GPU-composited motion primitives (`popover` / `modal` / `adaptiveSheet` / `presentOverlay` / `present` / `crossfadeReveal` with `smoothPanelEnterMotion()` & `panelExitMotion()`, animating `opacity` + `offsetY`/`scale` with `pointerEvents` disabled during exit to prevent click-through or double-triggers). Never ship bare conditional mount/unmount hard cuts (`when` or un-animated portals) for interactive surfaces.
    - All continuous frame-driven interactions (scroll, drag, tab/page transitions, overlays) must run on Carafe's GPU compositor fast path (`DirtyComposite` / promoted layer transforms, demoting back to Base Layer 0 at rest) with zero per-frame Base/page `DirtyLayout`, `DirtyPaint`, or rebuilds.
    - Any new or changed interactive transition must include `ui/` regression tests asserting active enter/exit transition states, exit `pointerEvents` isolation, zero per-frame Base/page repaint/relayout during motion, and cross-transition state fidelity (scroll position preservation, zero blank first frame, preview-to-settled alignment).
-5. **Sidra Conventions**:
+5. **Verify-First (Formal Verification Default Discipline)**:
+   - Core pure algorithms, billing/quota arithmetic, index/slice bounds, and permission policy checks default to `verified def` (with `requires`/`ensures`/`invariant`/`modifies`).
+   - Critical protocol handshakes, queues, and scheduler state machines should extract a pure kernel sharing a single source of truth with production code (e.g. `src/acp_handshake_kernel.sdr`, `src/steer_queue_kernel.sdr`) and ship a bounded model-checking harness verified with `sidra verify --protocol --steps N`.
+6. **Sidra Conventions**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Foo { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
    - Never hand-edit auto-generated `src/ui_assets.sdr` or `src/builtin_skill_assets.sdr`.
@@ -40,9 +49,9 @@
    - Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` on macOS (macOS 27 / Darwin 26 CommandLineTools otherwise tags Mach-O `minos` as `28.0`).
 2. **Scoped verification matrix (avoid redundant cross-layer rebuilds)**:
    - Verify strictly according to changed paths so parallel Workers do not waste CPU on unrelated targets:
-     - **Backend-only changes** (`src/`, `tests/`, `skills/` — no `wire/`, `ui/`, `ios/` edits): run backend `sidra check` + backend `sidra test` (use `LOOM_TEST_FILTER=<suite>` during iteration, full backend `sidra test` before pushing). Skip `ui/` tests, `ios/` tests, `embed_ui.py --build`, and iPhone reinstall.
+     - **Backend-only changes** (`src/`, `tests/`, `skills/` — no `wire/`, `ui/`, `ios/` edits): run backend `sidra check` + backend `sidra verify` (+ `sidra verify --protocol --steps N` when touching a protocol kernel) + backend `sidra test` (use `LOOM_TEST_FILTER=<suite>` during iteration, full backend `sidra test` before pushing). Skip `ui/` tests, `ios/` tests, `embed_ui.py --build`, and iPhone reinstall.
      - **iOS-only changes** (`ios/` — no `ui/`, `src/` edits): run `(cd ios && sidra check)` + `(cd ios && sidra test)` (use `LOOM_TEST_FILTER=<suite>` during iteration). Skip WebUI tests, backend tests, and `embed_ui.py --build`.
-     - **UI / Carafe changes** (`ui/`, `carafe.js`): iterate on a single spec via `./scripts/test_ui_spec.sh <spec>` (compiles only that spec, leaving `ui/sidra.toml` untouched) or `LOOM_TEST_FILTER=<suite>` on warm cache; before pushing, run full `(cd ui && sidra test)` + `python3 scripts/embed_ui.py --build` + backend `sidra check` (plus `(cd ios && sidra check)` if shared UI exports/signatures changed).
+     - **UI / Carafe changes** (`ui/`, `carafe.js`): iterate on a single spec via `./scripts/test_ui_spec.sh <spec>` (compiles only that spec, leaving `ui/sidra.toml` untouched) or `LOOM_TEST_FILTER=<suite>` on warm cache; before pushing, run full `(cd ui && sidra check && sidra test)` (plus `(cd ui && sidra verify)` when adding or editing `verified def` contracts in `ui/`) + `python3 scripts/embed_ui.py --build` + backend `sidra check` (plus `(cd ios && sidra check)` if shared UI exports/signatures changed). Keep `rg "carafe\.flex" ui/src/` at 0 hits.
      - **Shared protocol/library changes** (`wire/`, `apple/`, `lib/*`): run `sidra check` and `sidra test` for each affected package (and `embed_ui.py --build` if `ui/` is affected).
 3. **Unified single-compile test runners (do not split back into N targets)**:
    - `sidra.toml` (`tests/all_tests.sdr`), `ui/sidra.toml` (`tests/all_specs.sdr`), and `ios/sidra.toml` (`tests/all_ios_specs.sdr`) each compile the package graph **once** and execute matching suites in isolated parallel subprocesses (`--suite <name>`).
@@ -64,8 +73,11 @@
 ## Verification Commands
 
 ```sh
-# Backend typecheck & tests (safe inside Loom Workers)
+# Backend typecheck, formal verification & tests (safe inside Loom Workers)
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify --protocol --steps 8 --src-root src tests/verify_acp_handshake_protocol.sdr
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify --timeout 60000 --protocol --steps 8 --src-root src tests/verify_steer_queue_protocol.sdr
 env -u LOOM_TASK_ID -u LOOM_WORKSPACE -u LOOM_API_URL -u LOOM_API_TOKEN \
   MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 
@@ -74,6 +86,8 @@ LOOM_TEST_FILTER=store env -u LOOM_TASK_ID -u LOOM_WORKSPACE -u LOOM_API_URL -u 
   MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 
 # Frontend Carafe UI regression tests (unified single-compile runner)
+(cd ui && MACOSX_DEPLOYMENT_TARGET=14.0 sidra check)
+(cd ui && MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify)  # required when touching `verified def` in ui/
 (cd ui && MACOSX_DEPLOYMENT_TARGET=14.0 sidra test)
 
 # Fast single-spec UI iteration (warm filter OR isolated single-spec compile)
