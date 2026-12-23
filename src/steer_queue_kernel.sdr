@@ -1,0 +1,342 @@
+/// Pure state-transition kernel for concurrent steer queues, out-of-order rejection
+/// handling, `seedTaskSteerSeqs` reattach recovery, and `requeueTaskPendingInputs` ordering.
+/// Shared as the Single Source of Truth between `src/runtime.sdr` / `src/persistent_cli.sdr`
+/// and `sidra verify --protocol` bounded model checking (`tests/verify_steer_queue_protocol.sdr`).
+
+use std.list.{listAny, listAppend, listFilter, listRev}
+use std.str.{strTrim}
+
+/// Decide whether a Grok `_x.ai/interject` JSON-RPC response acknowledges queueing.
+/// Returns `true` only when there is no RPC error and status is empty or one of
+/// `"queued"`, `"accepted"`, `"ok"`. All other outcomes fail closed (`false`), retaining
+/// the steer record in `pendingSteers` so submission order and `entrySeq` survive.
+pub def isGrokSteerAccepted(rpcErrNonEmpty: Bool, statusLower: String): Bool =
+    !rpcErrNonEmpty
+        && (statusLower == "" || statusLower == "queued" || statusLower == "accepted" || statusLower == "ok")
+
+/// Merge recovered `(text, entrySeq)` hints ahead of existing hints not already present.
+/// Invalid pairs (`text == ""` or `entrySeq <= 0`) are ignored.
+/// Returns `(merged, changed)`.
+pub def mergeSeedSteerSeqs(
+    existing: List (String, Int),
+    pairs: List (String, Int)
+): (List (String, Int), Bool) = {
+    let valid = listFilter(pairs, (p: (String, Int)) -> match p {
+        (t, s) -> t != "" && s > 0,
+    });
+    match valid {
+        Nil -> (existing, false),
+        Cons(_, _) -> {
+            let extras = listFilter(existing, (cur: (String, Int)) -> match cur {
+                (ct, cs) -> !listAny(valid, (vp: (String, Int)) -> match vp {
+                    (vt, vs) -> strTrim(vt) == strTrim(ct) && vs == cs,
+                }),
+            });
+            (listAppend(valid, extras), true)
+        },
+    }
+}
+
+/// Remove and return the first matching `entrySeq` hint for `trimmedMsg`, keeping all
+/// remaining hints in their original relative order. Returns `(0, existing)` on miss.
+pub def takeMatchingSteerSeq(
+    existing: List (String, Int),
+    trimmedMsg: String
+): (Int, List (String, Int)) = {
+    let found = cell 0;
+    let keptRev: Cell (List (String, Int)) = cell Nil;
+    for pair in existing {
+        match pair {
+            (t, s) ->
+                if (@found == 0 && t == trimmedMsg) { found <- s }
+                else { keptRev <- Cons((t, s), @keptRev) },
+        }
+    };
+    (@found, listRev(@keptRev))
+}
+
+/// Remove the first element satisfying `pred`, preserving the relative order of all others.
+pub def removeFirstMatching(xs: List a, pred: a -> Bool): (Option a, List a) = {
+    let found: Cell (Option a) = cell None;
+    let keptRev: Cell (List a) = cell Nil;
+    for x in xs {
+        if (pred(x) && match @found { None -> true, Some(_) -> false }) {
+            found <- Some(x)
+        } else {
+            keptRev <- Cons(x, @keptRev)
+        }
+    };
+    (@found, listRev(@keptRev))
+}
+
+// ---------------------------------------------------------------------------
+// Exact 3-slot Bounded Steer Lifecycle State Machine (for `--protocol` checks)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle phase of an individual steer slot across a turn + optional daemon reattach.
+pub data SteerSlotPhase {
+    SteerEmpty,
+    SteerInFlight,
+    SteerRejected,
+    SteerAcked,
+    SteerRequeued,
+    SteerDrained,
+}
+
+/// Bounded 3-slot model of concurrent steers within one active Task turn:
+/// - `s0..s2`: fixed submission-order slots (`slot0` submitted before `slot1` before `slot2`).
+/// - `hint0..hint2`: whether `hub.steerSeqs` currently carries the original `entrySeq` hint.
+/// - `outSeq0..outSeq2`: drained `pendingInputs` `entrySeq` values in FIFO dequeue order.
+/// - `turnActive`: whether the underlying persistent turn is still live.
+/// - `restartedFreshHub`: whether a daemon restart wiped in-memory `hub.steerSeqs`.
+pub data SteerProtoState {
+    nextSeq: Int,
+    submitted: Int,
+    turnActive: Bool,
+    restartedFreshHub: Bool,
+    p0: SteerSlotPhase,
+    p1: SteerSlotPhase,
+    p2: SteerSlotPhase,
+    seq0: Int,
+    seq1: Int,
+    seq2: Int,
+    hint0: Bool,
+    hint1: Bool,
+    hint2: Bool,
+    requeueCount: Int,
+    rqSeq0: Int,
+    rqSeq1: Int,
+    rqSeq2: Int,
+    drainCount: Int,
+    outSeq0: Int,
+    outSeq1: Int,
+    outSeq2: Int,
+}
+
+pub def steerProtoInit(): SteerProtoState = SteerProtoState {
+    nextSeq: 1,
+    submitted: 0,
+    turnActive: true,
+    restartedFreshHub: false,
+    p0: SteerEmpty,
+    p1: SteerEmpty,
+    p2: SteerEmpty,
+    seq0: 0,
+    seq1: 0,
+    seq2: 0,
+    hint0: false,
+    hint1: false,
+    hint2: false,
+    requeueCount: 0,
+    rqSeq0: 0,
+    rqSeq1: 0,
+    rqSeq2: 0,
+    drainCount: 0,
+    outSeq0: 0,
+    outSeq1: 0,
+    outSeq2: 0,
+}
+
+def isPendingPhase(p: SteerSlotPhase): Bool = match p {
+    SteerInFlight -> true,
+    SteerRejected -> true,
+    _ -> false,
+}
+
+def isSubmittedPhase(p: SteerSlotPhase): Bool = match p {
+    SteerEmpty -> false,
+    _ -> true,
+}
+
+def isConsumedPhase(p: SteerSlotPhase): Bool = match p {
+    SteerRequeued -> true,
+    SteerDrained -> true,
+    _ -> false,
+}
+
+/// Core protocol invariants checked at every reachable state:
+/// 1. Submitted steers have strictly increasing positive `entrySeq` values (no duplicates).
+/// 2. Rejected steers remain pending until turn settle (never dropped by out-of-order acks).
+/// 3. Requeued steers preserve original `entrySeq` (> 0) and strict FIFO submission order.
+/// 4. Drained steers preserve original `entrySeq` (> 0) and strict FIFO submission order.
+/// 5. Accepted (`SteerAcked`) steers are never requeued or drained.
+pub def steerProtoInvariant(s: SteerProtoState): Bool = {
+    let seqsOk =
+        (!isSubmittedPhase(s.p0) || s.seq0 > 0)
+            && (!isSubmittedPhase(s.p1) || (s.seq1 > 0 && s.seq1 > s.seq0))
+            && (!isSubmittedPhase(s.p2) || (s.seq2 > 0 && s.seq2 > s.seq1));
+    let requeuedOk =
+        s.requeueCount >= 0 && s.requeueCount <= 3
+            && (s.requeueCount < 1 || s.rqSeq0 > 0)
+            && (s.requeueCount < 2 || (s.rqSeq1 > 0 && s.rqSeq1 > s.rqSeq0))
+            && (s.requeueCount < 3 || (s.rqSeq2 > 0 && s.rqSeq2 > s.rqSeq1));
+    let drainedOk =
+        s.drainCount >= 0 && s.drainCount <= 3
+            && (s.drainCount < 1 || s.outSeq0 > 0)
+            && (s.drainCount < 2 || (s.outSeq1 > 0 && s.outSeq1 > s.outSeq0))
+            && (s.drainCount < 3 || (s.outSeq2 > 0 && s.outSeq2 > s.outSeq1));
+    let ackedNeverLostToQueue =
+        (match s.p0 { SteerAcked -> s.rqSeq0 != s.seq0 && s.rqSeq1 != s.seq0 && s.rqSeq2 != s.seq0 && s.outSeq0 != s.seq0 && s.outSeq1 != s.seq0 && s.outSeq2 != s.seq0, _ -> true })
+            && (match s.p1 { SteerAcked -> s.rqSeq0 != s.seq1 && s.rqSeq1 != s.seq1 && s.rqSeq2 != s.seq1 && s.outSeq0 != s.seq1 && s.outSeq1 != s.seq1 && s.outSeq2 != s.seq1, _ -> true })
+            && (match s.p2 { SteerAcked -> s.rqSeq0 != s.seq2 && s.rqSeq1 != s.seq2 && s.rqSeq2 != s.seq2 && s.outSeq0 != s.seq2 && s.outSeq1 != s.seq2 && s.outSeq2 != s.seq2, _ -> true });
+    let pendingCount =
+        (if (isPendingPhase(s.p0)) 1 else 0)
+            + (if (isPendingPhase(s.p1)) 1 else 0)
+            + (if (isPendingPhase(s.p2)) 1 else 0);
+    let ackedCount =
+        (match s.p0 { SteerAcked -> 1, _ -> 0 })
+            + (match s.p1 { SteerAcked -> 1, _ -> 0 })
+            + (match s.p2 { SteerAcked -> 1, _ -> 0 });
+    let consumedCount =
+        (if (isConsumedPhase(s.p0)) 1 else 0)
+            + (if (isConsumedPhase(s.p1)) 1 else 0)
+            + (if (isConsumedPhase(s.p2)) 1 else 0);
+    let conservationOk =
+        pendingCount + ackedCount + consumedCount == s.submitted
+            && s.requeueCount + s.drainCount == consumedCount;
+    seqsOk && requeuedOk && drainedOk && ackedNeverLostToQueue && conservationOk
+}
+
+/// Submit the next steering message during an active turn (up to 3 concurrent steers).
+pub def steerProtoSubmit(s: SteerProtoState): SteerProtoState =
+    if (!s.turnActive || s.submitted >= 3 || s.nextSeq <= 0 || s.nextSeq >= 1000000) {
+        s
+    } else if (s.submitted == 0) {
+        SteerProtoState {
+            ..s,
+            submitted: 1,
+            nextSeq: s.nextSeq + 1,
+            p0: SteerInFlight,
+            seq0: s.nextSeq,
+            hint0: true,
+        }
+    } else if (s.submitted == 1) {
+        SteerProtoState {
+            ..s,
+            submitted: 2,
+            nextSeq: s.nextSeq + 1,
+            p1: SteerInFlight,
+            seq1: s.nextSeq,
+            hint1: true,
+        }
+    } else {
+        SteerProtoState {
+            ..s,
+            submitted: 3,
+            nextSeq: s.nextSeq + 1,
+            p2: SteerInFlight,
+            seq2: s.nextSeq,
+            hint2: true,
+        }
+    }
+
+/// Handle a Grok `_x.ai/interject` JSON-RPC response for `slotIdx` (0..2), allowing
+/// arbitrary out-of-order arrival. Uses the shared `isGrokSteerAccepted` decision rule:
+/// accepted steers leave `pendingSteers`; rejected steers remain in `pendingSteers`.
+pub def steerProtoResponse(
+    s: SteerProtoState,
+    slotIdx: Int,
+    accepted: Bool
+): SteerProtoState =
+    if (!s.turnActive) {
+        s
+    } else if (slotIdx == 0) {
+        match s.p0 {
+            SteerInFlight -> SteerProtoState {
+                ..s,
+                p0: if (accepted) SteerAcked else SteerRejected,
+                hint0: if (accepted) false else s.hint0,
+            },
+            _ -> s,
+        }
+    } else if (slotIdx == 1) {
+        match s.p1 {
+            SteerInFlight -> SteerProtoState {
+                ..s,
+                p1: if (accepted) SteerAcked else SteerRejected,
+                hint1: if (accepted) false else s.hint1,
+            },
+            _ -> s,
+        }
+    } else if (slotIdx == 2) {
+        match s.p2 {
+            SteerInFlight -> SteerProtoState {
+                ..s,
+                p2: if (accepted) SteerAcked else SteerRejected,
+                hint2: if (accepted) false else s.hint2,
+            },
+            _ -> s,
+        }
+    } else {
+        s
+    }
+
+/// Simulate daemon restart creating a fresh `RuntimeHub` (clears in-memory `steerSeqs` hints,
+/// while shim-persisted `pendingSteers` records remain intact).
+pub def steerProtoRestartFreshHub(s: SteerProtoState): SteerProtoState =
+    if (!s.turnActive) s
+    else SteerProtoState {
+        ..s,
+        restartedFreshHub: true,
+        hint0: false,
+        hint1: false,
+        hint2: false,
+    }
+
+/// Model `takeSteerTextsPreservingSeqs` + `seedTaskSteerSeqs` + `requeueTaskPendingInputs`
+/// on turn settlement: unconsumed pending steers (`SteerInFlight` or `SteerRejected`) are
+/// first reseeded from `pendingSteers` into `steerSeqs`, then requeued in strict submission order.
+pub def steerProtoSettleTurn(s: SteerProtoState): SteerProtoState =
+    if (!s.turnActive) {
+        s
+    } else {
+        // 1. `seedTaskSteerSeqs` recovers hints from every unconsumed `pendingSteers` record.
+        let r0 = isPendingPhase(s.p0);
+        let r1 = isPendingPhase(s.p1);
+        let r2 = isPendingPhase(s.p2);
+        let rq0 = if (r0) s.seq0 else if (r1) s.seq1 else if (r2) s.seq2 else 0;
+        let rq1 =
+            if (r0 && r1) s.seq1
+            else if ((r0 || r1) && r2) s.seq2
+            else 0;
+        let rq2 = if (r0 && r1 && r2) s.seq2 else 0;
+        let cnt = (if (r0) 1 else 0) + (if (r1) 1 else 0) + (if (r2) 1 else 0);
+        SteerProtoState {
+            ..s,
+            turnActive: false,
+            restartedFreshHub: false,
+            p0: if (r0) SteerRequeued else s.p0,
+            p1: if (r1) SteerRequeued else s.p1,
+            p2: if (r2) SteerRequeued else s.p2,
+            hint0: false,
+            hint1: false,
+            hint2: false,
+            requeueCount: cnt,
+            rqSeq0: rq0,
+            rqSeq1: rq1,
+            rqSeq2: rq2,
+        }
+    }
+
+/// Drain the head of `pendingInputs` on the next Task actor loop iteration.
+pub def steerProtoDrainNext(s: SteerProtoState): SteerProtoState =
+    if (s.turnActive || s.requeueCount <= 0) {
+        s
+    } else {
+        let headSeq = s.rqSeq0;
+        let nextDrainCnt = s.drainCount + 1;
+        SteerProtoState {
+            ..s,
+            p0: match s.p0 { SteerRequeued -> if (s.seq0 == headSeq) SteerDrained else s.p0, _ -> s.p0 },
+            p1: match s.p1 { SteerRequeued -> if (s.seq1 == headSeq) SteerDrained else s.p1, _ -> s.p1 },
+            p2: match s.p2 { SteerRequeued -> if (s.seq2 == headSeq) SteerDrained else s.p2, _ -> s.p2 },
+            requeueCount: s.requeueCount - 1,
+            rqSeq0: s.rqSeq1,
+            rqSeq1: s.rqSeq2,
+            rqSeq2: 0,
+            drainCount: nextDrainCnt,
+            outSeq0: if (s.drainCount == 0) headSeq else s.outSeq0,
+            outSeq1: if (s.drainCount == 1) headSeq else s.outSeq1,
+            outSeq2: if (s.drainCount == 2) headSeq else s.outSeq2,
+        }
+    }
