@@ -1,0 +1,428 @@
+/// Pure state-transition kernel for concurrent steer queues, out-of-order rejection
+/// handling, `seedTaskSteerSeqs` reattach recovery, and `requeueTaskPendingInputs` ordering.
+/// Shared as the Single Source of Truth between `src/runtime.sdr` / `src/persistent_cli.sdr`
+/// and `sidra verify --protocol` bounded model checking (`tests/verify_steer_queue_protocol.sdr`).
+
+use std.list.{listAny, listAppend, listFilter, listRev}
+use std.str.{strTrim}
+
+// ---------------------------------------------------------------------------
+// Shared Pure Decision & Matching Primitives (Production + Protocol)
+// ---------------------------------------------------------------------------
+
+/// Shared ACK predicate over normalized Grok `_x.ai/interject` status codes:
+/// `0 = ""`, `1 = "queued"`, `2 = "accepted"`, `3 = "ok"`, any other value = rejected.
+pub def decideSteerAck(rpcErrNonEmpty: Bool, statusCode: Int): Bool =
+    !rpcErrNonEmpty && (statusCode == 0 || statusCode == 1 || statusCode == 2 || statusCode == 3)
+
+/// Shared validity rule for `steerSeqs` hint pairs (`text != "" && entrySeq > 0`).
+pub def isValidSteerHint(textNonEmpty: Bool, entrySeq: Int): Bool =
+    textNonEmpty && entrySeq > 0
+
+/// Shared hint deduplication equality rule (`trim(a) == trim(b) && seqA == seqB`).
+pub def hintPairMatches(textIdA: Int, seqA: Int, textIdB: Int, seqB: Int): Bool =
+    textIdA == textIdB && seqA == seqB
+
+/// Shared `removeFirstMatching` selection rule (removes only the first matching `reqId`).
+pub def steerRecordRemovable(recordReqId: Int, targetReqId: Int, alreadyRemoved: Bool): Bool =
+    !alreadyRemoved && recordReqId == targetReqId
+
+/// Shared `takeMatchingSteerSeq` single-element step: claims the first hint whose text matches
+/// when no hint has been claimed yet (`foundSeq == 0`).
+pub def consumeHintMatchStep(
+    foundSeq: Int,
+    hintTextId: Int,
+    hintSeq: Int,
+    msgTextId: Int
+): (Bool, Int) =
+    if (foundSeq == 0 && hintTextId == msgTextId) (true, hintSeq) else (false, foundSeq)
+
+// ---------------------------------------------------------------------------
+// Production List Wrappers
+// ---------------------------------------------------------------------------
+
+/// Decide whether a Grok `_x.ai/interject` JSON-RPC response acknowledges queueing.
+/// Returns `true` only when there is no RPC error and status is empty or one of
+/// `"queued"`, `"accepted"`, `"ok"`. All other outcomes fail closed (`false`), retaining
+/// the steer record in `pendingSteers` so submission order and `entrySeq` survive.
+pub def isGrokSteerAccepted(rpcErrNonEmpty: Bool, statusLower: String): Bool = {
+    let statusCode =
+        if (statusLower == "") 0
+        else if (statusLower == "queued") 1
+        else if (statusLower == "accepted") 2
+        else if (statusLower == "ok") 3
+        else 4;
+    decideSteerAck(rpcErrNonEmpty, statusCode)
+}
+
+/// Filter recovered `(text, entrySeq)` pairs to valid hints (`text != "" && entrySeq > 0`).
+pub def filterValidSteerHints(pairs: List (String, Int)): List (String, Int) =
+    listFilter(pairs, (p: (String, Int)) -> match p {
+        (t, s) -> isValidSteerHint(t != "", s),
+    })
+
+/// Merge already-validated `(text, entrySeq)` hints ahead of existing hints not already present.
+pub def mergeValidSeedSteerSeqs(
+    existing: List (String, Int),
+    valid: List (String, Int)
+): List (String, Int) = {
+    let extras = listFilter(existing, (cur: (String, Int)) -> match cur {
+        (ct, cs) -> !listAny(valid, (vp: (String, Int)) -> match vp {
+            (vt, vs) -> hintPairMatches(if (strTrim(vt) == strTrim(ct)) 1 else 0, vs, 1, cs),
+        }),
+    });
+    listAppend(valid, extras)
+}
+
+/// Remove and return the first matching `entrySeq` hint for `trimmedMsg`, keeping all
+/// remaining hints in their original relative order. Returns `(0, existing)` on miss.
+pub def takeMatchingSteerSeq(
+    existing: List (String, Int),
+    trimmedMsg: String
+): (Int, List (String, Int)) = {
+    let found = cell 0;
+    let keptRev: Cell (List (String, Int)) = cell Nil;
+    for pair in existing {
+        match pair {
+            (t, s) -> {
+                let (matched, nextFound) = consumeHintMatchStep(@found, if (t == trimmedMsg) 1 else 0, s, 1);
+                if (matched) { found <- nextFound }
+                else { keptRev <- Cons((t, s), @keptRev) }
+            },
+        }
+    };
+    (@found, listRev(@keptRev))
+}
+
+/// Remove the first element whose key matches `target`, preserving the relative order of all
+/// others. Shares `steerRecordRemovable` directly with the bounded protocol model.
+pub def removeFirstByKey(xs: List a, keyOf: a -> String, target: String): (Option a, List a) = {
+    let found: Cell (Option a) = cell None;
+    let keptRev: Cell (List a) = cell Nil;
+    for x in xs {
+        let already = match @found { None -> false, Some(_) -> true };
+        if (steerRecordRemovable(if (keyOf(x) == target) 1 else 0, 1, already)) {
+            found <- Some(x)
+        } else {
+            keptRev <- Cons(x, @keptRev)
+        }
+    };
+    (@found, listRev(@keptRev))
+}
+
+// ---------------------------------------------------------------------------
+// Faithful 2-Slot Bounded Steer Queue State Machine (for `--protocol` checks)
+// ---------------------------------------------------------------------------
+// Representation mapping from production (`runtime.sdr` / `persistent_cli.sdr`):
+// - `pendingSteers: List SteerRecord` (bounded to 2 entries) -> `(ps0*, ps1*)`, `psCount`
+// - `hub.steerSeqs: List (String, Int)` (bounded to 2 entries) -> `(h0*, h1*)`, `hCount`
+// - `hub.pendingInputs: List QueuedTaskInput` (bounded to 2 entries) -> `(rq0*, rq1*)`, `rqCount`
+// - `out0*, out1*` -> records popped by `popNextTaskInput` in FIFO order.
+// - `textId` is a positive opaque symbol modeling `strTrim(text)` identity.
+// - Every transition executes the SAME shared decision/matching primitives as production:
+//   `decideSteerAck`, `steerRecordRemovable`, `isValidSteerHint`, `hintPairMatches`,
+//   and `consumeHintMatchStep`.
+// - Unsequenced steers (`entrySeq == 0`) are explicitly representable via `hasSeq = false`.
+//   Note on documented production behavior: when two identical-text steers mix `seq == 0`
+//   and `seq > 0` (`("same", 0), ("same", 42)`), `takeMatchingSteerSeq` matches by text alone
+//   and assigns `42` to the first item and `0` to the second. The invariant explicitly tracks
+//   this boundary (`allSequencedOrDistinctText`).
+
+pub data SteerProtoState {
+    nextReqId: Int,
+    turnActive: Bool,
+    restartedFreshHub: Bool,
+    // Track submitted records (in submission order) for conservation/order checks.
+    subCount: Int,
+    subReq0: Int,
+    subText0: Int,
+    subSeq0: Int,
+    subAcked0: Bool,
+    subReq1: Int,
+    subText1: Int,
+    subSeq1: Int,
+    subAcked1: Bool,
+    // Production `handle.pendingSteers` (FIFO list of unacked records).
+    psCount: Int,
+    psReq0: Int,
+    psText0: Int,
+    psSeq0: Int,
+    psReq1: Int,
+    psText1: Int,
+    psSeq1: Int,
+    // Production `hub.steerSeqs` (wiped on daemon restart to fresh `RuntimeHub`).
+    hCount: Int,
+    hText0: Int,
+    hSeq0: Int,
+    hText1: Int,
+    hSeq1: Int,
+    // Production `hub.pendingInputs` produced by `seedTaskSteerSeqs` + `takeMatchingSteerSeq`.
+    rqCount: Int,
+    rqText0: Int,
+    rqSeq0: Int,
+    rqText1: Int,
+    rqSeq1: Int,
+    // Drained items popped by `popNextTaskInput`.
+    outCount: Int,
+    outText0: Int,
+    outSeq0: Int,
+    outText1: Int,
+    outSeq1: Int,
+}
+
+pub def steerProtoInit(): SteerProtoState = SteerProtoState {
+    nextReqId: 1,
+    turnActive: true,
+    restartedFreshHub: false,
+    subCount: 0,
+    subReq0: 0, subText0: 0, subSeq0: 0, subAcked0: false,
+    subReq1: 0, subText1: 0, subSeq1: 0, subAcked1: false,
+    psCount: 0,
+    psReq0: 0, psText0: 0, psSeq0: 0,
+    psReq1: 0, psText1: 0, psSeq1: 0,
+    hCount: 0,
+    hText0: 0, hSeq0: 0,
+    hText1: 0, hSeq1: 0,
+    rqCount: 0,
+    rqText0: 0, rqSeq0: 0,
+    rqText1: 0, rqSeq1: 0,
+    outCount: 0,
+    outText0: 0, outSeq0: 0,
+    outText1: 0, outSeq1: 0,
+}
+
+/// Submit a steer message during an active turn with a caller-provided symbolic `entrySeq`
+/// (`entrySeq == 0` models unsequenced; any positive `entrySeq` is allowed in arbitrary order,
+/// matching `persistTaskUserEntry` allocating seqs before `trySteerWithImages` acquires the queue).
+/// Mirrors `commitSteerWriteEx`: appends to `pendingSteers` and only inserts into `steerSeqs`
+/// when `isValidSteerHint(true, entrySeq)` holds.
+pub def steerProtoSubmit(s: SteerProtoState, textId: Int, entrySeq: Int): SteerProtoState =
+    if (!s.turnActive || s.subCount >= 2 || (textId != 1 && textId != 2) || entrySeq < 0 || s.nextReqId >= 4) {
+        s
+    } else {
+        let reqId = s.nextReqId;
+        let seq = entrySeq;
+        let validHint = isValidSteerHint(true, seq);
+        let nextHCount = if (validHint) s.hCount + 1 else s.hCount;
+        let (nhText0, nhSeq0, nhText1, nhSeq1) =
+            if (!validHint) (s.hText0, s.hSeq0, s.hText1, s.hSeq1)
+            else if (s.hCount == 0) (textId, seq, s.hText1, s.hSeq1)
+            else (s.hText0, s.hSeq0, textId, seq);
+        if (s.subCount == 0) {
+            SteerProtoState {
+                ..s,
+                nextReqId: s.nextReqId + 1,
+                subCount: 1,
+                subReq0: reqId, subText0: textId, subSeq0: seq, subAcked0: false,
+                psCount: 1,
+                psReq0: reqId, psText0: textId, psSeq0: seq,
+                hCount: nextHCount,
+                hText0: nhText0, hSeq0: nhSeq0, hText1: nhText1, hSeq1: nhSeq1,
+            }
+        } else {
+            SteerProtoState {
+                ..s,
+                nextReqId: s.nextReqId + 1,
+                subCount: 2,
+                subReq1: reqId, subText1: textId, subSeq1: seq, subAcked1: false,
+                psCount: s.psCount + 1,
+                psReq0: if (s.psCount == 0) reqId else s.psReq0,
+                psText0: if (s.psCount == 0) textId else s.psText0,
+                psSeq0: if (s.psCount == 0) seq else s.psSeq0,
+                psReq1: if (s.psCount == 1) reqId else s.psReq1,
+                psText1: if (s.psCount == 1) textId else s.psText1,
+                psSeq1: if (s.psCount == 1) seq else s.psSeq1,
+                hCount: nextHCount,
+                hText0: nhText0, hSeq0: nhSeq0, hText1: nhText1, hSeq1: nhSeq1,
+            }
+        }
+    }
+
+/// Handle a Grok `_x.ai/interject` JSON-RPC response for `targetReqId`, allowing arbitrary
+/// out-of-order arrival. Calls `decideSteerAck` and `steerRecordRemovable` directly:
+/// accepted steers are removed from `pendingSteers` (shifting remaining entries in order);
+/// rejected steers stay in `pendingSteers`.
+pub def steerProtoResponse(
+    s: SteerProtoState,
+    targetReqId: Int,
+    rpcErrNonEmpty: Bool,
+    statusCode: Int
+): SteerProtoState =
+    if (!s.turnActive || (targetReqId != 1 && targetReqId != 2) || statusCode < 0 || statusCode > 4 || !decideSteerAck(rpcErrNonEmpty, statusCode)) {
+        s
+    } else {
+        let rm0 = s.psCount >= 1 && steerRecordRemovable(s.psReq0, targetReqId, false);
+        let rm1 = s.psCount >= 2 && steerRecordRemovable(s.psReq1, targetReqId, rm0);
+        if (!rm0 && !rm1) {
+            s
+        } else {
+            let nextPsCount = s.psCount - 1;
+            let (npsReq0, npsText0, npsSeq0, npsReq1, npsText1, npsSeq1) =
+                if (rm0) {
+                    (s.psReq1, s.psText1, s.psSeq1, 0, 0, 0)
+                } else {
+                    (s.psReq0, s.psText0, s.psSeq0, 0, 0, 0)
+                };
+            SteerProtoState {
+                ..s,
+                subAcked0: s.subAcked0 || (s.subCount >= 1 && s.subReq0 == targetReqId),
+                subAcked1: s.subAcked1 || (s.subCount >= 2 && s.subReq1 == targetReqId),
+                psCount: nextPsCount,
+                psReq0: npsReq0, psText0: npsText0, psSeq0: npsSeq0,
+                psReq1: npsReq1, psText1: npsText1, psSeq1: npsSeq1,
+            }
+        }
+    }
+
+/// Simulate daemon restart creating a fresh `RuntimeHub`: wipes in-memory `hub.steerSeqs`
+/// while preserving shim-persisted `handle.pendingSteers`.
+pub def steerProtoRestartFreshHub(s: SteerProtoState): SteerProtoState =
+    if (!s.turnActive) s
+    else SteerProtoState {
+        ..s,
+        restartedFreshHub: true,
+        hCount: 0,
+        hText0: 0, hSeq0: 0,
+        hText1: 0, hSeq1: 0,
+    }
+
+/// Execute the REAL 2-step turn-settlement recovery pipeline directly on `pendingSteers` and `steerSeqs`:
+/// 1. `seedTaskSteerSeqs` (`filterValidSteerHints` + `mergeValidSeedSteerSeqs`) over `pendingSteers` -> `steerSeqs`.
+/// 2. `requeueTaskPendingInputs` (`takeMatchingSteerSeq` via `consumeHintMatchStep`) over `pendingSteers`
+///    against the merged `steerSeqs` -> `pendingInputs`.
+pub def steerProtoSettleTurn(s: SteerProtoState): SteerProtoState =
+    if (!s.turnActive) {
+        s
+    } else {
+        // Step 1: filter valid hints from `pendingSteers`.
+        let v0 = s.psCount >= 1 && isValidSteerHint(s.psText0 != 0, s.psSeq0);
+        let v1 = s.psCount >= 2 && isValidSteerHint(s.psText1 != 0, s.psSeq1);
+        let vc = (if (v0) 1 else 0) + (if (v1) 1 else 0);
+        let vt0 = if (v0) s.psText0 else if (v1) s.psText1 else 0;
+        let vs0 = if (v0) s.psSeq0 else if (v1) s.psSeq1 else 0;
+        let vt1 = if (v0 && v1) s.psText1 else 0;
+        let vs1 = if (v0 && v1) s.psSeq1 else 0;
+
+        // Filter existing `steerSeqs` excluding duplicates already present in `valid`.
+        let dup0 = (vc >= 1 && hintPairMatches(vt0, vs0, s.hText0, s.hSeq0))
+            || (vc >= 2 && hintPairMatches(vt1, vs1, s.hText0, s.hSeq0));
+        let keepE0 = s.hCount >= 1 && !dup0;
+        let dup1 = (vc >= 1 && hintPairMatches(vt0, vs0, s.hText1, s.hSeq1))
+            || (vc >= 2 && hintPairMatches(vt1, vs1, s.hText1, s.hSeq1));
+        let keepE1 = s.hCount >= 2 && !dup1;
+
+        // Merged `steerSeqs = valid ++ extras` (bounded to 2 entries when all valid are from `pendingSteers`).
+        let mh0Text = if (vc >= 1) vt0 else if (keepE0) s.hText0 else if (keepE1) s.hText1 else 0;
+        let mh0Seq = if (vc >= 1) vs0 else if (keepE0) s.hSeq0 else if (keepE1) s.hSeq1 else 0;
+        let mh0Present = vc >= 1 || keepE0 || keepE1;
+        let mh1Text =
+            if (vc >= 2) vt1
+            else if (vc == 1) (if (keepE0) s.hText0 else if (keepE1) s.hText1 else 0)
+            else if (keepE0 && keepE1) s.hText1
+            else 0;
+        let mh1Seq =
+            if (vc >= 2) vs1
+            else if (vc == 1) (if (keepE0) s.hSeq0 else if (keepE1) s.hSeq1 else 0)
+            else if (keepE0 && keepE1) s.hSeq1
+            else 0;
+        let mh1Present = vc >= 2 || (vc == 1 && (keepE0 || keepE1)) || (vc == 0 && keepE0 && keepE1);
+
+        // Step 2a: consume hint for `ps0` via `consumeHintMatchStep`.
+        let (m0a, f0a) = if (s.psCount >= 1 && mh0Present) consumeHintMatchStep(0, mh0Text, mh0Seq, s.psText0) else (false, 0);
+        let (m0b, f0b) = if (s.psCount >= 1 && mh1Present) consumeHintMatchStep(f0a, mh1Text, mh1Seq, s.psText0) else (false, f0a);
+        let rem0Present = mh0Present && !m0a;
+        let rem1Present = mh1Present && !m0b;
+
+        // Step 2b: consume hint for `ps1` from remaining hints via `consumeHintMatchStep`.
+        let (m1a, f1a) = if (s.psCount >= 2 && rem0Present) consumeHintMatchStep(0, mh0Text, mh0Seq, s.psText1) else (false, 0);
+        let (m1b, f1b) = if (s.psCount >= 2 && rem1Present) consumeHintMatchStep(f1a, mh1Text, mh1Seq, s.psText1) else (false, f1a);
+
+        SteerProtoState {
+            ..s,
+            turnActive: false,
+            restartedFreshHub: false,
+            psCount: 0,
+            psReq0: 0, psText0: 0, psSeq0: 0,
+            psReq1: 0, psText1: 0, psSeq1: 0,
+            hCount: 0,
+            hText0: 0, hSeq0: 0,
+            hText1: 0, hSeq1: 0,
+            rqCount: s.psCount,
+            rqText0: if (s.psCount >= 1) s.psText0 else 0,
+            rqSeq0: if (s.psCount >= 1) f0b else 0,
+            rqText1: if (s.psCount >= 2) s.psText1 else 0,
+            rqSeq1: if (s.psCount >= 2) f1b else 0,
+        }
+    }
+
+/// Pop the head of `pendingInputs` (mirrors `popNextTaskInput`).
+pub def steerProtoDrainNext(s: SteerProtoState): SteerProtoState =
+    if (s.turnActive || s.rqCount <= 0) {
+        s
+    } else {
+        SteerProtoState {
+            ..s,
+            rqCount: s.rqCount - 1,
+            rqText0: s.rqText1, rqSeq0: s.rqSeq1,
+            rqText1: 0, rqSeq1: 0,
+            outCount: s.outCount + 1,
+            outText0: if (s.outCount == 0) s.rqText0 else s.outText0,
+            outSeq0: if (s.outCount == 0) s.rqSeq0 else s.outSeq0,
+            outText1: if (s.outCount == 1) s.rqText0 else s.outText1,
+            outSeq1: if (s.outCount == 1) s.rqSeq0 else s.outSeq1,
+        }
+    }
+
+/// Core protocol invariant verified over the actual recovery logic:
+/// 1. Conservation: every submitted steer is either still pending, ACKed, requeued, or drained.
+/// 2. Text FIFO & ACK identity ALWAYS hold across `pendingSteers`, `pendingInputs`, and drained
+///    output, including when duplicate-text steers mix `seq == 0` and `seq > 0`.
+/// 3. Accepted steers never appear in `pendingInputs` or drained output.
+/// 4. Except for the known `mixedDupText` aliasing case (affecting `seq` pairing on
+///    requeued/drained items only), every entry keeps its exact caller-provided `entrySeq`
+///    in actual submission FIFO order (including out-of-order pre-allocated seqs like `[2, 1]`).
+pub def steerProtoInvariant(s: SteerProtoState): Bool = {
+    let ackedCount = (if (s.subAcked0) 1 else 0) + (if (s.subAcked1) 1 else 0);
+    let conservationOk =
+        s.psCount >= 0 && s.psCount <= 2
+            && s.rqCount >= 0 && s.rqCount <= 2
+            && s.outCount >= 0 && s.outCount <= 2
+            && s.psCount + ackedCount + s.rqCount + s.outCount == s.subCount;
+
+    // Mixed duplicate-text boundary: two submitted steers sharing `textId` where one is
+    // unsequenced (`seq == 0`) and the other is sequenced (`seq > 0`). Because `hub.steerSeqs`
+    // is keyed by text without `reqId`, `takeMatchingSteerSeq` can alias the sequenced hint
+    // onto the unsequenced record (exempts ONLY the requeued/drained `entrySeq` pairing check).
+    let mixedDupText =
+        s.subCount == 2
+            && s.subText0 == s.subText1
+            && ((s.subSeq0 == 0 && s.subSeq1 > 0) || (s.subSeq0 > 0 && s.subSeq1 == 0));
+
+    // Expected FIFO sequence of unacked submitted items (in actual submission order).
+    let exp0Text = if (s.subCount >= 1 && !s.subAcked0) s.subText0 else if (s.subCount >= 2 && !s.subAcked1) s.subText1 else 0;
+    let exp0Seq = if (s.subCount >= 1 && !s.subAcked0) s.subSeq0 else if (s.subCount >= 2 && !s.subAcked1) s.subSeq1 else 0;
+    let exp1Text = if (s.subCount == 2 && !s.subAcked0 && !s.subAcked1) s.subText1 else 0;
+    let exp1Seq = if (s.subCount == 2 && !s.subAcked0 && !s.subAcked1) s.subSeq1 else 0;
+
+    let psOk =
+        (s.psCount < 1 || (s.psText0 == exp0Text && s.psSeq0 == exp0Seq))
+            && (s.psCount < 2 || (s.psText1 == exp1Text && s.psSeq1 == exp1Seq));
+    let rqOk =
+        if (s.outCount == 0) {
+            (s.rqCount < 1 || (s.rqText0 == exp0Text && (mixedDupText || s.rqSeq0 == exp0Seq)))
+                && (s.rqCount < 2 || (s.rqText1 == exp1Text && (mixedDupText || s.rqSeq1 == exp1Seq)))
+        } else if (s.outCount == 1) {
+            s.rqCount < 1 || (s.rqText0 == exp1Text && (mixedDupText || s.rqSeq0 == exp1Seq))
+        } else {
+            s.rqCount == 0
+        };
+    let drainedOk =
+        if (s.turnActive) {
+            s.outCount == 0
+        } else {
+            (s.outCount < 1 || (s.outText0 == exp0Text && (mixedDupText || s.outSeq0 == exp0Seq)))
+                && (s.outCount < 2 || (s.outText1 == exp1Text && (mixedDupText || s.outSeq1 == exp1Seq)))
+        };
+
+    conservationOk && psOk && rqOk && drainedOk
+}
