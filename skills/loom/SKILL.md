@@ -14,7 +14,7 @@ description: 当用户询问 Loom 的使用、配置（loom.toml）、部署、C
 ## 常用 CLI 与 IM 命令
 
 ```sh
-loom init [--provider <claude|codex|agy|pi|anthropic|openai>] [--force] [--yes] [--no-remote]
+loom init [--provider <claude|codex|agy|pi|grok|opencode|anthropic|openai>] [--force] [--yes] [--no-remote]
 loom serve [--host 127.0.0.1] [--port 7420] [--pair] [--no-init] [--auth-token <tok>] [--hmr --ui-dir ui]
 loom pair [cancel]  # 先启动服务。配对设备均可启动 Worker、修改设置和管理设备。仅给可信设备扫码，单次有效 5 分钟
 loom devices [list|revoke <完整设备 ID>]
@@ -40,6 +40,7 @@ loom handover [note] | skills | memory | trigger-tick
 - **模型目录**：启动时和每 15 分钟后台读取各账号的 CLI 清单或本地缓存。访问 `GET /api/models` 查看可用路由，`POST /api/accounts/refresh` 手动刷新，探测失败沿用上一次结果或内置目录。
 - **Pi / Google AI Ultra**：`loom account-login <id>` 登录或续登，独立凭证位于 `<home>/pi/`。`loom accounts --probe-pi` 对每个启用的 Pi 账号发一次小请求，消耗少量额度；Pi 不返回剩余百分比。
 - **服务状态与日志**：`loom service status`、`curl -s http://127.0.0.1:7420/api/health`、`~/.loom/logs/loom.stderr.log`、`~/.loom/dev_reload.json`（LaunchAgent plist：`~/Library/LaunchAgents/com.loom.agent.plist`）。
+- **`cli:opencode`（OpenCode Go）与 Space 账号绑定**：非 `machine` 账号运行在隔离 `<home>/opencode`（强制 `HOME` 与 `XDG_DATA_HOME=<home>/opencode/.local/share`，不泄漏宿主机 `auth.json` / `opencode.db` 或全局 `OPENCODE_API_KEY`）。推荐在 WebUI 或 `loom account login <id>` 录入 `OPENCODE_API_KEY`（`0600` 存入 `.loom-auth-secret`，注入 `OPENCODE_API_KEY` + `OPENCODE_ZEN_API_KEY`，验活与模型刷新走 `GET https://opencode.ai/inference/go/v1/models`）；也兼容 CLI 模式在隔离目录运行 `opencode auth login`。`spaces.json` 与 WebUI Space 设置支持可选 `account_id` 绑定，Router/Worker 优先锁定该账号。
 - **`cli:agy` 隔离 `HOME` 与钥匙串软链**：多账号隔离时，`agy` 会话运行在 `<home>/agy` 隔离 `HOME` 下，并强制 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`（OAuth token 留在 `<isolatedHome>/.gemini`）；macOS 上自动将 `<isolatedHome>/Library/Keychains`（及 `Preferences/com.apple.security.plist`）软链到宿主机，避免子进程 `git`/`gh`/`ssh`/`security` 触发 `-60006` 找不到登录钥匙串弹窗。
 - **`loom dev` 热重载**：检测到后端改动后会先编 Staging；由 `loom shim`（`~/.loom/runners/`）托管的活跃 CLI Worker 与 Router 不断活，可直接零等待热切并在新进程按 offset 无缝续接；仅在存在非 shim 阻塞操作时进入 `pending_reload`（可用 `POST /api/dev/reload` 强制切换）。
 - **重启后任务续接与 `NeedsInput` 保护**：`loomd` 重启或热重载后会自动重新挂接存活的 `loom shim` 进程，并正常收口离线期间已完成的任务；仅当 `shim` 进程本身异常失联且无终态、或连续自动恢复超限时才降级为 `NeedsInput` 崩溃保护，续发消息即可通过 `cliSessionId` 恢复。
