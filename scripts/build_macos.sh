@@ -85,6 +85,21 @@ xcrun strip "$BIN_PATH"
 STRIPPED_BIN_BYTES="$(stat -f%z "$BIN_PATH")"
 echo "==> Stripped macOS Release executable: ${RAW_BIN_BYTES} -> ${STRIPPED_BIN_BYTES} bytes (dSYM at ${OUT_APP}.dSYM)"
 
+ICON_SRC="$IOS_DIR/Assets.xcassets/AppIcon.appiconset/AppIcon-Default.png"
+if [[ -f "$ICON_SRC" ]]; then
+  echo "==> Generating macOS AppIcon.icns into $OUT_APP/Contents/Resources/AppIcon.icns..."
+  ICON_TMP="$(mktemp -d)"
+  ICONSET_DIR="$ICON_TMP/AppIcon.iconset"
+  mkdir -p "$ICONSET_DIR" "$OUT_APP/Contents/Resources"
+  for sz in 16 32 128 256 512; do
+    sips -z "$sz" "$sz" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET_DIR" -o "$OUT_APP/Contents/Resources/AppIcon.icns"
+  rm -rf "$ICON_TMP"
+fi
+
 # Large CJK fonts download on demand into Library/Application Support/Loom/Fonts; only Source Serif 4 (~818 KB) stays bundled.
 echo "==> Bundling Source Serif 4 fonts (Regular + Italic + Bold + BoldItalic) into $OUT_APP/Contents/Resources/Fonts..."
 LATIN_SERIF_FONT_CACHE_DIR="$SIGN_HOME/.cache/loom/fonts/source-serif-4-4.005R"
