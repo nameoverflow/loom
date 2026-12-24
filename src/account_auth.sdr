@@ -1,0 +1,1558 @@
+/// Unified multi-account CLI authentication engine (`account_auth`).
+///
+/// Converges `codex`, `claude`, `agy`, `grok`, and `pi` interactive login flows onto one
+/// finite state machine (`AccountAuthSession`) with three orthogonal primitives:
+/// - `PrimDeviceCode`         (`codex login --device-auth`, `grok login --device-auth`, `pi`)
+/// - `PrimOAuthCodeOrCallback` (`claude auth login`, `agy login --no-browser`, optional loopback)
+/// - `PrimSecretBlindFill`    (`codex --with-api-key/--with-access-token`, Claude `setup-token`, Grok `XAI_API_KEY`)
+///
+/// Security invariants:
+/// - Zero host-browser popups: injects `<dataDir>/run/no-browser/{open,xdg-open}` ahead of `PATH` and sets `BROWSER`.
+/// - Zero plaintext secrets in logs, HTTP/SSE responses, argv, or `loom.toml`.
+/// - All submitted codes/callbacks/secrets are registered into `vault.redact` for the session lifetime
+///   and cleared upon entering any terminal state (`succeeded` / `failed` / `cancelled`).
+/// - Authorize URLs are validated strictly (`https://` + per-provider host allowlist).
+/// - Loopback callback replay enforces strict anti-SSRF invariants (`127.0.0.1|localhost|[::1]`,
+///   exact `expectedLoopbackPort`, disabled redirects, disabled proxy env, 5s timeout).
+/// - Single-account mutex with monotonic `sessionGen`, global concurrency cap (4), hard timeouts,
+///   process-group termination (`SIGTERM` -> 2s -> `SIGKILL`), and verify-after-login refresh.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake, spawn}
+use std.control.{findMap, forEach}
+use std.list.{listAny, listAppend, listFilter, listLen, listMap, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{chmod, fileExists, fileMtimeMs, mkdirAll, readFile, writeFileAtomicMode}
+use sys.proc.{
+    Child, Command, Exited, Null, Output, Piped, SigKill, SigTerm, Signaled,
+    childSignal, childStderr, childStdin, childStdout, childWait, childWaitTimeout,
+    cmdEnv, cmdOwnGroup, cmdStdio, command, pipeClose, pipeRead, pipeWrite, runTimeout,
+    spawn as procSpawn,
+}
+use sys.time.{nowMs, sleepMs}
+use json_sdr.{parse as jsonParse}
+use loom_wire.{AccountAuthSessionDto, AccountLoginSubmitReq, AuthModeSpecDto}
+use types.{
+    AccountConfig, LoomConfig, ProviderAgyCli, ProviderAnthropic, ProviderClaudeCli,
+    ProviderCodexCli, ProviderGrokCli, ProviderKind, ProviderMock, ProviderOpenAI, ProviderPiCli,
+    providerKindLabel,
+}
+use util.{compactText, findSubstrIdx, stripSidraThreadEnv, toLowerAscii}
+use store.{valField, valInt, valStr}
+use vault.redact.{clearScopedRedactions, redactActiveSecrets, registerSecretForRedaction}
+use accounts.{
+    buildAgyEnvCommand, buildClaudeEnvCommand, buildCodexEnvCommand, buildGrokEnvCommand,
+    buildPiEnvCommand, grokHome, piAgentDir, readIsolatedAuthSecretKind, refreshOneAccount,
+    resolveAgyDirs, writeIsolatedAuthSecret,
+}
+use runtime.{RuntimeHub, bumpHubVersionImmediate, hubAccountPool}
+
+// ---------------------------------------------------------------------------
+// Public Types & Adapter Specs
+// ---------------------------------------------------------------------------
+
+pub data AuthPrimitive {
+    PrimDeviceCode,
+    PrimOAuthCodeOrCallback,
+    PrimSecretBlindFill,
+} : Eq
+
+pub def authPrimitiveLabel(p: AuthPrimitive): String = match p {
+    PrimDeviceCode -> "device",
+    PrimOAuthCodeOrCallback -> "oauth_code",
+    PrimSecretBlindFill -> "secret",
+}
+
+pub data AuthModeSpec {
+    mode: String,
+    primitive: AuthPrimitive,
+    label: String,
+    isDefault: Bool,
+    timeoutMs: Int,
+} : Eq
+
+pub data CallbackParseResult {
+    CbCode(String),
+    CbLoopbackReplay { url: String, code: String, state: String },
+    CbError(String),
+} : Eq
+
+pub def maxConcurrentAccountLogins(): Int = 4
+def terminalSessionTtlMs(): Int = 300000
+def maxOutputBufferBytes(): Int = 8192
+def maxErrorChars(): Int = 600
+def grokTokenWindowMs(): Int = 7 * 86400 * 1000
+
+/// Supported login modes per CLI provider. Default mode is always remote/iOS friendly.
+pub def supportedAuthModes(pk: ProviderKind): List AuthModeSpec = match pk {
+    ProviderCodexCli -> [
+        AuthModeSpec { mode: "device", primitive: PrimDeviceCode, label: "Device Code", isDefault: true, timeoutMs: 900000 },
+        AuthModeSpec { mode: "oauth_loopback", primitive: PrimOAuthCodeOrCallback, label: "Browser Loopback", isDefault: false, timeoutMs: 600000 },
+        AuthModeSpec { mode: "api_key", primitive: PrimSecretBlindFill, label: "API Key", isDefault: false, timeoutMs: 300000 },
+        AuthModeSpec { mode: "access_token", primitive: PrimSecretBlindFill, label: "Access Token", isDefault: false, timeoutMs: 300000 },
+    ],
+    ProviderClaudeCli -> [
+        AuthModeSpec { mode: "oauth_code", primitive: PrimOAuthCodeOrCallback, label: "Claude OAuth", isDefault: true, timeoutMs: 600000 },
+        AuthModeSpec { mode: "oauth_console", primitive: PrimOAuthCodeOrCallback, label: "Console API", isDefault: false, timeoutMs: 600000 },
+        AuthModeSpec { mode: "oauth_sso", primitive: PrimOAuthCodeOrCallback, label: "SSO", isDefault: false, timeoutMs: 600000 },
+        AuthModeSpec { mode: "setup_token", primitive: PrimSecretBlindFill, label: "Setup Token", isDefault: false, timeoutMs: 300000 },
+    ],
+    ProviderAgyCli -> [
+        AuthModeSpec { mode: "oauth_code", primitive: PrimOAuthCodeOrCallback, label: "Google OAuth", isDefault: true, timeoutMs: 600000 },
+        AuthModeSpec { mode: "oauth_loopback", primitive: PrimOAuthCodeOrCallback, label: "Browser Loopback", isDefault: false, timeoutMs: 600000 },
+    ],
+    ProviderGrokCli -> [
+        AuthModeSpec { mode: "device", primitive: PrimDeviceCode, label: "Device Code", isDefault: true, timeoutMs: 900000 },
+        AuthModeSpec { mode: "oauth_loopback", primitive: PrimOAuthCodeOrCallback, label: "Browser Loopback", isDefault: false, timeoutMs: 600000 },
+        AuthModeSpec { mode: "api_key", primitive: PrimSecretBlindFill, label: "API Key", isDefault: false, timeoutMs: 300000 },
+    ],
+    ProviderPiCli -> [
+        AuthModeSpec { mode: "device", primitive: PrimDeviceCode, label: "Google AI Ultra", isDefault: true, timeoutMs: 900000 },
+    ],
+    _ -> Nil,
+}
+
+pub def supportedAuthModesDto(pk: ProviderKind): List AuthModeSpecDto =
+    listMap(supportedAuthModes(pk), (s: AuthModeSpec) -> AuthModeSpecDto {
+        mode: s.mode,
+        primitive: authPrimitiveLabel(s.primitive),
+        label: s.label,
+        isDefault: s.isDefault,
+        timeoutMs: s.timeoutMs,
+    })
+
+pub def resolveAuthModeSpec(pk: ProviderKind, modeOpt: Option String): Result AuthModeSpec String = {
+    let modes = supportedAuthModes(pk);
+    match modes {
+        Nil -> Err("provider `" + providerKindLabel(pk) + "` does not support interactive CLI login"),
+        Cons(first, _) -> {
+            let wanted = match modeOpt {
+                Some(m) -> strTrim(toLowerAscii(m)),
+                None -> "",
+            };
+            if (wanted == "") {
+                match findMap(modes, (s: AuthModeSpec) -> if (s.isDefault) Some(s) else None) {
+                    Some(defSpec) -> Ok(defSpec),
+                    None -> Ok(first),
+                }
+            } else {
+                match findMap(modes, (s: AuthModeSpec) -> if (s.mode == wanted) Some(s) else None) {
+                    Some(spec) -> Ok(spec),
+                    None -> Err("unsupported login mode `" + wanted + "` for provider `" + providerKindLabel(pk) + "`"),
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure ANSI Stripping, URL Extraction, Validation & Callback Parsing
+// ---------------------------------------------------------------------------
+
+/// Strip ANSI CSI (`ESC [ ... @-~`) and OSC (`ESC ] ... BEL|ST`) escape sequences.
+pub def stripAnsi(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i) & 255;
+        if (c == 27 && @i + 1 < n) {
+            let next = strByteAt(s, @i + 1) & 255;
+            if (next == 91) {
+                // CSI: skip until final byte 0x40..0x7E
+                let j = cell (@i + 2);
+                while (@j < n) {
+                    let cj = strByteAt(s, @j) & 255;
+                    j <- @j + 1;
+                    if (cj >= 64 && cj <= 126) { break }
+                };
+                i <- @j
+            } else if (next == 93) {
+                // OSC: skip until BEL (7) or ST (ESC \)
+                let j = cell (@i + 2);
+                while (@j < n) {
+                    let cj = strByteAt(s, @j) & 255;
+                    if (cj == 7) {
+                        j <- @j + 1;
+                        break
+                    } else if (cj == 27 && @j + 1 < n && (strByteAt(s, @j + 1) & 255) == 92) {
+                        j <- @j + 2;
+                        break
+                    } else {
+                        j <- @j + 1
+                    }
+                };
+                i <- @j
+            } else {
+                i <- @i + 2
+            }
+        } else if (c == 13) {
+            i <- @i + 1
+        } else {
+            bytesPushByte(b, c);
+            i <- @i + 1
+        }
+    };
+    bytesToString(b)
+}
+
+def isUrlStopByte(c: Int): Bool =
+    c <= 32 || c == 34 || c == 39 || c == 60 || c == 62 || c == 96 || c == 41 || c == 93 || c == 125
+
+def trimUrlTrailingPunct(u: String): String = {
+    let end = cell (strLen(u));
+    while (@end > 0) {
+        let c = strByteAt(u, @end - 1) & 255;
+        if (c == 46 || c == 44 || c == 59 || c == 58) {
+            end <- @end - 1
+        } else {
+            break
+        }
+    };
+    strSlice(u, 0, @end)
+}
+
+/// Extract all `http://` and `https://` URLs from stripped text in order.
+pub def extractUrlsFromText(text: String): List String = {
+    let n = strLen(text);
+    let acc = cell Nil;
+    let i = cell 0;
+    while (@i < n) {
+        let isHttps = @i + 8 <= n && strSlice(text, @i, @i + 8) == "https://";
+        let isHttp = !isHttps && @i + 7 <= n && strSlice(text, @i, @i + 7) == "http://";
+        if (isHttps || isHttp) {
+            let j = cell (@i + (if (isHttps) 8 else 7));
+            while (@j < n && !isUrlStopByte(strByteAt(text, @j) & 255)) {
+                j <- @j + 1
+            };
+            let u = trimUrlTrailingPunct(strSlice(text, @i, @j));
+            if (strLen(u) > 10) {
+                acc <- Cons(u, @acc)
+            };
+            i <- @j
+        } else {
+            i <- @i + 1
+        }
+    };
+    listRev(@acc)
+}
+
+def urlHostAndRest(url: String): Option (String, String, String) = {
+    let low = toLowerAscii(url);
+    let (scheme, afterScheme) = if (strStartsWith(low, "https://")) {
+        ("https", strSlice(url, 8, strLen(url)))
+    } else if (strStartsWith(low, "http://")) {
+        ("http", strSlice(url, 7, strLen(url)))
+    } else {
+        ("", "")
+    };
+    if (scheme == "") None
+    else {
+        let n = strLen(afterScheme);
+        let endAuth = cell n;
+        let i = cell 0;
+        while (@i < n) {
+            let c = strByteAt(afterScheme, @i) & 255;
+            if (c == 47 || c == 63 || c == 35) {
+                endAuth <- @i;
+                break
+            };
+            i <- @i + 1
+        };
+        let auth = strSlice(afterScheme, 0, @endAuth);
+        let rest = strSlice(afterScheme, @endAuth, n);
+        // Reject userinfo (`user@host`) to prevent host-confusion bypasses.
+        if (strContains(auth, "@")) None
+        else Some((scheme, toLowerAscii(auth), rest))
+    }
+}
+
+def stripAuthorityPort(auth: String): (String, Int) =
+    if (strStartsWith(auth, "[")) {
+        let closeIdx = findSubstrIdx(auth, "]");
+        if (closeIdx < 0) ("", -1)
+        else {
+            let host = strSlice(auth, 0, closeIdx + 1);
+            let after = strSlice(auth, closeIdx + 1, strLen(auth));
+            if (after == "") (host, 0)
+            else if (strStartsWith(after, ":")) {
+                match parseInt(strSlice(after, 1, strLen(after))) {
+                    Ok(p) if (p > 0 && p <= 65535) -> (host, p),
+                    _ -> ("", -1),
+                }
+            } else ("", -1)
+        }
+    } else {
+        let colonIdx = findSubstrIdx(auth, ":");
+        if (colonIdx < 0) (auth, 0)
+        else {
+            let host = strSlice(auth, 0, colonIdx);
+            match parseInt(strSlice(auth, colonIdx + 1, strLen(auth))) {
+                Ok(p) if (p > 0 && p <= 65535) -> (host, p),
+                _ -> ("", -1),
+            }
+        }
+    }
+
+def isAllowedAuthHost(pk: ProviderKind, host: String): Bool = {
+    let h = toLowerAscii(host);
+    match pk {
+        ProviderCodexCli ->
+            h == "auth.openai.com" || h == "chatgpt.com" || h == "platform.openai.com"
+                || strEndsWith(h, ".openai.com"),
+        ProviderClaudeCli ->
+            h == "claude.ai" || h == "console.anthropic.com" || h == "auth.anthropic.com"
+                || strEndsWith(h, ".anthropic.com") || strEndsWith(h, ".claude.ai"),
+        ProviderAgyCli ->
+            h == "accounts.google.com" || h == "oauth2.googleapis.com"
+                || strEndsWith(h, ".google.com"),
+        ProviderGrokCli ->
+            h == "accounts.x.ai" || h == "auth.x.ai" || h == "x.ai" || h == "grok.com"
+                || strEndsWith(h, ".x.ai") || strEndsWith(h, ".grok.com"),
+        ProviderPiCli ->
+            h == "accounts.google.com" || strEndsWith(h, ".google.com"),
+        _ -> false,
+    }
+}
+
+/// Strictly validate an extracted authorization/device URL (`https://` + per-provider host allowlist).
+pub def validateAuthorizeUrl(pk: ProviderKind, rawUrl: String): Bool = {
+    let u = strTrim(rawUrl);
+    match urlHostAndRest(u) {
+        Some(("https", auth, _)) -> {
+            let (host, port) = stripAuthorityPort(auth);
+            host != "" && port >= 0 && isAllowedAuthHost(pk, host)
+        },
+        _ -> false,
+    }
+}
+
+def hexNibble(c: Int): Int =
+    if (c >= 48 && c <= 57) c - 48
+    else if (c >= 65 && c <= 70) c - 55
+    else if (c >= 97 && c <= 102) c - 87
+    else -1
+
+def urlDecodeComponent(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i) & 255;
+        if (c == 43) {
+            bytesPushByte(b, 32);
+            i <- @i + 1
+        } else if (c == 37 && @i + 2 < n) {
+            let hi = hexNibble(strByteAt(s, @i + 1) & 255);
+            let lo = hexNibble(strByteAt(s, @i + 2) & 255);
+            if (hi >= 0 && lo >= 0) {
+                bytesPushByte(b, (hi << 4) | lo);
+                i <- @i + 3
+            } else {
+                bytesPushByte(b, c);
+                i <- @i + 1
+            }
+        } else {
+            bytesPushByte(b, c);
+            i <- @i + 1
+        }
+    };
+    bytesToString(b)
+}
+
+def splitPathAndQuery(rest: String): (String, String) = {
+    let withoutFrag = {
+        let hashIdx = findSubstrIdx(rest, "#");
+        if (hashIdx >= 0) strSlice(rest, 0, hashIdx) else rest
+    };
+    let qIdx = findSubstrIdx(withoutFrag, "?");
+    if (qIdx < 0) {
+        (if (withoutFrag == "") "/" else withoutFrag, "")
+    } else {
+        let p = strSlice(withoutFrag, 0, qIdx);
+        (if (p == "") "/" else p, strSlice(withoutFrag, qIdx + 1, strLen(withoutFrag)))
+    }
+}
+
+def getQueryParam(query: String, targetKey: String): Option String = {
+    let parts = strSplitChar(query, '&');
+    findMap(parts, (part: String) -> {
+        let eqIdx = findSubstrIdx(part, "=");
+        if (eqIdx < 0) None
+        else {
+            let k = strSlice(part, 0, eqIdx);
+            if (k == targetKey) Some(urlDecodeComponent(strSlice(part, eqIdx + 1, strLen(part))))
+            else None
+        }
+    })
+}
+
+def isLoopbackHost(host: String): Bool =
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+
+/// Extract `(expectedLoopbackPort, expectedLoopbackPath)` from an authorize URL's `redirect_uri` query param.
+/// Returns `(0, "")` when the authorize URL does not specify a loopback callback.
+pub def parseRedirectUriLoopback(authUrl: String): (Int, String) = match urlHostAndRest(authUrl) {
+    None -> (0, ""),
+    Some((_, _, rest)) -> {
+        let (_, q) = splitPathAndQuery(rest);
+        match getQueryParam(q, "redirect_uri") {
+            None -> (0, ""),
+            Some(redir) -> match urlHostAndRest(redir) {
+                Some(("http", rAuth, rRest)) -> {
+                    let (rHost, rPort) = stripAuthorityPort(rAuth);
+                    if (isLoopbackHost(rHost) && rPort > 0) {
+                        let (rPath, _) = splitPathAndQuery(rRest);
+                        (rPort, rPath)
+                    } else (0, "")
+                },
+                _ -> (0, ""),
+            },
+        }
+    },
+}
+
+def isUpperAlnum(c: Int): Bool =
+    (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+
+def isDeviceCodeBoundary(s: String, idx: Int): Bool = {
+    if (idx < 0 || idx >= strLen(s)) true
+    else {
+        let c = strByteAt(s, idx) & 255;
+        !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45)
+    }
+}
+
+/// Extract a device-code token matching `[A-Z0-9]{4}-[A-Z0-9]{4,6}` from stripped CLI output.
+pub def extractDeviceCode(rawText: String): String = {
+    let text = stripAnsi(rawText);
+    let n = strLen(text);
+    let found = cell "";
+    let i = cell 0;
+    while (@i + 9 <= n && @found == "") {
+        let okLeft = isDeviceCodeBoundary(text, @i - 1)
+            && isUpperAlnum(strByteAt(text, @i) & 255)
+            && isUpperAlnum(strByteAt(text, @i + 1) & 255)
+            && isUpperAlnum(strByteAt(text, @i + 2) & 255)
+            && isUpperAlnum(strByteAt(text, @i + 3) & 255)
+            && (strByteAt(text, @i + 4) & 255) == 45;
+        if (okLeft) {
+            let j = cell (@i + 5);
+            while (@j < n && (@j - (@i + 5)) < 7 && isUpperAlnum(strByteAt(text, @j) & 255)) {
+                j <- @j + 1
+            };
+            let rightLen = @j - (@i + 5);
+            if (rightLen >= 4 && rightLen <= 6 && isDeviceCodeBoundary(text, @j)) {
+                let candidate = strSlice(text, @i, @j);
+                let hasDigit = {
+                    let hd = cell false;
+                    let k = cell 0;
+                    while (@k < strLen(candidate)) {
+                        let ck = strByteAt(candidate, @k) & 255;
+                        if (ck >= 48 && ck <= 57) { hd <- true };
+                        k <- @k + 1
+                    };
+                    @hd
+                };
+                if (hasDigit || rightLen == 4) {
+                    found <- candidate
+                }
+            }
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+/// Extract `(verificationUrl, userCode)` for `PrimDeviceCode` CLIs (`codex`, `grok`, `pi`).
+pub def parseDeviceCodeOutput(pk: ProviderKind, rawText: String): Option (String, String) = {
+    let clean = stripAnsi(rawText);
+    let urls = listFilter(extractUrlsFromText(clean), (u: String) -> validateAuthorizeUrl(pk, u));
+    let code = extractDeviceCode(clean);
+    match urls {
+        Cons(firstUrl, _) if (code != "") -> {
+            let preferred = match findMap(urls, (u: String) -> {
+                let low = toLowerAscii(u);
+                if (strContains(low, "device") || strContains(low, "activate")) Some(u) else None
+            }) {
+                Some(u) -> u,
+                None -> firstUrl,
+            };
+            Some((preferred, code))
+        },
+        _ -> None,
+    }
+}
+
+/// Extract `(authorizeUrl, expectedLoopbackPort, expectedLoopbackPath)` for `PrimOAuthCodeOrCallback` CLIs.
+pub def parseAuthorizeUrlOutput(pk: ProviderKind, rawText: String): Option (String, Int, String) = {
+    let clean = stripAnsi(rawText);
+    let urls = listFilter(extractUrlsFromText(clean), (u: String) -> validateAuthorizeUrl(pk, u));
+    match findMap(urls, (u: String) -> {
+        let low = toLowerAscii(u);
+        if (strContains(low, "oauth") || strContains(low, "authorize") || strContains(low, "signin") || strContains(low, "login")) {
+            Some(u)
+        } else None
+    }) {
+        Some(u) -> {
+            let (port, path) = parseRedirectUriLoopback(u);
+            Some((u, port, path))
+        },
+        None -> match urls {
+            Cons(u, _) -> {
+                let (port, path) = parseRedirectUriLoopback(u);
+                Some((u, port, path))
+            },
+            Nil -> None,
+        },
+    }
+}
+
+def hasControlBytes(s: String): Bool = {
+    let n = strLen(s);
+    let bad = cell false;
+    let i = cell 0;
+    while (@i < n && !@bad) {
+        let c = strByteAt(s, @i) & 255;
+        if (c < 32 || c == 127) { bad <- true };
+        i <- @i + 1
+    };
+    @bad
+}
+
+/// Parse user-submitted authorization code or full callback URL with strict anti-SSRF invariants.
+/// Never echoes raw secrets or raw query strings inside `CbError`.
+pub def parseCallbackInput(
+    rawInput: String,
+    isLoopbackMode: Bool,
+    expectedPort: Int,
+    expectedPath: String
+): CallbackParseResult = {
+    let trimmed = strTrim(rawInput);
+    if (trimmed == "") {
+        CbError("authorization code or callback URL is required")
+    } else if (hasControlBytes(trimmed)) {
+        CbError("input contains invalid control characters")
+    } else if (!strContains(trimmed, "://")) {
+        CbCode(trimmed)
+    } else {
+        match urlHostAndRest(trimmed) {
+            None -> CbError("invalid callback URL"),
+            Some((scheme, auth, rest)) -> {
+                if (scheme != "http" && scheme != "https") {
+                    CbError("unsupported callback URL scheme")
+                } else {
+                    let (host, port) = stripAuthorityPort(auth);
+                    let (path, query) = splitPathAndQuery(rest);
+                    match getQueryParam(query, "error") {
+                        Some(errCode) if (strTrim(errCode) != "") ->
+                            CbError("authorization denied by provider (" + compactText(strTrim(errCode), 64) + ")"),
+                        _ -> {
+                            let code = match getQueryParam(query, "code") {
+                                Some(c) -> strTrim(c),
+                                None -> "",
+                            };
+                            let state = match getQueryParam(query, "state") {
+                                Some(st) -> strTrim(st),
+                                None -> "",
+                            };
+                            if (code == "") {
+                                CbError("callback URL is missing `code` parameter")
+                            } else if (isLoopbackMode) {
+                                if (!isLoopbackHost(host)) {
+                                    CbError("callback URL host must be loopback (127.0.0.1, localhost, or [::1])")
+                                } else if (expectedPort <= 0 || port != expectedPort) {
+                                    CbError("callback URL port does not match expected loopback port")
+                                } else if (expectedPath != "" && expectedPath != "/" && path != expectedPath) {
+                                    CbError("callback URL path does not match expected loopback path")
+                                } else {
+                                    let replayUrl = "http://127.0.0.1:" + intToStr(expectedPort) + path
+                                        + (if (query != "") "?" + query else "");
+                                    CbLoopbackReplay { url: replayUrl, code: code, state: state }
+                                }
+                            } else {
+                                // Claude paste-code accepts `code#state` or pure `code`.
+                                CbCode(if (state != "") code + "#" + state else code)
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Replay a strictly validated loopback callback URL once (no redirects, no proxy, 5s timeout).
+pub def replayLoopbackCallback(replayUrl: String): Result Void String = {
+    let args = [
+        "-sS",
+        "--max-time", "5",
+        "--max-redirs", "0",
+        "--noproxy", "*",
+        "-o", "/dev/null",
+        "-w", "%{http_code}",
+        replayUrl,
+    ];
+    let cmd = stripSidraThreadEnv(cmdOwnGroup(command("curl", args), true));
+    match runTimeout(cmd, 7000) {
+        Err(_) -> Err("failed to invoke local callback relay"),
+        Ok(None) -> Err("local callback relay timed out"),
+        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+            let code = match parseInt(strTrim(stdout)) { Ok(c) -> c, Err(_) -> 0 };
+            if (code >= 200 && code < 400) Ok(())
+            else Err("local callback listener returned HTTP " + intToStr(code))
+        },
+        Ok(Some(_)) -> Err("local callback listener did not accept the callback"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Account Auth Metadata (Zero Secrets Exposed)
+// ---------------------------------------------------------------------------
+
+/// Compute non-secret `(authMethod, tokenExpiresAtMs)` from local credential metadata files.
+pub def accountAuthMetadata(acc: AccountConfig): (String, Int) = match acc.providerKind {
+    ProviderClaudeCli -> {
+        let sk = readIsolatedAuthSecretKind(acc);
+        if (sk == "setup_token") ("setup_token", 0)
+        else {
+            let credPath = if (!acc.machine && strTrim(acc.home) != "") {
+                pathJoin(strTrim(acc.home), ".credentials.json")
+            } else {
+                match getEnv("HOME") {
+                    Some(h) -> pathJoin(pathJoin(h, ".claude"), ".credentials.json"),
+                    None -> "",
+                }
+            };
+            if (credPath != "" && fileExists(credPath)) {
+                match readFile(credPath) {
+                    Ok(raw) -> match jsonParse(strTrim(raw)) {
+                        Ok(v) -> match valField(v, "claudeAiOauth") {
+                            Some(oa) -> ("oauth", valInt(oa, "expiresAt", 0)),
+                            None -> ("oauth", 0),
+                        },
+                        Err(_) -> ("oauth", 0),
+                    },
+                    Err(_) -> ("oauth", 0),
+                }
+            } else ("", 0)
+        }
+    },
+    ProviderCodexCli -> {
+        let authPath = if (!acc.machine && strTrim(acc.home) != "") {
+            pathJoin(strTrim(acc.home), "auth.json")
+        } else {
+            match getEnv("CODEX_HOME") {
+                Some(ch) if (strTrim(ch) != "") -> pathJoin(strTrim(ch), "auth.json"),
+                _ -> match getEnv("HOME") {
+                    Some(h) -> pathJoin(pathJoin(h, ".codex"), "auth.json"),
+                    None -> "",
+                },
+            }
+        };
+        if (authPath != "" && fileExists(authPath)) {
+            match readFile(authPath) {
+                Ok(raw) -> match jsonParse(strTrim(raw)) {
+                    Ok(root) -> {
+                        let am = toLowerAscii(strTrim(valStr(root, "auth_mode", "")));
+                        let key = strTrim(valStr(root, "OPENAI_API_KEY", ""));
+                        if (am == "api_key" || am == "apikey" || key != "") ("api_key", 0)
+                        else match valField(root, "tokens") {
+                            Some(tok) if (strTrim(valStr(tok, "access_token", "")) != "") -> ("oauth", 0),
+                            _ -> ("", 0),
+                        }
+                    },
+                    Err(_) -> ("", 0),
+                },
+                Err(_) -> ("", 0),
+            }
+        } else ("", 0)
+    },
+    ProviderAgyCli -> {
+        let tokPath = if (!acc.machine && strTrim(acc.home) != "") {
+            let (_, gemDir) = resolveAgyDirs(acc.home);
+            pathJoin(pathJoin(gemDir, "antigravity-cli"), "antigravity-oauth-token")
+        } else {
+            match getEnv("HOME") {
+                Some(h) -> pathJoin(h, ".gemini/antigravity-cli/antigravity-oauth-token"),
+                None -> "",
+            }
+        };
+        if (tokPath != "" && fileExists(tokPath)) ("oauth", 0) else ("", 0)
+    },
+    ProviderGrokCli -> {
+        let sk = readIsolatedAuthSecretKind(acc);
+        if (sk == "api_key") ("api_key", 0)
+        else {
+            let gh = grokHome(acc);
+            let authPath = if (gh != "") pathJoin(gh, "auth.json") else "";
+            if (authPath != "" && fileExists(authPath)) {
+                let exp = match fileMtimeMs(authPath) {
+                    Ok(mtime) if (mtime > 0) -> mtime + grokTokenWindowMs(),
+                    _ -> 0,
+                };
+                ("device", exp)
+            } else ("", 0)
+        }
+    },
+    ProviderPiCli -> {
+        let p = pathJoin(piAgentDir(acc), "account.json");
+        if (fileExists(p)) ("oauth", 0) else ("", 0)
+    },
+    ProviderOpenAI -> if (strTrim(acc.apiKey) != "") ("api_key", 0) else ("", 0),
+    ProviderAnthropic -> if (strTrim(acc.apiKey) != "") ("api_key", 0) else ("", 0),
+    ProviderMock -> ("mock", 0),
+}
+
+// ---------------------------------------------------------------------------
+// No-Browser PATH Shim & Command Builder
+// ---------------------------------------------------------------------------
+
+/// Ensure `<dataDir>/run/no-browser/{open,xdg-open}` exist (`#!/bin/sh\nexit 0\n`, mode `0o755`)
+/// so background CLI login subprocesses never pop up a browser window on the host machine.
+pub def ensureNoBrowserShim(dataDir: String): Result String String = {
+    let dir = pathJoin(pathJoin(dataDir, "run"), "no-browser");
+    let _ = mkdirAll(dir)?;
+    let script = "#!/bin/sh\nexit 0\n";
+    let openPath = pathJoin(dir, "open");
+    let xdgPath = pathJoin(dir, "xdg-open");
+    if (!fileExists(openPath)) {
+        let _ = writeFileAtomicMode(openPath, script, 0o755)?;
+        let _ = chmod(openPath, 0o755);
+        ()
+    };
+    if (!fileExists(xdgPath)) {
+        let _ = writeFileAtomicMode(xdgPath, script, 0o755)?;
+        let _ = chmod(xdgPath, 0o755);
+        ()
+    };
+    Ok(dir)
+}
+
+def noBrowserEnvPairs(shimDir: String): List (String, String) = {
+    let curPath = match getEnv("PATH") {
+        Some(p) if (strTrim(p) != "") -> p,
+        _ -> "/usr/local/bin:/usr/bin:/bin",
+    };
+    [
+        ("PATH", shimDir + ":" + curPath),
+        ("BROWSER", pathJoin(shimDir, "open")),
+        ("NO_COLOR", "1"),
+        ("TERM", "dumb"),
+    ]
+}
+
+/// Build the isolated CLI command for a given `(account, mode, emailOpt)` with no-browser shim injected.
+pub def buildAccountAuthCommand(
+    acc: AccountConfig,
+    mode: String,
+    emailOpt: Option String,
+    shimDir: String
+): Result Command String = {
+    let baseCmdRes = match acc.providerKind {
+        ProviderCodexCli -> {
+            if (!acc.machine && strTrim(acc.home) != "") {
+                let _ = mkdirAll(strTrim(acc.home))?;
+                ()
+            };
+            if (mode == "device") Ok(buildCodexEnvCommand(acc, ["login", "--device-auth"]))
+            else if (mode == "oauth_loopback") Ok(buildCodexEnvCommand(acc, ["login"]))
+            else if (mode == "api_key") Ok(buildCodexEnvCommand(acc, ["login", "--with-api-key"]))
+            else if (mode == "access_token") Ok(buildCodexEnvCommand(acc, ["login", "--with-access-token"]))
+            else Err("unsupported codex login mode: " + mode)
+        },
+        ProviderClaudeCli -> {
+            if (!acc.machine && strTrim(acc.home) != "") {
+                let _ = mkdirAll(strTrim(acc.home))?;
+                ()
+            };
+            let emailArgs = match emailOpt {
+                Some(em) if (strTrim(em) != "") -> ["--email", strTrim(em)],
+                _ -> Nil,
+            };
+            if (mode == "oauth_code") Ok(buildClaudeEnvCommand(acc, listAppend(["auth", "login", "--claudeai"], emailArgs)))
+            else if (mode == "oauth_console") Ok(buildClaudeEnvCommand(acc, listAppend(["auth", "login", "--console"], emailArgs)))
+            else if (mode == "oauth_sso") Ok(buildClaudeEnvCommand(acc, listAppend(["auth", "login", "--sso"], emailArgs)))
+            else Err("unsupported claude process login mode: " + mode)
+        },
+        ProviderAgyCli -> {
+            if (!acc.machine && strTrim(acc.home) != "") {
+                let (_, gemDir) = resolveAgyDirs(acc.home);
+                let _ = mkdirAll(pathJoin(gemDir, "antigravity-cli"))?;
+                ()
+            };
+            if (mode == "oauth_code") Ok(buildAgyEnvCommand(acc, ["login", "--no-browser"]))
+            else if (mode == "oauth_loopback") Ok(buildAgyEnvCommand(acc, ["login"]))
+            else Err("unsupported agy login mode: " + mode)
+        },
+        ProviderGrokCli -> {
+            let gh = grokHome(acc);
+            if (gh != "") {
+                let _ = mkdirAll(gh)?;
+                ()
+            };
+            let leaderArgs = if (gh != "") ["--leader-socket", pathJoin(gh, "login-leader.sock")] else Nil;
+            if (mode == "device") Ok(buildGrokEnvCommand(acc, listAppend(["login", "--device-auth"], leaderArgs)))
+            else if (mode == "oauth_loopback") Ok(buildGrokEnvCommand(acc, listAppend(["login", "--oauth"], leaderArgs)))
+            else Err("unsupported grok process login mode: " + mode)
+        },
+        ProviderPiCli -> {
+            let _ = mkdirAll(piAgentDir(acc))?;
+            Ok(buildPiEnvCommand(acc, ["auth", "login", "google-ai-ultra"]))
+        },
+        _ -> Err("provider `" + providerKindLabel(acc.providerKind) + "` does not support CLI login"),
+    };
+    match baseCmdRes {
+        Err(e) -> Err(e),
+        Ok(baseCmd) -> {
+            let withShim = if (shimDir != "") cmdEnv(baseCmd, noBrowserEnvPairs(shimDir)) else baseCmd;
+            Ok(stripSidraThreadEnv(cmdStdio(cmdOwnGroup(withShim, true), Piped, Piped, Piped)))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified AccountAuthSession Manager
+// ---------------------------------------------------------------------------
+
+data AuthSessionEntry {
+    accountId: String,
+    sessionId: String,
+    gen: Int,
+    provider: ProviderKind,
+    mode: String,
+    primitive: AuthPrimitive,
+    state: String,
+    authorizeUrl: String,
+    userCode: String,
+    expectedLoopbackPort: Int,
+    expectedLoopbackPath: String,
+    error: String,
+    startedAtMs: Int,
+    expiresAtMs: Int,
+    endedAtMs: Int,
+    childOpt: Option Child,
+    stdinOpt: Option sys.proc.Pipe,
+    stopFlag: AtomicInt,
+    outputBuf: MVar String,
+}
+
+def isTerminalAuthState(st: String): Bool =
+    st == "succeeded" || st == "failed" || st == "cancelled" || st == "idle"
+
+def isActiveAuthState(st: String): Bool =
+    !isTerminalAuthState(st)
+
+def sessionGenCounter: AtomicInt = atomicNew(0)
+def sessionsMu: MVar (List AuthSessionEntry) = mvarNew(Nil)
+
+def sanitizeAuthError(raw: String): String = {
+    let cleaned = strTrim(redactActiveSecrets(stripAnsi(raw)));
+    if (strLen(cleaned) <= maxErrorChars()) cleaned
+    else compactText(cleaned, maxErrorChars())
+}
+
+def appendBoundedOutput(bufMv: MVar String, chunk: String): String = {
+    let prev = mvarTake(bufMv);
+    let combined = prev + chunk;
+    let next = if (strLen(combined) > maxOutputBufferBytes()) {
+        strSlice(combined, strLen(combined) - maxOutputBufferBytes(), strLen(combined))
+    } else combined;
+    mvarPut(bufMv, next);
+    next
+}
+
+def entryToDto(e: AuthSessionEntry): AccountAuthSessionDto = AccountAuthSessionDto {
+    accountId: e.accountId,
+    sessionId: e.sessionId,
+    provider: providerKindLabel(e.provider),
+    mode: e.mode,
+    primitive: authPrimitiveLabel(e.primitive),
+    state: e.state,
+    authorizeUrl: e.authorizeUrl,
+    userCode: e.userCode,
+    expectedLoopback: e.expectedLoopbackPort > 0,
+    error: sanitizeAuthError(e.error),
+    startedAtMs: e.startedAtMs,
+    expiresAtMs: e.expiresAtMs,
+    supportedModes: supportedAuthModesDto(e.provider),
+}
+
+def idleSessionDto(accountId: String, pk: ProviderKind): AccountAuthSessionDto = AccountAuthSessionDto {
+    accountId: accountId,
+    sessionId: "",
+    provider: providerKindLabel(pk),
+    mode: "",
+    primitive: "",
+    state: "idle",
+    authorizeUrl: "",
+    userCode: "",
+    expectedLoopback: false,
+    error: "",
+    startedAtMs: 0,
+    expiresAtMs: 0,
+    supportedModes: supportedAuthModesDto(pk),
+}
+
+def killSessionProcess(e: AuthSessionEntry): Void = {
+    atomicStore(e.stopFlag, 1);
+    match e.stdinOpt {
+        Some(p) -> pipeClose(p),
+        None -> (),
+    };
+    match e.childOpt {
+        Some(child) -> {
+            let _ = childSignal(child, SigTerm);
+            match childWaitTimeout(child, 2000) {
+                Ok(Some(_)) -> (),
+                _ -> {
+                    let _ = childSignal(child, SigKill);
+                    let _ = childWait(child);
+                    ()
+                },
+            }
+        },
+        None -> (),
+    }
+}
+
+def gcTerminalSessionsLocked(xs: List AuthSessionEntry, now: Int): List AuthSessionEntry =
+    listFilter(xs, (e: AuthSessionEntry) ->
+        if (isActiveAuthState(e.state)) true
+        else e.endedAtMs <= 0 || (now - e.endedAtMs) < terminalSessionTtlMs()
+    )
+
+def notifyAuthEvent(hub: Option RuntimeHub, accountId: String): Void = match hub {
+    Some(h) -> {
+        let _ = bumpHubVersionImmediate(h, "account_auth", accountId);
+        ()
+    },
+    None -> (),
+}
+
+def findSessionByAccount(xs: List AuthSessionEntry, aid: String): Option AuthSessionEntry =
+    findMap(xs, (e: AuthSessionEntry) -> if (e.accountId == aid) Some(e) else None)
+
+def replaceSession(xs: List AuthSessionEntry, updated: AuthSessionEntry): List AuthSessionEntry =
+    Cons(updated, listFilter(xs, (e: AuthSessionEntry) -> e.accountId != updated.accountId))
+
+def updateSessionIfGen(
+    accountId: String,
+    gen: Int,
+    hub: Option RuntimeHub,
+    f: (AuthSessionEntry) -> AuthSessionEntry
+): Option AuthSessionEntry = {
+    let xs = mvarTake(sessionsMu);
+    let updatedOpt = match findSessionByAccount(xs, accountId) {
+        Some(cur) if (cur.gen == gen && isActiveAuthState(cur.state)) -> Some(f(cur)),
+        _ -> None,
+    };
+    match updatedOpt {
+        Some(next) -> {
+            mvarPut(sessionsMu, replaceSession(xs, next));
+            if (isTerminalAuthState(next.state)) {
+                clearScopedRedactions("login:" + next.sessionId)
+            };
+            notifyAuthEvent(hub, accountId);
+            Some(next)
+        },
+        None -> {
+            mvarPut(sessionsMu, xs);
+            None
+        },
+    }
+}
+
+def markSessionFailed(accountId: String, gen: Int, hub: Option RuntimeHub, errMsg: String, now: Int): Void = {
+    let _ = updateSessionIfGen(accountId, gen, hub, (e: AuthSessionEntry) ->
+        AuthSessionEntry {
+            ..e,
+            state: "failed",
+            error: sanitizeAuthError(errMsg),
+            endedAtMs: now,
+            childOpt: None,
+            stdinOpt: None,
+        }
+    );
+    ()
+}
+
+def finalizeSessionOnExit(
+    accountId: String,
+    gen: Int,
+    hubOpt: Option RuntimeHub,
+    cfgOpt: Option LoomConfig,
+    okExit: Bool,
+    errDetail: String,
+    now: Int
+): Void = {
+    if (!okExit) {
+        markSessionFailed(accountId, gen, hubOpt, errDetail, now)
+    } else {
+        let verifiedOk = match (hubOpt, cfgOpt) {
+            (Some(hub), Some(cfg)) -> {
+                match refreshOneAccount(hubAccountPool(hub), cfg, accountId, now) {
+                    Some(info) -> info.check.state == "ok",
+                    None -> true,
+                }
+            },
+            _ -> true,
+        };
+        let _ = updateSessionIfGen(accountId, gen, hubOpt, (e: AuthSessionEntry) ->
+            if (verifiedOk) {
+                AuthSessionEntry {
+                    ..e,
+                    state: "succeeded",
+                    error: "",
+                    endedAtMs: nowMs(),
+                    childOpt: None,
+                    stdinOpt: None,
+                }
+            } else {
+                AuthSessionEntry {
+                    ..e,
+                    state: "failed",
+                    error: "login exited successfully but credential verification did not pass",
+                    endedAtMs: nowMs(),
+                    childOpt: None,
+                    stdinOpt: None,
+                }
+            }
+        );
+        ()
+    }
+}
+
+def monitorAuthOutputStream(
+    accountId: String,
+    gen: Int,
+    pk: ProviderKind,
+    primitive: AuthPrimitive,
+    hubOpt: Option RuntimeHub,
+    pipe: sys.proc.Pipe,
+    bufMv: MVar String,
+    stopFlag: AtomicInt
+): Void = {
+    let done = cell false;
+    while (!@done && atomicLoad(stopFlag) == 0) {
+        match pipeRead(pipe, 4096) {
+            Err(_) -> done <- true,
+            Ok(chunk) if (strLen(chunk) == 0) -> done <- true,
+            Ok(chunk) -> {
+                let full = appendBoundedOutput(bufMv, chunk);
+                match primitive {
+                    PrimDeviceCode -> match parseDeviceCodeOutput(pk, full) {
+                        Some((url, code)) -> {
+                            let _ = updateSessionIfGen(accountId, gen, hubOpt, (e: AuthSessionEntry) ->
+                                if (e.state == "starting") {
+                                    AuthSessionEntry {
+                                        ..e,
+                                        state: "awaiting_device",
+                                        authorizeUrl: url,
+                                        userCode: code,
+                                    }
+                                } else e
+                            );
+                            ()
+                        },
+                        None -> (),
+                    },
+                    PrimOAuthCodeOrCallback -> match parseAuthorizeUrlOutput(pk, full) {
+                        Some((url, port, path)) -> {
+                            let _ = updateSessionIfGen(accountId, gen, hubOpt, (e: AuthSessionEntry) ->
+                                if (e.state == "starting") {
+                                    AuthSessionEntry {
+                                        ..e,
+                                        state: "awaiting_code",
+                                        authorizeUrl: url,
+                                        expectedLoopbackPort: port,
+                                        expectedLoopbackPath: path,
+                                    }
+                                } else e
+                            );
+                            ()
+                        },
+                        None -> (),
+                    },
+                    PrimSecretBlindFill -> (),
+                }
+            },
+        }
+    };
+    pipeClose(pipe)
+}
+
+def waitSubprocessAndFinalize(
+    aid: String,
+    gen: Int,
+    hubOpt: Option RuntimeHub,
+    cfgOpt: Option LoomConfig,
+    child: Child,
+    bufMv: MVar String,
+    stopFlag: AtomicInt
+): Void = {
+    let waitRes = childWait(child);
+    atomicStore(stopFlag, 1);
+    let xs = mvarTake(sessionsMu);
+    let pipeToClose = match findSessionByAccount(xs, aid) {
+        Some(cur) if (cur.gen == gen) -> cur.stdinOpt,
+        _ -> None,
+    };
+    mvarPut(sessionsMu, xs);
+    match pipeToClose {
+        Some(p) -> pipeClose(p),
+        None -> (),
+    };
+    sleepMs(40);
+    let rawTail = mvarTake(bufMv);
+    mvarPut(bufMv, rawTail);
+    match waitRes {
+        Ok(Exited(0)) ->
+            finalizeSessionOnExit(aid, gen, hubOpt, cfgOpt, true, "", nowMs()),
+        Ok(Exited(code)) -> {
+            let tail = sanitizeAuthError(rawTail);
+            let msg = if (tail != "") tail else "login exited with code " + intToStr(code);
+            finalizeSessionOnExit(aid, gen, hubOpt, cfgOpt, false, msg, nowMs())
+        },
+        Ok(Signaled(sig)) ->
+            finalizeSessionOnExit(aid, gen, hubOpt, cfgOpt, false, "login terminated by signal " + intToStr(sig), nowMs()),
+        Err(we) ->
+            finalizeSessionOnExit(aid, gen, hubOpt, cfgOpt, false, "login wait failed: " + we, nowMs()),
+    }
+}
+/// Get current/recent login session state for `accountId` (returns `"idle"` when none).
+pub def getAccountAuthSession(accountId: String, pk: ProviderKind, now: Int): AccountAuthSessionDto = {
+    let xs0 = mvarTake(sessionsMu);
+    let xs = gcTerminalSessionsLocked(xs0, now);
+    mvarPut(sessionsMu, xs);
+    match findSessionByAccount(xs, accountId) {
+        Some(e) -> entryToDto(e),
+        None -> idleSessionDto(accountId, pk),
+    }
+}
+
+/// Fast non-blocking lookup of current `loginSessionState` string for `AccountDto`.
+pub def getAccountLoginSessionState(accountId: String): String = {
+    let xs = mvarTake(sessionsMu);
+    mvarPut(sessionsMu, xs);
+    match findSessionByAccount(xs, accountId) {
+        Some(e) -> e.state,
+        None -> "idle",
+    }
+}
+
+/// Cancel an active login session for `accountId` (kills process group & clears redaction scope).
+pub def cancelAccountAuthSession(
+    hubOpt: Option RuntimeHub,
+    accountId: String,
+    sessionIdOpt: Option String,
+    now: Int
+): AccountAuthSessionDto = {
+    let xs0 = mvarTake(sessionsMu);
+    let xs = gcTerminalSessionsLocked(xs0, now);
+    let targetOpt = match findSessionByAccount(xs, accountId) {
+        Some(e) if (isActiveAuthState(e.state)) -> match sessionIdOpt {
+            Some(sid) if (strTrim(sid) != "" && strTrim(sid) != e.sessionId) -> None,
+            _ -> Some(e),
+        },
+        _ -> None,
+    };
+    match targetOpt {
+        None -> {
+            let dto = match findSessionByAccount(xs, accountId) {
+                Some(e) -> entryToDto(e),
+                None -> idleSessionDto(accountId, ProviderMock),
+            };
+            mvarPut(sessionsMu, xs);
+            dto
+        },
+        Some(cur) -> {
+            let cancelled = AuthSessionEntry {
+                ..cur,
+                state: "cancelled",
+                error: "",
+                endedAtMs: now,
+                childOpt: None,
+                stdinOpt: None,
+            };
+            mvarPut(sessionsMu, replaceSession(xs, cancelled));
+            clearScopedRedactions("login:" + cur.sessionId);
+            killSessionProcess(cur);
+            notifyAuthEvent(hubOpt, accountId);
+            entryToDto(cancelled)
+        },
+    }
+}
+
+/// Stop all active login process groups on server shutdown/hot-reload.
+pub def shutdownAllAccountAuthSessions(): Void = {
+    let xs = mvarTake(sessionsMu);
+    mvarPut(sessionsMu, Nil);
+    forEach(xs, (e: AuthSessionEntry) -> {
+        clearScopedRedactions("login:" + e.sessionId);
+        if (isActiveAuthState(e.state)) {
+            killSessionProcess(e)
+        }
+    })
+}
+
+/// Clear all in-memory auth sessions (intended for isolated unit tests).
+pub def clearAllAccountAuthSessionsForTest(): Void = shutdownAllAccountAuthSessions()
+
+/// Start an account login session using an already-built `Command` (used by production & deterministic unit tests).
+pub def startAccountAuthSessionWithCmd(
+    hubOpt: Option RuntimeHub,
+    cfgOpt: Option LoomConfig,
+    acc: AccountConfig,
+    spec: AuthModeSpec,
+    cmdOpt: Option Command,
+    force: Bool,
+    now: Int
+): Result AccountAuthSessionDto (Int, String) = {
+    let xs0 = mvarTake(sessionsMu);
+    let xs = gcTerminalSessionsLocked(xs0, now);
+    let existingOpt = findSessionByAccount(xs, acc.id);
+    let conflict = match existingOpt {
+        Some(e) if (isActiveAuthState(e.state) && !force) -> true,
+        _ -> false,
+    };
+    if (conflict) {
+        mvarPut(sessionsMu, xs);
+        Err((409, "a login session is already active for account `" + acc.id + "`"))
+    } else {
+        let activeOthers = listLen(listFilter(xs, (e: AuthSessionEntry) -> e.accountId != acc.id && isActiveAuthState(e.state)));
+        if (activeOthers >= maxConcurrentAccountLogins()) {
+            mvarPut(sessionsMu, xs);
+            Err((429, "too many concurrent login sessions (max " + intToStr(maxConcurrentAccountLogins()) + ")"))
+        } else {
+            let oldToKill = match existingOpt {
+                Some(e) if (isActiveAuthState(e.state)) -> Some(e),
+                _ -> None,
+            };
+            let gen = atomicAdd(sessionGenCounter, 1) + 1;
+            let sid = "auth-" + acc.id + "-" + intToStr(gen);
+            let expiresAt = now + spec.timeoutMs;
+            let stopFlag = atomicNew(0);
+            let bufMv = mvarNew("");
+            let initState = match spec.primitive {
+                PrimSecretBlindFill -> "awaiting_secret",
+                _ -> "starting",
+            };
+            match cmdOpt {
+                None -> {
+                    // Secret blind-fill mode handled directly via isolated file / stdin on submit.
+                    let entry = AuthSessionEntry {
+                        accountId: acc.id,
+                        sessionId: sid,
+                        gen: gen,
+                        provider: acc.providerKind,
+                        mode: spec.mode,
+                        primitive: spec.primitive,
+                        state: initState,
+                        authorizeUrl: "",
+                        userCode: "",
+                        expectedLoopbackPort: 0,
+                        expectedLoopbackPath: "",
+                        error: "",
+                        startedAtMs: now,
+                        expiresAtMs: expiresAt,
+                        endedAtMs: 0,
+                        childOpt: None,
+                        stdinOpt: None,
+                        stopFlag: stopFlag,
+                        outputBuf: bufMv,
+                    };
+                    mvarPut(sessionsMu, replaceSession(xs, entry));
+                    match oldToKill {
+                        Some(old) -> {
+                            clearScopedRedactions("login:" + old.sessionId);
+                            killSessionProcess(old)
+                        },
+                        None -> (),
+                    };
+                    // Timeout watchdog for secret session.
+                    let aid = acc.id;
+                    let timeoutMs = spec.timeoutMs;
+                    let _ = spawn(() -> {
+                        let elapsed = cell 0;
+                        while (atomicLoad(stopFlag) == 0 && @elapsed < timeoutMs) {
+                            sleepMs(200);
+                            elapsed <- @elapsed + 200
+                        };
+                        if (atomicLoad(stopFlag) == 0) {
+                            markSessionFailed(aid, gen, hubOpt, "login session timed out", nowMs())
+                        }
+                    });
+                    notifyAuthEvent(hubOpt, acc.id);
+                    Ok(entryToDto(entry))
+                },
+                Some(cmd) -> match procSpawn(cmd) {
+                    Err(spawnErr) -> {
+                        mvarPut(sessionsMu, xs);
+                        Err((500, "failed to spawn login command: " + sanitizeAuthError(spawnErr)))
+                    },
+                    Ok(child) -> {
+                        let stdinOpt = childStdin(child);
+                        let stdoutOpt = childStdout(child);
+                        let stderrOpt = childStderr(child);
+                        let entry = AuthSessionEntry {
+                            accountId: acc.id,
+                            sessionId: sid,
+                            gen: gen,
+                            provider: acc.providerKind,
+                            mode: spec.mode,
+                            primitive: spec.primitive,
+                            state: initState,
+                            authorizeUrl: "",
+                            userCode: "",
+                            expectedLoopbackPort: 0,
+                            expectedLoopbackPath: "",
+                            error: "",
+                            startedAtMs: now,
+                            expiresAtMs: expiresAt,
+                            endedAtMs: 0,
+                            childOpt: Some(child),
+                            stdinOpt: stdinOpt,
+                            stopFlag: stopFlag,
+                            outputBuf: bufMv,
+                        };
+                        mvarPut(sessionsMu, replaceSession(xs, entry));
+                        match oldToKill {
+                            Some(old) -> {
+                                clearScopedRedactions("login:" + old.sessionId);
+                                killSessionProcess(old)
+                            },
+                            None -> (),
+                        };
+                        let aid = acc.id;
+                        let pk = acc.providerKind;
+                        let prim = spec.primitive;
+                        let timeoutMs = spec.timeoutMs;
+                        match stdoutOpt {
+                            Some(outPipe) -> {
+                                let _ = spawn(() -> monitorAuthOutputStream(aid, gen, pk, prim, hubOpt, outPipe, bufMv, stopFlag));
+                                ()
+                            },
+                            None -> (),
+                        };
+                        match stderrOpt {
+                            Some(errPipe) -> {
+                                let _ = spawn(() -> monitorAuthOutputStream(aid, gen, pk, prim, hubOpt, errPipe, bufMv, stopFlag));
+                                ()
+                            },
+                            None -> (),
+                        };
+                        // Watchdog timer for hard timeout.
+                        let _ = spawn(() -> {
+                            let elapsed = cell 0;
+                            while (atomicLoad(stopFlag) == 0 && @elapsed < timeoutMs) {
+                                sleepMs(200);
+                                elapsed <- @elapsed + 200
+                            };
+                            if (atomicLoad(stopFlag) == 0) {
+                                atomicStore(stopFlag, 1);
+                                let _ = childSignal(child, SigTerm);
+                                match childWaitTimeout(child, 2000) {
+                                    Ok(Some(_)) -> (),
+                                    _ -> {
+                                        let _ = childSignal(child, SigKill);
+                                        let _ = childWait(child);
+                                        ()
+                                    },
+                                };
+                                markSessionFailed(aid, gen, hubOpt, "login session timed out", nowMs())
+                            }
+                        });
+                        // Wait for subprocess exit & run Verify-after-Login.
+                        let _ = spawn(() -> waitSubprocessAndFinalize(aid, gen, hubOpt, cfgOpt, child, bufMv, stopFlag));
+                        notifyAuthEvent(hubOpt, acc.id);
+                        Ok(entryToDto(entry))
+                    },
+                },
+            }
+        }
+    }
+}
+
+/// Start a CLI/blind-fill login session for `acc`.
+pub def startAccountAuthSession(
+    dataDir: String,
+    hub: RuntimeHub,
+    cfg: LoomConfig,
+    acc: AccountConfig,
+    modeOpt: Option String,
+    emailOpt: Option String,
+    force: Bool,
+    now: Int
+): Result AccountAuthSessionDto (Int, String) = {
+    match resolveAuthModeSpec(acc.providerKind, modeOpt) {
+        Err(e) -> Err((400, e)),
+        Ok(spec) -> {
+            let usesStdinSecret = acc.providerKind == ProviderCodexCli && spec.primitive == PrimSecretBlindFill;
+            let usesDirectSecretFile = spec.primitive == PrimSecretBlindFill && !usesStdinSecret;
+            if (usesDirectSecretFile && (acc.machine || strTrim(acc.home) == "")) {
+                Err((400, "secret blind-fill requires an isolated (non-machine) account with home directory"))
+            } else if (usesDirectSecretFile) {
+                startAccountAuthSessionWithCmd(Some(hub), Some(cfg), acc, spec, None, force, now)
+            } else {
+                match ensureNoBrowserShim(dataDir) {
+                    Err(e) -> Err((500, "failed to prepare no-browser shim: " + e)),
+                    Ok(shimDir) -> match buildAccountAuthCommand(acc, spec.mode, emailOpt, shimDir) {
+                        Err(e) -> Err((400, e)),
+                        Ok(cmd) -> startAccountAuthSessionWithCmd(Some(hub), Some(cfg), acc, spec, Some(cmd), force, now),
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Submit authorization code, callback URL, or blind-fill secret to an active login session.
+/// NEVER echoes `req.value` back in responses or logs.
+pub def submitAccountAuthSession(
+    hubOpt: Option RuntimeHub,
+    cfgOpt: Option LoomConfig,
+    acc: AccountConfig,
+    req: AccountLoginSubmitReq,
+    now: Int
+): Result AccountAuthSessionDto (Int, String) = {
+    let sid = strTrim(req.sessionId);
+    let rawVal = req.value;
+    if (sid == "") {
+        Err((400, "sessionId is required"))
+    } else if (strTrim(rawVal) == "") {
+        Err((400, "value is required"))
+    } else {
+        // Register secret/code immediately before any parsing or error reporting.
+        registerSecretForRedaction("login:" + sid, strTrim(rawVal));
+        let xs = mvarTake(sessionsMu);
+        match findSessionByAccount(xs, acc.id) {
+            None -> {
+                mvarPut(sessionsMu, xs);
+                clearScopedRedactions("login:" + sid);
+                Err((404, "no active login session for account `" + acc.id + "`"))
+            },
+            Some(cur) if (cur.sessionId != sid) -> {
+                mvarPut(sessionsMu, xs);
+                clearScopedRedactions("login:" + sid);
+                Err((409, "sessionId does not match the current login session"))
+            },
+            Some(cur) if (cur.state != "awaiting_code" && cur.state != "awaiting_secret") -> {
+                mvarPut(sessionsMu, xs);
+                Err((409, "login session is not accepting input (state=" + cur.state + ")"))
+            },
+            Some(cur) -> {
+                let prevState = cur.state;
+                let verifying = AuthSessionEntry { ..cur, state: "verifying", error: "" };
+                mvarPut(sessionsMu, replaceSession(xs, verifying));
+                let restoreAwaiting = () -> {
+                    let _ = updateSessionIfGen(acc.id, cur.gen, hubOpt, (e: AuthSessionEntry) ->
+                        AuthSessionEntry { ..e, state: prevState }
+                    );
+                    clearScopedRedactions("login:" + sid)
+                };
+                match cur.primitive {
+                    PrimSecretBlindFill -> {
+                        let cleanSecret = strTrim(rawVal);
+                        if (hasControlBytes(cleanSecret)) {
+                            restoreAwaiting();
+                            Err((400, "secret contains invalid control characters"))
+                        } else if (cur.provider == ProviderCodexCli) {
+                            match cur.stdinOpt {
+                                None -> {
+                                    markSessionFailed(acc.id, cur.gen, hubOpt, "login subprocess stdin unavailable", nowMs());
+                                    Err((500, "login subprocess stdin unavailable"))
+                                },
+                                Some(inPipe) -> {
+                                    let _ = updateSessionIfGen(acc.id, cur.gen, hubOpt, (e: AuthSessionEntry) ->
+                                        AuthSessionEntry { ..e, stdinOpt: None }
+                                    );
+                                    let wRes = pipeWrite(inPipe, cleanSecret + "\n");
+                                    pipeClose(inPipe);
+                                    match wRes {
+                                        Ok(_) -> {
+                                            notifyAuthEvent(hubOpt, acc.id);
+                                            Ok(entryToDto(verifying))
+                                        },
+                                        Err(_) -> {
+                                            markSessionFailed(acc.id, cur.gen, hubOpt, "failed to deliver secret to login subprocess", nowMs());
+                                            Err((500, "failed to deliver secret to login subprocess"))
+                                        },
+                                    }
+                                },
+                            }
+                        } else {
+                            // Claude `setup_token` or Grok `api_key` -> isolated 0600 file.
+                            let secretKind = if (cur.provider == ProviderClaudeCli) "setup_token" else "api_key";
+                            match writeIsolatedAuthSecret(acc, secretKind, cleanSecret, now) {
+                                Err(e) -> {
+                                    markSessionFailed(acc.id, cur.gen, hubOpt, "failed to store credential: " + e, nowMs());
+                                    Err((500, "failed to store credential"))
+                                },
+                                Ok(()) -> {
+                                    atomicStore(cur.stopFlag, 1);
+                                    finalizeSessionOnExit(acc.id, cur.gen, hubOpt, cfgOpt, true, "", nowMs());
+                                    Ok(getAccountAuthSession(acc.id, acc.providerKind, nowMs()))
+                                },
+                            }
+                        }
+                    },
+                    PrimOAuthCodeOrCallback -> {
+                        let isLoopback = cur.mode == "oauth_loopback";
+                        match parseCallbackInput(rawVal, isLoopback, cur.expectedLoopbackPort, cur.expectedLoopbackPath) {
+                            CbError(msg) -> {
+                                restoreAwaiting();
+                                Err((400, msg))
+                            },
+                            CbCode(code) -> {
+                                registerSecretForRedaction("login:" + sid, code);
+                                match cur.stdinOpt {
+                                    None -> {
+                                        markSessionFailed(acc.id, cur.gen, hubOpt, "login subprocess stdin unavailable", nowMs());
+                                        Err((500, "login subprocess stdin unavailable"))
+                                    },
+                                    Some(inPipe) -> {
+                                        let _ = updateSessionIfGen(acc.id, cur.gen, hubOpt, (e: AuthSessionEntry) ->
+                                            AuthSessionEntry { ..e, stdinOpt: None }
+                                        );
+                                        let wRes = pipeWrite(inPipe, code + "\n");
+                                        pipeClose(inPipe);
+                                        match wRes {
+                                            Ok(_) -> {
+                                                notifyAuthEvent(hubOpt, acc.id);
+                                                Ok(entryToDto(verifying))
+                                            },
+                                            Err(_) -> {
+                                                markSessionFailed(acc.id, cur.gen, hubOpt, "failed to deliver authorization code", nowMs());
+                                                Err((500, "failed to deliver authorization code"))
+                                            },
+                                        }
+                                    },
+                                }
+                            },
+                            CbLoopbackReplay { url, code, state: _ } -> {
+                                registerSecretForRedaction("login:" + sid, code);
+                                match replayLoopbackCallback(url) {
+                                    Ok(()) -> {
+                                        notifyAuthEvent(hubOpt, acc.id);
+                                        Ok(entryToDto(verifying))
+                                    },
+                                    Err(msg) -> {
+                                        restoreAwaiting();
+                                        Err((502, msg))
+                                    },
+                                }
+                            },
+                        }
+                    },
+                    PrimDeviceCode -> {
+                        restoreAwaiting();
+                        Err((400, "device-code sessions do not accept submitted input"))
+                    },
+                }
+            },
+        }
+    }
+}

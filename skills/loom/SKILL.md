@@ -22,7 +22,7 @@ loom relay serve [--listen 127.0.0.1:8443] [--ticket-secret <sec> | --ticket-pub
 loom dev --source ~/code/loom [--host 127.0.0.1] [--port 7420] [--test-gate]
 loom service install [--dev --source ~/code/loom --test-gate] | status | uninstall
 loom chat [message...] | tasks | search <q> | show <tid> | send <tid> <msg>
-loom accounts [--refresh | --probe-pi] | account-login <id> | wechat-login [name] [--space <space_id>]
+loom accounts [--refresh | --probe-pi] | account login <id> [--mode <m>] | account-login <id> | wechat-login [name] [--space <space_id>]
 loom jobs | job notify "<msg>" | job log <jid> | job stop <jid>
 loom vault list [--provider <p>] [--host <h>] [--query <q>] | vault test | vault local <list|set|delete> ...
 loom watch-ci [--repo <owner/repo>] (--pr <N> | --sha <SHA>) [--interval 30] [--timeout 1800] [--max-errors 8] [--wait-all]
