@@ -468,7 +468,7 @@ function readControl(data) {
   check(data.byteLength <= 4100 && new DataView(data).getUint32(0) === data.byteLength - 4);
   return parse(string(new Uint8Array(data, 4)));
 }
-async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal, path = "dc") {
+async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal, path = "dc", onWelcome = null) {
   const base = { id: 0, path, node: profile.node_id, device: profile.device_id, sid };
   const domainPrefix = "loom/" + path + "/1/";
   const exchange = async (tag, extra, expected) => {
@@ -510,6 +510,7 @@ async function authorize(dc, keys, profile, sid, c, s, prev, pairing, signal, pa
     webTr("Please upgrade Loom", "需要升级 Loom"),
   );
   decode(caps.challenge, 16);
+  if (onWelcome) await onWelcome(caps);
   const grant = await exchange(
     pairing ? "PAIR_FINISH" : "finish",
     { prev: await digest(caps), challenge: caps.challenge, label: "Web" },
@@ -834,9 +835,138 @@ export async function probeDirectPeer(options) {
   });
 }
 
+// Sequential direct -> encrypted relay fallback for first-time WSS pairing.
+// Unlike resume (which races branches in parallel), pairing shares a single
+// server-side invitation reservation slot (`t.pending`) and calls `persist` once,
+// so running direct first and falling back to relay only after `pair.init` succeeded
+// avoids overwriting `t.pending` while staying wire-compatible with deployed signaling.
+export async function pairWithRelayFallback({
+  tryDirect,
+  tryRelay,
+  hasRelay = true,
+  hasFallbackUrl = false,
+  signal,
+  stage = () => {},
+}) {
+  const fbNote = hasFallbackUrl
+    ? webTr(
+        " Fallback HTTPS applies to post-pairing reconnects only and is not used for first-time pairing.",
+        " 备用 HTTPS 仅用于配对完成后的重连兜底，不参与首次配对。",
+      )
+    : "";
+  const formatRelayReason = (err) => {
+    const code = err?.code || "";
+    if (code === "RELAY_DISABLED") {
+      return webTr("encrypted relay is disabled on the node", "节点未开启加密中继");
+    }
+    if (code === "RELAY_NOT_WHITELISTED") {
+      return webTr(
+        "node is not allowlisted for public relay (configure a custom relay_url or pair on the same LAN)",
+        "节点未在公共中继白名单中（可自建 relay_url 或在局域网配对）",
+      );
+    }
+    if (code === "RELAY_UNCONFIGURED" || code === "RELAY_SIGNER_UNCONFIGURED") {
+      return webTr("relay service is not configured", "中继服务未配置");
+    }
+    if (code === "RELAY_TICKET_FAILED") {
+      return webTr("failed to obtain relay ticket", "获取中继票据失败");
+    }
+    const raw = typeof err?.message === "string" ? err.message.trim() : "";
+    return raw || code || webTr("relay connection failed", "中继连接失败");
+  };
+  try {
+    return await tryDirect();
+  } catch (directErr) {
+    if (
+      signal?.aborted ||
+      directErr?.code === "REVOKED" ||
+      directErr?.code === "IDENTITY" ||
+      directErr?.code === "PLATFORM" ||
+      directErr?.persisted ||
+      !directErr?.pairIntroduced
+    ) {
+      throw directErr;
+    }
+    if (!hasRelay || typeof tryRelay !== "function") {
+      fail(
+        webTr(
+          "Direct connection failed (UDP or NAT may be restricted); encrypted relay is not configured.",
+          "未能直连（可能是 UDP 或 NAT 受限），且未配置加密中继。",
+        ) + fbNote,
+        "OFFLINE",
+      );
+    }
+    stage(webTr("Direct failed; switching to encrypted relay", "直连失败，切换加密中继"));
+    try {
+      return await tryRelay();
+    } catch (relayErr) {
+      if (
+        signal?.aborted ||
+        relayErr?.code === "REVOKED" ||
+        relayErr?.code === "IDENTITY" ||
+        relayErr?.persisted
+      ) {
+        throw relayErr;
+      }
+      const code = relayErr?.code || "";
+      if (code === "RELAY_DISABLED") {
+        fail(
+          webTr(
+            "Direct connection failed (UDP or NAT may be restricted) and encrypted relay is disabled on the node.",
+            "未能直连（可能是 UDP 或 NAT 受限），且节点未开启加密中继。",
+          ) + fbNote,
+          "RELAY_DISABLED",
+        );
+      }
+      if (code === "RELAY_NOT_WHITELISTED") {
+        fail(
+          webTr(
+            "Direct connection failed (UDP or NAT may be restricted) and this node is not allowlisted for public relay (configure a custom relay_url or pair on the same LAN).",
+            "未能直连（可能是 UDP 或 NAT 受限），且当前节点未在公共中继白名单中（可自建 relay_url 或在局域网配对）。",
+          ) + fbNote,
+          "RELAY_NOT_WHITELISTED",
+        );
+      }
+      fail(
+        webTr(
+          "Both direct and encrypted relay failed (direct: UDP/NAT may be restricted; relay: " +
+            formatRelayReason(relayErr) +
+            ").",
+          "直连与加密中继均失败（直连：UDP/NAT 可能受限；中继：" +
+            formatRelayReason(relayErr) +
+            "）。",
+        ) + fbNote,
+        "OFFLINE",
+      );
+    }
+  }
+}
+
 export async function connectPeer(options) {
   const { profile, invite, signal } = options;
+  if (invite && invite.r?.startsWith("wss:")) {
+    const hasRelay = options.relayEnabled !== false;
+    const hasFallbackUrl = fallbackUrlValid(
+      normalizeFallbackUrl(options.fallback_url || invite.fallback_url || ""),
+    );
+    return pairWithRelayFallback({
+      hasRelay,
+      hasFallbackUrl,
+      signal,
+      stage: options.stage,
+      tryDirect: () =>
+        attemptPeer(
+          options,
+          undefined,
+          hasRelay ? (options.p2pPairDirectTimeoutMs ?? 6000) : 18000,
+        ),
+      tryRelay: () => relayPeer(options, options.relayPairTimeoutMs ?? 12000),
+    });
+  }
   const isWssResume = !invite && profile?.signal_url?.startsWith("wss:");
+  if (!isWssResume) {
+    return attemptPeer(options, undefined, 18000);
+  }
   const fbOrigin = isWssResume ? normalizeFallbackUrl(profile.fallback_url || "") : "";
   const hasFallback = isWssResume && fallbackUrlValid(fbOrigin);
   const hasRelay = isWssResume && profile.relay_enabled !== false;
@@ -1021,10 +1151,12 @@ async function finishRelaySession({
   replyDigest,
   life,
   signal,
+  pairing = false,
+  onWelcome = null,
 }) {
   const dc = createEncryptedRelayChannel(rws, cipher);
   const started = performance.now();
-  let auth = await authorize(dc, keys, profile, sid, c, ans.s, replyDigest, false, life, "relay");
+  let auth = await authorize(dc, keys, profile, sid, c, ans.s, replyDigest, pairing, life, "relay", onWelcome);
   const rtt = Math.max(0, Math.round(performance.now() - started));
   let closed = false;
   let renewedAt = Date.now();
@@ -1048,6 +1180,7 @@ async function finishRelaySession({
     dc.close();
   };
   return {
+    profile,
     dc,
     pc: null,
     auth,
@@ -1240,35 +1373,64 @@ async function relayBestPeer(options, cachedRelayUrls) {
   return relayPeer(options);
 }
 
-async function relayPeer({ profile, keys, signal, stage = () => {} }, timeoutMs = 10000) {
+export async function relayPeer({
+  profile,
+  keys,
+  invite,
+  alias = "",
+  stuns = [],
+  fallback_url = "",
+  persist,
+  signal,
+  stage = () => {},
+  wsFactory = (url) => new WebSocket(url),
+}, timeoutMs = 10000) {
   const timeout = AbortSignal.timeout(timeoutMs);
   const life = AbortSignal.any([signal, timeout]);
   const sid = random();
   const c = random();
-  const { node_id, device_id, identity, signal_url } = profile;
-  check((await keyId("ln1_", identity.ed)) === node_id && (await keyId("ld1_", keys.ed)) === device_id);
   const eph = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
   const ephPub = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
-  const ws = await mailbox(signal_url, node_id, sid, life);
+  let ws;
+  let pair = null;
+  let activeProfile = profile;
   let reply;
   let offer;
   try {
+    if (invite) {
+      stage(webTr("Rendezvous via encrypted relay", "通过加密中继会合"));
+      pair = await introduce(invite, keys, sid, c, life, alias, stuns, fallback_url);
+      ({ ws, profile: activeProfile } = pair);
+    }
+    const { node_id, device_id, identity, signal_url } = activeProfile;
+    check((await keyId("ln1_", identity.ed)) === node_id && (await keyId("ld1_", keys.ed)) === device_id);
+    if (!ws) ws = await mailbox(signal_url, node_id, sid, life);
     const domain = "loom/signal/1/offer";
-    const outer = { t: "offer", v: 1, sid, from: device_id, to: node_id, exp: now() + 60, prev: "" };
+    const outer = {
+      t: "offer",
+      v: 1,
+      sid,
+      from: device_id,
+      to: node_id,
+      exp: now() + 60,
+      prev: pair?.prev || "",
+    };
     const body = {
       path: "relay",
       c,
       versions: [1],
       relay_x: encode(ephPub),
       end: true,
-      grant_epoch: profile.grant_epoch,
+      grant_epoch: activeProfile.grant_epoch,
     };
     const encrypted = await sealBox(identity.x, domain, canonical(outer), utf(canonical(body)));
     offer = await sign(keys, domain, { ...outer, ...encrypted });
+    stage(webTr("Negotiating encrypted relay", "协商加密中继"));
     reply = await ws.exchange(offer);
   } finally {
-    ws.close();
+    ws?.close();
   }
+  const { node_id, device_id, identity } = activeProfile;
   check(
     reply.t === "answer" &&
       reply.v === 1 &&
@@ -1284,36 +1446,47 @@ async function relayPeer({ profile, keys, signal, stage = () => {} }, timeoutMs 
   check(ans.c === c);
   if (ans.error === "REVOKED") fail(webTr("This device was revoked; please pair again", "此设备已被撤销，请重新配对"), "REVOKED");
   if (ans.error) fail(ans.error, ans.error);
-  check(ans.path === "relay" && ans.version === 1 && ans.end === true && typeof ans.ticket === "string");
+  check(ans.path === "relay" && ans.version === 1 && ans.end === true && (!pair || pair.s === ans.s) && typeof ans.ticket === "string");
   check(relayUrlValid(ans.relay_url));
   const peerRelayX = decode(ans.relay_x, 32);
   const cipher = await deriveRelayCipher(eph.privateKey, peerRelayX, sid, node_id, device_id, c, ans.s);
 
-  const rws = new WebSocket(ans.relay_url);
+  stage(webTr("Connecting encrypted relay", "连接加密中继"));
+  const rws = wsFactory(ans.relay_url);
   rws.binaryType = "arraybuffer";
   life.addEventListener("abort", () => { try { rws.close(); } catch {} }, { once: true });
+  let persisted = false;
   try {
-    if (rws.readyState !== WebSocket.OPEN) await wait(rws, "open", life);
+    if (rws.readyState !== 1) await wait(rws, "open", life);
     rws.send(JSON.stringify({ t: "auth", role: "src", node_id: device_id, ticket: ans.ticket }));
     const readyRaw = (await wait(rws, "message", life)).data;
     const readyMsg = typeof readyRaw === "string" ? JSON.parse(readyRaw) : null;
     if (!readyMsg || readyMsg.t !== "ready") {
       fail(readyMsg?.message || webTr("Relay authentication rejected", "中继认证失败"), readyMsg?.code || "RELAY_REJECTED");
     }
+    stage(webTr("Verifying identity", "验证身份"));
     return await finishRelaySession({
       rws,
       cipher,
       keys,
-      profile,
+      profile: activeProfile,
       sid,
       c,
       ans,
       replyDigest: await digest(reply),
       life,
       signal,
+      pairing: Boolean(pair),
+      onWelcome: pair
+        ? async () => {
+            await persist(activeProfile, keys);
+            persisted = true;
+          }
+        : null,
     });
   } catch (err) {
     try { rws.close(); } catch {}
+    if (err && typeof err === "object" && persisted) err.persisted = true;
     throw err;
   }
 }
@@ -1351,6 +1524,7 @@ async function attemptPeer({
   let ws,
     pc,
     pair,
+    persisted = false,
     phaseKey = "rendezvous";
   try {
     if (!(invite?.r || profile?.signal_url)?.startsWith("https:") && !globalThis.RTCPeerConnection)
@@ -1420,8 +1594,24 @@ async function attemptPeer({
     const path = await selectedPath(pc);
     phaseKey = "verify";
     stage(phaseLabel(phaseKey));
-    if (pair) await persist(profile, keys);
-    let auth = await authorize(dc, keys, profile, sid, c, answer.s, await digest(reply), !!pair, life);
+    let auth = await authorize(
+      dc,
+      keys,
+      profile,
+      sid,
+      c,
+      answer.s,
+      await digest(reply),
+      !!pair,
+      life,
+      "dc",
+      pair
+        ? async () => {
+            await persist(profile, keys);
+            persisted = true;
+          }
+        : null,
+    );
     life.throwIfAborted();
     let closed = false;
     let renewedAt = Date.now();
@@ -1469,13 +1659,21 @@ async function attemptPeer({
   } catch (err) {
     ws?.close();
     pc?.close();
-    if (timeout.aborted || err.code === "OFFLINE" || err.name === "NetworkError")
-      fail(
-        phaseKey === "connectivity"
-          ? webTr("Could not connect directly (UDP or NAT may be restricted). Drafts are preserved locally.", "未能直连，可能是 UDP 或 NAT 受限。草稿保留在本机。")
-          : webTr(phaseLabel(phaseKey) + " failed; check signaling, node status, and pairing code expiry.", phaseLabel(phaseKey) + "失败，请检查信令、节点和配对码有效期。"),
-        "OFFLINE",
+    if (timeout.aborted || err.code === "OFFLINE" || err.name === "NetworkError") {
+      const wrapped = Object.assign(
+        Error(
+          phaseKey === "connectivity"
+            ? webTr("Could not connect directly (UDP or NAT may be restricted). Drafts are preserved locally.", "未能直连，可能是 UDP 或 NAT 受限。草稿保留在本机。")
+            : webTr(phaseLabel(phaseKey) + " failed; check signaling, node status, and pairing code expiry.", phaseLabel(phaseKey) + "失败，请检查信令、节点和配对码有效期。"),
+        ),
+        { code: "OFFLINE", pairIntroduced: Boolean(pair), persisted, phase: phaseKey },
       );
+      throw wrapped;
+    }
+    if (err && typeof err === "object") {
+      if (pair) err.pairIntroduced = true;
+      if (persisted) err.persisted = true;
+    }
     throw err;
   }
 }

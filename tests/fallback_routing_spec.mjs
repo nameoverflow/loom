@@ -8,10 +8,15 @@ import {
   fallbackUrlValid,
   invitation,
   keyId,
+  mac,
   normalizeFallbackUrl,
   normalizeRelayUrls,
+  openBox,
   pairProofFresh,
+  pairWithRelayFallback,
+  relayPeer,
   routeThreeTierWeb,
+  sealBox,
   sign,
   verify,
 } from "../ui/web/pair.mjs";
@@ -424,4 +429,432 @@ test("routeThreeTierWeb Happy Eyeballs parallel racing launches Relay without wa
     exp: nowSec() - 10,
   });
   assert.equal(pairProofFresh(expiredProof, "ln1_node", "ld1_dev"), false);
+});
+
+test("pairWithRelayFallback falls back on direct failure and gives accurate errors", async () => {
+  const ac = new AbortController();
+  const stages = [];
+
+  // 1. Direct succeeds -> relay never called
+  let relayCalls = 0;
+  const directRes = await pairWithRelayFallback({
+    hasRelay: true,
+    signal: ac.signal,
+    stage: (s) => stages.push(s),
+    tryDirect: async () => ({ path: { type: "lan-webrtc" } }),
+    tryRelay: async () => {
+      relayCalls++;
+      return { path: { type: "relay" } };
+    },
+  });
+  assert.equal(directRes.path.type, "lan-webrtc");
+  assert.equal(relayCalls, 0);
+
+  // 2. Direct fails after pair.init -> automatically switches to encrypted relay and succeeds
+  const relayRes = await pairWithRelayFallback({
+    hasRelay: true,
+    signal: ac.signal,
+    stage: (s) => stages.push(s),
+    tryDirect: async () => {
+      throw Object.assign(Error("dc timeout"), { code: "OFFLINE", pairIntroduced: true });
+    },
+    tryRelay: async () => {
+      relayCalls++;
+      return { path: { type: "relay", publicRelay: true } };
+    },
+  });
+  assert.equal(relayRes.path.type, "relay");
+  assert.equal(relayCalls, 1);
+  assert.ok(stages.some((s) => /relay|中继/i.test(s)));
+
+  // 3. Direct fails BEFORE pair.init (e.g. invalid code / signaling offline) -> never retries relay
+  relayCalls = 0;
+  await assert.rejects(
+    () =>
+      pairWithRelayFallback({
+        hasRelay: true,
+        signal: ac.signal,
+        tryDirect: async () => {
+          throw Object.assign(Error("bad invite"), { code: "OFFLINE", pairIntroduced: false });
+        },
+        tryRelay: async () => {
+          relayCalls++;
+          return {};
+        },
+      }),
+    /bad invite/,
+  );
+  assert.equal(relayCalls, 0);
+
+  // 4. Direct fails after persist or REVOKED/IDENTITY -> never retries relay
+  for (const err of [
+    Object.assign(Error("revoked"), { code: "REVOKED", pairIntroduced: true }),
+    Object.assign(Error("identity"), { code: "IDENTITY", pairIntroduced: true }),
+    Object.assign(Error("after save"), { code: "OFFLINE", pairIntroduced: true, persisted: true }),
+  ]) {
+    await assert.rejects(
+      () =>
+        pairWithRelayFallback({
+          hasRelay: true,
+          signal: ac.signal,
+          tryDirect: async () => {
+            throw err;
+          },
+          tryRelay: async () => {
+            relayCalls++;
+            return {};
+          },
+        }),
+      (got) => got === err,
+    );
+  }
+  assert.equal(relayCalls, 0);
+
+  // 5. Direct fails and relay not configured -> clear message (plus fallback note if user filled fallback_url)
+  await assert.rejects(
+    () =>
+      pairWithRelayFallback({
+        hasRelay: false,
+        hasFallbackUrl: true,
+        signal: ac.signal,
+        tryDirect: async () => {
+          throw Object.assign(Error("udp blocked"), { code: "OFFLINE", pairIntroduced: true });
+        },
+        tryRelay: async () => {
+          throw Error("should not run");
+        },
+      }),
+    (err) =>
+      err.code === "OFFLINE" &&
+      /relay is not configured|未配置加密中继/.test(err.message) &&
+      /Fallback HTTPS|备用 HTTPS/.test(err.message),
+  );
+
+  // 6. Both direct and relay fail -> distinguishes RELAY_DISABLED / RELAY_NOT_WHITELISTED / generic failure
+  await assert.rejects(
+    () =>
+      pairWithRelayFallback({
+        hasRelay: true,
+        signal: ac.signal,
+        tryDirect: async () => {
+          throw Object.assign(Error("udp blocked"), { code: "OFFLINE", pairIntroduced: true });
+        },
+        tryRelay: async () => {
+          throw Object.assign(Error("RELAY_DISABLED"), { code: "RELAY_DISABLED" });
+        },
+      }),
+    (err) => err.code === "RELAY_DISABLED" && /disabled|未开启加密中继/.test(err.message),
+  );
+  await assert.rejects(
+    () =>
+      pairWithRelayFallback({
+        hasRelay: true,
+        signal: ac.signal,
+        tryDirect: async () => {
+          throw Object.assign(Error("udp blocked"), { code: "OFFLINE", pairIntroduced: true });
+        },
+        tryRelay: async () => {
+          throw Object.assign(Error("RELAY_NOT_WHITELISTED"), { code: "RELAY_NOT_WHITELISTED" });
+        },
+      }),
+    (err) => err.code === "RELAY_NOT_WHITELISTED" && /allowlisted|白名单/.test(err.message),
+  );
+  await assert.rejects(
+    () =>
+      pairWithRelayFallback({
+        hasRelay: true,
+        hasFallbackUrl: true,
+        signal: ac.signal,
+        tryDirect: async () => {
+          throw Object.assign(Error("udp blocked"), { code: "OFFLINE", pairIntroduced: true });
+        },
+        tryRelay: async () => {
+          throw Object.assign(Error("relay timeout"), { code: "OFFLINE" });
+        },
+      }),
+    (err) =>
+      err.code === "OFFLINE" &&
+      /Both direct and encrypted relay failed|直连与加密中继均失败/.test(err.message) &&
+      /relay timeout/.test(err.message) &&
+      /Fallback HTTPS|备用 HTTPS/.test(err.message),
+  );
+});
+
+test("relayPeer supports first-time invite pairing with PAIR_FINISH and persists before consuming ticket", async () => {
+  const nodeKeys = await deviceKeys();
+  const devKeys = await deviceKeys();
+  const nodeId = await keyId("ln1_", nodeKeys.ed);
+  const devId = await keyId("ld1_", devKeys.ed);
+  const k = crypto.getRandomValues(new Uint8Array(16));
+  const rid = encode(
+    new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new Uint8Array([...utf("loom/1/invite"), ...k])),
+    ).slice(0, 16),
+  );
+  const exp = nowSec() + 180;
+  const qr = {
+    v: 1,
+    r: "wss://signal.loomd.dev/v1/ws",
+    n: nodeId,
+    ed: nodeKeys.ed,
+    x: nodeKeys.x,
+    rid,
+    k: encode(k),
+    exp,
+  };
+  const inv = await invitation("loom://pair/v1#" + encode(utf(canonical(qr))));
+
+  const events = [];
+  const nodeRelayEph = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const nodeRelayPub = new Uint8Array(await crypto.subtle.exportKey("raw", nodeRelayEph.publicKey));
+  const dec = new TextDecoder();
+
+  const deriveNodeCipher = async (peerPubRaw, sid, c, s) => {
+    const peerKey = await crypto.subtle.importKey("raw", peerPubRaw, { name: "X25519" }, false, []);
+    const shared = new Uint8Array(
+      await crypto.subtle.deriveBits({ name: "X25519", public: peerKey }, nodeRelayEph.privateKey, 256),
+    );
+    const hmac = async (key, data) => {
+      const mk = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      return new Uint8Array(await crypto.subtle.sign("HMAC", mk, data));
+    };
+    const join = (...parts) => {
+      const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.byteLength;
+      }
+      return out;
+    };
+    const prk = await hmac(join(utf("loom/relay/1/e2ee"), new Uint8Array([0]), utf(sid)), shared);
+    const ctx = join(utf(nodeId), new Uint8Array([0]), utf(devId), new Uint8Array([0]), utf(c), new Uint8Array([0]), utf(s));
+    const c2nKey = await crypto.subtle.importKey(
+      "raw",
+      (await hmac(prk, join(utf("c2n-key"), new Uint8Array([0]), ctx, new Uint8Array([1])))).subarray(0, 16),
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"],
+    );
+    const c2nIv = (await hmac(prk, join(utf("c2n-iv"), new Uint8Array([0]), ctx, new Uint8Array([1])))).subarray(0, 12);
+    const n2cKey = await crypto.subtle.importKey(
+      "raw",
+      (await hmac(prk, join(utf("n2c-key"), new Uint8Array([0]), ctx, new Uint8Array([1])))).subarray(0, 16),
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"],
+    );
+    const n2cIv = (await hmac(prk, join(utf("n2c-iv"), new Uint8Array([0]), ctx, new Uint8Array([1])))).subarray(0, 12);
+    const seqBytes = (seq) => {
+      const b = new Uint8Array(8);
+      new DataView(b.buffer).setBigUint64(0, BigInt(seq), false);
+      return b;
+    };
+    const xorIv = (base, sb) => base.map((v, i) => v ^ (i < 4 ? 0 : sb[i - 4]));
+    let sendSeq = 0;
+    return {
+      async open(raw) {
+        const sb = raw.subarray(2, 10);
+        const aad = join(utf("loom/relay/1/frame"), new Uint8Array([0]), utf(sid), new Uint8Array([0]), sb);
+        const pt = new Uint8Array(
+          await crypto.subtle.decrypt({ name: "AES-GCM", iv: xorIv(c2nIv, sb), additionalData: aad }, c2nKey, raw.subarray(10)),
+        );
+        return pt;
+      },
+      async seal(pt) {
+        const sb = seqBytes(sendSeq++);
+        const aad = join(utf("loom/relay/1/frame"), new Uint8Array([0]), utf(sid), new Uint8Array([1]), sb);
+        const ct = new Uint8Array(
+          await crypto.subtle.encrypt({ name: "AES-GCM", iv: xorIv(n2cIv, sb), additionalData: aad }, n2cKey, pt),
+        );
+        return join(new Uint8Array([1, 1]), sb, ct);
+      },
+    };
+  };
+
+  let shared = { sid: "", c: "", s: "", prevDigest: "", cipher: null, challenge: "" };
+
+  class MockSignalWs extends EventTarget {
+    static OPEN = 1;
+    constructor() {
+      super();
+      this.readyState = 1;
+      queueMicrotask(() => {
+        this.dispatchEvent(
+          new MessageEvent("message", {
+            data: canonical({ t: "challenge", v: 1, ws: "w".repeat(22), nonce: "n".repeat(22), ttl: 10 }),
+          }),
+        );
+      });
+    }
+    send(raw) {
+      const m = JSON.parse(raw);
+      (async () => {
+        await Promise.resolve();
+        if (m.t === "join") {
+          this.dispatchEvent(new MessageEvent("message", { data: canonical({ t: "joined", sid: m.sid }) }));
+        } else if (m.t === "pair.init") {
+          // Wire-compatible with deployed cf-signal: sends paths: ["dc"]
+          assert.deepEqual(m.paths, ["dc"]);
+          shared.sid = m.sid;
+          shared.c = m.c;
+          shared.s = encode(crypto.getRandomValues(new Uint8Array(16)));
+          const unsigned = await sign(nodeKeys, "loom/pair/1/accept", {
+            t: "pair.accept",
+            v: 1,
+            sid: m.sid,
+            rid,
+            prev: await sha256B64Url(raw),
+            c: m.c,
+            s: shared.s,
+            node: nodeId,
+            ed: nodeKeys.ed,
+            x: nodeKeys.x,
+            exp,
+          });
+          const accept = { ...unsigned, mac: await mac(inv, "loom/pair/1/accept", unsigned) };
+          shared.prevDigest = await sha256B64Url(canonical(accept));
+          events.push("pair.accept");
+          this.dispatchEvent(new MessageEvent("message", { data: canonical(accept) }));
+        } else if (m.t === "offer") {
+          assert.equal(m.prev, shared.prevDigest);
+          const aad = canonical(Object.fromEntries(Object.entries(m).filter(([k]) => !["sig", "enc", "ct"].includes(k))));
+          const innerBytes = await openBox(nodeKeys, "loom/signal/1/offer", aad, m.enc, m.ct);
+          const inner = JSON.parse(dec.decode(innerBytes));
+          assert.equal(inner.path, "relay");
+          assert.equal(inner.c, shared.c);
+          const peerX = Uint8Array.from(atob(inner.relay_x.replace(/-/g, "+").replace(/_/g, "/")), (ch) => ch.charCodeAt(0));
+          shared.cipher = await deriveNodeCipher(peerX, m.sid, shared.c, shared.s);
+          const outer = { t: "answer", v: 1, sid: m.sid, from: nodeId, to: devId, exp: nowSec() + 60, prev: await sha256B64Url(raw) };
+          const ansBody = {
+            path: "relay",
+            c: shared.c,
+            s: shared.s,
+            version: 1,
+            end: true,
+            relay_url: "wss://relay.loomd.dev/v1/relay",
+            relay_x: encode(nodeRelayPub),
+            ticket: "lrt1.test.sig",
+            public_relay: true,
+            max_transfer_bytes: 5242880,
+          };
+          const encBox = await sealBox(devKeys.x, "loom/signal/1/answer", canonical(outer), utf(canonical(ansBody)));
+          const reply = await sign(nodeKeys, "loom/signal/1/answer", { ...outer, ...encBox });
+          events.push("answer:relay");
+          this.dispatchEvent(new MessageEvent("message", { data: canonical(reply) }));
+        }
+      })().catch((e) => {
+        console.error("MockSignalWs error:", e);
+        this.dispatchEvent(new Event("error"));
+      });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const encodeFrame = (obj) => {
+    const meta = utf(canonical(obj));
+    const buf = new Uint8Array(4 + meta.length);
+    new DataView(buf.buffer).setUint32(0, meta.length);
+    buf.set(meta, 4);
+    return buf;
+  };
+  const decodeFrame = (u8) => {
+    const len = new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getUint32(0);
+    return JSON.parse(dec.decode(u8.subarray(4, 4 + len)));
+  };
+
+  class MockRelayWs extends EventTarget {
+    constructor() {
+      super();
+      this.readyState = 1;
+    }
+    send(data) {
+      if (typeof data === "string") {
+        const msg = JSON.parse(data);
+        assert.equal(msg.t, "auth");
+        queueMicrotask(() => {
+          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ t: "ready" }) }));
+        });
+        return;
+      }
+      (async () => {
+        const pt = await shared.cipher.open(data);
+        const ctrl = decodeFrame(pt);
+        events.push("ctrl:" + ctrl.t);
+        if (ctrl.t === "hello") {
+          shared.challenge = encode(crypto.getRandomValues(new Uint8Array(16)));
+          const welcome = await sign(nodeKeys, "loom/relay/1/welcome", {
+            id: 0,
+            path: "relay",
+            node: nodeId,
+            device: devId,
+            sid: shared.sid,
+            t: "welcome",
+            prev: await sha256B64Url(canonical(ctrl)),
+            challenge: shared.challenge,
+            rpc: 1,
+            api: 1,
+            boot_id: encode(new Uint8Array(16).fill(3)),
+            max_frame: 16384,
+            max_chunk: 524288,
+            replay: 128,
+            caps: ["device_auth", "events.resume", "chunks", "range"],
+          });
+          const enc = await shared.cipher.seal(encodeFrame(welcome));
+          this.dispatchEvent(new MessageEvent("message", { data: enc.buffer }));
+        } else if (ctrl.t === "PAIR_FINISH") {
+          assert.equal(ctrl.challenge, shared.challenge);
+          const grant = await sign(nodeKeys, "loom/relay/1/grant", {
+            id: 0,
+            path: "relay",
+            node: nodeId,
+            device: devId,
+            sid: shared.sid,
+            t: "grant",
+            prev: await sha256B64Url(canonical(ctrl)),
+            grant_epoch: 1,
+            lease: 900,
+          });
+          const enc = await shared.cipher.seal(encodeFrame(grant));
+          this.dispatchEvent(new MessageEvent("message", { data: enc.buffer }));
+        }
+      })().catch((e) => {
+        console.error("MockSignalWs error:", e);
+        this.dispatchEvent(new Event("error"));
+      });
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const origWs = globalThis.WebSocket;
+  globalThis.WebSocket = MockSignalWs;
+  globalThis.location ??= { host: "app.loomd.dev", origin: "https://app.loomd.dev" };
+  let persistedProfile = null;
+  try {
+    const peer = await relayPeer({
+      keys: devKeys,
+      invite: inv,
+      alias: "HomeMac",
+      fallback_url: "https://loom.hcyue.me/",
+      signal: new AbortController().signal,
+      wsFactory: () => new MockRelayWs(),
+      persist: async (p) => {
+        events.push("persist");
+        persistedProfile = p;
+      },
+    });
+    assert.equal(peer.path.type, "relay");
+    assert.equal(peer.profile.node_id, nodeId);
+    assert.equal(peer.profile.alias, "HomeMac");
+    assert.equal(peer.profile.fallback_url, "https://loom.hcyue.me");
+    assert.deepEqual(persistedProfile, peer.profile);
+    assert.deepEqual(events, ["pair.accept", "answer:relay", "ctrl:hello", "persist", "ctrl:PAIR_FINISH"]);
+    peer.close();
+  } finally {
+    globalThis.WebSocket = origWs;
+  }
 });

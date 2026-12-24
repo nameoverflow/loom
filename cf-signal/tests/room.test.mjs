@@ -91,7 +91,8 @@ test("hibernating Room restores bind, join and frame order across wakeups", { ti
     c: sid,
   };
   assert.equal(validFrame({ ...init, paths: ["quic"] }, "pair.init", room), true);
-  for (const paths of [["dc", "quic"], ["turn"], ["https"], ["relay"]])
+  assert.equal(validFrame({ ...init, paths: ["relay"] }, "pair.init", room), true);
+  for (const paths of [["dc", "quic"], ["turn"], ["https"]])
     assert.equal(validFrame({ ...init, paths }, "pair.init", room), false);
   c.ws.send(j(init));
   assert.deepEqual(await rebind.recv(), init);
