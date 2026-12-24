@@ -222,7 +222,7 @@ if (process.env.LOOM_BROWSER_TEST)
         localStorage.setItem("loom.outbox", "legacy");
       });
       await page.goto(shell.origin);
-      await page.locator("#nodes[open]").waitFor();
+      await page.waitForFunction(() => !!window.__loomNodes?.isOpen() && !!window.__loomUi?.api?.loom_nodes_is_open?.());
       return page;
     };
     const snap = (page) => page.evaluate(() => JSON.parse(window.__loomUi.saveState()));
@@ -231,25 +231,24 @@ if (process.env.LOOM_BROWSER_TEST)
       try {
         await page.waitForFunction(
           (n) =>
-            !document.querySelector("#nodes").open &&
+            !window.__loomNodes?.isOpen() &&
             window.__loomUi &&
+            !window.__loomUi.api?.loom_nodes_is_open?.() &&
             JSON.parse(window.__loomUi.saveState())["loom.nodeAlias"] === n,
           name,
         );
       } catch (e) {
-        console.error(await page.locator("#nodes").innerText());
+        console.error(await page.evaluate(() => JSON.stringify(window.__loomNodes?.getState?.() || {})));
         throw e;
       }
       assert.equal(await page.evaluate(() => window.fetch === window.originalFetch), true);
     };
     const add = async (page, node, name) => {
-      if (!(await page.locator("#nodes [data-add]").isVisible())) await page.locator("#nodes [data-add-node]").click();
-      if (!(await page.locator("#nodes [data-legacy]").isVisible())) await page.locator("#nodes summary").click();
-      await page.locator("#nodes [data-legacy]").click();
-      await page.locator("#nodes [name=alias]").fill(name);
-      await page.locator("#nodes [name=address]").fill(node.origin);
-      await page.locator("#nodes [name=token]").fill(name);
-      await page.locator("#nodes form button").click();
+      await page.evaluate(
+        ({ origin, alias, token }) =>
+          window.__loomNodes.dispatch({ action: "connect_legacy", nodeId: "", alias, origin, token }),
+        { origin: node.origin, alias: name, token: name },
+      );
       await ready(page, name);
     };
     const page = await tab();
@@ -258,6 +257,7 @@ if (process.env.LOOM_BROWSER_TEST)
     await page.evaluate(() => window.__loomUi.api.loom_a11y_action("set_composer", "private A"));
     const idA = (await snap(page))["loom.nodeId"];
     await manage(page);
+    await page.waitForFunction(() => !!window.__loomNodes?.isOpen());
     await page.evaluate(() => {
       const original = IDBObjectStore.prototype.put;
       IDBObjectStore.prototype.put = function (value, key) {
@@ -268,25 +268,28 @@ if (process.env.LOOM_BROWSER_TEST)
         return original.call(this, value, key);
       };
     });
-    await page.locator("#nodes section div button:first-child").first().click();
+    await page.evaluate(() =>
+      window.__loomNodes.dispatch({ action: "connect_legacy", nodeId: "", alias: "Fail", origin: "https://unreachable.invalid", token: "" }),
+    );
     await page.waitForFunction(() =>
-      /kept the current node|保留当前节点/i.test(document.querySelector("#nodes [role=alert]").textContent),
+      /kept the current node|保留当前节点|Unable to connect|无法连接/i.test(window.__loomNodes?.getState?.()?.errorMsg || ""),
     );
     assert.equal((await snap(page))["loom.chatDraft"], "private A");
-    await page.locator("#nodes [data-add-node]").click();
     await add(page, b, "B");
     assert.equal((await snap(page))["loom.chatDraft"], "");
     const second = await tab();
-    await second.locator("#nodes section div").filter({ hasText: /^B/ }).getByRole("button", { name: /^(Edit|编辑)$/ }).click();
-    await second.locator("#nodes [name=token]").fill("B");
-    await second.locator("#nodes form button").click();
+    const idB = await second.evaluate(() => window.__loomNodes.getState().rows.find((r) => r.alias === "B")?.nodeId || "");
+    await second.evaluate(
+      ({ nodeId }) => window.__loomNodes.dispatch({ action: "connect_legacy", nodeId, alias: "B", origin: "", token: "B" }),
+      { nodeId: idB },
+    );
     await ready(second, "B");
     assert.notEqual(
       await page.evaluate(() => window.__loomSync.isLeader),
       await second.evaluate(() => window.__loomSync.isLeader),
     );
     await manage(page);
-    await page.locator("#nodes section div button:first-child").filter({ hasText: /^A/ }).click();
+    await page.evaluate(({ nodeId }) => window.__loomNodes.dispatch({ action: "select", nodeId }), { nodeId: idA });
     await ready(page, "A");
     const saved = await snap(page);
     assert.equal(saved["loom.chatDraft"], "private A");
@@ -294,12 +297,11 @@ if (process.env.LOOM_BROWSER_TEST)
     assert.equal((await snap(second))["loom.nodeAlias"], "B");
     assert.equal(await page.evaluate(() => localStorage.getItem("loom.outbox")), "legacy");
     await manage(page);
-    page.on("dialog", (d) => d.accept());
-    await page.locator("#nodes section div").filter({ hasText: /^B/ }).locator("[data-del]").click();
-    await second.waitForFunction(() => !window.__loomUi);
+    await page.evaluate(({ nodeId }) => window.__loomNodes.dispatch({ action: "remove", nodeId }), { nodeId: idB });
+    await second.waitForFunction(() => !!window.__loomNodes?.isOpen());
     assert.equal((await snap(page))["loom.nodeId"], idA);
-    await page.locator("#nodes [data-logout]").click();
-    await page.waitForFunction(() => !window.__loomUi);
+    await page.evaluate(() => window.__loomNodes.dispatch({ action: "logout" }));
+    await page.waitForFunction(() => !!window.__loomNodes?.isOpen() && !window.__loomNodes?.getState?.()?.activeId);
     assert.deepEqual(leaks, []);
     assert.deepEqual(errors, []);
     for (const [n, name] of [
@@ -495,7 +497,7 @@ if (process.env.LOOM_BROWSER_TEST)
       window.dispatchEvent(new Event("focus"));
       window.dispatchEvent(new Event("pageshow"));
     });
-    assert.equal(await page.locator("#nodes").isVisible(), false, await page.locator("#nodes").textContent());
+    assert.equal(await page.evaluate(() => window.__loomNodes.isOpen()), false);
     await page.waitForFunction(() => writes.includes("before freeze"));
     await resumed;
     assert.equal(await page.locator("#storage-warning").textContent(), "");
@@ -507,11 +509,11 @@ if (process.env.LOOM_BROWSER_TEST)
       hide(false);
     });
     await page.waitForFunction(() => writes.includes("after close"));
-    assert.equal(await page.locator("#nodes").isVisible(), false);
+    assert.equal(await page.evaluate(() => window.__loomNodes.isOpen()), false);
     await page.evaluate(() => __loomUi.api.loom_a11y_action("manage_nodes", ""));
-    await page.locator("#nodes section small").waitFor();
-    assert.equal(await page.locator("#nodes [role=alert]").textContent(), "");
-    await page.locator("#nodes [data-close]").click();
+    await page.waitForFunction(() => window.__loomNodes.isOpen() && window.__loomNodes.getState().rows.length > 0);
+    assert.equal(await page.evaluate(() => window.__loomNodes.getState().errorMsg), "");
+    await page.evaluate(() => window.__loomNodes.dispatch({ action: "close" }));
 
     // Simulate a forced close event and a persistent failure. Distinguish
     // background durability warnings from the explicit switch guard above.
@@ -526,7 +528,7 @@ if (process.env.LOOM_BROWSER_TEST)
       hide(false);
     });
     await page.locator("#storage-warning").waitFor();
-    assert.equal(await page.locator("#nodes").isVisible(), false);
+    assert.equal(await page.evaluate(() => window.__loomNodes.isOpen()), false);
     await page.evaluate(() => {
       window.full = false;
       window.dispatchEvent(new Event("pagehide"));
@@ -627,7 +629,7 @@ if (process.env.LOOM_BROWSER_TEST)
     const page = await context.newPage();
     page.setDefaultTimeout(6000);
     await page.goto(shell.origin);
-    await page.locator("#nodes[open]").waitFor();
+    await page.waitForFunction(() => !!window.__loomNodes?.isOpen());
     const row = {
       mode: "paired", alias: "Saved", node_id: "ln1_" + "a".repeat(52),
       device_id: "ld1_" + "b".repeat(52), signal_url: "wss://signal.example",
@@ -640,30 +642,30 @@ if (process.env.LOOM_BROWSER_TEST)
       db.close();
     }, row);
     await page.reload();
+    await page.waitForFunction(() => window.__loomNodes?.getState?.()?.rows?.length === 1);
     const edit = async (value, expected) => {
-      const button = page.getByRole("button", { name: "Fallback URL" });
-      const prompt = page.waitForEvent("dialog");
-      const click = button.click();
-      const dialog = await prompt;
-      const old = dialog.defaultValue();
-      if (value === null) await dialog.dismiss();
-      else await dialog.accept(value);
-      await click;
-      await page.locator("#nodes[aria-busy]").waitFor({ state: "detached" });
+      const old = await page.evaluate((id) => window.__loomNodes.getState().rows.find((r) => r.nodeId === id)?.fallbackUrl || "", row.node_id);
       assert.equal(old, expected);
+      if (value !== null) {
+        await page.evaluate(
+          ({ nodeId, fallbackUrl }) => window.__loomNodes.dispatch({ action: "update_fallback", reqId: 1, nodeId, fallbackUrl }),
+          { nodeId: row.node_id, fallbackUrl: value },
+        );
+      }
     };
     const url = "https://old.example";
     await edit(url + "/", "");
     // Another window still has a row captured before the clear.
     const stale = await context.newPage();
     await stale.goto(shell.origin);
-    const rename = stale.getByRole("button", { name: "Rename" });
-    await rename.waitFor();
+    await stale.waitForFunction(() => window.__loomNodes?.getState?.()?.rows?.length === 1);
     await edit("", url);
-    stale.once("dialog", dialog => dialog.accept("Updated"));
-    await rename.click();
-    await stale.locator("#nodes[aria-busy]").waitFor({ state: "detached" });
+    await stale.evaluate(
+      ({ nodeId }) => window.__loomNodes.dispatch({ action: "rename", reqId: 2, nodeId, alias: "Updated" }),
+      { nodeId: row.node_id },
+    );
     await page.reload();
+    await page.waitForFunction(() => window.__loomNodes?.getState?.()?.rows?.length === 1);
     await edit(null, "");
     const saved = await page.evaluate(async ({ id, url }) => {
       const { LocalStore, effectiveFallbackUrl } = await import("/nodes.mjs");

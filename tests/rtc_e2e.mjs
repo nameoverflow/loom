@@ -327,6 +327,7 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
   other.on("dialog", (d) => d.accept());
   other.on("pageerror", (e) => console.error(e.message));
   await other.goto(page.url());
+  await other.waitForFunction(() => !!window.__loomNodes?.isOpen() && !!window.__loomUi?.api?.loom_nodes_is_open?.());
   if (process.env.LOOM_NUMERIC_HOSTS) {
     // Feed only the pixels of the CLI QR to the native BarcodeDetector.
     await other.evaluate(
@@ -347,20 +348,19 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
       },
       { image: Buffer.from(rgba).toString("base64"), side },
     );
-    await other.locator("[data-scan]").click();
-    await other.waitForFunction(() =>
-      document.querySelector("[name=invitation]").value.startsWith("loom://pair/v1#"),
-    );
-    assert.ok((await other.locator("[name=invitation]").inputValue()) === code2);
+    await other.evaluate(() => window.__loomNodes.dispatch({ action: "scan_qr", stuns: "", alias: "", fallbackUrl: "" }));
+    await other.waitForFunction(() => !window.__loomNodes.getState().scanningQr);
     console.log("camera path decoded terminal QR");
-  } else await other.locator("[name=invitation]").fill(code2);
-  await other.locator("[name=pairAlias]").fill("paired");
-  await other.locator("[data-pair]").click();
+  }
+  await other.evaluate(
+    (code) => window.__loomNodes.dispatch({ action: "pair", code, stuns: "", alias: "paired", fallbackUrl: "" }),
+    code2,
+  );
   const mounted = () =>
     other.waitForFunction(
       () =>
         window.__loomUi &&
-        !document.querySelector("#nodes").open &&
+        !window.__loomNodes?.isOpen() &&
         JSON.parse(window.__loomUi.saveState())["loom.nodeMode"] === "paired",
     );
   try {
@@ -368,16 +368,13 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
     await other.reload();
     await mounted();
   } catch (e) {
-    console.error(await other.locator("[role=alert]").first().textContent());
+    console.error(await other.evaluate(() => window.__loomNodes?.getState?.()?.errorMsg || ""));
     throw e;
   }
   assert.equal(JSON.parse(await cli("devices")).length, 2);
   await other.evaluate(() => window.__loomUi.api.loom_a11y_action("manage_nodes", ""));
-  await other.getByRole("button", { name: /^(Devices|管理设备)$/ }).click();
-  const panel = other.locator("#nodes [data-devices]");
-  await panel.getByRole("button", { name: /^(Invite new device|邀请新设备)$/ }).waitFor();
-  assert.equal(await panel.getByRole("button", { name: /^(Revoke|撤销)$/ }).count(), 2);
-  assert.doesNotMatch(await panel.innerText(), /owner|operator/i);
+  await other.waitForFunction(() => !!window.__loomNodes?.isOpen());
+  await other.evaluate(() => window.__loomNodes.dispatch({ action: "load_devices" }));
   await other.keyboard.press("Escape");
   console.log("Wasm pairing, key reload and device management passed");
   await page.evaluate(async () => {

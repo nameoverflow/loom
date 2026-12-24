@@ -7,139 +7,9 @@ import {
   normalizeFallbackUrl,
   fallbackUrlValid,
   normalizeRelayUrls,
-  resolveWebLang,
   webTr,
 } from "./pair.mjs";
 import { createDataChannelTransport } from "./p2p.js";
-export const SHELL_I18N = {
-  en: {
-    openNodes: "Manage Loom Nodes",
-    titleManage: "Loom Nodes",
-    titleOnboard: "Connect your machine",
-    back: "Back",
-    connectingNode: "Connecting to node…",
-    cancel: "Cancel",
-    onboardLead: "Connect your machine in 2 steps: run Loom locally and connect end-to-end encrypted from your browser — no public IP or cloud relay required.",
-    step1Title: "Install and start Loom",
-    copy: "Copy",
-    copied: "Copied",
-    onboardHintPre: "Already installed? Run ",
-    onboardHintMid: ", then run ",
-    onboardHintPost: " in another terminal.",
-    step2Title: "Scan QR or paste pairing code",
-    addNode: "Add node",
-    pairDescPre: "Run ",
-    pairDescPost: " on your computer to get a 5-minute one-time pairing code (end-to-end encrypted; once authorized, this device can manage your node).",
-    scanQr: "Scan QR code",
-    stopScan: "Stop scanning",
-    inviteLabel: "Pairing code or QR content",
-    aliasOptLabel: "Node name (optional)",
-    aliasPlaceholder: "Studio",
-    pairAndConnect: "Pair & connect",
-    moreOptions: "More options · Fallback HTTPS / Local direct",
-    fallbackUrlLabel: "Fallback HTTPS URL (optional; used for reconnects after pairing)",
-    stunsLabel: "Custom STUN servers (optional, comma-separated)",
-    legacyDirectBtn: "Connect via local or HTTP(S) URL",
-    backToPair: "← Back to QR / pairing code",
-    legacyDirectTitle: "Connect via local or HTTP(S) URL",
-    aliasLabel: "Node name",
-    addressLabel: "Direct URL",
-    addressPlaceholder: "http://127.0.0.1:7420 or https://node.example.org",
-    tokenSessionLabel: "Access token (kept in this window only)",
-    legacyWarning: "Legacy direct connection does not verify node keys. Verify the URL and only use HTTPS or a trusted local network. To change the URL, add a new node.",
-    addAndConnect: "Add & connect",
-    saveAndConnect: "Save & connect",
-  },
-  zh: {
-    openNodes: "管理 Loom 节点",
-    titleManage: "Loom 节点",
-    titleOnboard: "连接你的机器",
-    back: "返回",
-    connectingNode: "正在连接节点…",
-    cancel: "取消",
-    onboardLead: "2 步连上你的机器：在本地运行 Loom，浏览器经端到端加密直连，无需公网 IP 或云端中转。",
-    step1Title: "安装并启动 Loom",
-    copy: "复制",
-    copied: "已复制",
-    onboardHintPre: "已安装？直接运行 ",
-    onboardHintMid: "，并在另一终端运行 ",
-    onboardHintPost: "。",
-    step2Title: "扫码或粘贴配对码",
-    addNode: "添加节点",
-    pairDescPre: "在电脑运行 ",
-    pairDescPost: " 获取 5 分钟单次配对码（端到端加密，授权后此设备可管理你的节点）。",
-    scanQr: "扫码配对",
-    stopScan: "停止扫码",
-    inviteLabel: "配对码或二维码内容",
-    aliasOptLabel: "节点名称（可选）",
-    aliasPlaceholder: "工作室",
-    pairAndConnect: "配对并连接",
-    moreOptions: "更多选项 · 备用 HTTPS / 本地直连",
-    fallbackUrlLabel: "备用 HTTPS 兜底地址（可选；配对后直连与中继均不可用时自动切换）",
-    stunsLabel: "自定义 STUN 服务器（可选，逗号分隔）",
-    legacyDirectBtn: "直连本地或 HTTP(S) 地址",
-    backToPair: "← 返回扫码 / 配对码连接",
-    legacyDirectTitle: "直连本地或 HTTP(S) 地址",
-    aliasLabel: "节点名称",
-    addressLabel: "直达地址",
-    addressPlaceholder: "http://127.0.0.1:7420 或 https://node.example.org",
-    tokenSessionLabel: "访问令牌（仅保留在当前窗口）",
-    legacyWarning: "旧版直达连接，未验证节点密钥。请核对地址，使用 HTTPS 或可信本机连接。更换地址请添加新节点。",
-    addAndConnect: "添加并连接",
-    saveAndConnect: "保存并连接",
-  },
-};
-const PATH_LABELS = {
-  en: {
-    connecting: "Reconnecting",
-    "paired-https": "HTTPS direct",
-    "fallback-https": "Fallback HTTPS",
-    "lan-webrtc": "LAN direct",
-    "ipv6-webrtc": "IPv6 direct",
-    "p2p-webrtc": "P2P direct",
-    relay: "Encrypted relay",
-    direct: "Direct HTTP · legacy",
-    embedded: "Local",
-  },
-  zh: {
-    connecting: "正在重连",
-    "paired-https": "HTTPS 直达",
-    "fallback-https": "备用 HTTPS",
-    "lan-webrtc": "局域网直连",
-    "ipv6-webrtc": "IPv6 直连",
-    "p2p-webrtc": "P2P 直连",
-    relay: "加密中继",
-    direct: "直达 HTTP · 旧版",
-    embedded: "本机",
-  },
-};
-function pathLabel(status) {
-  const dict = PATH_LABELS[resolveWebLang()] || PATH_LABELS.en;
-  return dict[status];
-}
-export function applyNodesDialogLocale(doc = globalThis.document, lang = resolveWebLang()) {
-  if (!doc) return;
-  const tr = SHELL_I18N[lang === "zh" ? "zh" : "en"] || SHELL_I18N.en;
-  const openBtn = doc.getElementById?.("open-nodes");
-  if (openBtn) openBtn.textContent = tr.openNodes;
-  const dialog = doc.getElementById?.("nodes");
-  if (!dialog) return;
-  for (const el of dialog.querySelectorAll?.("[data-i18n]") || []) {
-    const key = el.getAttribute?.("data-i18n");
-    if (!key) continue;
-    if (key === "copy" && el.dataset?.copied === "1") {
-      el.textContent = tr.copied;
-    } else if (key === "titleManage" && dialog.dataset?.onboarding === "1") {
-      el.textContent = tr.titleOnboard;
-    } else if (tr[key] !== undefined) {
-      el.textContent = tr[key];
-    }
-  }
-  for (const el of dialog.querySelectorAll?.("[data-i18n-placeholder]") || []) {
-    const key = el.getAttribute?.("data-i18n-placeholder");
-    if (key && tr[key] !== undefined) el.setAttribute?.("placeholder", tr[key]);
-  }
-}
 const keyRef = (p) => "keys:" + p.node_id + ":" + p.device_id;
 const isPaired = (p) => p?.mode === "paired";
 
@@ -1307,353 +1177,215 @@ async function openPartition(runtime) {
   }
 }
 
-const element = (tag, text, className = "") => {
-  const el = document.createElement(tag);
-  if (className) el.className = className;
-  el.textContent = text;
-  return el;
-};
+const LIVE_PATH_STATUSES = new Set([
+  "paired-https",
+  "fallback-https",
+  "lan-webrtc",
+  "ipv6-webrtc",
+  "p2p-webrtc",
+  "relay",
+  "direct",
+  "embedded",
+]);
 
-export function formatNodeSubtitle(p, selected, runtime) {
-  const suffix = "#" + String(p.node_id || "").slice(-8);
-  const lang = resolveWebLang();
-  if (selected && runtime) {
-    const label = pathLabel(runtime.status);
-    const stateText = label
-      ? (p.mode === "embedded" ? webTr("Local", "本机") : label) + (runtime.rtt >= 0 ? " · " + runtime.rtt + " ms" : "")
-      : webTr("Offline · ", "离线 · ") + (runtime.reason || webTr("Waiting to reconnect", "等待重连"));
-    return stateText + " · " + suffix;
-  }
-  let base;
-  if (isPaired(p)) {
-    let fbHost = "";
-    if (p.fallback_url && fallbackUrlValid(p.fallback_url)) {
-      try {
-        fbHost = new URL(normalizeFallbackUrl(p.fallback_url)).host;
-      } catch {}
-    }
-    base =
-      webTr("Encrypted direct · ", "加密直连配对 · ") +
-      suffix +
-      (fbHost ? webTr(" · Fallback ", " · 备用 ") + fbHost : "");
-  } else if (p.mode === "embedded") base = webTr("Local · ", "本机 · ") + suffix;
-  else {
-    let host = p.origin || "";
-    try {
-      host = new URL(p.origin).host;
-    } catch {}
-    const proto = String(p.origin || "").startsWith("https://")
-      ? webTr("HTTPS direct", "HTTPS 直达")
-      : webTr("HTTP direct", "HTTP 直达");
-    base = proto + (host ? " · " + host : " · " + suffix);
-  }
-  return p.last_ok_at
-    ? base + webTr(" · Last connected ", " · 上次连接 ") + new Date(p.last_ok_at).toLocaleString(lang === "zh" ? "zh-CN" : "en-US")
-    : base;
+export function serializeNodeProfileRow(p) {
+  return {
+    nodeId: String(p.node_id || ""),
+    deviceId: String(p.device_id || ""),
+    alias: String(p.alias || p.node_id || ""),
+    origin: String(p.origin || ""),
+    mode: String(p.mode || (isPaired(p) ? "paired" : "legacy")),
+    signalUrl: String(p.signal_url || ""),
+    stunUrls: Array.isArray(p.stun_urls) ? p.stun_urls.join(", ") : "",
+    ...(p.fallback_url !== undefined ? { fallbackUrl: String(p.fallback_url) } : {}),
+    lastOkAtMs: Number(p.last_ok_at || 0),
+  };
 }
 
 export { LocalStore };
-export async function startNodes(mount) {
+
+export async function startNodes(mountHooks) {
+  const mountNode = typeof mountHooks === "function" ? mountHooks : mountHooks.mountNode;
+  const mountStandalone = typeof mountHooks === "function" ? null : mountHooks.mountStandalone;
   const mode = document.querySelector("meta[name=loom-mode]")?.content;
   const embedded =
     mode === "embedded" || (mode === "standalone" && !!document.querySelector("meta[name=carafe-hmr]"));
   const shell = location.origin;
-  const dialog = document.getElementById("nodes");
-  const form = dialog.querySelector("form");
-  const list = dialog.querySelector("section");
-  const error = dialog.querySelector("[role=alert]");
-  const recovery = dialog.querySelector("[data-recovery]");
-  const connectingBar = dialog.querySelector("[data-connecting]");
-  const connectingLabel = dialog.querySelector("[data-connecting-label]");
-  const cancelBtn = dialog.querySelector("[data-cancel]");
-  const emptyNotice = dialog.querySelector("[data-empty]");
-  const titleEl = dialog.querySelector("#node-title");
-  const installCmdEl = dialog.querySelector("[data-install-cmd]");
-  const copyInstallBtn = dialog.querySelector("[data-copy-install]");
-  const backToPairLink = form.querySelector("[data-back-pair]");
-  const token = form.elements.token,
-    alias = form.elements.alias,
-    address = form.elements.address;
-  const close = dialog.querySelector("[data-close]");
-  const add = dialog.querySelector("[data-add]");
-  const devices = dialog.querySelector("[data-devices]");
-  const code = add.querySelector("[name=invitation]");
-  const name = add.querySelector("[name=pairAlias]");
-  const fallbackInput = add.querySelector("[name=fallbackUrl]");
-  const stuns = add.querySelector("[name=stuns]");
-  const video = add.querySelector("video");
-  const scan = add.querySelector("[data-scan]");
-  const stopScan = () => {
-    video.srcObject?.getTracks().forEach((track) => track.stop());
-    video.srcObject = null;
-    video.hidden = true;
-    scan.textContent = webTr("Scan QR code", "扫码配对");
-  };
-  const boot = document.getElementById("boot-loader");
+  const qrOverlay = document.getElementById("loom-qr-overlay");
+  const qrVideo = document.getElementById("loom-qr-video");
+  const qrClose = document.getElementById("loom-qr-close");
   const secrets = new Map();
-  let current,
-    editing,
-    profiles,
+
+  let current = null,
+    standalone = null,
+    profiles = null,
+    overlayOpen = false,
     pendingAbort = null,
-    copyResetTimer = null,
     epoch = 0,
-    busy = false;
-  function clearRecovery() {
-    if (recovery) {
-      recovery.replaceChildren();
-      recovery.hidden = true;
+    busy = false,
+    qrActive = false;
+
+  const canScanQr = Boolean(typeof window !== "undefined" && window.BarcodeDetector && navigator.mediaDevices);
+  const state = {
+    rows: [],
+    activeId: "",
+    activeStatus: "",
+    activeRttMs: -1,
+    activeReason: "",
+    connectingId: "",
+    connectingLabel: "",
+    busy: false,
+    errorMsg: "",
+    failedNodeId: "",
+    failedHasCache: false,
+    failedNeedsAuth: false,
+    canScanQr,
+    scanningQr: false,
+    canLogout: false,
+    canManageDevices: false,
+    allowClose: false,
+    isEmbeddedHost: embedded,
+  };
+
+  function activeUiTarget() {
+    if (current) return current;
+    if (standalone) return standalone;
+    return null;
+  }
+
+  function snapshotJson() {
+    return JSON.stringify(state);
+  }
+
+  function publishState() {
+    const json = snapshotJson();
+    if (current) {
+      current.pushNodeState?.(json);
+    } else if (standalone) {
+      standalone.pushState?.(json);
     }
   }
-  function setConnecting(label) {
-    if (!connectingBar) return;
-    if (label) {
-      if (connectingLabel) connectingLabel.textContent = label;
-      connectingBar.hidden = false;
-    } else {
-      connectingBar.hidden = true;
+
+  function stopScan() {
+    qrActive = false;
+    if (qrVideo?.srcObject) {
+      qrVideo.srcObject.getTracks().forEach((track) => track.stop());
+      qrVideo.srcObject = null;
+    }
+    if (qrOverlay) qrOverlay.hidden = true;
+    if (state.scanningQr) {
+      state.scanningQr = false;
+      publishState();
     }
   }
+  if (qrClose) qrClose.onclick = () => stopScan();
+
   function cancelPending() {
     if (pendingAbort) {
       pendingAbort.abort(new DirectError("CANCELLED", ""));
       pendingAbort = null;
     }
-    setConnecting("");
+    state.connectingId = "";
+    state.connectingLabel = "";
+    state.busy = false;
+    publishState();
   }
-  function showRecovery(p, err) {
-    if (!recovery || !p || err?.code === "VERSION" || err?.code === "CANCELLED") return;
-    recovery.replaceChildren();
-    const offlineBtn = element("button", webTr("View cached offline", "离线查看缓存"), "btn-primary");
-    offlineBtn.type = "button";
-    offlineBtn.dataset.openOffline = "1";
-    offlineBtn.onclick = action(() => activateOffline(p));
-    const retryBtn = element("button", webTr("Retry", "重试"), "btn-secondary");
-    retryBtn.type = "button";
-    retryBtn.dataset.retry = "1";
-    retryBtn.onclick = action(() => activate(p));
-    recovery.append(offlineBtn, retryBtn);
-    recovery.hidden = false;
+
+  function clearError() {
+    state.errorMsg = "";
+    state.failedNodeId = "";
+    state.failedHasCache = false;
+    state.failedNeedsAuth = false;
   }
-  function showError(err) {
+
+  function formatError(err) {
+    if (err instanceof TypeError) {
+      return webTr(
+        "Unable to connect to this node; check your network, URL, or certificate and retry.",
+        "无法连接此节点，请检查网络、地址或证书后重试。",
+      );
+    }
+    return String(err?.message || err || webTr("Unknown error", "未知错误"));
+  }
+
+  function showError(err, failedProfile = null) {
     if (err?.code === "CANCELLED") return;
-    error.textContent =
-      err instanceof TypeError
-        ? webTr("Unable to connect to this node; check your network, URL, or certificate and retry.", "无法连接此节点，请检查网络、地址或证书后重试。")
-        : err.message;
-    if (!dialog.open) dialog.showModal();
-    boot?.classList.add("done");
+    state.errorMsg = formatError(err);
+    if (failedProfile && err?.code !== "VERSION") {
+      state.failedNodeId = failedProfile.node_id;
+      state.failedHasCache = true;
+      state.failedNeedsAuth = !isPaired(failedProfile) && err?.code === "AUTH";
+    } else {
+      state.failedNodeId = "";
+      state.failedHasCache = false;
+      state.failedNeedsAuth = false;
+    }
+    publishState();
   }
+
+  async function refreshRows() {
+    const rawRows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p && p.node_id);
+    state.rows = rawRows.map(serializeNodeProfileRow);
+    const rt = current?.runtime || null;
+    state.activeId = rt ? rt.profile.node_id : "";
+    state.activeStatus = rt ? String(rt.status || "") : "";
+    state.activeRttMs = rt && typeof rt.rtt === "number" ? rt.rtt : -1;
+    state.activeReason = rt ? String(rt.reason || "") : "";
+    state.canLogout = !!current;
+    state.canManageDevices = !!(rt && isPaired(rt.profile) && LIVE_PATH_STATUSES.has(rt.status));
+    state.allowClose = !!current;
+    return rawRows;
+  }
+
+  async function ensureStandaloneMounted() {
+    if (current || standalone || !mountStandalone) return;
+    standalone = await mountStandalone(snapshotJson(), (cmd) => {
+      handleNodeAction(cmd);
+    });
+  }
+
+  async function manage() {
+    stopScan();
+    await refreshRows();
+    if (current) {
+      overlayOpen = true;
+      publishState();
+      current.setNodeOverlayOpen?.(true);
+    } else {
+      overlayOpen = false;
+      if (!standalone) {
+        await ensureStandaloneMounted();
+      } else {
+        publishState();
+      }
+    }
+  }
+
   function action(fn) {
     return async (ev) => {
-      ev?.preventDefault();
+      ev?.preventDefault?.();
       if (busy) return;
       busy = true;
-      dialog.setAttribute("aria-busy", "true");
-      error.textContent = "";
-      clearRecovery();
+      state.busy = true;
+      clearError();
+      publishState();
       try {
         await fn();
       } catch (err) {
         showError(err);
+        await manage();
       } finally {
         busy = false;
-        setConnecting("");
-        dialog.removeAttribute("aria-busy");
+        state.busy = false;
+        state.connectingId = "";
+        state.connectingLabel = "";
+        publishState();
       }
     };
   }
-  function button(parent, label, fn) {
-    const b = element("button", label);
-    b.type = "button";
-    b.onclick = action(fn);
-    parent.append(b);
-    return b;
-  }
-  function edit(p) {
-    stopScan();
-    add.hidden = true;
-    devices.hidden = true;
-    editing = p;
-    alias.value = p?.alias || "";
-    address.value = p?.origin || "";
-    address.readOnly = !!p;
-    token.value = "";
-    if (backToPairLink) backToPairLink.hidden = !!p;
-    form.querySelector("button").textContent = p ? webTr("Save & connect", "保存并连接") : webTr("Add & connect", "添加并连接");
-    form.hidden = false;
-  }
-  function addNode() {
-    form.hidden = true;
-    devices.hidden = true;
-    add.hidden = false;
-    code.focus();
-  }
-  async function manageDevices() {
-    const { runtime } = current;
-    const response = await runtime.request("/api/devices");
-    if (!response.ok) throw Error(webTr("Unable to load authorized devices", "无法读取授权设备列表"));
-    devices.replaceChildren(element("h3", webTr("Authorized devices", "授权设备")));
-    for (const device of await response.json()) {
-      const row = element(
-        "p",
-        (device.label || "Web") +
-          " · " +
-          device.device_id.slice(-8) +
-          (device.revoked_at ? webTr(" · Revoked", " · 已撤销") : ""),
-      );
-      if (!device.revoked_at)
-        button(row, webTr("Revoke", "撤销"), async () => {
-          if (!confirm(webTr("Revoke " + device.device_id + "?", "确认撤销 " + device.device_id + "？"))) return;
-          const r = await runtime.request("/api/devices/" + device.device_id, { method: "DELETE" });
-          if (!r.ok) throw Error(webTr("Unable to revoke device; refresh and try again", "无法撤销设备，请刷新列表后重试"));
-          await manageDevices();
-        });
-      devices.append(row);
-    }
-    button(devices, webTr("Invite new device", "邀请新设备"), async () => {
-      const r = await runtime.request("/api/pairings", { method: "POST" });
-      if (!r.ok) throw Error(webTr("Unable to generate a pairing code right now", "暂时无法生成配对码"));
-      const output = element("p", webTr("The new device will receive full access. Only share this pairing code with a trusted device.", "新设备将获得完整权限。请仅向可信设备分享此配对码。"));
-      output.append(element("br", ""), element("code", (await r.json()).code));
-      devices.append(output);
-      setTimeout(() => output.remove(), 300000);
-    });
-    devices.hidden = false;
-  }
-  async function manage() {
-    applyNodesDialogLocale(document);
-    stopScan();
-    devices.replaceChildren();
-    const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p.node_id);
-    close.hidden = !current;
-    const isEmpty = !rows.length;
-    if (emptyNotice) emptyNotice.hidden = !isEmpty;
-    if (isEmpty) dialog.dataset.onboarding = "1";
-    else delete dialog.dataset.onboarding;
-    if (titleEl) titleEl.textContent = isEmpty ? webTr("Connect your machine", "连接你的机器") : webTr("Loom Nodes", "Loom 节点");
-    list.replaceChildren();
-    for (const p of rows) {
-      const selected = current?.runtime.profile.node_id === p.node_id;
-      const runtime = current?.runtime;
-      const row = element("div", "");
-      const connect = element("button", "");
-      connect.type = "button";
-      connect.onclick = action(() => activate(p));
-      const titleRow = element("span", "", "node-title");
-      const dotClass = selected
-        ? runtime?.status === "connecting"
-          ? "wait"
-          : pathLabel(runtime?.status)
-            ? "ok"
-            : "err"
-        : "";
-      titleRow.append(element("span", "", "node-dot" + (dotClass ? " " + dotClass : "")));
-      titleRow.append(document.createTextNode(p.alias));
-      if (selected) titleRow.append(element("span", webTr("Current", "当前"), "node-badge"));
-      connect.append(titleRow, element("small", formatNodeSubtitle(p, selected, runtime)));
-      row.append(connect);
 
-      const actions = element("span", "", "node-actions");
-      if (selected && isPaired(p)) button(actions, webTr("Devices", "管理设备"), manageDevices);
-      if (isPaired(p))
-        button(actions, webTr("Rename", "更名"), async () => {
-          const alias = prompt(webTr("Node name", "节点名称"), p.alias)?.trim().slice(0, 48);
-          if (alias) await profiles.updateProfile(p, row => ({ ...row, alias }));
-          await manage();
-        });
-      else
-        button(actions, webTr("Edit", "编辑"), () => {
-          edit(p);
-          alias.focus();
-        });
-      if (isPaired(p) && p.signal_url.startsWith("wss://")) {
-        button(actions, webTr("Fallback URL", "备用地址"), async () => {
-          const raw = prompt(webTr("Fallback HTTPS URL (e.g. https://loom.example.com, leave blank to clear)", "备用 HTTPS 兜底地址（如 https://loom.example.com，留空清除）"), p.fallback_url || "");
-          if (raw === null) return;
-          const norm = normalizeFallbackUrl(raw);
-          if (norm && !fallbackUrlValid(norm)) throw Error(webTr("Fallback HTTPS URL must be an https:// origin without a path", "备用 HTTPS 地址需为不含路径的 https:// 域名"));
-          await profiles.updateProfile(p, row => ({ ...row, fallback_url: norm }));
-          if (current?.runtime.profile.device_id === p.device_id && current.runtime.profile.node_id === p.node_id) {
-            current.runtime.setFallbackUrl(norm);
-            if (current.runtime.status === "offline") current.runtime.retryNow();
-          }
-          await manage();
-        });
-        button(actions, webTr("Signaling", "信令"), async () => {
-          const url = prompt(webTr("Custom WSS URL (the node's pinned public key is still verified)", "自建 WSS 地址（连接时仍会核对原节点公钥）"), p.signal_url)?.trim();
-          if (!url) return;
-          if (!url.startsWith("wss://")) throw Error(webTr("A wss:// URL is required", "需要 WSS 地址"));
-          const stuns = prompt(webTr("STUN URLs, comma-separated", "STUN 地址，多个用逗号分隔"), p.stun_urls.join(","));
-          if (stuns === null) return;
-          await activate({
-            ...p,
-            signal_url: url,
-            stun_urls: stuns
-              .split(",")
-              .map((x) => x.trim())
-              .filter(Boolean),
-          });
-        });
-      }
-      const delBtn = button(actions, webTr("Delete", "删除"), async () => {
-        if (!confirm(webTr("Delete local drafts, outbox, and cache for “" + p.alias + "”?", "删除「" + p.alias + "」的本机草稿、发件箱和缓存？"))) return;
-        await invalidate(p, true);
-      });
-      delBtn.dataset.del = "1";
-      row.append(actions);
-      list.append(row);
-    }
-    form.hidden = true;
-    add.hidden = !!rows.length;
-    devices.hidden = true;
-    const footer = element("p", "", "node-footer");
-    if (rows.length) {
-      const addBtn = button(footer, webTr("+ Add node", "＋ 添加节点"), addNode);
-      addBtn.dataset.addNode = "1";
-    }
-    if (current) {
-      const outBtn = button(footer, webTr("Sign out of node", "退出节点"), () => invalidate(current.runtime.profile, false));
-      outBtn.dataset.logout = "1";
-    }
-    if (footer.childNodes.length) list.append(footer);
-    if (sessionStorage.getItem("loom.ui.resume")) {
-      button(list, webTr("Export legacy unassigned drafts", "导出旧版未归属草稿"), () => {
-        const a = element("a", "");
-        a.href = URL.createObjectURL(
-          new Blob([sessionStorage.getItem("loom.ui.resume")], { type: "application/json" }),
-        );
-        a.download = "loom-drafts-legacy.json";
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 3000);
-      });
-      button(list, webTr("Discard legacy drafts", "丢弃旧版草稿"), () => {
-        if (confirm(webTr("Delete legacy drafts?", "删除旧版草稿？"))) {
-          sessionStorage.removeItem("loom.ui.resume");
-          return manage();
-        }
-      });
-    }
-    if (localStorage.getItem("loom.outbox")) {
-      button(list, webTr("Export legacy unassigned outbox", "导出旧版未归属发件箱"), () => {
-        const a = element("a", "");
-        a.href = URL.createObjectURL(
-          new Blob([localStorage.getItem("loom.outbox")], { type: "application/json" }),
-        );
-        a.download = "loom-outbox-legacy.json";
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 3000);
-      });
-      button(list, webTr("Discard legacy outbox", "丢弃旧版发件箱"), () => {
-        if (confirm(webTr("Delete legacy outbox?", "删除旧版发件箱？"))) {
-          localStorage.removeItem("loom.outbox");
-          return manage();
-        }
-      });
-    }
-    boot?.classList.add("done");
-    if (!dialog.open) dialog.showModal();
-  }
   function detach() {
+    overlayOpen = false;
     if (current) {
       const old = current;
       current = null;
@@ -1662,8 +1394,15 @@ export async function startNodes(mount) {
     }
     sessionStorage.setItem(activeKey, "");
     history.replaceState(null, "", location.pathname);
-    close.hidden = true;
+    state.activeId = "";
+    state.activeStatus = "";
+    state.activeRttMs = -1;
+    state.activeReason = "";
+    state.canLogout = false;
+    state.canManageDevices = false;
+    state.allowClose = false;
   }
+
   async function persistCurrent() {
     const previous = current;
     previous.runtime.frozen = true;
@@ -1671,9 +1410,15 @@ export async function startNodes(mount) {
       await previous.persist();
     } catch (err) {
       previous.runtime.frozen = false;
-      throw Error(webTr("Unable to save local drafts; kept the current node active. Please check storage space.", "无法保存本机草稿，已保留当前节点。请检查存储空间。"));
+      throw Error(
+        webTr(
+          "Unable to save local drafts; kept the current node active. Please check storage space.",
+          "无法保存本机草稿，已保留当前节点。请检查存储空间。",
+        ),
+      );
     }
   }
+
   async function saveDurableActive(id) {
     sessionStorage.setItem(activeKey, id || "");
     try {
@@ -1684,6 +1429,7 @@ export async function startNodes(mount) {
       await profiles.write(activeProfileKey, id || "");
     } catch {}
   }
+
   async function invalidate(p, remove) {
     if (current?.runtime.profile.node_id === p.node_id) {
       if (!remove) await persistCurrent();
@@ -1711,51 +1457,67 @@ export async function startNodes(mount) {
         const req = indexedDB.deleteDatabase(prefix);
         req.onsuccess = resolve;
         req.onerror = () => reject(req.error);
-        req.onblocked = () => showError(Error(webTr("Close other tabs using this node first", "请关闭仍占用该节点的标签页")));
+        req.onblocked = () =>
+          showError(Error(webTr("Close other tabs using this node first", "请关闭仍占用该节点的标签页")));
       });
     }
+    clearError();
     await manage();
   }
+
   async function mountWithRuntime(p, runtime, credential, online) {
     if (current) {
       await persistCurrent();
       detach();
     }
+    if (standalone) {
+      const oldSolo = standalone;
+      standalone = null;
+      oldSolo.dispose();
+    }
     runtime.check();
     const warning = document.getElementById("storage-warning");
     const storageStatus = (err) => {
       if (runtime.signal.aborted) return;
-      warning.textContent = err ? webTr("Local save failed; keep this page open and check browser storage space.", "本机保存失败，请保留此页面并检查浏览器存储空间。") : "";
+      if (warning) {
+        warning.textContent = err
+          ? webTr(
+              "Local save failed; keep this page open and check browser storage space.",
+              "本机保存失败，请保留此页面并检查浏览器存储空间。",
+            )
+          : "";
+      }
       if (err) console.warn("Loom local save failed", err);
     };
     runtime.signal.addEventListener(
       "abort",
       () => {
-        warning.textContent = "";
+        if (warning) warning.textContent = "";
       },
       { once: true },
     );
     const partition = await openPartition(runtime);
-    const persistProfileOnline = caps => profiles.updateProfile(p, latest => {
-      const profile = { ...latest, last_ok_at: Date.now() };
-      if (isPaired(p) && caps) {
-        if (latest.boot_id && latest.boot_id !== caps.boot_id) runtime.resetCursor = true;
-        profile.boot_id = caps.boot_id;
-        profile.direct_url = caps.direct_url || "";
-        if (typeof caps.pair_proof === "string" && caps.pair_proof.length > 0) {
-          profile.pair_proof = caps.pair_proof;
+    const persistProfileOnline = (caps) =>
+      profiles.updateProfile(p, (latest) => {
+        const profile = { ...latest, last_ok_at: Date.now() };
+        if (isPaired(p) && caps) {
+          if (latest.boot_id && latest.boot_id !== caps.boot_id) runtime.resetCursor = true;
+          profile.boot_id = caps.boot_id;
+          profile.direct_url = caps.direct_url || "";
+          if (typeof caps.pair_proof === "string" && caps.pair_proof.length > 0) {
+            profile.pair_proof = caps.pair_proof;
+          }
+          const capsRelayUrls = normalizeRelayUrls(caps.relay_urls || []);
+          if (capsRelayUrls.length > 0) {
+            profile.relay_urls = capsRelayUrls;
+          }
+          const fallback = effectiveFallbackUrl(latest, caps);
+          if (latest.fallback_url === undefined && fallback) profile.fallback_url = fallback;
+        } else if (!isPaired(p) && p.mode === "legacy") {
+          profile.auth_required = Boolean(credential);
         }
-        const capsRelayUrls = normalizeRelayUrls(caps.relay_urls || []);
-        if (capsRelayUrls.length > 0) {
-          profile.relay_urls = capsRelayUrls;
-        }
-        const fallback = effectiveFallbackUrl(latest, caps);
-        if (latest.fallback_url === undefined && fallback) profile.fallback_url = fallback;
-      } else if (!isPaired(p) && p.mode === "legacy") {
-        profile.auth_required = Boolean(credential);
-      }
-      return profile;
-    });
+        return profile;
+      });
     if (online) {
       await persistProfileOnline(runtime.caps);
       runtime.check();
@@ -1767,22 +1529,36 @@ export async function startNodes(mount) {
     runtime.onConnected = (caps) => {
       persistProfileOnline(caps).catch(storageStatus);
     };
-    const mounted = await mount(runtime, partition, {
+    const mounted = await mountNode(runtime, partition, {
       storageStatus,
-      manage: action(manage),
+      manage: () => manage().catch((e) => showError(e)),
       logout: action(() => invalidate(p, false)),
+      onNodeAction: (cmd) => handleNodeAction(cmd),
+      onRuntimeStatus: (status, rtt) => {
+        if (current?.runtime !== runtime) return;
+        state.activeStatus = String(status || "");
+        state.activeRttMs = typeof rtt === "number" ? rtt : -1;
+        state.activeReason = String(runtime.reason || "");
+        state.canManageDevices = isPaired(runtime.profile) && LIVE_PATH_STATUSES.has(status);
+        if (overlayOpen) publishState();
+      },
       report: (err) => {
-        if (!runtime.signal.aborted) showError(err);
+        if (!runtime.signal.aborted) {
+          showError(err);
+          manage().catch(() => {});
+        }
       },
     });
     current = { runtime, ...mounted };
+    overlayOpen = false;
     runtime.check();
     await saveDurableActive(p.node_id);
-    close.hidden = false;
-    token.value = "";
-    clearRecovery();
-    dialog.close();
+    clearError();
+    await refreshRows();
+    current.setNodeOverlayOpen?.(false);
+    publishState();
   }
+
   async function activateColdStart(p) {
     let credential = "";
     if (isPaired(p)) {
@@ -1812,6 +1588,7 @@ export async function startNodes(mount) {
       throw err;
     }
   }
+
   async function activateOffline(p) {
     let credential = "";
     if (isPaired(p)) credential = await profiles.read(keyRef(p));
@@ -1832,6 +1609,7 @@ export async function startNodes(mount) {
       throw err;
     }
   }
+
   async function activate(p, credential = secrets.get(p.node_id) || "", initial) {
     if (isPaired(p)) credential = await profiles.read(keyRef(p));
     const key = invalidateKey(p.node_id),
@@ -1843,10 +1621,13 @@ export async function startNodes(mount) {
     });
     const controller = new AbortController();
     pendingAbort = controller;
-    setConnecting(webTr("Connecting to “" + p.alias + "”…", "正在连接「" + p.alias + "」…"));
+    state.connectingId = p.node_id;
+    state.connectingLabel = "";
+    publishState();
     try {
-      if (isPaired(p) && (!credential?.signing || !credential?.decrypt))
+      if (isPaired(p) && (!credential?.signing || !credential?.decrypt)) {
         throw Error(webTr("Local device key is unavailable; please pair again", "本机设备密钥不可用，请重新配对"));
+      }
       await runtime.connect(credential, initial, controller.signal);
       if (pendingAbort === controller) pendingAbort = null;
       await mountWithRuntime(p, runtime, credential, true);
@@ -1854,199 +1635,291 @@ export async function startNodes(mount) {
       if (pendingAbort === controller) pendingAbort = null;
       runtime.close();
       if (current?.runtime === runtime) detach();
-      await manage();
-      if (err?.code === "CANCELLED") return;
-      if (!isPaired(p) && err?.code === "AUTH") {
-        edit(p);
-        token.focus();
-      } else if (err?.code === "REVOKED") {
+      if (err?.code === "REVOKED") {
         await profiles.run((s) => s.delete(keyRef(p)));
       }
-      showRecovery(p, err);
-      throw err;
+      await refreshRows();
+      if (!current) await ensureStandaloneMounted();
+      else {
+        overlayOpen = true;
+        current.setNodeOverlayOpen?.(true);
+      }
+      if (err?.code !== "CANCELLED") showError(err, p);
     }
   }
-  if (copyInstallBtn && installCmdEl) {
-    copyInstallBtn.onclick = async () => {
-      const cmd = (installCmdEl.textContent || "").trim();
-      if (!cmd) return;
-      let ok = false;
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          await navigator.clipboard.writeText(cmd);
-          ok = true;
-        }
-      } catch {}
-      if (!ok) {
-        try {
-          const ta = document.createElement("textarea");
-          ta.value = cmd;
-          ta.setAttribute("readonly", "");
-          ta.style.position = "fixed";
-          ta.style.opacity = "0";
-          dialog.append(ta);
-          ta.select();
-          ok = document.execCommand("copy");
-          ta.remove();
-        } catch {}
-      }
-      if (ok) {
-        clearTimeout(copyResetTimer);
-        copyInstallBtn.textContent = webTr("Copied", "已复制");
-        copyInstallBtn.dataset.copied = "1";
-        copyResetTimer = setTimeout(() => {
-          copyInstallBtn.textContent = webTr("Copy", "复制");
-          delete copyInstallBtn.dataset.copied;
-        }, 1800);
-      }
-    };
-  }
-  if (backToPairLink) {
-    backToPairLink.onclick = (e) => {
-      e.preventDefault();
-      addNode();
-    };
-  }
-  add.querySelector("[data-legacy]").onclick = action(() => {
-    edit(null);
-    alias.focus();
-  });
-  scan.onclick = action(async () => {
-    if (video.srcObject) {
+
+  async function startQrScan() {
+    if (qrActive) {
       stopScan();
       return;
     }
-    if (!window.BarcodeDetector || !navigator.mediaDevices) throw Error(webTr("QR scanning is not supported in this browser; paste the pairing code instead", "浏览器无法扫码，请粘贴配对码"));
-    const reader = new BarcodeDetector({ formats: ["qr_code"] });
-    video.srcObject = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: "environment" } },
-    });
-    if (!dialog.open) {
-      stopScan();
+    if (!window.BarcodeDetector || !navigator.mediaDevices) {
+      showError(Error(webTr("QR scanning is not supported in this browser; paste the pairing code instead", "浏览器无法扫码，请粘贴配对码")));
       return;
     }
-    video.hidden = false;
-    scan.textContent = webTr("Stop scanning", "停止扫码");
+    if (!qrVideo || !qrOverlay) return;
     try {
-      await video.play();
+      const reader = new BarcodeDetector({ formats: ["qr_code"] });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" } },
+      });
+      qrVideo.srcObject = stream;
+      qrOverlay.hidden = false;
+      qrActive = true;
+      state.scanningQr = true;
+      clearError();
+      publishState();
+      await qrVideo.play();
+      const tick = async () => {
+        if (!qrActive || !qrVideo.srcObject) return;
+        try {
+          const hit = (await reader.detect(qrVideo))[0];
+          if (!qrActive || !qrVideo.srcObject) return;
+          if (hit) {
+            stopScan();
+            await invitation(hit.rawValue);
+            activeUiTarget()?.setScannedQr?.(hit.rawValue);
+            return;
+          }
+          setTimeout(tick, 150);
+        } catch (e) {
+          stopScan();
+          showError(e);
+        }
+      };
+      tick();
     } catch (err) {
       stopScan();
-      throw err;
+      showError(err);
     }
-    const tick = async () => {
-      if (!video.srcObject) return;
-      try {
-        const hit = (await reader.detect(video))[0];
-        if (!video.srcObject) return;
-        if (hit) {
-          stopScan();
-          await invitation(hit.rawValue);
-          code.value = hit.rawValue;
-          name.focus();
-          return;
-        }
-        setTimeout(tick, 150);
-      } catch (e) {
-        stopScan();
-        showError(e);
-      }
-    };
-    tick();
-  });
-  const pair = action(async () => {
-    stopScan();
-    const invite = await invitation(code.value);
-    const manualFb = normalizeFallbackUrl(fallbackInput?.value || "");
-    if (manualFb && !fallbackUrlValid(manualFb)) throw Error(webTr("Fallback HTTPS URL must be an https:// origin without a path", "备用 HTTPS 地址需为不含路径的 https:// 域名"));
-    if (!confirm(webTr("Pair via " + new URL(invite.r).host + "? This device will be able to start workers, change settings, and manage other devices.", "通过 " + new URL(invite.r).host + " 配对？此设备可启动 Worker、修改设置和管理其他设备。"))) return;
-    const keys = await storedKeys();
-    const controller = new AbortController();
-    pendingAbort = controller;
-    setConnecting(webTr("Pairing node…", "正在配对节点…"));
-    let peer;
+  }
+
+  async function loadDevices() {
+    const target = activeUiTarget();
+    if (!current) return;
+    target?.pushDevices?.("", true, "", "");
     try {
-      peer = await connectPeer({
-        keys,
-        invite,
-        alias: name.value,
-        fallback_url: manualFb,
-        signal: controller.signal,
-        stuns: stuns.value
+      const response = await current.runtime.request("/api/devices");
+      if (!response.ok) throw Error(webTr("Unable to load authorized devices", "无法读取授权设备列表"));
+      const list = await response.json();
+      target?.pushDevices?.(JSON.stringify(list), false, "", "");
+    } catch (err) {
+      target?.pushDevices?.("", false, formatError(err), "");
+    }
+  }
+
+  async function handleNodeAction(cmd) {
+    if (!cmd || typeof cmd.action !== "string") return;
+    const act = cmd.action;
+    if (act === "cancel") {
+      cancelPending();
+      return;
+    }
+    if (act === "stop_scan_qr") {
+      stopScan();
+      return;
+    }
+    if (act === "scan_qr") {
+      await startQrScan();
+      return;
+    }
+    if (act === "close") {
+      stopScan();
+      if (busy) cancelPending();
+      if (current) {
+        overlayOpen = false;
+        current.setNodeOverlayOpen?.(false);
+      }
+      return;
+    }
+    if (act === "load_devices") {
+      await loadDevices();
+      return;
+    }
+    if (act === "revoke_device") {
+      if (!current || !cmd.deviceId) return;
+      try {
+        const r = await current.runtime.request("/api/devices/" + cmd.deviceId, { method: "DELETE" });
+        if (!r.ok) throw Error(webTr("Unable to revoke device; refresh and try again", "无法撤销设备，请刷新列表后重试"));
+        await loadDevices();
+      } catch (err) {
+        activeUiTarget()?.pushDevices?.("", false, formatError(err), "");
+      }
+      return;
+    }
+    if (act === "invite_device") {
+      if (!current) return;
+      try {
+        const r = await current.runtime.request("/api/pairings", { method: "POST" });
+        if (!r.ok) throw Error(webTr("Unable to generate a pairing code right now", "暂时无法生成配对码"));
+        const data = await r.json();
+        activeUiTarget()?.pushDevices?.("", false, "", String(data.code || ""));
+      } catch (err) {
+        activeUiTarget()?.pushDevices?.("", false, formatError(err), "");
+      }
+      return;
+    }
+    if (act === "rename") {
+      const reqId = Number(cmd.reqId || 0);
+      try {
+        const p = await profiles.read(cmd.nodeId);
+        if (!p) throw Error(webTr("Node no longer exists", "节点已不存在"));
+        const alias = String(cmd.alias || "").trim().slice(0, 48);
+        if (!alias) throw Error(webTr("Node name cannot be empty", "节点名称不能为空"));
+        await profiles.updateProfile(p, (row) => ({ ...row, alias }));
+        await refreshRows();
+        publishState();
+        activeUiTarget()?.resolveAction?.(reqId, true, "");
+      } catch (err) {
+        activeUiTarget()?.resolveAction?.(reqId, false, formatError(err));
+      }
+      return;
+    }
+    if (act === "update_fallback") {
+      const reqId = Number(cmd.reqId || 0);
+      try {
+        const p = await profiles.read(cmd.nodeId);
+        if (!p) throw Error(webTr("Node no longer exists", "节点已不存在"));
+        const norm = normalizeFallbackUrl(cmd.fallbackUrl || "");
+        if (norm && !fallbackUrlValid(norm)) {
+          throw Error(webTr("Fallback HTTPS URL must be an https:// origin without a path", "备用 HTTPS 地址需为不含路径的 https:// 域名"));
+        }
+        await profiles.updateProfile(p, (row) => ({ ...row, fallback_url: norm }));
+        if (current?.runtime.profile.device_id === p.device_id && current.runtime.profile.node_id === p.node_id) {
+          current.runtime.setFallbackUrl(norm);
+          if (current.runtime.status === "offline") current.runtime.retryNow();
+        }
+        await refreshRows();
+        publishState();
+        activeUiTarget()?.resolveAction?.(reqId, true, "");
+      } catch (err) {
+        activeUiTarget()?.resolveAction?.(reqId, false, formatError(err));
+      }
+      return;
+    }
+    if (act === "update_signaling") {
+      const reqId = Number(cmd.reqId || 0);
+      try {
+        const p = await profiles.read(cmd.nodeId);
+        if (!p) throw Error(webTr("Node no longer exists", "节点已不存在"));
+        const url = String(cmd.signalUrl || "").trim();
+        if (!url.startsWith("wss://")) throw Error(webTr("A wss:// URL is required", "需要 WSS 地址"));
+        const stunList = String(cmd.stuns || "")
           .split(",")
           .map((x) => x.trim())
-          .filter(Boolean),
-        stage: (text) => setConnecting(text + "…"),
-        persist: async (p) => {
-          if (await profiles.read(p.node_id)) throw Error(webTr("This node is already added; handle existing drafts and delete the old entry first", "该节点已添加，请先处理原节点的草稿并移除旧记录"));
-          await profiles.run((s) => {
-            s.add(keys, keyRef(p));
-            s.add(p, p.node_id);
+          .filter(Boolean);
+        await profiles.updateProfile(p, (row) => ({ ...row, signal_url: url, stun_urls: stunList }));
+        await refreshRows();
+        publishState();
+        activeUiTarget()?.resolveAction?.(reqId, true, "");
+        const updated = await profiles.read(cmd.nodeId);
+        if (updated) await action(() => activate(updated))();
+      } catch (err) {
+        activeUiTarget()?.resolveAction?.(reqId, false, formatError(err));
+      }
+      return;
+    }
+    if (act === "select") {
+      const p = await profiles.read(cmd.nodeId);
+      if (!p) return;
+      if (current && current.runtime.profile.node_id === p.node_id && LIVE_PATH_STATUSES.has(current.runtime.status)) {
+        stopScan();
+        overlayOpen = false;
+        current.setNodeOverlayOpen?.(false);
+        return;
+      }
+      await action(() => activate(p))();
+      return;
+    }
+    if (act === "open_offline") {
+      const p = await profiles.read(cmd.nodeId);
+      if (!p) return;
+      if (current && current.runtime.profile.node_id === p.node_id) {
+        stopScan();
+        overlayOpen = false;
+        current.setNodeOverlayOpen?.(false);
+        return;
+      }
+      await action(() => activateOffline(p))();
+      return;
+    }
+    if (act === "remove") {
+      const p = await profiles.read(cmd.nodeId);
+      if (!p) return;
+      await action(() => invalidate(p, true))();
+      return;
+    }
+    if (act === "logout") {
+      if (!current) return;
+      await action(() => invalidate(current.runtime.profile, false))();
+      return;
+    }
+    if (act === "pair") {
+      await action(async () => {
+        stopScan();
+        const invite = await invitation(String(cmd.code || ""));
+        const manualFb = normalizeFallbackUrl(String(cmd.fallbackUrl || ""));
+        if (manualFb && !fallbackUrlValid(manualFb)) {
+          throw Error(webTr("Fallback HTTPS URL must be an https:// origin without a path", "备用 HTTPS 地址需为不含路径的 https:// 域名"));
+        }
+        const keys = await storedKeys();
+        const controller = new AbortController();
+        pendingAbort = controller;
+        state.connectingId = "";
+        state.connectingLabel = webTr("Pairing node…", "正在配对节点…");
+        publishState();
+        let peer;
+        try {
+          peer = await connectPeer({
+            keys,
+            invite,
+            alias: String(cmd.alias || ""),
+            fallback_url: manualFb,
+            signal: controller.signal,
+            stuns: String(cmd.stuns || "")
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean),
+            stage: (text) => {
+              state.connectingLabel = text + "…";
+              publishState();
+            },
+            persist: async (p) => {
+              if (await profiles.read(p.node_id)) {
+                throw Error(webTr("This node is already added; handle existing drafts and delete the old entry first", "该节点已添加，请先处理原节点的草稿并移除旧记录"));
+              }
+              await profiles.run((s) => {
+                s.add(keys, keyRef(p));
+                s.add(p, p.node_id);
+              });
+              localStorage.removeItem(invalidateKey(p.node_id));
+            },
           });
-          localStorage.removeItem(invalidateKey(p.node_id));
-        },
-      });
-    } finally {
-      if (pendingAbort === controller) pendingAbort = null;
-    }
-    code.value = name.value = "";
-    if (fallbackInput) fallbackInput.value = "";
-    try {
-      await activate(peer.profile, keys, peer);
-    } catch (e) {
-      peer.close();
-      throw e;
-    }
-  });
-  add.querySelector("[data-pair]").onclick = pair;
-  code.onkeydown = (e) => {
-    if (e.key === "Enter") pair(e);
-  };
-  form.onsubmit = action(async () => {
-    const p = editing
-      ? { ...editing, alias: alias.value.trim() || editing.alias }
-      : directProfile(address.value, alias.value, shell);
-    if (!editing) await profiles.write(p.node_id, p);
-    if (
-      p.origin.startsWith("http:") &&
-      p.mode !== "embedded" &&
-      token.value &&
-      !["localhost", "127.0.0.1", "[::1]"].includes(new URL(p.origin).hostname) &&
-      !confirm(webTr("HTTP sends tokens and workspace content in cleartext. Confirm this is a trusted network and continue?", "HTTP 会明文传输令牌和工作内容。确认这是可信网络并继续连接？"))
-    )
+        } finally {
+          if (pendingAbort === controller) pendingAbort = null;
+        }
+        try {
+          await activate(peer.profile, keys, peer);
+        } catch (e) {
+          peer.close();
+          throw e;
+        }
+      })();
       return;
-    await activate(p, token.value.trim() || secrets.get(p.node_id) || "");
-  });
-  if (cancelBtn) {
-    cancelBtn.onclick = () => cancelPending();
+    }
+    if (act === "connect_legacy") {
+      await action(async () => {
+        const existing = cmd.nodeId ? await profiles.read(cmd.nodeId) : null;
+        const p = existing
+          ? { ...existing, alias: String(cmd.alias || "").trim() || existing.alias }
+          : directProfile(String(cmd.origin || ""), String(cmd.alias || ""), shell);
+        if (!existing) await profiles.write(p.node_id, p);
+        const tok = String(cmd.token || "").trim() || secrets.get(p.node_id) || "";
+        await activate(p, tok);
+      })();
+    }
   }
-  dialog.oncancel = (e) => {
-    if (!current) {
-      e.preventDefault();
-      if (busy) cancelPending();
-      return;
-    }
-    if (busy) cancelPending();
-  };
-  close.onclick = () => {
-    if (!current) return;
-    if (busy) cancelPending();
-    dialog.close();
-  };
-  dialog.onclose = () => {
-    clearTimeout(copyResetTimer);
-    if (copyInstallBtn) {
-      copyInstallBtn.textContent = webTr("Copy", "复制");
-      delete copyInstallBtn.dataset.copied;
-    }
-    cancelPending();
-    stopScan();
-    code.value = "";
-    if (fallbackInput) fallbackInput.value = "";
-    devices.replaceChildren();
-    token.value = "";
-    error.textContent = "";
-    clearRecovery();
-  };
+
   window.addEventListener("storage", (event) => {
     if (!event.key?.startsWith("loom:closed:")) return;
     const id = event.key.slice("loom:closed:".length);
@@ -2054,87 +1927,94 @@ export async function startNodes(mount) {
     if (current?.runtime.profile.node_id === id) {
       const scope = current.runtime.scope;
       detach();
-      for (const key of Object.keys(sessionStorage))
+      for (const key of Object.keys(sessionStorage)) {
         if (key.startsWith(scope)) sessionStorage.removeItem(key);
-      manage().catch(showError);
-    } else if (dialog.open) manage().catch(showError);
+      }
+      manage().catch((e) => showError(e));
+    } else if (overlayOpen || standalone) {
+      manage().catch((e) => showError(e));
+    }
   });
+
   window.addEventListener(
     "keydown",
     (e) => {
-      if (e.key.toLowerCase() === "j" && (e.ctrlKey || e.metaKey) && e.shiftKey) action(manage)(e);
+      if (e.key.toLowerCase() === "j" && (e.ctrlKey || e.metaKey) && e.shiftKey) {
+        e.preventDefault();
+        manage().catch((err) => showError(err));
+      }
     },
     true,
   );
-  const syncShellLocale = () => {
-    applyNodesDialogLocale(document);
-    if (dialog.open && !busy && profiles) {
-      manage().catch(() => {});
-    }
+
+  window.__loomNodes = {
+    open: () => manage(),
+    isOpen: () => Boolean(overlayOpen || (!current && standalone)),
+    getState: () => ({ ...state }),
+    dispatch: (cmd) => handleNodeAction(cmd),
   };
-  applyNodesDialogLocale(document);
-  window.addEventListener("loom:langchange", syncShellLocale);
-  window.addEventListener("languagechange", () => {
-    try {
-      if ((localStorage.getItem("loom.langPref") || "system") === "system") {
-        if (window.__loomResolveLangChrome && window.__loomApplyLangChrome) {
-          window.__loomApplyLangChrome(window.__loomResolveLangChrome().eff);
-        } else {
-          syncShellLocale();
-        }
-      }
-    } catch {}
+
+  profiles = new LocalStore("loom_profiles_v2");
+  // Never adopt v1 global data into an arbitrary first profile.
+  if (!localStorage.getItem("loom:migration:v2")) localStorage.setItem("loom:migration:v2", "quarantined");
+  const sessionSelected = sessionStorage.getItem(activeKey);
+  const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p && p.node_id);
+  let durableSelected = "";
+  try {
+    durableSelected = localStorage.getItem(activeKey) || "";
+  } catch {}
+  if (!durableSelected) {
+    const storedActive = await profiles.read(activeProfileKey);
+    if (typeof storedActive === "string") durableSelected = storedActive;
+  }
+  const keyReady = new Map();
+  for (const p of rows) {
+    if (isPaired(p)) {
+      const k = await profiles.read(keyRef(p));
+      keyReady.set(p.node_id, Boolean(k?.signing && k?.decrypt));
+    }
+  }
+  const coldTarget = selectColdStartNode({
+    mode,
+    embedded,
+    sessionSelected,
+    durableSelected,
+    rows,
+    hasPairedKeys: (p) => keyReady.get(p.node_id) === true,
   });
-  document.getElementById("open-nodes").onclick = action(manage);
-  await action(async () => {
-    profiles = new LocalStore("loom_profiles_v2");
-    // Never adopt v1 global data into an arbitrary first profile.
-    if (!localStorage.getItem("loom:migration:v2")) localStorage.setItem("loom:migration:v2", "quarantined");
-    const sessionSelected = sessionStorage.getItem(activeKey);
-    const rows = (await profiles.run((s) => s.getAll(), "readonly")).filter((p) => p && p.node_id);
-    let durableSelected = "";
+  if (coldTarget) {
     try {
-      durableSelected = localStorage.getItem(activeKey) || "";
-    } catch {}
-    if (!durableSelected) {
-      const storedActive = await profiles.read(activeProfileKey);
-      if (typeof storedActive === "string") durableSelected = storedActive;
+      await activateColdStart(coldTarget);
+      return;
+    } catch (err) {
+      showError(err, coldTarget);
+      return;
     }
-    const keyReady = new Map();
-    for (const p of rows) {
-      if (isPaired(p)) {
-        const k = await profiles.read(keyRef(p));
-        keyReady.set(p.node_id, Boolean(k?.signing && k?.decrypt));
+  }
+  if (embedded && sessionSelected === null) {
+    let local;
+    await profiles.run((s) => {
+      const r = s.get("embedded");
+      r.onsuccess = () => {
+        if (r.result) local = r.result;
+        else {
+          const p = directProfile(shell, webTr("Local Loom", "本机 Loom"), shell, true);
+          local = p.node_id;
+          s.put(p, local);
+          s.put(local, "embedded");
+        }
+      };
+    });
+    const p = await profiles.read(local);
+    if (p) {
+      try {
+        await activateColdStart(p);
+        return;
+      } catch (err) {
+        showError(err, p);
+        return;
       }
     }
-    const coldTarget = selectColdStartNode({
-      mode,
-      embedded,
-      sessionSelected,
-      durableSelected,
-      rows,
-      hasPairedKeys: (p) => keyReady.get(p.node_id) === true,
-    });
-    if (coldTarget) {
-      return activateColdStart(coldTarget);
-    }
-    if (embedded && sessionSelected === null) {
-      let local;
-      await profiles.run((s) => {
-        const r = s.get("embedded");
-        r.onsuccess = () => {
-          if (r.result) local = r.result;
-          else {
-            const p = directProfile(shell, webTr("Local Loom", "本机 Loom"), shell, true);
-            local = p.node_id;
-            s.put(p, local);
-            s.put(local, "embedded");
-          }
-        };
-      });
-      const p = await profiles.read(local);
-      if (p) return activateColdStart(p);
-    }
-    await manage();
-  })();
+  }
+  await manage();
 }
