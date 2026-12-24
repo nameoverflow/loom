@@ -82,10 +82,13 @@ export function parseRelayUrls(env) {
     seen.add(u);
     out.push(u);
   };
-  if (typeof env?.RELAY_URL === "string") push(env.RELAY_URL);
+  // Runtime `RELAY_URLS` (e.g. Worker Secret) takes precedence so priority order
+  // can be updated without hardcoding hosts in `wrangler.toml`; `RELAY_URL` serves
+  // as the default/fallback entry when omitted from `RELAY_URLS`.
   if (typeof env?.RELAY_URLS === "string") {
     for (const part of env.RELAY_URLS.split(",")) push(part);
   }
+  if (typeof env?.RELAY_URL === "string") push(env.RELAY_URL);
   return out;
 }
 

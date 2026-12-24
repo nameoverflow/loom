@@ -239,9 +239,18 @@ test("/v1/info and /relay/ticket return deduplicated multi-region relay_urls", a
   };
   const info = await (await worker.fetch(new Request("https://signal.loomd.dev/v1/info"), env)).json();
   assert.deepEqual(info.relay_urls, [
-    "wss://relay.loomd.dev/v1/relay",
     "wss://hk.relay.loomd.dev/v1/relay",
+    "wss://relay.loomd.dev/v1/relay",
     "wss://cn.relay.loomd.dev/v1/relay",
+  ]);
+  const ipEnv = {
+    ...env,
+    RELAY_URLS: "wss://192.0.2.1/v1/relay,wss://relay.loomd.dev/v1/relay",
+  };
+  const ipInfo = await (await worker.fetch(new Request("https://signal.loomd.dev/v1/info"), ipEnv)).json();
+  assert.deepEqual(ipInfo.relay_urls, [
+    "wss://192.0.2.1/v1/relay",
+    "wss://relay.loomd.dev/v1/relay",
   ]);
   const base = { v: 1, src_node_id: dev.id, dst_node_id: node.id, signer: "dst", ed: node.ed, sid, ts: nowSec };
   const sig = await node.sign("loom/relay/1/ticket_req", base);
@@ -254,6 +263,6 @@ test("/v1/info and /relay/ticket return deduplicated multi-region relay_urls", a
   );
   assert.equal(resp.status, 200);
   const data = await resp.json();
-  assert.equal(data.relay_url, "wss://relay.loomd.dev/v1/relay");
+  assert.equal(data.relay_url, "wss://hk.relay.loomd.dev/v1/relay");
   assert.deepEqual(data.relay_urls, info.relay_urls);
 });
