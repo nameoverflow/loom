@@ -37,7 +37,7 @@ loom handover [note] | skills | memory | trigger-tick
 - **配对离线** 检查 WSS 地址、浏览器密钥存储、局域网权限与 UDP。无法打洞时保留草稿。吊销后需重新配对。
 
 - Router 优先使用空间指定的模型和思考级别，未指定时沿用全局设置。排查模型偏差时对照 sessions/router*.meta.json 的 router_target_model 与 last_model，日志搜索 `[router-model]`。
-- **模型目录**：启动时和每 15 分钟后台读取各账号的 CLI 清单或本地缓存。访问 `GET /api/models` 查看可用路由，`POST /api/accounts/refresh` 手动刷新，探测失败沿用上一次结果或内置目录。
+- **模型目录**：启动时和每 15 分钟后台读取各账号的 CLI 清单或本地缓存。访问 `GET /api/models` 查看可用路由，`POST /api/accounts/refresh` 手动刷新，探测失败沿用上一次结果或内置目录。每个账号支持通过 WebUI 或 `loom.toml` 的 `enabled_models = [...]`（`[]` 为全关，省略为全开）限制可见与可调用模型。
 - **Pi / Google AI Ultra**：`loom account-login <id>` 登录或续登，独立凭证位于 `<home>/pi/`。`loom accounts --probe-pi` 对每个启用的 Pi 账号发一次小请求，消耗少量额度；Pi 不返回剩余百分比。
 - **服务状态与日志**：`loom service status`、`curl -s http://127.0.0.1:7420/api/health`、`~/.loom/logs/loom.stderr.log`、`~/.loom/dev_reload.json`（LaunchAgent plist：`~/Library/LaunchAgents/com.loom.agent.plist`）。
 - **`cli:opencode`（OpenCode 2.x / Go）与 Space 账号隔离**：非 `machine` 账号运行在隔离 `<home>/opencode`（强制 `HOME` 与 `XDG_DATA_HOME=<home>/opencode/.local/share`，探测与登录均带 `--standalone` 防止误连宿主机后台服务）。默认推荐在 WebUI / `loom account login <id>` 使用 OpenCode 2.x **设备码 OAuth**（`opencode auth login --standalone opencode --method device`，凭证写入 `opencode.db` 并通过只读 SQLite 校验实际活跃行）；也支持 `api_key` 模式录入 `OPENCODE_API_KEY`（`0600` 存入 `.loom-auth-secret`，注入 `OPENCODE_API_KEY` + `OPENCODE_ZEN_API_KEY`，验活与模型刷新走 `GET https://opencode.ai/inference/go/v1/models`）。`spaces.json` 与空间设置（移动端全屏页 / 桌面端右侧抽屉）支持可选 `account_id` 绑定、`accounts` 账号池白名单与 `allow_machine_accounts` 宿主机开关。
