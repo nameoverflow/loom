@@ -3,6 +3,14 @@
 Deploy this Worker to its own host. Leave the static shell and every existing
 Tunnel route alone. A compatible self-hosted WSS implementation can replace it.
 
+Official relay discovery and ticket issuance live in `cloud.loomd.dev` (not in
+`cf-signal`). By default `cf-signal` operates as pure free signaling forwarding:
+`GET /` and `GET /v1/info` omit `relay_urls`, and `POST /relay/ticket` /
+`POST /v1/relay/ticket` return `410 RELAY_TICKETS_MOVED`. During zero-downtime
+migration, setting `LEGACY_RELAY_TICKETS = "true"` temporarily keeps the legacy
+anonymous whitelist relay endpoints active; unset it (or set `"false"`) once
+clients have signed in to `cloud.loomd.dev`.
+
 ## Local validation and optional deployment
 
 Pure-Sidra (`cloudflare.sdr @ 78ec822eaeeb5ce2c34c5ec60b08171d84f1aef6`) compiled to WasmGC (`build/cf_signal.wasm`) with a thin platform glue shell in `src/worker.mjs`.

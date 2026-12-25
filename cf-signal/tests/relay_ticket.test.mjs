@@ -84,6 +84,28 @@ function makeMiniflare(bindings, opts = {}) {
   });
 }
 
+test("pure signaling default disables /relay/ticket and omits relay_urls from /v1/info", async (t) => {
+  const mf = makeMiniflare({
+    RELAY_URL: "wss://relay.loomd.dev/v1/relay",
+    RELAY_URLS: "wss://relay.loomd.dev/v1/relay",
+    RELAY_ALLOW_OWNERS: "ln1_dummy",
+    RELAY_TICKET_SECRET: "super-secret-relay-hmac-key-32-bytes",
+  });
+  t.after(() => mf.dispose());
+
+  const info = await (await mf.dispatchFetch("https://signal.loomd.dev/v1/info")).json();
+  assert.equal("relay_urls" in info, false);
+  for (const p of ["/relay/ticket", "/v1/relay/ticket"]) {
+    const r = await mf.dispatchFetch("https://signal.loomd.dev" + p, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(r.status, 410);
+    assert.equal((await r.json()).error, "RELAY_TICKETS_MOVED");
+  }
+});
+
 test("/relay/ticket issues HMAC-SHA256 ticket for whitelisted node-signed request and enforces TTL clamp", async (t) => {
   const node = await genEndpoint("ln1_");
   const dev = await genEndpoint("ld1_");
@@ -102,6 +124,7 @@ test("/relay/ticket issues HMAC-SHA256 ticket for whitelisted node-signed reques
   const sig = await node.sign("loom/relay/1/ticket_req", base);
   const secret = "super-secret-relay-hmac-key-32-bytes";
   const mf = makeMiniflare({
+    LEGACY_RELAY_TICKETS: "true",
     RELAY_ALLOW_OWNERS: node.id,
     RELAY_URL: "wss://relay.loomd.dev/v1/relay",
     RELAY_TICKET_SECRET: secret,
@@ -158,6 +181,7 @@ test("/v1/relay/ticket rejects non-whitelisted node with 403 RELAY_NOT_WHITELIST
   };
   const sig = await node.sign("loom/relay/1/ticket_req", base);
   const mf = makeMiniflare({
+    LEGACY_RELAY_TICKETS: "true",
     RELAY_ALLOW_OWNERS: other.id,
     RELAY_URL: "wss://relay.loomd.dev/v1/relay",
     RELAY_TICKET_SECRET: "super-secret-relay-hmac-key-32-bytes",
@@ -197,6 +221,7 @@ test("/relay/ticket enforces pair_proof for device-signed requests and supports 
 
   const mf = makeMiniflare(
     {
+      LEGACY_RELAY_TICKETS: "true",
       RELAY_ALLOW_OWNERS: "owner_alice",
       RELAY_NODE_OWNERS: `${node.id}:owner_alice`,
       RELAY_URL: "wss://relay.loomd.dev/v1/relay",
@@ -258,6 +283,7 @@ test("/v1/info and /relay/ticket return deduplicated multi-region relay_urls", a
   const sid = b64url(crypto.getRandomValues(new Uint8Array(16)));
   const nowSec = Math.floor(Date.now() / 1000);
   const mf = makeMiniflare({
+    LEGACY_RELAY_TICKETS: "true",
     RELAY_ALLOW_OWNERS: node.id,
     RELAY_URL: "wss://relay.loomd.dev/v1/relay",
     RELAY_URLS: "wss://hk.relay.loomd.dev/v1/relay, wss://relay.loomd.dev/v1/relay, wss://cn.relay.loomd.dev/v1/relay",
@@ -272,6 +298,7 @@ test("/v1/info and /relay/ticket return deduplicated multi-region relay_urls", a
     "wss://cn.relay.loomd.dev/v1/relay",
   ]);
   const mfIp = makeMiniflare({
+    LEGACY_RELAY_TICKETS: "true",
     RELAY_ALLOW_OWNERS: node.id,
     RELAY_URL: "wss://relay.loomd.dev/v1/relay",
     RELAY_URLS: "wss://192.0.2.1/v1/relay,wss://relay.loomd.dev/v1/relay",
@@ -303,6 +330,7 @@ test("/relay/ticket enforces method, origin, body size, json, identity and signe
   const sid = b64url(crypto.getRandomValues(new Uint8Array(16)));
   const nowSec = Math.floor(Date.now() / 1000);
   const mf = makeMiniflare({
+    LEGACY_RELAY_TICKETS: "true",
     ORIGINS: "https://app.loomd.dev",
     RELAY_ALLOW_OWNERS: node.id,
     RELAY_URL: "wss://relay.loomd.dev/v1/relay",
