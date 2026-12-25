@@ -3,6 +3,7 @@ const STATIC_CONTENT_TYPES = {
   "/": "text/html; charset=utf-8",
   "/index.html": "text/html; charset=utf-8",
   "/host.js": "text/javascript; charset=utf-8",
+  "/js_bridge.mjs": "text/javascript; charset=utf-8",
   "/pair.mjs": "text/javascript; charset=utf-8",
   "/nodes.mjs": "text/javascript; charset=utf-8",
   "/p2p.js": "text/javascript; charset=utf-8",

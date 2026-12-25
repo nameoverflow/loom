@@ -2,12 +2,13 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { createJsBridge } from "../ui/web/js_bridge.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const p2pPath = path.resolve(__dirname, "../ui/web/p2p.js");
-const p2pCode = fs.readFileSync(p2pPath, "utf8");
+const wasmBytes = fs.readFileSync(path.resolve(__dirname, "../ui/build/web/loom_ui.wasm"));
+const compiledMod = await WebAssembly.compile(wasmBytes);
+let harnessSeq = 0;
 
 function encodeFrame(meta, payloadBytes) {
   const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
@@ -28,7 +29,7 @@ function decodeFrame(buf) {
   return { meta, payload };
 }
 
-function createHarness() {
+async function createHarness() {
   let now = 1000000;
   let nextTimerId = 1;
   const timers = new Map();
@@ -145,19 +146,22 @@ function createHarness() {
 
   const nativeFetch = url => { nativeCalls.push({ url }); throw Error("unexpected HTTP"); };
   const ctx = {
-    console,btoa,crypto:{subtle:{digest:async()=>new Uint8Array(32)}},
+    console,btoa,atob,Object,Array,Number,String,Boolean,crypto:{subtle:{digest:async()=>new Uint8Array(32)}},
     TextEncoder,
     TextDecoder,
     Uint8Array,
     DataView,
     ArrayBuffer,
+    Blob,
     Headers,
     Response,
     ReadableStream,
+    DecompressionStream,
     DOMException,
     URL,
     URLSearchParams,
     AbortController,
+    AbortSignal,
     Map,
     Set,
     Promise,
@@ -172,13 +176,20 @@ function createHarness() {
     clearInterval: vClearInterval,
     window: { fetch: nativeFetch },
   };
-  vm.runInNewContext(p2pCode.replace("export function", "function"), ctx, { filename: "p2p.js" });
+  const bridge = createJsBridge(ctx);
+  const glue = await import(`../ui/build/web/loom_ui.mjs?p2p_harness=${++harnessSeq}`);
+  const inst = glue.instantiateSync(compiledMod, bridge.imports);
+  bridge.attach(inst.exports);
 
   assert.equal(ctx.window.fetch, nativeFetch);
   const dc = new MockDataChannel("loom-rpc/1");
-  const transport = ctx.createDataChannelTransport(dc);
+  const argsH = bridge.put([dc]);
+  const resH = glue.loom_web_invoke("p2p.createTransport", argsH);
+  bridge.take(argsH);
+  if (resH < 0n) throw bridge.take(-resH);
+  const transport = bridge.take(resH);
   return {
-    transport, dc,
+    transport, dc, bridge,
     sentFrames,
     nativeCalls,
     timers,
@@ -200,7 +211,7 @@ function createHarness() {
 }
 
 async function testBackpressurePauseAndResume() {
-  const h = createHarness();
+  const h = await createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
   assert.equal(dc.bufferedAmountLowThreshold, 65536);
@@ -277,7 +288,7 @@ async function testBackpressurePauseAndResume() {
 }
 
 async function testAbortDuringBackpressure() {
-  const h = createHarness();
+  const h = await createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
   dc.bufferedAmount = 262144;
@@ -297,7 +308,7 @@ async function testAbortDuringBackpressure() {
 }
 
 async function testTeardownDuringBackpressure() {
-  const h = createHarness();
+  const h = await createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
   dc.bufferedAmount = 262144;
@@ -315,7 +326,7 @@ async function testTeardownDuringBackpressure() {
 }
 
 async function testTtfbSmallLargeSseAndStreamIsolation() {
-  const h = createHarness();
+  const h = await createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
 
@@ -384,7 +395,7 @@ async function testTtfbSmallLargeSseAndStreamIsolation() {
 }
 
 async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
-  const h = createHarness();
+  const h = await createHarness();
   await h.connectAndOpen();
   const dc = h.dc;
 
@@ -446,7 +457,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   assert.deepEqual(h.nativeCalls, []);
 
   // 4. Two concurrent large uploads both blocked in waitForBufferLow both resume cleanly on bufferedamountlow!
-  const h2 = createHarness();
+  const h2 = await createHarness();
   await h2.connectAndOpen();
   const dc2 = h2.dc;
   dc2.bufferedAmount = 262144;
@@ -483,7 +494,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
 
 // A delayed timer on wake is not evidence of missed probes.
 {
-  const h = createHarness();
+  const h = await createHarness();
   await h.connectAndOpen();
   h.suspend(840000);
   await h.advanceTime(1);
@@ -496,7 +507,7 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   assert(!h.transport.isReady(), "half-open socket must eventually expire");
 }
 {
-  const h = createHarness();
+  const h = await createHarness();
   await h.connectAndOpen();
   await h.advanceTime(10);
   h.transport.resume();
@@ -507,9 +518,27 @@ async function testNonIdempotentPostSafetyAndConcurrentBackpressure() {
   await h.advanceTime(1600);
   assert(!h.transport.isReady());
 }
-await testBackpressurePauseAndResume();
-await testAbortDuringBackpressure();
-await testTeardownDuringBackpressure();
-await testTtfbSmallLargeSseAndStreamIsolation();
-await testNonIdempotentPostSafetyAndConcurrentBackpressure();
-console.log("PASS: ui/web/p2p.js backpressure flow control + TTFB with zero fallback + stream isolation + non-idempotent guard");
+  await testBackpressurePauseAndResume();
+  await testAbortDuringBackpressure();
+  await testTeardownDuringBackpressure();
+  await testTtfbSmallLargeSseAndStreamIsolation();
+  await testNonIdempotentPostSafetyAndConcurrentBackpressure();
+
+  // Zero-handle-leak check after full request/response + close lifecycle
+  {
+    const h = await createHarness();
+    await h.connectAndOpen();
+    const p = h.transport.request("/api/ping", { method: "GET" });
+    await h.flushMicrotasks();
+    const id = h.sentFrames[0].frame.meta.id;
+    h.dc.emitServerFrame({ t: "res", id, status: 200, headers: { "content-type": "application/json" } });
+    h.dc.emitServerFrame({ t: "res_c", off: 0, id }, new TextEncoder().encode('{"ok":true}'));
+    h.dc.emitServerFrame({ t: "res_e", off: 11, id });
+    const res = await p;
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    h.transport.close();
+    await h.flushMicrotasks();
+    assert.equal(h.bridge.liveCount(), 0, `expected zero leaked JS handles after close(), got ${h.bridge.liveCount()}`);
+  }
+  console.log("PASS: ui/web/p2p.js backpressure flow control + TTFB with zero fallback + stream isolation + non-idempotent guard + zero handle leaks");

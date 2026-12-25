@@ -1,0 +1,2600 @@
+/// Pure-Sidra WasmGC IndexedDB `LocalStore`, Exclusive Tab Slot Lock (`claimSlot`/`openPartition`),
+/// and Browser NodeManager Host (`startNodes`) (`web_nodes_store`).
+///
+/// Full migration of `LocalStore`, `claimSlot`, `openPartition`, and `startNodes` from `ui/web/nodes.mjs`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listFilter, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
+use std.str.{strStartsWith, strTrim, strSplitChar, isDigitByte}
+use std.codec.{Value, VStr, VInt, VBool, VNull, VArr, VObj}
+use json_sdr.{stringify as jsonStringify}
+use loom_wire.{valField, valStr, valBool, valArr}
+use js.{
+    JsHandle, jsNull, drop, withHandle,
+    fromStr, toStr, fromInt, toInt, fromBool, toBool,
+    global, get, set, typeofVal, isNullish, isFunction, strictEq, instanceOf, objKeys,
+    setStr, setInt, setBool, getStr, getInt, getBool,
+    objNew, arrNew, arrLen, arrGet, arrPush, arrPushStr, jsDeferred,
+    makeError, makeDomException,
+    call0, call1, call2, call3, callFn0, callFn1, callFn2,
+    tryCall, tryCall0, tryCall1, tryCall2, tryCall3, tryCallFn0, tryCallFn1, tryCallFn2,
+    new0, new1, new2, tryNew, tryNew1, tryNew2,
+    JsAsync, ClosureId, promiseFromHandle, awaitResult,
+    spawnAsync, promiseFromAsync, jsClosure, jsVoidClosure, dropClosure,
+    TimerId, setTimeout, clearTimeout,
+    IntervalId, setInterval, clearInterval,
+    nowMs,
+    EventSubscription, eventTargetFromHandle, onEvent, offEvent,
+    AbortController, AbortSignal, abortControllerNew, abortControllerDrop, abortControllerSignal,
+    abortControllerAbort, abortControllerAbortWith,
+    abortSignalHandle, abortSignalDrop, abortSignalThrowIfAborted,
+    idbDeleteDatabase, webLocksAvailable, webLocksRequestIfAvailable,
+}
+use web_pair_proto.{strToLower}
+use web_host_util.{
+    dupHandle, randomHex32, nowMsIntJs, pageOriginJs, isDocHiddenJs,
+    resolveWebLangJs, webMsgJs, makeDirectError, requireJs,
+    jsStringify, callCoreVal, callCoreJs, jsHandleToValue, valueToJsHandle,
+    getErrCode, getErrMsg, getErrName,
+}
+use web_pair_host.{pairInvitationJs, pairStoredKeysJs, connectPeerAsync}
+use web_nodes_runtime.{
+    nodesIsLiveStatus, nodesDirectProfileJs, nodesSelectColdStartJs,
+}
+
+// ============================================================================
+// Registered `NodeRuntime` & `LocalStore` JS Class Constructors (for `startNodes`)
+// ============================================================================
+
+def gNodeRuntimeCtor: Cell (Option JsHandle) = cell None
+def gLocalStoreCtor: Cell (Option JsHandle) = cell None
+
+pub def registerNodeCtors(rtCtor: JsHandle, storeCtor: JsHandle): Void = {
+    match @gNodeRuntimeCtor { Some(o) -> drop(o), None -> () };
+    match @gLocalStoreCtor { Some(o) -> drop(o), None -> () };
+    if (!isNullish(rtCtor)) gNodeRuntimeCtor <- Some(dupHandle(rtCtor)) else gNodeRuntimeCtor <- None;
+    if (!isNullish(storeCtor)) gLocalStoreCtor <- Some(dupHandle(storeCtor)) else gLocalStoreCtor <- None
+}
+
+def makeLocalStoreInstance(name: String, onVerChangeOpt: Option JsHandle): Result JsHandle JsHandle =
+    match @gLocalStoreCtor {
+        Some(ctor) -> {
+            let nH = fromStr(name);
+            defer drop(nH);
+            match onVerChangeOpt {
+                Some(fnH) -> tryNew2(ctor, nH, fnH),
+                None -> tryNew1(ctor, nH),
+            }
+        },
+        None -> Err(makeError("LocalStore ctor not registered")),
+    }
+
+def makeNodeRuntimeInstance(profH: JsHandle, epoch: Int, optsH: JsHandle): Result JsHandle JsHandle =
+    match @gNodeRuntimeCtor {
+        Some(ctor) -> {
+            let eH = fromInt(epoch);
+            defer drop(eH);
+            tryNew(ctor, [profH, eH, optsH])
+        },
+        None -> Err(makeError("NodeRuntime ctor not registered")),
+    }
+
+// ============================================================================
+// `LocalStore` (IndexedDB KV Store with Foreground-Wait Retry)
+// ============================================================================
+
+data StoreState {
+    stName: String,
+    stOnVersionChange: Cell (Option JsHandle),
+    stLifeCtrl: AbortController,
+    stLifeSig: AbortSignal,
+    stDb: Cell (Option JsHandle),
+    stOpening: Cell (Option JsHandle),
+    stClosed: Cell Bool,
+}
+
+def gNextStoreId: Cell Int = cell 1
+def gStoreMap: Map Int StoreState = mapNew()
+
+def waitForForegroundAsync(signal: JsHandle): Result Void JsHandle / JsAsync = {
+    let d = jsDeferred();
+    defer drop(d);
+    let p = get(d, "promise");
+    let resolve = get(d, "resolve");
+    let reject = get(d, "reject");
+    let done = cell false;
+    let subAbort: Cell (Option EventSubscription) = cell None;
+    let subVis: Cell (Option EventSubscription) = cell None;
+    let cleanup = () -> {
+        match @subAbort { Some(s) -> { subAbort <- None; offEvent(s) }, None -> () };
+        match @subVis { Some(s) -> { subVis <- None; offEvent(s) }, None -> () }
+    };
+    subAbort <- Some(onEvent(eventTargetFromHandle(signal), "abort", _ -> {
+        if (!@done) {
+            done <- true;
+            cleanup();
+            let rsn = get(signal, "reason");
+            defer drop(rsn);
+            drop(callFn1(reject, rsn))
+        }
+    }));
+    let doc = global("document");
+    defer drop(doc);
+    if (!isNullish(doc)) {
+        subVis <- Some(onEvent(eventTargetFromHandle(doc), "visibilitychange", _ -> {
+            if (!@done && !isDocHiddenJs()) {
+                done <- true;
+                cleanup();
+                drop(callFn0(resolve))
+            }
+        }))
+    };
+    defer { cleanup(); drop(resolve); drop(reject) };
+    match awaitResult(promiseFromHandle(p)) {
+        Ok(v) -> { drop(v); Ok(()) },
+        Err(e) -> Err(e),
+    }
+}
+
+def storeCloseState(st: StoreState): Void = {
+    if (!@(st.stClosed)) {
+        st.stClosed <- true;
+        abortControllerAbort(st.stLifeCtrl)
+    };
+    match @(st.stDb) {
+        Some(db) -> {
+            st.stDb <- None;
+            match tryCall0(db, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+            drop(db)
+        },
+        None -> (),
+    }
+}
+
+def storeOpenAsync(st: StoreState): Result JsHandle JsHandle / JsAsync =
+    match @(st.stOpening) {
+        Some(p) -> awaitResult(promiseFromHandle(dupHandle(p))),
+        None -> {
+            let p = promiseFromAsync(() -> {
+                let idb = global("indexedDB");
+                defer drop(idb);
+                let nH = fromStr(st.stName);
+                let vH = fromInt(1);
+                let req = call2(idb, "open", nH, vH);
+                drop(nH);
+                drop(vH);
+                defer drop(req);
+                let d = jsDeferred();
+                let dp = get(d, "promise");
+                let resolve = get(d, "resolve");
+                let reject = get(d, "reject");
+                drop(d);
+                let (onUpg, idUpg) = jsVoidClosure(_ -> {
+                    let db = get(req, "result");
+                    let kv = fromStr("kv");
+                    drop(call1(db, "createObjectStore", kv));
+                    drop(kv);
+                    drop(db)
+                });
+                let (onErr, idErr) = jsVoidClosure(_ -> {
+                    let e = get(req, "error");
+                    drop(callFn1(reject, e));
+                    drop(e)
+                });
+                let (onOk, idOk) = jsVoidClosure(_ -> {
+                    let db = get(req, "result");
+                    let lifeSig = abortSignalHandle(st.stLifeSig);
+                    if (getBool(lifeSig, "aborted")) {
+                        match tryCall0(db, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                        drop(db);
+                        let rsn = get(lifeSig, "reason");
+                        drop(callFn1(reject, rsn));
+                        drop(rsn)
+                    } else {
+                        let dbRef = dupHandle(db);
+                        let (onDbClose, _) = jsVoidClosure(_ -> {
+                            match @(st.stDb) {
+                                Some(cur) if strictEq(cur, dbRef) -> { st.stDb <- None; drop(cur) },
+                                _ -> (),
+                            }
+                        });
+                        let (onVerCh, _) = jsVoidClosure(_ -> {
+                            storeCloseState(st);
+                            match @(st.stOnVersionChange) {
+                                Some(fnH) if isFunction(fnH) -> {
+                                    match tryCallFn0(fnH) { Ok(v) -> drop(v), Err(e) -> drop(e) }
+                                },
+                                _ -> (),
+                            }
+                        });
+                        set(db, "onclose", onDbClose);
+                        set(db, "onversionchange", onVerCh);
+                        drop(onDbClose);
+                        drop(onVerCh);
+                        match @(st.stDb) { Some(old) -> drop(old), None -> () };
+                        st.stDb <- Some(dupHandle(db));
+                        drop(callFn1(resolve, db));
+                        drop(db)
+                    }
+                });
+                set(req, "onupgradeneeded", onUpg);
+                set(req, "onerror", onErr);
+                set(req, "onsuccess", onOk);
+                drop(onUpg);
+                drop(onErr);
+                drop(onOk);
+                let res = awaitResult(promiseFromHandle(dp));
+                dropClosure(idUpg);
+                dropClosure(idErr);
+                dropClosure(idOk);
+                drop(resolve);
+                drop(reject);
+                match @(st.stOpening) { Some(old) -> { st.stOpening <- None; drop(old) }, None -> () };
+                res
+            });
+            st.stOpening <- Some(dupHandle(p));
+            awaitResult(promiseFromHandle(p))
+        },
+    }
+
+def storeRunAsync(st: StoreState, fnH: JsHandle, mode: String, prepareFnH: JsHandle): Result JsHandle JsHandle / JsAsync = {
+    let sig = abortSignalHandle(st.stLifeSig);
+    let attempt = cell 0;
+    let done = cell false;
+    let outRes: Cell (Result JsHandle JsHandle) = cell Ok(jsNull());
+    while (!@done) {
+        if (isFunction(prepareFnH)) {
+            match tryCallFn0(prepareFnH) {
+                Ok(p) if !isNullish(p) -> match awaitResult(promiseFromHandle(p)) {
+                    Ok(v) -> drop(v),
+                    Err(e) -> { outRes <- Err(e); done <- true },
+                },
+                Ok(p) -> drop(p),
+                Err(e) -> { outRes <- Err(e); done <- true },
+            }
+        };
+        if (!@done) {
+            match abortSignalThrowIfAborted(sig) {
+                Err(e) -> { outRes <- Err(e); done <- true },
+                Ok(()) -> {
+                    let dbRes = match @(st.stDb) {
+                        Some(d) -> Ok(dupHandle(d)),
+                        None -> storeOpenAsync(st),
+                    };
+                    match dbRes {
+                        Err(e) -> { outRes <- Err(e); done <- true },
+                        Ok(db) -> {
+                            match abortSignalThrowIfAborted(sig) {
+                                Err(e) -> { drop(db); outRes <- Err(e); done <- true },
+                                Ok(()) -> {
+                                    let txRes = {
+                                        let d = jsDeferred();
+                                        let dp = get(d, "promise");
+                                        let resolve = get(d, "resolve");
+                                        let reject = get(d, "reject");
+                                        drop(d);
+                                        let kvH = fromStr("kv");
+                                        let modeH = fromStr(mode);
+                                        let txTry = tryCall2(db, "transaction", kvH, modeH);
+                                        drop(kvH);
+                                        drop(modeH);
+                                        match txTry {
+                                            Err(e) -> { drop(dp); drop(resolve); drop(reject); Err(e) },
+                                            Ok(tx) -> {
+                                                let (onAb, idAb) = jsVoidClosure(_ -> {
+                                                    let te = get(tx, "error");
+                                                    if (!isNullish(te)) {
+                                                        drop(callFn1(reject, te));
+                                                        drop(te)
+                                                    } else {
+                                                        drop(te);
+                                                        let de = makeDomException(webMsgJs("idb_write_fail", ""), "AbortError");
+                                                        drop(callFn1(reject, de));
+                                                        drop(de)
+                                                    }
+                                                });
+                                                set(tx, "onabort", onAb);
+                                                drop(onAb);
+                                                let kvH2 = fromStr("kv");
+                                                let objStore = call1(tx, "objectStore", kvH2);
+                                                drop(kvH2);
+                                                let callRes = tryCallFn1(fnH, objStore);
+                                                drop(objStore);
+                                                let idCompCell: Cell (Option ClosureId) = cell None;
+                                                match callRes {
+                                                    Ok(reqResult) -> {
+                                                        let (onComp, idComp) = jsVoidClosure(_ -> {
+                                                            let v = if (isNullish(reqResult)) jsNull() else get(reqResult, "result");
+                                                            drop(callFn1(resolve, v));
+                                                            drop(v);
+                                                            drop(reqResult)
+                                                        });
+                                                        idCompCell <- Some(idComp);
+                                                        set(tx, "oncomplete", onComp);
+                                                        drop(onComp)
+                                                    },
+                                                    Err(err) -> {
+                                                        match tryCall0(tx, "abort") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                                                        drop(callFn1(reject, err));
+                                                        drop(err)
+                                                    },
+                                                };
+                                                let r = awaitResult(promiseFromHandle(dp));
+                                                dropClosure(idAb);
+                                                match @idCompCell { Some(id) -> dropClosure(id), None -> () };
+                                                drop(tx);
+                                                drop(resolve);
+                                                drop(reject);
+                                                r
+                                            },
+                                        }
+                                    };
+                                    match txRes {
+                                        Ok(v) -> { drop(db); outRes <- Ok(v); done <- true },
+                                        Err(err) -> {
+                                            let en = getErrName(err);
+                                            let retryable = !getBool(sig, "aborted") && (en == "AbortError" || en == "InvalidStateError");
+                                            if (!retryable) {
+                                                drop(db);
+                                                outRes <- Err(err);
+                                                done <- true
+                                            } else {
+                                                match @(st.stDb) {
+                                                    Some(cur) if strictEq(cur, db) -> {
+                                                        st.stDb <- None;
+                                                        match tryCall0(db, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                                                        drop(cur)
+                                                    },
+                                                    _ -> (),
+                                                };
+                                                drop(db);
+                                                if (@attempt > 0) {
+                                                    outRes <- Err(err);
+                                                    done <- true
+                                                } else {
+                                                    drop(err);
+                                                    attempt <- @attempt + 1;
+                                                    if (isDocHiddenJs()) {
+                                                        match waitForForegroundAsync(sig) {
+                                                            Ok(()) -> (),
+                                                            Err(e2) -> { outRes <- Err(e2); done <- true },
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    };
+    @outRes
+}
+
+pub def storeInitJs(selfH: JsHandle, nameH: JsHandle, onVerH: JsHandle): Result JsHandle JsHandle = {
+    let id = @gNextStoreId;
+    gNextStoreId <- id + 1;
+    let name = toStr(nameH);
+    let lifeCtrl = abortControllerNew();
+    let lifeSig = abortControllerSignal(lifeCtrl);
+    mapInsert(gStoreMap, id, StoreState {
+        stName: name,
+        stOnVersionChange: cell (if (isFunction(onVerH)) Some(dupHandle(onVerH)) else None),
+        stLifeCtrl: lifeCtrl,
+        stLifeSig: lifeSig,
+        stDb: cell None,
+        stOpening: cell None,
+        stClosed: cell false,
+    });
+    setInt(selfH, "_id", id);
+    setStr(selfH, "name", name);
+    set(selfH, "onVersionChange", onVerH);
+    Ok(jsNull())
+}
+
+pub def storeCloseJs(selfH: JsHandle): Result JsHandle JsHandle = {
+    match mapGet(gStoreMap, getInt(selfH, "_id")) {
+        Some(st) -> storeCloseState(st),
+        None -> (),
+    };
+    Ok(jsNull())
+}
+
+pub def storeRunJs(selfH: JsHandle, fnH: JsHandle, modeH: JsHandle, prepH: JsHandle): JsHandle = {
+    let id = getInt(selfH, "_id");
+    let fnOwned = dupHandle(fnH);
+    let mode = if (isNullish(modeH)) "readwrite" else toStr(modeH);
+    let prepOwned = dupHandle(prepH);
+    promiseFromAsync(() -> {
+        defer { drop(fnOwned); drop(prepOwned) };
+        match mapGet(gStoreMap, id) {
+            Some(st) -> storeRunAsync(st, fnOwned, mode, prepOwned),
+            None -> Err(makeError("store closed")),
+        }
+    })
+}
+
+pub def storeUpdateProfileJs(selfH: JsHandle, pH: JsHandle, editFnH: JsHandle): JsHandle = {
+    let id = getInt(selfH, "_id");
+    let nodeId = getStr(pH, "node_id");
+    let devId = getStr(pH, "device_id");
+    let editOwned = dupHandle(editFnH);
+    promiseFromAsync(() -> {
+        defer drop(editOwned);
+        match mapGet(gStoreMap, id) {
+            None -> Err(makeError("store closed")),
+            Some(st) -> {
+                let onSuccIdCell: Cell (Option ClosureId) = cell None;
+                let (txFn, txId) = jsClosure(args -> {
+                    let s = arrGet(args, 0);
+                    let kH = fromStr(nodeId);
+                    let r = call1(s, "get", kH);
+                    let sOwned = dupHandle(s);
+                    let rOwned = dupHandle(r);
+                    let (onSucc, sid) = jsVoidClosure(_ -> {
+                        let cur = get(rOwned, "result");
+                        if (!isNullish(cur) && getStr(cur, "device_id") == devId) {
+                            match tryCallFn1(editOwned, cur) {
+                                Ok(updated) -> {
+                                    let kH2 = fromStr(nodeId);
+                                    drop(call2(sOwned, "put", updated, kH2));
+                                    drop(kH2);
+                                    drop(updated)
+                                },
+                                Err(e) -> drop(e),
+                            }
+                        };
+                        drop(cur);
+                        drop(sOwned);
+                        drop(rOwned)
+                    });
+                    onSuccIdCell <- Some(sid);
+                    set(r, "onsuccess", onSucc);
+                    drop(onSucc);
+                    drop(kH);
+                    drop(s);
+                    Ok(r)
+                });
+                let prev = storeRunAsync(st, txFn, "readwrite", jsNull());
+                dropClosure(txId);
+                match @onSuccIdCell { Some(sid) -> dropClosure(sid), None -> () };
+                drop(txFn);
+                match prev {
+                    Err(e) -> Err(e),
+                    Ok(prevVal) -> {
+                        let sameDev = !isNullish(prevVal) && getStr(prevVal, "device_id") == devId;
+                        drop(prevVal);
+                        if (!sameDev) Err(makeDirectError("REMOVED", webMsgJs("node_removed", "")))
+                        else Ok(jsNull())
+                    },
+                }
+            },
+        }
+    })
+}
+
+pub def storeReadJs(selfH: JsHandle, keyH: JsHandle): JsHandle = {
+    let id = getInt(selfH, "_id");
+    let keyOwned = dupHandle(keyH);
+    promiseFromAsync(() -> {
+        defer drop(keyOwned);
+        match mapGet(gStoreMap, id) {
+            None -> Err(makeError("store closed")),
+            Some(st) -> {
+                let (txFn, txId) = jsClosure(args -> {
+                    let s = arrGet(args, 0);
+                    defer drop(s);
+                    Ok(call1(s, "get", keyOwned))
+                });
+                let res = storeRunAsync(st, txFn, "readonly", jsNull());
+                dropClosure(txId);
+                drop(txFn);
+                res
+            },
+        }
+    })
+}
+
+pub def storeWriteJs(selfH: JsHandle, keyH: JsHandle, valH: JsHandle): JsHandle = {
+    let id = getInt(selfH, "_id");
+    let keyOwned = dupHandle(keyH);
+    let valOwned = dupHandle(valH);
+    promiseFromAsync(() -> {
+        defer { drop(keyOwned); drop(valOwned) };
+        match mapGet(gStoreMap, id) {
+            None -> Err(makeError("store closed")),
+            Some(st) -> {
+                let (txFn, txId) = jsClosure(args -> {
+                    let s = arrGet(args, 0);
+                    defer drop(s);
+                    Ok(call2(s, "put", valOwned, keyOwned))
+                });
+                let res = storeRunAsync(st, txFn, "readwrite", jsNull());
+                dropClosure(txId);
+                drop(txFn);
+                res
+            },
+        }
+    })
+}
+
+// ============================================================================
+// Exclusive Tab Slot Lock (`claimSlot`) & Partition (`openPartition`)
+// ============================================================================
+
+def isWindowSlotName(s: String): Bool =
+    if (!strStartsWith(s, "window:") || strLen(s) != 39) false
+    else {
+        let ok = cell true;
+        let i = cell 7;
+        while (@ok && @i < 39) {
+            let b = strByteAt(s, @i);
+            if (!(isDigitByte(b) || (b >= 97 && b <= 102))) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+
+def getStorageItem(storageName: String, key: String): Option String = {
+    let st = global(storageName);
+    defer drop(st);
+    if (isNullish(st)) None
+    else {
+        let kH = fromStr(key);
+        defer drop(kH);
+        match tryCall1(st, "getItem", kH) {
+            Ok(v) -> { defer drop(v); if (isNullish(v)) None else Some(toStr(v)) },
+            Err(e) -> { drop(e); None },
+        }
+    }
+}
+
+def setStorageItem(storageName: String, key: String, val: String): Void = {
+    let st = global(storageName);
+    defer drop(st);
+    if (!isNullish(st)) {
+        let kH = fromStr(key);
+        let vH = fromStr(val);
+        defer { drop(kH); drop(vH) };
+        match tryCall2(st, "setItem", kH, vH) { Ok(v) -> drop(v), Err(e) -> drop(e) }
+    }
+}
+
+def removeStorageItem(storageName: String, key: String): Void = {
+    let st = global(storageName);
+    defer drop(st);
+    if (!isNullish(st)) {
+        let kH = fromStr(key);
+        defer drop(kH);
+        match tryCall1(st, "removeItem", kH) { Ok(v) -> drop(v), Err(e) -> drop(e) }
+    }
+}
+
+def claimSlotAsync(runtimeH: JsHandle, dbH: JsHandle): Result String JsHandle / JsAsync = {
+    let scope = getStr(runtimeH, "scope");
+    let key = scope + "slot";
+    let (keysFn, keysId) = jsClosure(args -> {
+        let s = arrGet(args, 0);
+        defer drop(s);
+        Ok(call0(s, "getAllKeys"))
+    });
+    let modeH = fromStr("readonly");
+    let keysPr = {
+        defer { dropClosure(keysId); drop(keysFn); drop(modeH) };
+        tryCall2(dbH, "run", keysFn, modeH)
+    }?;
+    let slotsH = awaitResult(promiseFromHandle(keysPr))?;
+    defer drop(slotsH);
+
+    // Build deduplicated candidate list: [sessionStorage[key], ...slots starting with "window:", "window:" + randomHex32()]
+    let seen: Map String Bool = mapNew();
+    let candsRev: Cell (List String) = cell Nil;
+    let pushCand = (s: String) -> {
+        if (isWindowSlotName(s)) {
+            match mapGet(seen, s) {
+                None -> { mapInsert(seen, s, true); candsRev <- Cons(s, @candsRev) },
+                Some(_) -> (),
+            }
+        }
+    };
+    match getStorageItem("sessionStorage", key) { Some(s) -> pushCand(s), None -> () };
+    let sn = arrLen(slotsH);
+    let si = cell 0;
+    while (@si < sn) {
+        let sv = withHandle(arrGet(slotsH, @si), toStr);
+        pushCand(sv);
+        si <- @si + 1
+    };
+    pushCand("window:" + randomHex32());
+    let cands = listRev(@candsRev);
+
+    let rtSig = get(runtimeH, "signal");
+    defer drop(rtSig);
+    let hasWebLocks = webLocksAvailable();
+    let claimed: Cell (Option String) = cell None;
+
+    for slot in cands {
+        match @claimed {
+            Some(_) -> (),
+            None -> {
+                if (hasWebLocks) {
+                    let held = webLocksRequestIfAvailable(scope + slot, rtSig)?;
+                    if (held) {
+                        setStorageItem("sessionStorage", key, slot);
+                        claimed <- Some(slot)
+                    }
+                } else {
+                    let owner = randomHex32();
+                    let expires = cell 0;
+                    let ownerKey = "owner:" + slot;
+                    let dbOwned = dupHandle(dbH);
+                    let rtOwned = dupHandle(runtimeH);
+                    let doRenew = () -> {
+                        let untilCell = cell 0;
+                        let succIdCell: Cell (Option ClosureId) = cell None;
+                        let (fnH, fnId) = jsVoidClosure(args -> {
+                            let s = arrGet(args, 0);
+                            untilCell <- 0;
+                            let okH = fromStr(ownerKey);
+                            let r = call1(s, "get", okH);
+                            let sOwned = dupHandle(s);
+                            let rOwned = dupHandle(r);
+                            let (onS, sid) = jsVoidClosure(_ -> {
+                                let cur = get(rOwned, "result");
+                                let curOwner = if (isNullish(cur)) "" else getStr(cur, "owner");
+                                let curUntil = if (isNullish(cur)) 0 else getInt(cur, "until");
+                                drop(cur);
+                                let nowI = nowMsIntJs();
+                                let conflict = if (@expires > 0) curOwner != owner else curUntil > nowI;
+                                if (!conflict) {
+                                    let nextUntil = nowI + 30000;
+                                    untilCell <- nextUntil;
+                                    let recObj = objNew();
+                                    setStr(recObj, "owner", owner);
+                                    setInt(recObj, "until", nextUntil);
+                                    let okH2 = fromStr(ownerKey);
+                                    drop(call2(sOwned, "put", recObj, okH2));
+                                    drop(okH2);
+                                    drop(recObj)
+                                };
+                                drop(sOwned);
+                                drop(rOwned)
+                            });
+                            succIdCell <- Some(sid);
+                            set(r, "onsuccess", onS);
+                            drop(onS);
+                            drop(okH);
+                            drop(r);
+                            drop(s)
+                        });
+                        let res = match tryCall1(dbOwned, "run", fnH) {
+                            Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                            Err(e) -> Err(e),
+                        };
+                        dropClosure(fnId);
+                        match @succIdCell { Some(sid) -> dropClosure(sid), None -> () };
+                        drop(fnH);
+                        match res {
+                            Ok(v) -> { drop(v); expires <- @untilCell; Ok(@expires > 0) },
+                            Err(e) -> Err(e),
+                        }
+                    };
+                    let got = doRenew()?;
+                    if (!got) {
+                        drop(dbOwned);
+                        drop(rtOwned)
+                    } else {
+                        let prevValid = get(rtOwned, "valid");
+                        let (newValid, _) = jsClosure(_ -> {
+                            let okNow = nowMsIntJs() < @expires && {
+                                if (isFunction(prevValid)) {
+                                    match tryCallFn0(prevValid) { Ok(r) -> { let b = toBool(r); drop(r); b }, Err(e) -> { drop(e); false } }
+                                } else true
+                            };
+                            Ok(fromBool(okNow))
+                        });
+                        set(rtOwned, "valid", newValid);
+                        drop(newValid);
+                        let renewingP: Cell (Option JsHandle) = cell None;
+                        let refreshLease = () -> match @renewingP {
+                            Some(p) -> dupHandle(p),
+                            None -> {
+                                let p = promiseFromAsync(() -> {
+                                    let res = doRenew();
+                                    match @renewingP { Some(old) -> { renewingP <- None; drop(old) }, None -> () };
+                                    let held = res?;
+                                    if (!held) {
+                                        match tryCall0(rtOwned, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) }
+                                    };
+                                    match tryCall0(rtOwned, "check") { Ok(v) -> { drop(v); Ok(jsNull()) }, Err(e) -> Err(e) }
+                                });
+                                renewingP <- Some(dupHandle(p));
+                                p
+                            },
+                        };
+                        let (ensureLeaseFn, _) = jsClosure(_ -> {
+                            if (nowMsIntJs() >= @expires) Ok(refreshLease())
+                            else Ok(fromBool(false))
+                        });
+                        set(rtOwned, "ensureLease", ensureLeaseFn);
+                        drop(ensureLeaseFn);
+                        let iv = setInterval(5000, () -> {
+                            match @renewingP {
+                                None -> {
+                                    let p = refreshLease();
+                                    let _ = spawnAsync(() -> {
+                                        match awaitResult(promiseFromHandle(p)) {
+                                            Ok(v) -> drop(v),
+                                            Err(e) -> drop(e),
+                                        }
+                                    });
+                                    ()
+                                },
+                                Some(_) -> (),
+                            }
+                        });
+                        let sigSubCell: Cell (Option EventSubscription) = cell None;
+                        sigSubCell <- Some(onEvent(eventTargetFromHandle(rtSig), "abort", _ -> {
+                            match @sigSubCell { Some(s) -> { sigSubCell <- None; offEvent(s) }, None -> () };
+                            clearInterval(iv);
+                            let _ = spawnAsync(() -> {
+                                let (delFn, delId) = jsVoidClosure(args -> {
+                                    let s = arrGet(args, 0);
+                                    let okH = fromStr(ownerKey);
+                                    let r = call1(s, "get", okH);
+                                    let sO = dupHandle(s);
+                                    let rO = dupHandle(r);
+                                    let (onS, _) = jsVoidClosure(_ -> {
+                                        let cur = get(rO, "result");
+                                        if (!isNullish(cur) && getStr(cur, "owner") == owner) {
+                                            let okH2 = fromStr(ownerKey);
+                                            drop(call1(sO, "delete", okH2));
+                                            drop(okH2)
+                                        };
+                                        drop(cur);
+                                        drop(sO);
+                                        drop(rO)
+                                    });
+                                    set(r, "onsuccess", onS);
+                                    drop(onS);
+                                    drop(okH);
+                                    drop(r);
+                                    drop(s)
+                                });
+                                match tryCall1(dbOwned, "run", delFn) {
+                                    Ok(pr) -> match awaitResult(promiseFromHandle(pr)) { Ok(v) -> drop(v), Err(e) -> drop(e) },
+                                    Err(e) -> drop(e),
+                                };
+                                dropClosure(delId);
+                                drop(delFn)
+                            });
+                            ()
+                        }));
+                        setStorageItem("sessionStorage", key, slot);
+                        claimed <- Some(slot)
+                    }
+                }
+            },
+        }
+    };
+    match @claimed {
+        Some(s) -> Ok(s),
+        None -> Err(makeError(webMsgJs("slot_lock_fail", ""))),
+    }
+}
+
+def openPartitionAsync(runtimeH: JsHandle): Result JsHandle JsHandle / JsAsync = {
+    let scope = getStr(runtimeH, "scope");
+    let rtOwned = dupHandle(runtimeH);
+    let (onVer, _) = jsVoidClosure(_ -> {
+        match tryCall0(rtOwned, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) }
+    });
+    let db = makeLocalStoreInstance(scope, Some(onVer))?;
+    drop(onVer);
+    let okDone = cell false;
+    defer {
+        if (!@okDone) {
+            match tryCall0(db, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) }
+        };
+        drop(db);
+        drop(rtOwned)
+    };
+    let slot = claimSlotAsync(rtOwned, db)?;
+    let rtSig = get(rtOwned, "signal");
+    let dbForAbort = dupHandle(db);
+    let _ = onEvent(eventTargetFromHandle(rtSig), "abort", _ -> {
+        match tryCall0(dbForAbort, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) }
+    });
+    drop(rtSig);
+
+    let slotH = fromStr(slot);
+    let savedPr = tryCall1(db, "read", slotH);
+    drop(slotH);
+    let savedRaw = awaitResult(promiseFromHandle(savedPr?))?;
+    let saved = if (!isNullish(savedRaw)) savedRaw else { drop(savedRaw); objNew() };
+    defer drop(saved);
+    let latestCacheCell: Cell (Option JsHandle) = cell None;
+    let dbForSave = dupHandle(db);
+    let rtForSave = dupHandle(rtOwned);
+    let savedOwned = dupHandle(saved);
+
+    let (saveFn, _) = jsClosure(args -> {
+        let stateArg = arrGet(args, 0);
+        let cacheArg = arrGet(args, 1);
+        if (!isNullish(stateArg)) {
+            let objCtor = global("Object");
+            drop(call2(objCtor, "assign", savedOwned, stateArg));
+            drop(objCtor)
+        };
+        let hasCache = !isNullish(cacheArg);
+        if (hasCache) {
+            match @latestCacheCell { Some(old) -> drop(old), None -> () };
+            latestCacheCell <- Some(dupHandle(cacheArg))
+        };
+        drop(stateArg);
+        drop(cacheArg);
+        let (txFn, txId) = jsClosure(tArgs -> {
+            let s = arrGet(tArgs, 0);
+            defer drop(s);
+            let cv = tryCall0(rtForSave, "check")?;
+            drop(cv);
+            let slH = fromStr(slot);
+            drop(call2(s, "put", savedOwned, slH));
+            drop(slH);
+            if (hasCache) {
+                match @latestCacheCell {
+                    Some(lc) -> {
+                        let snH = fromStr("snapshot");
+                        drop(call2(s, "put", lc, snH));
+                        drop(snH)
+                    },
+                    None -> (),
+                }
+            };
+            Ok(jsNull())
+        });
+        let modeH = fromStr("readwrite");
+        let leaseFn = get(rtForSave, "ensureLease");
+        let pr = promiseFromAsync(() -> {
+            let r = match tryCall3(dbForSave, "run", txFn, modeH, leaseFn) {
+                Ok(p) -> awaitResult(promiseFromHandle(p)),
+                Err(e) -> Err(e),
+            };
+            dropClosure(txId);
+            drop(txFn);
+            drop(modeH);
+            drop(leaseFn);
+            r
+        });
+        Ok(pr)
+    });
+    defer drop(saveFn);
+
+    // Initial save({}) to assert durability before returning partition
+    let emptyO = objNew();
+    let initSavePr = tryCallFn1(saveFn, emptyO);
+    drop(emptyO);
+    let initSaveV = awaitResult(promiseFromHandle(initSavePr?))?;
+    drop(initSaveV);
+
+    let snapKey = fromStr("snapshot");
+    let snapPr = tryCall1(db, "read", snapKey);
+    drop(snapKey);
+    let snapshot = awaitResult(promiseFromHandle(snapPr?))?;
+    defer drop(snapshot);
+
+    let (cacheFn, _) = jsClosure(args -> {
+        let dH = arrGet(args, 0);
+        match @latestCacheCell { Some(old) -> drop(old), None -> () };
+        latestCacheCell <- Some(dH);
+        let (txFn, txId) = jsVoidClosure(tArgs -> {
+            let s = arrGet(tArgs, 0);
+            match @latestCacheCell {
+                Some(lc) -> {
+                    let snH = fromStr("snapshot");
+                    drop(call2(s, "put", lc, snH));
+                    drop(snH)
+                },
+                None -> (),
+            };
+            drop(s)
+        });
+        Ok(promiseFromAsync(() -> {
+            match tryCall1(dbForSave, "run", txFn) {
+                Ok(pr) -> match awaitResult(promiseFromHandle(pr)) { Ok(v) -> drop(v), Err(e) -> drop(e) },
+                Err(e) -> drop(e),
+            };
+            dropClosure(txId);
+            drop(txFn);
+            Ok(jsNull())
+        }))
+    });
+    defer drop(cacheFn);
+
+    let out = objNew();
+    set(out, "saved", saved);
+    set(out, "save", saveFn);
+    setStr(out, "slot", slot);
+    set(out, "snapshot", snapshot);
+    set(out, "cache", cacheFn);
+    okDone <- true;
+    Ok(out)
+}
+
+// ============================================================================
+// `startNodes(mountHooks)` — Full Browser NodeManager Orchestration
+// ============================================================================
+
+def keyRefOf(p: JsHandle): String =
+    "keys:" + getStr(p, "node_id") + ":" + getStr(p, "device_id")
+
+def isPairedJs(p: JsHandle): Bool =
+    !isNullish(p) && getStr(p, "mode") == "paired"
+
+def invalidateKeyOf(id: String): String = "loom:closed:" + id
+
+def querySelector(sel: String): JsHandle = {
+    let doc = global("document");
+    defer drop(doc);
+    if (isNullish(doc)) jsNull()
+    else {
+        let sH = fromStr(sel);
+        defer drop(sH);
+        match tryCall1(doc, "querySelector", sH) {
+            Ok(el) -> el,
+            Err(e) -> { drop(e); jsNull() },
+        }
+    }
+}
+
+def getElementById(id: String): JsHandle = {
+    let doc = global("document");
+    defer drop(doc);
+    if (isNullish(doc)) jsNull()
+    else {
+        let idH = fromStr(id);
+        defer drop(idH);
+        match tryCall1(doc, "getElementById", idH) {
+            Ok(el) -> el,
+            Err(e) -> { drop(e); jsNull() },
+        }
+    }
+}
+
+def readStoreVal(profilesH: JsHandle, key: String): Result JsHandle JsHandle / JsAsync = {
+    let kH = fromStr(key);
+    defer drop(kH);
+    match tryCall1(profilesH, "read", kH) {
+        Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+        Err(e) -> Err(e),
+    }
+}
+
+def writeStoreVal(profilesH: JsHandle, key: String, valH: JsHandle): Result Void JsHandle / JsAsync = {
+    let kH = fromStr(key);
+    defer drop(kH);
+    match tryCall2(profilesH, "write", kH, valH) {
+        Ok(pr) -> { let v = awaitResult(promiseFromHandle(pr))?; drop(v); Ok(()) },
+        Err(e) -> Err(e),
+    }
+}
+
+pub def nodesStartNodesJs(mountHooksH: JsHandle): JsHandle = {
+    let hooksOwned = dupHandle(mountHooksH);
+    promiseFromAsync(() -> {
+        defer drop(hooksOwned);
+        let activeKey = "loom:active:v2";
+        let activeProfileKey = "active_node_id";
+
+        let mountNodeFn = if (isFunction(hooksOwned)) dupHandle(hooksOwned) else get(hooksOwned, "mountNode");
+        let mountStandaloneFn = if (isFunction(hooksOwned)) jsNull() else get(hooksOwned, "mountStandalone");
+
+        let mode = withHandle(querySelector("meta[name=loom-mode]"), el -> if (isNullish(el)) "" else getStr(el, "content"));
+        let hasHmr = withHandle(querySelector("meta[name=carafe-hmr]"), el -> !isNullish(el));
+        let embedded = mode == "embedded" || (mode == "standalone" && hasHmr);
+        let shell = pageOriginJs();
+
+        let qrOverlay = getElementById("loom-qr-overlay");
+        let qrVideo = getElementById("loom-qr-video");
+        let qrClose = getElementById("loom-qr-close");
+
+        let secrets: Map String String = mapNew();
+        let currentCell: Cell (Option JsHandle) = cell None;
+        let standaloneCell: Cell (Option JsHandle) = cell None;
+        let profilesCell: Cell (Option JsHandle) = cell None;
+        let overlayOpen = cell false;
+        let pendingAbortCell: Cell (Option AbortController) = cell None;
+        let epochCell = cell 0;
+        let busyCell = cell false;
+        let qrActive = cell false;
+
+        let canScanQr = {
+            let win = global("window");
+            let nav = global("navigator");
+            let ok = !isNullish(win) && !isNullish(nav)
+                && withHandle(get(win, "BarcodeDetector"), h -> !isNullish(h))
+                && withHandle(get(nav, "mediaDevices"), h -> !isNullish(h));
+            drop(win);
+            drop(nav);
+            ok
+        };
+        let _ = callCoreVal("nodes.nm_init", VObj([
+            ("canScanQr", VBool(canScanQr)),
+            ("embedded", VBool(embedded)),
+        ]));
+
+        let getTarget = () -> match @currentCell {
+            Some(c) -> Some(c),
+            None -> @standaloneCell,
+        };
+        let snapVal = () -> match callCoreVal("nodes.nm_snapshot", VObj([])) {
+            Ok(v) -> v,
+            Err(e) -> { drop(e); VObj([]) },
+        };
+        let publishVal = (st: Value) -> {
+            let jH = fromStr(jsonStringify(st));
+            defer drop(jH);
+            match @currentCell {
+                Some(cur) -> {
+                    let f = get(cur, "pushNodeState");
+                    if (isFunction(f)) { match tryCall1(cur, "pushNodeState", jH) { Ok(v) -> drop(v), Err(e) -> drop(e) } };
+                    drop(f)
+                },
+                None -> match @standaloneCell {
+                    Some(stObj) -> {
+                        let f = get(stObj, "pushState");
+                        if (isFunction(f)) { match tryCall1(stObj, "pushState", jH) { Ok(v) -> drop(v), Err(e) -> drop(e) } };
+                        drop(f)
+                    },
+                    None -> (),
+                },
+            }
+        };
+        let updFields = (fields: List (String, Value)) -> {
+            match callCoreVal("nodes.nm_update", VObj(Cons(("lang", VStr(resolveWebLangJs())), fields))) {
+                Ok(v) -> publishVal(v),
+                Err(e) -> drop(e),
+            }
+        };
+        let formatErr = (err: JsHandle) -> {
+            let isTe = instanceOf(err, "TypeError");
+            match callCoreVal("nodes.nm_format_error", VObj([
+                ("lang", VStr(resolveWebLangJs())),
+                ("isTypeError", VBool(isTe)),
+                ("errMsg", VStr(getErrMsg(err))),
+            ])) {
+                Ok(VStr(s)) -> s,
+                _ -> getErrMsg(err),
+            }
+        };
+        let showError = (err: JsHandle, failedOpt: Option JsHandle) -> {
+            let (hasF, fId, fPaired) = match failedOpt {
+                Some(f) -> (true, getStr(f, "node_id"), isPairedJs(f)),
+                None -> (false, "", false),
+            };
+            updFields([
+                ("kind", VStr("error")),
+                ("code", VStr(getErrCode(err))),
+                ("isTypeError", VBool(instanceOf(err, "TypeError"))),
+                ("msg", VStr(getErrMsg(err))),
+                ("hasFailed", VBool(hasF)),
+                ("failedNodeId", VStr(fId)),
+                ("failedPaired", VBool(fPaired)),
+            ])
+        };
+        let stopScan = () -> {
+            qrActive <- false;
+            if (!isNullish(qrVideo)) {
+                let srcObj = get(qrVideo, "srcObject");
+                if (!isNullish(srcObj)) {
+                    let tracks = call0(srcObj, "getTracks");
+                    let n = arrLen(tracks);
+                    let i = cell 0;
+                    while (@i < n) {
+                        let tr = arrGet(tracks, @i);
+                        match tryCall0(tr, "stop") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                        drop(tr);
+                        i <- @i + 1
+                    };
+                    drop(tracks);
+                    set(qrVideo, "srcObject", jsNull())
+                };
+                drop(srcObj)
+            };
+            if (!isNullish(qrOverlay)) setBool(qrOverlay, "hidden", true);
+            if (valBool(snapVal(), "scanningQr", false)) {
+                updFields([("kind", VStr("scanning")), ("on", VBool(false))])
+            }
+        };
+        if (!isNullish(qrClose)) {
+            let (clFn, _) = jsVoidClosure(_ -> stopScan());
+            set(qrClose, "onclick", clFn);
+            drop(clFn)
+        };
+        let cancelPending = () -> {
+            match @pendingAbortCell {
+                Some(ac) -> {
+                    pendingAbortCell <- None;
+                    let ce = makeDirectError("CANCELLED", "");
+                    abortControllerAbortWith(ac, ce);
+                    drop(ce);
+                    abortControllerDrop(ac)
+                },
+                None -> (),
+            };
+            updFields([("kind", VStr("cancel"))])
+        };
+
+        let refreshRows = () -> {
+            match @profilesCell {
+                None -> Ok(arrNew()),
+                Some(profDb) -> {
+                    let (gaFn, gaId) = jsClosure(args -> {
+                        let s = arrGet(args, 0);
+                        defer drop(s);
+                        Ok(call0(s, "getAll"))
+                    });
+                    let roH = fromStr("readonly");
+                    let gaPr = {
+                        defer { dropClosure(gaId); drop(gaFn); drop(roH) };
+                        tryCall2(profDb, "run", gaFn, roH)
+                    }?;
+                    let allH = awaitResult(promiseFromHandle(gaPr))?;
+                    let filtered = arrNew();
+                    let rawValAcc = cell Nil;
+                    let n = arrLen(allH);
+                    let i = cell 0;
+                    while (@i < n) {
+                        let row = arrGet(allH, @i);
+                        if (!isNullish(row) && strLen(getStr(row, "node_id")) > 0) {
+                            arrPush(filtered, row);
+                            rawValAcc <- Cons(jsHandleToValue(row, VObj([])), @rawValAcc)
+                        };
+                        drop(row);
+                        i <- @i + 1
+                    };
+                    drop(allH);
+                    let (hasAct, actId, actSt, actRtt, actRsn, actPaired) = match @currentCell {
+                        Some(cur) -> {
+                            let rt = get(cur, "runtime");
+                            if (isNullish(rt)) { drop(rt); (false, "", "", -1, "", false) }
+                            else {
+                                let prof = get(rt, "profile");
+                                let id = getStr(prof, "node_id");
+                                let paired = isPairedJs(prof);
+                                drop(prof);
+                                let st = getStr(rt, "status");
+                                let rttH = get(rt, "rtt");
+                                let rtt = if (typeofVal(rttH) == "number") toInt(rttH) else -1;
+                                drop(rttH);
+                                let rsn = getStr(rt, "reason");
+                                drop(rt);
+                                (true, id, st, rtt, rsn, paired)
+                            }
+                        },
+                        None -> (false, "", "", -1, "", false),
+                    };
+                    let _ = callCoreVal("nodes.nm_refresh", VObj([
+                        ("rawRows", VArr(listRev(@rawValAcc))),
+                        ("hasActive", VBool(hasAct)),
+                        ("activeId", VStr(actId)),
+                        ("activeStatus", VStr(actSt)),
+                        ("activeRttMs", VInt(actRtt)),
+                        ("activeReason", VStr(actRsn)),
+                        ("activePaired", VBool(actPaired)),
+                    ]));
+                    Ok(filtered)
+                },
+            }
+        };
+
+        // Forward-declared action dispatcher cell so ensureStandalone/mountWithRuntime/handleAction can mutually recurse
+        let handleActionCell: Cell (JsHandle -> Result Void JsHandle / JsAsync) = cell (_ -> Ok(()));
+
+        let ensureStandalone = () -> {
+            match (@currentCell, @standaloneCell) {
+                (None, None) if isFunction(mountStandaloneFn) -> {
+                    let sH = fromStr(jsonStringify(snapVal()));
+                    let (actFn, _) = jsClosure(args -> {
+                        let cmd = arrGet(args, 0);
+                        Ok(promiseFromAsync(() -> {
+                            defer drop(cmd);
+                            let _ = (@handleActionCell)(cmd);
+                            Ok(jsNull())
+                        }))
+                    });
+                    let res = match tryCallFn2(mountStandaloneFn, sH, actFn) {
+                        Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                        Err(e) -> Err(e),
+                    };
+                    drop(sH);
+                    drop(actFn);
+                    match res {
+                        Ok(stObj) -> { standaloneCell <- Some(stObj); Ok(()) },
+                        Err(e) -> Err(e),
+                    }
+                },
+                _ -> Ok(()),
+            }
+        };
+
+        let manage = () -> {
+            stopScan();
+            let rows = refreshRows()?;
+            drop(rows);
+            match @currentCell {
+                Some(cur) -> {
+                    overlayOpen <- true;
+                    publishVal(snapVal());
+                    let f = get(cur, "setNodeOverlayOpen");
+                    if (isFunction(f)) {
+                        let tH = fromBool(true);
+                        match tryCall1(cur, "setNodeOverlayOpen", tH) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                        drop(tH)
+                    };
+                    drop(f);
+                    Ok(())
+                },
+                None -> {
+                    overlayOpen <- false;
+                    match @standaloneCell {
+                        Some(_) -> { publishVal(snapVal()); Ok(()) },
+                        None -> ensureStandalone(),
+                    }
+                },
+            }
+        };
+
+        let runBusyAsync = (fnBody: () -> Result Void JsHandle / JsAsync) -> {
+            if (@busyCell) Ok(())
+            else {
+                busyCell <- true;
+                updFields([("kind", VStr("busy")), ("busy", VBool(true))]);
+                let res = fnBody();
+                match res {
+                    Ok(()) -> (),
+                    Err(err) -> {
+                        showError(err, None);
+                        drop(err);
+                        let _ = manage();
+                        ()
+                    },
+                };
+                busyCell <- false;
+                updFields([("kind", VStr("busy")), ("busy", VBool(false))]);
+                Ok(())
+            }
+        };
+
+        let detach = () -> {
+            overlayOpen <- false;
+            match @currentCell {
+                Some(old) -> {
+                    currentCell <- None;
+                    let rt = get(old, "runtime");
+                    match tryCall0(rt, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                    drop(rt);
+                    match tryCall0(old, "dispose") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                    drop(old)
+                },
+                None -> (),
+            };
+            setStorageItem("sessionStorage", activeKey, "");
+            let hist = global("history");
+            let loc = global("location");
+            if (!isNullish(hist) && !isNullish(loc)) {
+                let emp = fromStr("");
+                let pn = fromStr(getStr(loc, "pathname"));
+                match tryCall3(hist, "replaceState", jsNull(), emp, pn) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                drop(emp);
+                drop(pn)
+            };
+            drop(hist);
+            drop(loc);
+            let _ = callCoreVal("nodes.nm_update", VObj([("kind", VStr("detach"))]));
+            ()
+        };
+
+        let persistCurrent = () -> {
+            match @currentCell {
+                None -> Ok(()),
+                Some(prev) -> {
+                    let rt = get(prev, "runtime");
+                    setBool(rt, "frozen", true);
+                    let res = match tryCall0(prev, "persist") {
+                        Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                        Err(e) -> Err(e),
+                    };
+                    match res {
+                        Ok(v) -> { drop(v); drop(rt); Ok(()) },
+                        Err(e) -> {
+                            drop(e);
+                            setBool(rt, "frozen", false);
+                            drop(rt);
+                            Err(makeError(webMsgJs("draft_save_fail", "")))
+                        },
+                    }
+                },
+            }
+        };
+
+        let saveDurableActive = (id: String) -> {
+            setStorageItem("sessionStorage", activeKey, id);
+            if (strLen(id) > 0) setStorageItem("localStorage", activeKey, id)
+            else removeStorageItem("localStorage", activeKey);
+            match @profilesCell {
+                Some(profDb) -> {
+                    let idH = fromStr(id);
+                    let _ = writeStoreVal(profDb, activeProfileKey, idH);
+                    drop(idH)
+                },
+                None -> (),
+            }
+        };
+
+        let invalidate = (pH: JsHandle, remove: Bool) -> {
+            let nodeId = getStr(pH, "node_id");
+            let devId = getStr(pH, "device_id");
+            let paired = isPairedJs(pH);
+            let pMode = getStr(pH, "mode");
+            let isCur = match @currentCell {
+                Some(cur) -> withHandle(get(cur, "runtime"), rt -> withHandle(get(rt, "profile"), pr -> getStr(pr, "node_id") == nodeId)),
+                None -> false,
+            };
+            if (isCur) {
+                if (!remove) persistCurrent()?;
+                detach()
+            };
+            let _ = mapRemove(secrets, nodeId);
+            match getStorageItem("localStorage", activeKey) {
+                Some(cur) if cur == nodeId -> removeStorageItem("localStorage", activeKey),
+                _ -> (),
+            };
+            match @profilesCell {
+                Some(profDb) -> {
+                    match readStoreVal(profDb, activeProfileKey) {
+                        Ok(v) -> {
+                            let s = toStr(v);
+                            drop(v);
+                            if (s == nodeId) {
+                                let emp = fromStr("");
+                                let _ = writeStoreVal(profDb, activeProfileKey, emp);
+                                drop(emp)
+                            }
+                        },
+                        Err(e) -> drop(e),
+                    }
+                },
+                None -> (),
+            };
+            setStorageItem("localStorage", invalidateKeyOf(nodeId), if (remove) "removed" else randomHex32());
+            if (remove) {
+                match @profilesCell {
+                    Some(profDb) -> {
+                        let kRef = keyRefOf(pH);
+                        let (delFn, delId) = jsVoidClosure(args -> {
+                            let s = arrGet(args, 0);
+                            let nH = fromStr(nodeId);
+                            drop(call1(s, "delete", nH));
+                            drop(nH);
+                            if (paired) {
+                                let krH = fromStr(kRef);
+                                drop(call1(s, "delete", krH));
+                                drop(krH)
+                            };
+                            if (pMode == "embedded") {
+                                let eH = fromStr("embedded");
+                                drop(call1(s, "delete", eH));
+                                drop(eH)
+                            };
+                            drop(s)
+                        });
+                        let delPr = { defer { dropClosure(delId); drop(delFn) }; tryCall1(profDb, "run", delFn) }?;
+                        let v = awaitResult(promiseFromHandle(delPr))?;
+                        drop(v)
+                    },
+                    None -> (),
+                };
+                let prefix = "loom:v2:" + nodeId + ":" + devId + ":";
+                for stName in ["localStorage", "sessionStorage"] {
+                    let stObj = global(stName);
+                    if (!isNullish(stObj)) {
+                        for k in objKeys(stObj) {
+                            if (strStartsWith(k, prefix)) removeStorageItem(stName, k)
+                        }
+                    };
+                    drop(stObj)
+                };
+                idbDeleteDatabase(prefix, () -> {
+                    let e = makeError(webMsgJs("close_other_tabs", ""));
+                    showError(e, None);
+                    drop(e)
+                })?
+            };
+            let _ = callCoreVal("nodes.nm_update", VObj([("kind", VStr("clear_error"))]));
+            manage()
+        };
+
+        let mountWithRuntime = (pH: JsHandle, runtimeH: JsHandle, credH: JsHandle, online: Bool) -> {
+            match @currentCell {
+                Some(_) -> { persistCurrent()?; detach() },
+                None -> (),
+            };
+            match @standaloneCell {
+                Some(old) -> {
+                    standaloneCell <- None;
+                    match tryCall0(old, "dispose") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                    drop(old)
+                },
+                None -> (),
+            };
+            drop(tryCall0(runtimeH, "check")?);
+            let warning = getElementById("storage-warning");
+            let rtSig = get(runtimeH, "signal");
+            let rtSigOwned = dupHandle(rtSig);
+            let warnOwned = dupHandle(warning);
+            let (storageStatusFn, _) = jsVoidClosure(args -> {
+                let err = arrGet(args, 0);
+                if (!getBool(rtSigOwned, "aborted")) {
+                    if (!isNullish(warnOwned)) {
+                        setStr(warnOwned, "textContent", if (!isNullish(err)) webMsgJs("storage_warning", "") else "")
+                    }
+                };
+                drop(err)
+            });
+            let _ = onEvent(eventTargetFromHandle(rtSig), "abort", _ -> {
+                if (!isNullish(warnOwned)) setStr(warnOwned, "textContent", "")
+            });
+            drop(rtSig);
+            drop(warning);
+
+            let partition = openPartitionAsync(runtimeH)?;
+            defer drop(partition);
+
+            let pOwned = dupHandle(pH);
+            let rtOwned = dupHandle(runtimeH);
+            let hasCred = !isNullish(credH) && (if (typeofVal(credH) == "string") strLen(toStr(credH)) > 0 else true);
+            let paired = isPairedJs(pH);
+            let isLegacy = getStr(pH, "mode") == "legacy";
+
+            let persistOnline = (capsH: JsHandle) -> {
+                match @profilesCell {
+                    None -> Ok(()),
+                    Some(profDb) -> {
+                        let capsVal = if (isNullish(capsH)) VNull else jsHandleToValue(capsH, VNull);
+                        let (editFn, editId) = jsClosure(args -> {
+                            let latest = arrGet(args, 0);
+                            defer drop(latest);
+                            let latestVal = jsHandleToValue(latest, VObj([]));
+                            let m = callCoreVal("nodes.merge_profile_online", VObj([
+                                ("latest", latestVal),
+                                ("caps", capsVal),
+                                ("isPaired", VBool(paired)),
+                                ("isLegacy", VBool(isLegacy)),
+                                ("hasCredential", VBool(hasCred)),
+                                ("nowMs", VInt(nowMsIntJs())),
+                                ("pageOrigin", VStr(pageOriginJs())),
+                            ]))?;
+                            if (valBool(m, "bootChanged", false)) setBool(rtOwned, "resetCursor", true);
+                            Ok(valueToJsHandle(match valField(m, "profile") { Some(v) -> v, None -> latestVal }))
+                        });
+                        let res = match tryCall2(profDb, "updateProfile", pOwned, editFn) {
+                            Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                            Err(e) -> Err(e),
+                        };
+                        dropClosure(editId);
+                        drop(editFn);
+                        match res { Ok(v) -> { drop(v); Ok(()) }, Err(e) -> Err(e) }
+                    },
+                }
+            };
+
+            if (online) {
+                let caps = get(runtimeH, "caps");
+                let r = persistOnline(caps);
+                drop(caps);
+                r?;
+                drop(tryCall0(runtimeH, "check")?);
+                if (!paired && typeofVal(credH) == "string") {
+                    mapInsert(secrets, getStr(pH, "node_id"), toStr(credH))
+                }
+            };
+            if (paired) {
+                let kRef = keyRefOf(pH);
+                let (onRev, _) = jsVoidClosure(_ -> {
+                    let _ = spawnAsync(() -> {
+                        match @profilesCell {
+                            Some(profDb) -> {
+                                let (delFn, delId) = jsVoidClosure(args -> {
+                                    let s = arrGet(args, 0);
+                                    let krH = fromStr(kRef);
+                                    drop(call1(s, "delete", krH));
+                                    drop(krH);
+                                    drop(s)
+                                });
+                                match tryCall1(profDb, "run", delFn) {
+                                    Ok(pr) -> match awaitResult(promiseFromHandle(pr)) {
+                                        Ok(v) -> drop(v),
+                                        Err(e) -> { drop(callFn1(storageStatusFn, e)); drop(e) },
+                                    },
+                                    Err(e) -> { drop(callFn1(storageStatusFn, e)); drop(e) },
+                                };
+                                dropClosure(delId);
+                                drop(delFn)
+                            },
+                            None -> (),
+                        }
+                    });
+                    ()
+                });
+                set(runtimeH, "onRevoke", onRev);
+                drop(onRev)
+            };
+            let (onConn, _) = jsVoidClosure(args -> {
+                let caps = arrGet(args, 0);
+                let _ = spawnAsync(() -> {
+                    match persistOnline(caps) {
+                        Ok(()) -> (),
+                        Err(e) -> { drop(callFn1(storageStatusFn, e)); drop(e) },
+                    };
+                    drop(caps)
+                });
+                ()
+            });
+            set(runtimeH, "onConnected", onConn);
+            drop(onConn);
+
+            let hooksObj = objNew();
+            set(hooksObj, "storageStatus", storageStatusFn);
+            let (manageFn, _) = jsVoidClosure(_ -> {
+                let _ = spawnAsync(() -> {
+                    match manage() { Ok(()) -> (), Err(e) -> { showError(e, None); drop(e) } }
+                });
+                ()
+            });
+            let (logoutFn, _) = jsVoidClosure(_ -> {
+                let _ = spawnAsync(() -> { let _ = runBusyAsync(() -> invalidate(pOwned, false)); () });
+                ()
+            });
+            let (onNodeActFn, _) = jsClosure(args -> {
+                let cmd = arrGet(args, 0);
+                Ok(promiseFromAsync(() -> {
+                    defer drop(cmd);
+                    let _ = (@handleActionCell)(cmd);
+                    Ok(jsNull())
+                }))
+            });
+            let (onRtStatusFn, _) = jsVoidClosure(args -> {
+                let status = withHandle(arrGet(args, 0), toStr);
+                let rttH = arrGet(args, 1);
+                let rtt = if (typeofVal(rttH) == "number") toInt(rttH) else -1;
+                drop(rttH);
+                let isSame = match @currentCell {
+                    Some(cur) -> withHandle(get(cur, "runtime"), r -> strictEq(r, rtOwned)),
+                    None -> false,
+                };
+                if (isSame) {
+                    let rsn = getStr(rtOwned, "reason");
+                    let pIsPaired = withHandle(get(rtOwned, "profile"), isPairedJs);
+                    match callCoreVal("nodes.nm_update", VObj([
+                        ("kind", VStr("status")),
+                        ("status", VStr(status)),
+                        ("rtt", VInt(rtt)),
+                        ("reason", VStr(rsn)),
+                        ("isPaired", VBool(pIsPaired)),
+                    ])) {
+                        Ok(st) -> if (@overlayOpen) publishVal(st),
+                        Err(e) -> drop(e),
+                    }
+                }
+            });
+            let (reportFn, _) = jsVoidClosure(args -> {
+                let err = arrGet(args, 0);
+                if (!getBool(rtSigOwned, "aborted")) {
+                    showError(err, None);
+                    let _ = spawnAsync(() -> { let _ = manage(); () });
+                    ()
+                };
+                drop(err)
+            });
+            set(hooksObj, "manage", manageFn);
+            set(hooksObj, "logout", logoutFn);
+            set(hooksObj, "onNodeAction", onNodeActFn);
+            set(hooksObj, "onRuntimeStatus", onRtStatusFn);
+            set(hooksObj, "report", reportFn);
+            drop(manageFn);
+            drop(logoutFn);
+            drop(onNodeActFn);
+            drop(onRtStatusFn);
+            drop(reportFn);
+            drop(storageStatusFn);
+
+            let mountPr = { defer drop(hooksObj); tryCall(mountNodeFn, "", [runtimeH, partition, hooksObj]) }?;
+            let mounted = awaitResult(promiseFromHandle(mountPr))?;
+            let curObj = objNew();
+            set(curObj, "runtime", runtimeH);
+            let objCtor = global("Object");
+            drop(call2(objCtor, "assign", curObj, mounted));
+            drop(objCtor);
+            drop(mounted);
+            currentCell <- Some(curObj);
+            overlayOpen <- false;
+            drop(tryCall0(runtimeH, "check")?);
+            saveDurableActive(getStr(pH, "node_id"));
+            let _ = callCoreVal("nodes.nm_update", VObj([("kind", VStr("clear_error"))]));
+            let rows = refreshRows()?;
+            drop(rows);
+            let setOpen = get(curObj, "setNodeOverlayOpen");
+            if (isFunction(setOpen)) {
+                let fH = fromBool(false);
+                match tryCall1(curObj, "setNodeOverlayOpen", fH) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                drop(fH)
+            };
+            drop(setOpen);
+            publishVal(snapVal());
+            Ok(())
+        };
+
+        let makeRuntime = (pH: JsHandle) -> {
+            let k = invalidateKeyOf(getStr(pH, "node_id"));
+            let st0 = getStorageItem("localStorage", k);
+            epochCell <- @epochCell + 1;
+            let opts = objNew();
+            setStr(opts, "shell", shell);
+            setBool(opts, "embedded", embedded);
+            let (valFn, _) = jsClosure(_ -> {
+                let ok = match st0 {
+                    Some(s) if s == "removed" -> false,
+                    _ -> getStorageItem("localStorage", k) == st0,
+                };
+                Ok(fromBool(ok))
+            });
+            set(opts, "valid", valFn);
+            drop(valFn);
+            let rt = makeNodeRuntimeInstance(pH, @epochCell, opts);
+            drop(opts);
+            rt
+        };
+
+        let activateBg = (pH: JsHandle, offline: Bool) -> {
+            let paired = isPairedJs(pH);
+            let credH = if (paired) {
+                match @profilesCell {
+                    Some(profDb) -> readStoreVal(profDb, keyRefOf(pH))?,
+                    None -> jsNull(),
+                }
+            } else if (offline) {
+                fromStr("")
+            } else {
+                fromStr(match mapGet(secrets, getStr(pH, "node_id")) { Some(s) -> s, None -> "" })
+            };
+            defer drop(credH);
+            let missingKeys = !offline && paired && (isNullish(credH)
+                || withHandle(get(credH, "signing"), isNullish)
+                || withHandle(get(credH, "decrypt"), isNullish));
+            if (missingKeys) {
+                manage()
+            } else {
+                let rt = makeRuntime(pH)?;
+                defer drop(rt);
+                let stepRes = if (offline) {
+                    tryCall1(rt, "connectOffline", credH)
+                } else if (paired) {
+                    tryCall1(rt, "connectBackground", credH)
+                } else {
+                    tryCall1(rt, "connectBackgroundHttp", credH)
+                };
+                let mountRes = match stepRes {
+                    Err(e) -> Err(e),
+                    Ok(v) -> { drop(v); mountWithRuntime(pH, rt, credH, false) },
+                };
+                match mountRes {
+                    Ok(()) -> Ok(()),
+                    Err(err) -> {
+                        match tryCall0(rt, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                        let isCur = match @currentCell {
+                            Some(cur) -> withHandle(get(cur, "runtime"), r -> strictEq(r, rt)),
+                            None -> false,
+                        };
+                        if (isCur) detach();
+                        let _ = manage();
+                        Err(err)
+                    },
+                }
+            }
+        };
+
+        let activate = (pH: JsHandle, credIn: JsHandle, initialH: JsHandle) -> {
+            let paired = isPairedJs(pH);
+            let credH = if (paired) {
+                match @profilesCell {
+                    Some(profDb) -> readStoreVal(profDb, keyRefOf(pH))?,
+                    None -> jsNull(),
+                }
+            } else if (!isNullish(credIn) && strLen(toStr(credIn)) > 0) {
+                dupHandle(credIn)
+            } else {
+                fromStr(match mapGet(secrets, getStr(pH, "node_id")) { Some(s) -> s, None -> "" })
+            };
+            defer drop(credH);
+            let rt = makeRuntime(pH)?;
+            defer drop(rt);
+            let ctrl = abortControllerNew();
+            let ctrlSig = abortControllerSignal(ctrl);
+            pendingAbortCell <- Some(ctrl);
+            updFields([
+                ("kind", VStr("connecting")),
+                ("id", VStr(getStr(pH, "node_id"))),
+                ("label", VStr("")),
+            ]);
+            let runAct = () -> {
+                requireJs(!(paired && (isNullish(credH) || withHandle(get(credH, "signing"), isNullish) || withHandle(get(credH, "decrypt"), isNullish))), () -> makeError(webMsgJs("local_key_missing", "")))?;
+                let connPr = tryCall3(rt, "connect", credH, initialH, abortSignalHandle(ctrlSig))?;
+                let v = awaitResult(promiseFromHandle(connPr))?;
+                drop(v);
+                match @pendingAbortCell { Some(cur) if cur == ctrl -> pendingAbortCell <- None, _ -> () };
+                mountWithRuntime(pH, rt, credH, true)
+            };
+            let res = runAct();
+            abortSignalDrop(ctrlSig);
+            match @pendingAbortCell { Some(cur) if cur == ctrl -> pendingAbortCell <- None, _ -> () };
+            abortControllerDrop(ctrl);
+            match res {
+                Ok(()) -> Ok(()),
+                Err(err) -> {
+                    match tryCall0(rt, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                    let isCur = match @currentCell {
+                        Some(cur) -> withHandle(get(cur, "runtime"), r -> strictEq(r, rt)),
+                        None -> false,
+                    };
+                    if (isCur) detach();
+                    if (getErrCode(err) == "REVOKED") {
+                        match @profilesCell {
+                            Some(profDb) -> {
+                                let kRef = keyRefOf(pH);
+                                let (delFn, delId) = jsVoidClosure(args -> {
+                                    let s = arrGet(args, 0);
+                                    let krH = fromStr(kRef);
+                                    drop(call1(s, "delete", krH));
+                                    drop(krH);
+                                    drop(s)
+                                });
+                                match tryCall1(profDb, "run", delFn) {
+                                    Ok(pr) -> match awaitResult(promiseFromHandle(pr)) { Ok(v) -> drop(v), Err(e) -> drop(e) },
+                                    Err(e) -> drop(e),
+                                };
+                                dropClosure(delId);
+                                drop(delFn)
+                            },
+                            None -> (),
+                        }
+                    };
+                    let rows = refreshRows();
+                    match rows { Ok(r) -> drop(r), Err(e) -> drop(e) };
+                    match @currentCell {
+                        None -> { let _ = ensureStandalone(); () },
+                        Some(cur) -> {
+                            overlayOpen <- true;
+                            let f = get(cur, "setNodeOverlayOpen");
+                            if (isFunction(f)) {
+                                let tH = fromBool(true);
+                                match tryCall1(cur, "setNodeOverlayOpen", tH) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                                drop(tH)
+                            };
+                            drop(f)
+                        },
+                    };
+                    if (getErrCode(err) != "CANCELLED") showError(err, Some(pH));
+                    drop(err);
+                    Ok(())
+                },
+            }
+        };
+
+        let pushDevicesToTarget = (json: String, loading: Bool, errMsg: String, newPairCode: String) -> {
+            match getTarget() {
+                Some(tgt) -> {
+                    let f = get(tgt, "pushDevices");
+                    if (isFunction(f)) {
+                        let a0 = fromStr(json);
+                        let a1 = fromBool(loading);
+                        let a2 = fromStr(errMsg);
+                        let a3 = fromStr(newPairCode);
+                        match tryCall(tgt, "pushDevices", [a0, a1, a2, a3]) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                        drop(a0); drop(a1); drop(a2); drop(a3)
+                    };
+                    drop(f)
+                },
+                None -> (),
+            }
+        };
+
+        let loadDevices = () -> match @currentCell {
+            None -> Ok(()),
+            Some(cur) -> {
+                pushDevicesToTarget("", true, "", "");
+                let rt = get(cur, "runtime");
+                let pH = fromStr("/api/devices");
+                let rRes = match tryCall1(rt, "request", pH) {
+                    Ok(pr) -> { drop(pH); drop(rt); awaitResult(promiseFromHandle(pr)) },
+                    Err(e) -> { drop(pH); drop(rt); Err(e) },
+                };
+                match rRes {
+                    Err(err) -> { pushDevicesToTarget("", false, formatErr(err), ""); drop(err); Ok(()) },
+                    Ok(resp) -> {
+                        if (!getBool(resp, "ok")) {
+                            drop(resp);
+                            let e = makeError(webMsgJs("load_devices_fail", ""));
+                            pushDevicesToTarget("", false, formatErr(e), "");
+                            drop(e);
+                            Ok(())
+                        } else {
+                            match awaitResult(promiseFromHandle(call0(resp, "json"))) {
+                                Ok(jObj) -> {
+                                    drop(resp);
+                                    let jsStr = match jsStringify(jObj) { Ok(s) -> s, Err(e) -> { drop(e); "[]" } };
+                                    drop(jObj);
+                                    pushDevicesToTarget(jsStr, false, "", "");
+                                    Ok(())
+                                },
+                                Err(err) -> { drop(resp); pushDevicesToTarget("", false, formatErr(err), ""); drop(err); Ok(()) },
+                            }
+                        }
+                    },
+                }
+            },
+        };
+
+        let startQrScan = () -> {
+            if (@qrActive) {
+                stopScan();
+                Ok(())
+            } else if (!canScanQr) {
+                let e = makeError(webMsgJs("no_qr_scan", ""));
+                showError(e, None);
+                drop(e);
+                Ok(())
+            } else if (isNullish(qrVideo) || isNullish(qrOverlay)) {
+                Ok(())
+            } else {
+                let runScan = () -> {
+                    let bdCtor = global("BarcodeDetector");
+                    let bdOpts = objNew();
+                    let fmts = arrNew();
+                    arrPushStr(fmts, "qr_code");
+                    set(bdOpts, "formats", fmts);
+                    drop(fmts);
+                    let reader = tryNew1(bdCtor, bdOpts)?;
+                    drop(bdCtor);
+                    drop(bdOpts);
+
+                    let nav = global("navigator");
+                    let md = get(nav, "mediaDevices");
+                    drop(nav);
+                    let gumOpts = objNew();
+                    let vidO = objNew();
+                    let fmO = objNew();
+                    setStr(fmO, "ideal", "environment");
+                    set(vidO, "facingMode", fmO);
+                    set(gumOpts, "video", vidO);
+                    drop(fmO);
+                    drop(vidO);
+                    let gumPr = { defer { drop(md); drop(gumOpts) }; tryCall1(md, "getUserMedia", gumOpts) };
+                    let stream = match gumPr {
+                        Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                        Err(e) -> Err(e),
+                    };
+                    let streamH = match stream {
+                        Ok(s) -> Ok(s),
+                        Err(e) -> { drop(reader); Err(e) },
+                    }?;
+                    set(qrVideo, "srcObject", streamH);
+                    drop(streamH);
+                    setBool(qrOverlay, "hidden", false);
+                    qrActive <- true;
+                    updFields([("kind", VStr("scanning")), ("on", VBool(true))]);
+                    let playRes = match tryCall0(qrVideo, "play") {
+                        Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                        Err(e) -> Err(e),
+                    };
+                    let pv = match playRes {
+                        Ok(v) -> Ok(v),
+                        Err(e) -> { drop(reader); Err(e) },
+                    }?;
+                    drop(pv);
+                    let tickCell: Cell (() -> Void) = cell (() -> ());
+                    tickCell <- () -> {
+                        if (!@qrActive || withHandle(get(qrVideo, "srcObject"), isNullish)) {
+                            drop(reader)
+                        } else {
+                            let _ = spawnAsync(() -> {
+                                match tryCall1(reader, "detect", qrVideo) {
+                                    Ok(pr) -> match awaitResult(promiseFromHandle(pr)) {
+                                        Ok(hits) -> {
+                                            if (!@qrActive || withHandle(get(qrVideo, "srcObject"), isNullish)) {
+                                                drop(hits);
+                                                drop(reader)
+                                            } else if (arrLen(hits) > 0) {
+                                                let hit = arrGet(hits, 0);
+                                                let rawVal = getStr(hit, "rawValue");
+                                                drop(hit);
+                                                drop(hits);
+                                                stopScan();
+                                                drop(reader);
+                                                let rH = fromStr(rawVal);
+                                                let invP = pairInvitationJs(rH);
+                                                match awaitResult(promiseFromHandle(invP)) {
+                                                    Ok(inv) -> {
+                                                        drop(inv);
+                                                        match getTarget() {
+                                                            Some(tgt) -> {
+                                                                let f = get(tgt, "setScannedQr");
+                                                                if (isFunction(f)) { match tryCall1(tgt, "setScannedQr", rH) { Ok(v) -> drop(v), Err(e) -> drop(e) } };
+                                                                drop(f)
+                                                            },
+                                                            None -> (),
+                                                        }
+                                                    },
+                                                    Err(e) -> { showError(e, None); drop(e) },
+                                                };
+                                                drop(rH)
+                                            } else {
+                                                drop(hits);
+                                                let _ = setTimeout(150, () -> (@tickCell)());
+                                                ()
+                                            }
+                                        },
+                                        Err(e) -> { stopScan(); showError(e, None); drop(e); drop(reader) },
+                                    },
+                                    Err(e) -> { stopScan(); showError(e, None); drop(e); drop(reader) },
+                                }
+                            });
+                            ()
+                        }
+                    };
+                    (@tickCell)();
+                    Ok(())
+                };
+                match runScan() {
+                    Ok(()) -> Ok(()),
+                    Err(err) -> { stopScan(); showError(err, None); drop(err); Ok(()) },
+                }
+            }
+        };
+
+        let resolveTargetAction = (reqId: Int, ok: Bool, errMsg: String) -> {
+            match getTarget() {
+                Some(tgt) -> {
+                    let f = get(tgt, "resolveAction");
+                    if (isFunction(f)) {
+                        let a0 = fromInt(reqId);
+                        let a1 = fromBool(ok);
+                        let a2 = fromStr(errMsg);
+                        match tryCall3(tgt, "resolveAction", a0, a1, a2) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                        drop(a0); drop(a1); drop(a2)
+                    };
+                    drop(f)
+                },
+                None -> (),
+            }
+        };
+
+        handleActionCell <- (cmdH: JsHandle) -> {
+            if (isNullish(cmdH) || typeofVal(cmdH) != "object") Ok(())
+            else {
+                let actH = get(cmdH, "action");
+                let actIsStr = typeofVal(actH) == "string";
+                let act = if (actIsStr) toStr(actH) else "";
+                drop(actH);
+                if (!actIsStr) Ok(())
+                else {
+                    let reqId = getInt(cmdH, "reqId");
+                    if (act == "cancel") { cancelPending(); Ok(()) }
+                    else if (act == "stop_scan_qr") { stopScan(); Ok(()) }
+                    else if (act == "scan_qr") startQrScan()
+                    else if (act == "close") {
+                        stopScan();
+                        if (@busyCell) cancelPending();
+                        match @currentCell {
+                            Some(cur) -> {
+                                overlayOpen <- false;
+                                let f = get(cur, "setNodeOverlayOpen");
+                                if (isFunction(f)) {
+                                    let fH = fromBool(false);
+                                    match tryCall1(cur, "setNodeOverlayOpen", fH) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                                    drop(fH)
+                                };
+                                drop(f)
+                            },
+                            None -> (),
+                        };
+                        Ok(())
+                    } else if (act == "load_devices") {
+                        loadDevices()
+                    } else if (act == "revoke_device") {
+                        let devId = getStr(cmdH, "deviceId");
+                        match @currentCell {
+                            Some(cur) if strLen(devId) > 0 -> {
+                                let rt = get(cur, "runtime");
+                                let pH = fromStr("/api/devices/" + devId);
+                                let initO = objNew();
+                                setStr(initO, "method", "DELETE");
+                                let res = match tryCall2(rt, "request", pH, initO) {
+                                    Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                                    Err(e) -> Err(e),
+                                };
+                                drop(pH); drop(initO); drop(rt);
+                                match res {
+                                    Ok(r) if getBool(r, "ok") -> { drop(r); loadDevices() },
+                                    Ok(r) -> { drop(r); let e = makeError(webMsgJs("revoke_fail", "")); pushDevicesToTarget("", false, formatErr(e), ""); drop(e); Ok(()) },
+                                    Err(err) -> { pushDevicesToTarget("", false, formatErr(err), ""); drop(err); Ok(()) },
+                                }
+                            },
+                            _ -> Ok(()),
+                        }
+                    } else if (act == "invite_device") {
+                        match @currentCell {
+                            Some(cur) -> {
+                                let rt = get(cur, "runtime");
+                                let pH = fromStr("/api/pairings");
+                                let initO = objNew();
+                                setStr(initO, "method", "POST");
+                                let res = match tryCall2(rt, "request", pH, initO) {
+                                    Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                                    Err(e) -> Err(e),
+                                };
+                                drop(pH); drop(initO); drop(rt);
+                                match res {
+                                    Ok(r) if getBool(r, "ok") -> match awaitResult(promiseFromHandle(call0(r, "json"))) {
+                                        Ok(j) -> { drop(r); let code = getStr(j, "code"); drop(j); pushDevicesToTarget("", false, "", code); Ok(()) },
+                                        Err(e) -> { drop(r); pushDevicesToTarget("", false, formatErr(e), ""); drop(e); Ok(()) },
+                                    },
+                                    Ok(r) -> { drop(r); let e = makeError(webMsgJs("invite_fail", "")); pushDevicesToTarget("", false, formatErr(e), ""); drop(e); Ok(()) },
+                                    Err(err) -> { pushDevicesToTarget("", false, formatErr(err), ""); drop(err); Ok(()) },
+                                }
+                            },
+                            None -> Ok(()),
+                        }
+                    } else if (act == "rename" || act == "update_fallback" || act == "update_signaling") {
+                        let nodeId = getStr(cmdH, "nodeId");
+                        let runEdit = () -> match @profilesCell {
+                            None -> Err(makeError(webMsgJs("node_missing", ""))),
+                            Some(profDb) -> {
+                                let p = readStoreVal(profDb, nodeId)?;
+                                defer drop(p);
+                                requireJs(!isNullish(p), () -> makeError(webMsgJs("node_missing", "")))?;
+                                if (act == "rename") {
+                                    let aliasV = callCoreVal("nodes.nm_validate_rename", VObj([
+                                        ("lang", VStr(resolveWebLangJs())),
+                                        ("alias", VStr(getStr(cmdH, "alias"))),
+                                    ]))?;
+                                    let alias = match aliasV { VStr(s) -> s, _ -> "" };
+                                    let (edFn, edId) = jsClosure(args -> {
+                                        let row = arrGet(args, 0);
+                                        let objCtor = global("Object");
+                                        let next = objNew();
+                                        drop(call2(objCtor, "assign", next, row));
+                                        drop(objCtor);
+                                        drop(row);
+                                        setStr(next, "alias", alias);
+                                        Ok(next)
+                                    });
+                                    let r = match tryCall2(profDb, "updateProfile", p, edFn) {
+                                        Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                                        Err(e) -> Err(e),
+                                    };
+                                    dropClosure(edId); drop(edFn);
+                                    drop(r?)
+                                } else if (act == "update_fallback") {
+                                    let normV = callCoreVal("nodes.nm_validate_fallback", VObj([
+                                        ("lang", VStr(resolveWebLangJs())),
+                                        ("raw", VStr(getStr(cmdH, "fallbackUrl"))),
+                                        ("pageOrigin", VStr(pageOriginJs())),
+                                    ]))?;
+                                    let norm = match normV { VStr(s) -> s, _ -> "" };
+                                    let (edFn, edId) = jsClosure(args -> {
+                                        let row = arrGet(args, 0);
+                                        let objCtor = global("Object");
+                                        let next = objNew();
+                                        drop(call2(objCtor, "assign", next, row));
+                                        drop(objCtor);
+                                        drop(row);
+                                        setStr(next, "fallback_url", norm);
+                                        Ok(next)
+                                    });
+                                    let r = match tryCall2(profDb, "updateProfile", p, edFn) {
+                                        Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                                        Err(e) -> Err(e),
+                                    };
+                                    dropClosure(edId); drop(edFn);
+                                    drop(r?);
+                                    match @currentCell {
+                                        Some(cur) -> {
+                                            let rt = get(cur, "runtime");
+                                            let curProf = get(rt, "profile");
+                                            if (getStr(curProf, "device_id") == getStr(p, "device_id")
+                                                && getStr(curProf, "node_id") == getStr(p, "node_id")) {
+                                                let nH = fromStr(norm);
+                                                drop(call1(rt, "setFallbackUrl", nH));
+                                                drop(nH);
+                                                if (getStr(rt, "status") == "offline") drop(call0(rt, "retryNow"))
+                                            };
+                                            drop(curProf); drop(rt)
+                                        },
+                                        None -> (),
+                                    }
+                                } else {
+                                    let v = callCoreVal("nodes.nm_validate_signaling", VObj([
+                                        ("lang", VStr(resolveWebLangJs())),
+                                        ("signalUrl", VStr(getStr(cmdH, "signalUrl"))),
+                                        ("stuns", VStr(getStr(cmdH, "stuns"))),
+                                    ]))?;
+                                    let sigUrl = valStr(v, "signalUrl", "");
+                                    let stunUrlsVal = match valField(v, "stunUrls") { Some(x) -> x, None -> VArr([]) };
+                                    let (edFn, edId) = jsClosure(args -> {
+                                        let row = arrGet(args, 0);
+                                        let objCtor = global("Object");
+                                        let next = objNew();
+                                        drop(call2(objCtor, "assign", next, row));
+                                        drop(objCtor);
+                                        drop(row);
+                                        setStr(next, "signal_url", sigUrl);
+                                        let stH = valueToJsHandle(stunUrlsVal);
+                                        set(next, "stun_urls", stH);
+                                        drop(stH);
+                                        Ok(next)
+                                    });
+                                    let r = match tryCall2(profDb, "updateProfile", p, edFn) {
+                                        Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                                        Err(e) -> Err(e),
+                                    };
+                                    dropClosure(edId); drop(edFn);
+                                    drop(r?)
+                                };
+                                let rows = refreshRows()?;
+                                drop(rows);
+                                publishVal(snapVal());
+                                resolveTargetAction(reqId, true, "");
+                                if (act == "update_signaling") {
+                                    let updated = readStoreVal(profDb, nodeId)?;
+                                    if (!isNullish(updated)) {
+                                        let _ = runBusyAsync(() -> activate(updated, jsNull(), jsNull()));
+                                        ()
+                                    };
+                                    drop(updated)
+                                };
+                                Ok(())
+                            },
+                        };
+                        match runEdit() {
+                            Ok(()) -> Ok(()),
+                            Err(err) -> { resolveTargetAction(reqId, false, formatErr(err)); drop(err); Ok(()) },
+                        }
+                    } else if (act == "select" || act == "open_offline" || act == "remove") {
+                        match @profilesCell {
+                            None -> Ok(()),
+                            Some(profDb) -> {
+                                let p = readStoreVal(profDb, getStr(cmdH, "nodeId"))?;
+                                if (isNullish(p)) { drop(p); Ok(()) }
+                                else {
+                                    defer drop(p);
+                                    let pNodeId = getStr(p, "node_id");
+                                    let alreadyMounted = match @currentCell {
+                                        Some(cur) -> {
+                                            let rt = get(cur, "runtime");
+                                            let sameId = withHandle(get(rt, "profile"), pr -> getStr(pr, "node_id") == pNodeId);
+                                            let live = nodesIsLiveStatus(getStr(rt, "status"));
+                                            drop(rt);
+                                            (act == "select" && sameId && live) || (act == "open_offline" && sameId)
+                                        },
+                                        None -> false,
+                                    };
+                                    if (alreadyMounted) {
+                                        stopScan();
+                                        overlayOpen <- false;
+                                        match @currentCell {
+                                            Some(cur) -> {
+                                                let f = get(cur, "setNodeOverlayOpen");
+                                                if (isFunction(f)) {
+                                                    let fH = fromBool(false);
+                                                    match tryCall1(cur, "setNodeOverlayOpen", fH) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                                                    drop(fH)
+                                                };
+                                                drop(f)
+                                            },
+                                            None -> (),
+                                        };
+                                        Ok(())
+                                    } else {
+                                        runBusyAsync(() -> {
+                                            if (act == "select") activate(p, jsNull(), jsNull())
+                                            else if (act == "open_offline") activateBg(p, true)
+                                            else invalidate(p, true)
+                                        })
+                                    }
+                                }
+                            },
+                        }
+                    } else if (act == "logout") {
+                        match @currentCell {
+                            Some(cur) -> {
+                                let p = withHandle(get(cur, "runtime"), rt -> get(rt, "profile"));
+                                let r = runBusyAsync(() -> invalidate(p, false));
+                                drop(p);
+                                r
+                            },
+                            None -> Ok(()),
+                        }
+                    } else if (act == "pair") {
+                        runBusyAsync(() -> {
+                            stopScan();
+                            let codeH = fromStr(getStr(cmdH, "code"));
+                            let invite = awaitResult(promiseFromHandle(pairInvitationJs(codeH)))?;
+                            drop(codeH);
+                            defer drop(invite);
+                            let fbV = callCoreVal("nodes.nm_validate_fallback", VObj([
+                                ("lang", VStr(resolveWebLangJs())),
+                                ("raw", VStr(getStr(cmdH, "fallbackUrl"))),
+                                ("pageOrigin", VStr(pageOriginJs())),
+                            ]))?;
+                            let manualFb = match fbV { VStr(s) -> s, _ -> "" };
+                            let modUrl = {
+                                let loc = global("location");
+                                let o = if (isNullish(loc)) "" else getStr(loc, "origin");
+                                drop(loc);
+                                fromStr(o + "/pair.mjs")
+                            };
+                            let keys = awaitResult(promiseFromHandle(pairStoredKeysJs(modUrl)))?;
+                            drop(modUrl);
+                            defer drop(keys);
+                            let ctrl = abortControllerNew();
+                            let ctrlSig = abortControllerSignal(ctrl);
+                            pendingAbortCell <- Some(ctrl);
+                            updFields([
+                                ("kind", VStr("connecting")),
+                                ("id", VStr("")),
+                                ("label", VStr(webMsgJs("pairing_node", ""))),
+                            ]);
+                            let stunsArr = arrNew();
+                            for part in strSplitChar(getStr(cmdH, "stuns"), ',') {
+                                let t = strTrim(part);
+                                if (strLen(t) > 0) arrPushStr(stunsArr, t)
+                            };
+                            let (stageFn, stageId) = jsVoidClosure(args -> {
+                                let txt = withHandle(arrGet(args, 0), toStr);
+                                updFields([
+                                    ("kind", VStr("connecting")),
+                                    ("id", VStr("")),
+                                    ("label", VStr(txt + "…")),
+                                ])
+                            });
+                            let keysForPersist = dupHandle(keys);
+                            let (persistFn, persistId) = jsClosure(args -> {
+                                let p = arrGet(args, 0);
+                                Ok(promiseFromAsync(() -> {
+                                    defer drop(p);
+                                    match @profilesCell {
+                                        None -> Err(makeError("store closed")),
+                                        Some(profDb) -> {
+                                            let nid = getStr(p, "node_id");
+                                            let existing = readStoreVal(profDb, nid)?;
+                                            let hasEx = !isNullish(existing);
+                                            drop(existing);
+                                            requireJs(!hasEx, () -> makeError(webMsgJs("node_dup", "")))?;
+                                            let kRef = keyRefOf(p);
+                                            let (addFn, addId) = jsVoidClosure(tArgs -> {
+                                                let s = arrGet(tArgs, 0);
+                                                let krH = fromStr(kRef);
+                                                let nidH = fromStr(nid);
+                                                drop(call2(s, "add", keysForPersist, krH));
+                                                drop(call2(s, "add", p, nidH));
+                                                drop(krH); drop(nidH); drop(s)
+                                            });
+                                            let res = match tryCall1(profDb, "run", addFn) {
+                                                Ok(pr) -> awaitResult(promiseFromHandle(pr)),
+                                                Err(e) -> Err(e),
+                                            };
+                                            dropClosure(addId); drop(addFn);
+                                            drop(res?);
+                                            removeStorageItem("localStorage", invalidateKeyOf(nid));
+                                            Ok(jsNull())
+                                        },
+                                    }
+                                }))
+                            });
+                            let cOpts = objNew();
+                            set(cOpts, "keys", keys);
+                            set(cOpts, "invite", invite);
+                            setStr(cOpts, "alias", getStr(cmdH, "alias"));
+                            setStr(cOpts, "fallback_url", manualFb);
+                            set(cOpts, "signal", abortSignalHandle(ctrlSig));
+                            set(cOpts, "stuns", stunsArr);
+                            set(cOpts, "stage", stageFn);
+                            set(cOpts, "persist", persistFn);
+                            let peerRes = connectPeerAsync(cOpts);
+                            drop(cOpts);
+                            drop(stunsArr);
+                            dropClosure(stageId); drop(stageFn);
+                            dropClosure(persistId); drop(persistFn); drop(keysForPersist);
+                            abortSignalDrop(ctrlSig);
+                            match @pendingAbortCell { Some(cur) if cur == ctrl -> pendingAbortCell <- None, _ -> () };
+                            abortControllerDrop(ctrl);
+                            let peer = peerRes?;
+                            let peerProf = get(peer, "profile");
+                            let actRes = activate(peerProf, keys, peer);
+                            drop(peerProf);
+                            match actRes {
+                                Ok(()) -> { drop(peer); Ok(()) },
+                                Err(e) -> {
+                                    match tryCall0(peer, "close") { Ok(v) -> drop(v), Err(e2) -> drop(e2) };
+                                    drop(peer);
+                                    Err(e)
+                                },
+                            }
+                        })
+                    } else if (act == "connect_legacy") {
+                        runBusyAsync(() -> match @profilesCell {
+                            None -> Ok(()),
+                            Some(profDb) -> {
+                                let nid = getStr(cmdH, "nodeId");
+                                let existing = if (strLen(nid) > 0) readStoreVal(profDb, nid)? else jsNull();
+                                let p = if (!isNullish(existing)) {
+                                    let objCtor = global("Object");
+                                    let next = objNew();
+                                    drop(call2(objCtor, "assign", next, existing));
+                                    drop(objCtor);
+                                    let a = strTrim(getStr(cmdH, "alias"));
+                                    if (strLen(a) > 0) setStr(next, "alias", a);
+                                    next
+                                } else {
+                                    let oH = fromStr(getStr(cmdH, "origin"));
+                                    let aH = fromStr(getStr(cmdH, "alias"));
+                                    let sH = fromStr(shell);
+                                    let dp = nodesDirectProfileJs(oH, aH, sH, fromBool(false));
+                                    drop(oH); drop(aH); drop(sH);
+                                    dp?
+                                };
+                                let isNew = isNullish(existing);
+                                drop(existing);
+                                defer drop(p);
+                                let pNodeId = getStr(p, "node_id");
+                                if (isNew) writeStoreVal(profDb, pNodeId, p)?;
+                                let tokIn = strTrim(getStr(cmdH, "token"));
+                                let effTok = if (strLen(tokIn) > 0) tokIn else match mapGet(secrets, pNodeId) { Some(s) -> s, None -> "" };
+                                let tH = fromStr(effTok);
+                                defer drop(tH);
+                                activate(p, tH, jsNull())
+                            },
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+
+        // Window listeners (`storage`, `keydown`) + `window.__loomNodes`
+        let win = global("window");
+        if (!isNullish(win)) {
+            let winTgt = eventTargetFromHandle(win);
+            let _ = onEvent(winTgt, "storage", ev -> {
+                let k = getStr(ev, "key");
+                if (strStartsWith(k, "loom:closed:")) {
+                    let id = strSlice(k, 12, strLen(k));
+                    let _ = mapRemove(secrets, id);
+                    let curMatch = match @currentCell {
+                        Some(cur) -> {
+                            let rt = get(cur, "runtime");
+                            let m = withHandle(get(rt, "profile"), p -> getStr(p, "node_id") == id);
+                            let sc = getStr(rt, "scope");
+                            drop(rt);
+                            if (m) Some(sc) else None
+                        },
+                        None -> None,
+                    };
+                    match curMatch {
+                        Some(scope) -> {
+                            detach();
+                            let ss = global("sessionStorage");
+                            if (!isNullish(ss)) {
+                                for sk in objKeys(ss) {
+                                    if (strStartsWith(sk, scope)) removeStorageItem("sessionStorage", sk)
+                                }
+                            };
+                            drop(ss);
+                            let _ = spawnAsync(() -> { match manage() { Ok(()) -> (), Err(e) -> { showError(e, None); drop(e) } } });
+                            ()
+                        },
+                        None -> if (@overlayOpen || match @standaloneCell { Some(_) -> true, None -> false }) {
+                            let _ = spawnAsync(() -> { match manage() { Ok(()) -> (), Err(e) -> { showError(e, None); drop(e) } } });
+                            ()
+                        },
+                    }
+                }
+            });
+            let (kdFn, _) = jsVoidClosure(args -> {
+                let e = arrGet(args, 0);
+                let key = strToLower(getStr(e, "key"));
+                if (key == "j" && (getBool(e, "ctrlKey") || getBool(e, "metaKey")) && getBool(e, "shiftKey")) {
+                    drop(call0(e, "preventDefault"));
+                    let _ = spawnAsync(() -> { match manage() { Ok(()) -> (), Err(err) -> { showError(err, None); drop(err) } } });
+                    ()
+                };
+                drop(e)
+            });
+            let evName = fromStr("keydown");
+            let capH = fromBool(true);
+            drop(call3(win, "addEventListener", evName, kdFn, capH));
+            drop(evName); drop(kdFn); drop(capH);
+
+            let apiObj = objNew();
+            let (openFn, _) = jsClosure(_ -> Ok(promiseFromAsync(() -> { manage()?; Ok(jsNull()) })));
+            let (isOpenFn, _) = jsClosure(_ -> {
+                let open = @overlayOpen || (match @currentCell { None -> true, Some(_) -> false } && match @standaloneCell { Some(_) -> true, None -> false });
+                Ok(fromBool(open))
+            });
+            let (getStFn, _) = jsClosure(_ -> Ok(valueToJsHandle(snapVal())));
+            let (dispFn, _) = jsClosure(args -> {
+                let cmd = arrGet(args, 0);
+                Ok(promiseFromAsync(() -> { defer drop(cmd); (@handleActionCell)(cmd)?; Ok(jsNull()) }))
+            });
+            set(apiObj, "open", openFn);
+            set(apiObj, "isOpen", isOpenFn);
+            set(apiObj, "getState", getStFn);
+            set(apiObj, "dispatch", dispFn);
+            set(win, "__loomNodes", apiObj);
+            drop(openFn); drop(isOpenFn); drop(getStFn); drop(dispFn); drop(apiObj)
+        };
+        drop(win);
+
+        // Cold-start boot sequence
+        let profDb = makeLocalStoreInstance("loom_profiles_v2", None)?;
+        profilesCell <- Some(profDb);
+        match getStorageItem("localStorage", "loom:migration:v2") {
+            None -> setStorageItem("localStorage", "loom:migration:v2", "quarantined"),
+            Some(s) if strLen(s) == 0 -> setStorageItem("localStorage", "loom:migration:v2", "quarantined"),
+            _ -> (),
+        };
+        let sessSelectedOpt = getStorageItem("sessionStorage", activeKey);
+        let rowsH = refreshRows()?;
+        defer drop(rowsH);
+        let durableSel = cell (match getStorageItem("localStorage", activeKey) { Some(s) -> s, None -> "" });
+        if (strLen(@durableSel) == 0) {
+            match readStoreVal(profDb, activeProfileKey) {
+                Ok(v) -> {
+                    if (typeofVal(v) == "string") durableSel <- toStr(v);
+                    drop(v)
+                },
+                Err(e) -> drop(e),
+            }
+        };
+        let keyReadyMap: Map String Bool = mapNew();
+        let rn = arrLen(rowsH);
+        let ri = cell 0;
+        while (@ri < rn) {
+            let p = arrGet(rowsH, @ri);
+            if (isPairedJs(p)) {
+                let kRes = readStoreVal(profDb, keyRefOf(p));
+                let ok = match kRes {
+                    Ok(k) -> {
+                        let b = !isNullish(k)
+                            && withHandle(get(k, "signing"), x -> !isNullish(x))
+                            && withHandle(get(k, "decrypt"), x -> !isNullish(x));
+                        drop(k);
+                        b
+                    },
+                    Err(e) -> { drop(e); false },
+                };
+                mapInsert(keyReadyMap, getStr(p, "node_id"), ok)
+            };
+            drop(p);
+            ri <- @ri + 1
+        };
+        let csOpts = objNew();
+        setStr(csOpts, "mode", mode);
+        setBool(csOpts, "embedded", embedded);
+        match sessSelectedOpt {
+            Some(s) -> setStr(csOpts, "sessionSelected", s),
+            None -> set(csOpts, "sessionSelected", jsNull()),
+        };
+        setStr(csOpts, "durableSelected", @durableSel);
+        set(csOpts, "rows", rowsH);
+        let (hasKeysFn, hasKeysId) = jsClosure(args -> {
+            let p = arrGet(args, 0);
+            let nid = getStr(p, "node_id");
+            drop(p);
+            let ready = match mapGet(keyReadyMap, nid) { Some(true) -> true, _ -> false };
+            Ok(fromBool(ready))
+        });
+        set(csOpts, "hasPairedKeys", hasKeysFn);
+        let coldTarget = nodesSelectColdStartJs(csOpts)?;
+        dropClosure(hasKeysId);
+        drop(hasKeysFn);
+        drop(csOpts);
+
+        if (!isNullish(coldTarget)) {
+            defer drop(coldTarget);
+            match activateBg(coldTarget, false) {
+                Ok(()) -> Ok(jsNull()),
+                Err(err) -> { showError(err, Some(coldTarget)); drop(err); Ok(jsNull()) },
+            }
+        } else {
+            drop(coldTarget);
+            let booted = cell false;
+            if (embedded && match sessSelectedOpt { None -> true, Some(_) -> false }) {
+                let localIdCell = cell "";
+                let succIdCell: Cell (Option ClosureId) = cell None;
+                let (embFn, embId) = jsVoidClosure(args -> {
+                    let s = arrGet(args, 0);
+                    let embK = fromStr("embedded");
+                    let r = call1(s, "get", embK);
+                    let sO = dupHandle(s);
+                    let rO = dupHandle(r);
+                    let (onS, sid) = jsVoidClosure(_ -> {
+                        let cur = get(rO, "result");
+                        if (!isNullish(cur) && strLen(toStr(cur)) > 0) {
+                            localIdCell <- toStr(cur)
+                        } else {
+                            let shH = fromStr(shell);
+                            let alH = fromStr(webMsgJs("local_loom", ""));
+                            let eH = fromBool(true);
+                            match nodesDirectProfileJs(shH, alH, shH, eH) {
+                                Ok(dp) -> {
+                                    let nid = getStr(dp, "node_id");
+                                    localIdCell <- nid;
+                                    let nidH = fromStr(nid);
+                                    let embK2 = fromStr("embedded");
+                                    drop(call2(sO, "put", dp, nidH));
+                                    drop(call2(sO, "put", nidH, embK2));
+                                    drop(nidH); drop(embK2); drop(dp)
+                                },
+                                Err(e) -> drop(e),
+                            };
+                            drop(shH); drop(alH); drop(eH)
+                        };
+                        drop(cur);
+                        drop(sO);
+                        drop(rO)
+                    });
+                    succIdCell <- Some(sid);
+                    set(r, "onsuccess", onS);
+                    drop(onS);
+                    drop(embK);
+                    drop(r);
+                    drop(s)
+                });
+                let embPr = {
+                    defer {
+                        dropClosure(embId);
+                        match @succIdCell { Some(id) -> dropClosure(id), None -> () };
+                        drop(embFn)
+                    };
+                    tryCall1(profDb, "run", embFn)
+                }?;
+                let v = awaitResult(promiseFromHandle(embPr))?;
+                drop(v);
+                if (strLen(@localIdCell) > 0) {
+                    let p = readStoreVal(profDb, @localIdCell)?;
+                    if (!isNullish(p)) {
+                        defer drop(p);
+                        booted <- true;
+                        match activateBg(p, false) {
+                            Ok(()) -> (),
+                            Err(err) -> { showError(err, Some(p)); drop(err) },
+                        }
+                    } else {
+                        drop(p)
+                    }
+                }
+            };
+            if (!@booted) manage()?;
+            Ok(jsNull())
+        }
+    })
+}

@@ -17,7 +17,7 @@ for (const browser of [chromium, webkit])
     async (t) => {
       const assets = new Map([
         ...(await Promise.all(
-          ["pair.mjs", "nodes.mjs", "p2p.js"].map(async (name) => [
+          ["js_bridge.mjs", "pair.mjs", "nodes.mjs", "p2p.js"].map(async (name) => [
             "/" + name,
             { type: "text/javascript", body: await readFile(new URL("../ui/web/" + name, import.meta.url)) },
           ]),
