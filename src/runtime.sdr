@@ -21,7 +21,8 @@ use std.map.{Map, mapClear, mapContains, mapEntries, mapGet, mapInsert, mapLen, 
 use std.str.{intToStr, strContains, strStartsWith, strTrim}
 use std.vec.{vecLen, vecNew, vecPush, vecToList}
 use sys.fs.{fileExists, removeDirAll, removeFile}
-use sys.proc.{Child, Pipe, SigKill, SigTerm, childPid, childSignal, childWaitTimeout, pipeClose, pipeWrite}
+use sys.io.{eprintLn}
+use sys.proc.{Child, Exited, Pipe, SigKill, SigTerm, Signaled, childPid, childSignal, childTryWait, childWaitTimeout, pipeClose, pipeWrite}
 use sys.time.{monotonicMs, nowMs, sleepMs}
 use vault.redact.{redactActiveSecrets}
 use json_sdr.{stringify as jsonStringify}
@@ -32,8 +33,9 @@ pub use types.{PersistentProtocol, ProtoAgyAcp, ProtoClaudeStream, ProtoPiRpc, P
 use types.{normalizeSpaceId, routerSessionIdForSpace}
 use steer_queue_kernel.{filterValidSteerHints, mergeValidSeedSteerSeqs, removeFirstByKey, takeMatchingSteerSeq}
 use util.{compactTextWith, sortBy}
+pub use shim.{awakeMs}
 use shim.{
-    ActiveTurnCtx, ShimCtx, ShimSteerEntry, UnixStream, mapActiveTurn, saveShimCtx, shimCancel,
+    ActiveTurnCtx, ShimCtx, ShimSteerEntry, UnixStream, loadShimMeta, mapActiveTurn, saveShimCtx, shimCancel,
     WriteFailure, WriteNotSent, shimStatus, shimWriteStdinChecked, unixClose, unixShutdown, writeFailureText,
 }
 
@@ -176,10 +178,21 @@ pub data PersistentHandle {
     stderrBox: MVar String,
     lineCh: Chan PersistentReadMsg,
     state: MVar PersistentState,
+    // Holds `awakeMs()` ticks (pauses during system sleep on Darwin & Linux).
     lastActivityMonoMs: AtomicInt,
     // Some protocols acknowledge queued input even when inference is hung.
-    // Keep the model's clock independent of transport and steering traffic.
+    // Keep the model's awake-time clock independent of transport and steering traffic.
     modelProgressMonoMs: Option AtomicInt,
+    // Wall-clock (`nowMs()`) and awake-clock (`awakeMs()`) telemetry for stall/EOF diagnostics.
+    lastActivityWallMs: AtomicInt,
+    lastConsumedWallMs: AtomicInt,
+    lastConsumedAwakeMs: AtomicInt,
+    turnStartedWallMs: AtomicInt,
+    turnStartedAwakeMs: AtomicInt,
+    // Count of stdout frames pushed by reader threads but not yet consumed by the turn/RPC loop.
+    bufferedFrames: AtomicInt,
+    // Concise label of the last consumed protocol event type (never raw payload/secrets).
+    lastEventType: MVar String,
     latestOffset: AtomicInt,
     lastConsumedOffset: AtomicInt,
     savedOffset: AtomicInt,
@@ -274,6 +287,64 @@ pub def lifecycleStallKind(lc: HandleLifecycle): HandleStallKind = match lc {
     HandleClosed { stallKind, aborted: _ } -> stallKind,
     _ -> NoStall,
 }
+
+/// Result of evaluating a persistent handle's awake-time liveness watchdog.
+pub data WatchdogDecision {
+    WdKeep,
+    WdClose,
+    WdIdleExpire,
+    WdStall(HandleStallKind),
+} : Eq
+
+/// Clamp a wall-vs-awake elapsed difference to `>= 0` (estimating host sleep duration).
+pub verified def computeSleepGapMs(wallElapsedMs: Int, awakeElapsedMs: Int): Int
+    ensures res -> res >= 0
+        && (wallElapsedMs <= awakeElapsedMs ==> res == 0)
+        && (wallElapsedMs > awakeElapsedMs && awakeElapsedMs >= 0 ==> res == wallElapsedMs - awakeElapsedMs)
+=
+    if (awakeElapsedMs < 0) {
+        if (wallElapsedMs > 0) wallElapsedMs else 0
+    } else if (wallElapsedMs > awakeElapsedMs) {
+        wallElapsedMs - awakeElapsedMs
+    } else {
+        0
+    }
+
+/// Pure watchdog evaluation separating sleep-pausing liveness (`currentAwakeMs`) from
+/// idle TTL reaping (`currentMonoMs`), and deferring stalls while `bufferedFrames > 0`
+/// so already-buffered stdout frames are always consumed after wake first.
+pub verified def evalPersistentWatchdog(
+    isClosed: Bool,
+    isBusy: Bool,
+    idleTtlMs: Int,
+    lastUsedMonoMs: Int,
+    openToolCalls: Int,
+    activeSubagents: Int,
+    bufferedFrames: Int,
+    lastActAwakeMs: Int,
+    progressAwakeMs: Int,
+    stallLimitMs: Int,
+    openToolStallLimitMs: Int,
+    currentAwakeMs: Int,
+    currentMonoMs: Int
+): WatchdogDecision
+    ensures res ->
+        (isClosed ==> match res { WdClose -> true, _ -> false })
+        && ((!isClosed && isBusy && bufferedFrames > 0) ==> match res { WdKeep -> true, _ -> false })
+=
+    if (isClosed) {
+        WdClose
+    } else if (!isBusy && idleTtlMs > 0 && lastUsedMonoMs > 0 && currentMonoMs >= lastUsedMonoMs && (currentMonoMs - lastUsedMonoMs) >= idleTtlMs) {
+        WdIdleExpire
+    } else if (isBusy && bufferedFrames > 0) {
+        WdKeep
+    } else if (isBusy && openToolCalls > 0 && activeSubagents <= 0 && openToolStallLimitMs > 0 && lastActAwakeMs > 0 && currentAwakeMs >= lastActAwakeMs && (currentAwakeMs - lastActAwakeMs) >= openToolStallLimitMs) {
+        WdStall(OpenToolStall)
+    } else if (isBusy && openToolCalls <= 0 && activeSubagents <= 0 && stallLimitMs > 0 && progressAwakeMs > 0 && currentAwakeMs >= progressAwakeMs && (currentAwakeMs - progressAwakeMs) >= stallLimitMs) {
+        WdStall(IdleTurnStall)
+    } else {
+        WdKeep
+    }
 
 /// Construct an initial `PersistentState` bundle for a newly spawned or reattached handle.
 pub def newPersistentState(
@@ -1487,13 +1558,19 @@ pub def requeueTaskPendingInputs(hub: RuntimeHub, taskId: String, msgs: List Str
 pub def markHubExternalReaper(hub: RuntimeHub): Void =
     atomicStore(hub.externalReaper, 1)
 
-/// Non-blocking sweep of registered subprocess deadlines.
-pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
+/// Non-blocking sweep of registered subprocess deadlines separating awake-time sliding
+/// inactivity deadlines (`currentAwakeMs`) from fixed monotonic deadlines (`currentMonoMs`).
+pub def reapExpiredChildDeadlinesAt(hub: RuntimeHub, currentAwakeMs: Int, currentMonoMs: Int): Int = {
     let (toTerm, toKill) = actorAsk(hub.stateActor, (st: HubState) -> {
         let termRev: Cell (List (DeadlineTarget, AtomicInt)) = cell Nil;
         let killRev: Cell (List DeadlineTarget) = cell Nil;
         forEach(mapEntries(st.childDeadlines), (pair: (String, ChildDeadline)) -> match pair {
-            (k, d) ->
+            (k, d) -> {
+                let isSliding = match d.activityMonoMs {
+                    Some(_) if (d.inactivityTimeoutMs > 0) -> true,
+                    _ -> false,
+                };
+                let nowTick = if (isSliding) currentAwakeMs else currentMonoMs;
                 if (d.sigTermSentAtMs == 0) {
                     let effDeadline = match d.activityMonoMs {
                         Some(actAtom) if (d.inactivityTimeoutMs > 0) -> {
@@ -1503,15 +1580,16 @@ pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
                         },
                         _ -> atomicLoad(d.deadlineMonoMs),
                     };
-                    if (currentMonoMs >= effDeadline) {
+                    if (nowTick >= effDeadline) {
                         termRev <- Cons((d.target, d.timedOutFlag), @termRev);
-                        mapInsert(st.childDeadlines, k, ChildDeadline { ..d, sigTermSentAtMs: currentMonoMs })
+                        mapInsert(st.childDeadlines, k, ChildDeadline { ..d, sigTermSentAtMs: nowTick })
                     }
-                } else if (currentMonoMs - d.sigTermSentAtMs >= 1000) {
+                } else if (nowTick - d.sigTermSentAtMs >= 1000) {
                     killRev <- Cons(d.target, @killRev);
                     let _ = mapRemove(st.childDeadlines, k);
                     ()
-                },
+                }
+            },
         });
         (listRev(@termRev), listRev(@killRev))
     });
@@ -1545,6 +1623,10 @@ pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentMonoMs: Int): Int = {
     @signaled
 }
 
+/// Non-blocking sweep of registered subprocess deadlines (uses `currentAwakeMs` for both clock domains).
+pub def reapExpiredChildDeadlines(hub: RuntimeHub, currentAwakeMs: Int): Int =
+    reapExpiredChildDeadlinesAt(hub, currentAwakeMs, currentAwakeMs)
+
 /// Count currently registered subprocess deadlines (for tests and diagnostics).
 pub def activeChildDeadlineCount(hub: RuntimeHub): Int =
     actorAsk(hub.stateActor, (st: HubState) -> mapLen(st.childDeadlines))
@@ -1562,7 +1644,8 @@ def ensureStandaloneReaperRunning(hub: RuntimeHub): Void = {
                     let sleepInterval = if (activeVersionWaiterCount(hub) > 0) 50 else 250;
                     sleepMs(sleepInterval);
                     let mNow = monotonicMs();
-                    let _ = reapExpiredChildDeadlines(hub, mNow);
+                    let aNow = awakeMs();
+                    let _ = reapExpiredChildDeadlinesAt(hub, aNow, mNow);
                     let _ = reapExpiredVersionWaiters(hub, mNow);
                     if (activeChildDeadlineCount(hub) == 0 && activeVersionWaiterCount(hub) == 0) {
                         let _ = mvarTake(hub.lazyReaperLock);
@@ -1608,7 +1691,7 @@ def registerSlidingTargetDeadline(
     timedOutFlag: AtomicInt
 ): Void = {
     if (inactivityTimeoutMs > 0) {
-        let now = monotonicMs();
+        let now = awakeMs();
         let act = atomicLoad(activityMonoMs);
         let initBase = if (act > 0) act + inactivityTimeoutMs else now + inactivityTimeoutMs;
         actorAsk(hub.stateActor, (st: HubState) -> mapInsert(st.childDeadlines, key, ChildDeadline {
@@ -3526,12 +3609,136 @@ pub def detachPersistentHandle(h: PersistentHandle): Void = match h.transport {
     },
 }
 
-def disposePersistentHandleWithStall(h: PersistentHandle, stallKind: HandleStallKind): Void = {
+/// Record a concise label for the last consumed protocol event (used in stall diagnostics).
+pub def recordPersistentEventType(h: PersistentHandle, evType: String): Void = {
+    let clean = compactTextWith(strTrim(evType), 48, "", true);
+    let _ = mvarTake(h.lastEventType);
+    mvarPut(h.lastEventType, clean)
+}
+
+/// Mark one stdout line as buffered into `h.lineCh` before the turn/RPC loop consumes it.
+pub def markPersistentLineBuffered(h: PersistentHandle): Void = {
+    let _ = atomicAdd(h.bufferedFrames, 1);
+    ()
+}
+
+/// Mark one buffered stdout line as consumed by the turn/RPC loop (clamped at 0).
+pub def markPersistentLineConsumed(h: PersistentHandle): Void = {
+    let prev = atomicAdd(h.bufferedFrames, -1);
+    if (prev <= 0) {
+        atomicStore(h.bufferedFrames, 0)
+    }
+}
+
+def persistentProtocolName(p: PersistentProtocol): String = match p {
+    ProtoAgyAcp -> "agy_acp",
+    ProtoGrokAcp -> "grok_acp",
+    ProtoOpencodeAcp -> "opencode_acp",
+    ProtoDshAcp -> "dsh_acp",
+    ProtoClaudeStream -> "claude_stream",
+    ProtoPiRpc -> "pi_rpc",
+    ProtoCodexAppServer -> "codex_app_server",
+}
+
+def stallKindName(k: HandleStallKind): String = match k {
+    NoStall -> "none",
+    IdleTurnStall -> "idle_turn_stall",
+    OpenToolStall -> "open_tool_stall",
+}
+
+/// Build a bounded, secret-redacted diagnostic summary for a stalled `PersistentHandle`
+/// before cleanup removes `acp.log` and runner files.
+pub def buildStallDiagnosticSummary(
+    h: PersistentHandle,
+    stallKind: HandleStallKind,
+    nowAwakeMs: Int,
+    nowWallMs: Int
+): String = {
+    let snap = mvarRead(h.state);
+    let lastActAwake = atomicLoad(h.lastActivityMonoMs);
+    let lastActWall = atomicLoad(h.lastActivityWallMs);
+    let lastConsWall = atomicLoad(h.lastConsumedWallMs);
+    let lastConsAwake = atomicLoad(h.lastConsumedAwakeMs);
+    let turnStartAwake = atomicLoad(h.turnStartedAwakeMs);
+    let turnStartWall = atomicLoad(h.turnStartedWallMs);
+    let progAwake = match h.modelProgressMonoMs {
+        Some(clock) -> atomicLoad(clock),
+        None -> lastActAwake,
+    };
+    let awakeSinceAct = if (lastActAwake > 0 && nowAwakeMs >= lastActAwake) nowAwakeMs - lastActAwake else 0;
+    let awakeSinceProg = if (progAwake > 0 && nowAwakeMs >= progAwake) nowAwakeMs - progAwake else 0;
+    let awakeSinceCons = if (lastConsAwake > 0 && nowAwakeMs >= lastConsAwake) nowAwakeMs - lastConsAwake else 0;
+    let wallSinceAct = if (lastActWall > 0 && nowWallMs >= lastActWall) nowWallMs - lastActWall else 0;
+    let wallSinceTurn = if (turnStartWall > 0 && nowWallMs >= turnStartWall) nowWallMs - turnStartWall else 0;
+    let awakeSinceTurn = if (turnStartAwake > 0 && nowAwakeMs >= turnStartAwake) nowAwakeMs - turnStartAwake else 0;
+    let sleepGapMs = if (lastActWall > 0 && lastActAwake > 0) {
+        computeSleepGapMs(wallSinceAct, awakeSinceAct)
+    } else {
+        computeSleepGapMs(wallSinceTurn, awakeSinceTurn)
+    };
+    let (pid, procState) = match h.transport {
+        DirectTransport { child, stdinPipe: _ } -> {
+            let p = childPid(child);
+            let st = match childTryWait(child) {
+                Ok(Some(Exited(code))) -> "alive=false exit=" + intToStr(code) + " sig=0",
+                Ok(Some(Signaled(sig))) -> "alive=false exit=-1 sig=" + intToStr(sig),
+                Ok(None) -> "alive=true exit=none sig=0",
+                Err(_) -> "alive=unknown exit=none sig=0",
+            };
+            (p, st)
+        },
+        ShimTransport(info) -> match loadShimMeta(info.metaPath) {
+            Some(m) -> (
+                if (m.childPid > 0) m.childPid else info.childPid,
+                "alive=" + (if (m.alive) "true" else "false")
+                    + " exit=" + intToStr(m.exitCode)
+                    + " sig=" + intToStr(m.signal)
+            ),
+            None -> (info.childPid, "alive=unknown exit=none sig=0"),
+        },
+    };
+    let lastEv = strTrim(mvarRead(h.lastEventType));
+    let evLabel = if (lastEv != "") lastEv else "none";
+    let errRaw = compactTextWith(redactActiveSecrets(mvarRead(h.stderrBox)), 240, "...", true);
+    let errPart = if (errRaw != "") " stderr=\"" + errRaw + "\"" else "";
+    let raw = "[stall-diag] key=" + h.key
+        + " proto=" + persistentProtocolName(h.protocol)
+        + " kind=" + stallKindName(stallKind)
+        + " pid=" + intToStr(pid)
+        + " " + procState
+        + " last_ev=" + evLabel
+        + " open_tools=" + intToStr(snap.openToolCalls)
+        + " active_sub=" + intToStr(snap.activeSubagents)
+        + " buf=" + intToStr(atomicLoad(h.bufferedFrames))
+        + " off_read=" + intToStr(atomicLoad(h.latestOffset))
+        + " off_cons=" + intToStr(atomicLoad(h.lastConsumedOffset))
+        + " off_saved=" + intToStr(atomicLoad(h.savedOffset))
+        + " last_read_wall=" + intToStr(lastActWall)
+        + " last_cons_wall=" + intToStr(lastConsWall)
+        + " awake_since_act=" + intToStr(awakeSinceAct) + "ms"
+        + " awake_since_prog=" + intToStr(awakeSinceProg) + "ms"
+        + " awake_since_cons=" + intToStr(awakeSinceCons) + "ms"
+        + " wall_since_act=" + intToStr(wallSinceAct) + "ms"
+        + " sleep_gap=" + intToStr(sleepGapMs) + "ms"
+        + errPart;
+    compactTextWith(redactActiveSecrets(raw), 1024, "...", true)
+}
+
+def disposePersistentHandleWithStallAt(
+    h: PersistentHandle,
+    stallKind: HandleStallKind,
+    nowAwakeMs: Int,
+    nowWallMs: Int
+): Void = {
     let (alreadyDisposed, wasDetached) = withPersistentState(h, (s: PersistentState) -> {
         let (nextLc, _, detached) = lifecycleClose(s.lifecycle, stallKind);
         (PersistentState { ..s, lifecycle: nextLc, disposalClaimed: true }, (s.disposalClaimed, detached))
     });
     if (!alreadyDisposed) {
+        match stallKind {
+            NoStall -> (),
+            _ -> eprintLn(buildStallDiagnosticSummary(h, stallKind, nowAwakeMs, nowWallMs)),
+        };
         match h.transport {
             DirectTransport { child, stdinPipe } -> {
                 let _ = mvarTake(h.stdinLock);
@@ -3582,7 +3789,7 @@ def disposePersistentHandleWithStall(h: PersistentHandle, stallKind: HandleStall
 
 /// Terminate a persistent CLI subprocess cleanly, close stdin/shim, reap process group, and remove temp files.
 pub def disposePersistentHandle(h: PersistentHandle): Void =
-    disposePersistentHandleWithStall(h, NoStall)
+    disposePersistentHandleWithStallAt(h, NoStall, awakeMs(), nowMs())
 
 /// Remove and dispose the persistent CLI session registered under `key` (returns `true` if one existed).
 pub def disposePersistentSession(hub: RuntimeHub, key: String): Bool =
@@ -3624,14 +3831,20 @@ pub def closeAllPersistentSessions(hub: RuntimeHub): Void = {
 }
 
 def armPersistentClocks(h: PersistentHandle): Void = {
-    let now = monotonicMs();
-    atomicStore(h.lastActivityMonoMs, now);
-    match h.modelProgressMonoMs { Some(clock) -> atomicStore(clock, now), None -> () }
+    let nowAwake = awakeMs();
+    let nowWall = nowMs();
+    atomicStore(h.lastActivityMonoMs, nowAwake);
+    atomicStore(h.lastActivityWallMs, nowWall);
+    atomicStore(h.turnStartedAwakeMs, nowAwake);
+    atomicStore(h.turnStartedWallMs, nowWall);
+    match h.modelProgressMonoMs { Some(clock) -> atomicStore(clock, nowAwake), None -> () }
 }
 
 /// Mark the start of a fresh active turn on `h`, arming the stall watchdog and clearing prior steer/abort state.
 pub def markPersistentTurnStart(h: PersistentHandle): Void = {
     armPersistentClocks(h);
+    atomicStore(h.bufferedFrames, 0);
+    recordPersistentEventType(h, "turn_start");
     updatePersistentState(h, (s: PersistentState) -> PersistentState {
         ..s,
         lifecycle: lifecycleStartTurn(s.lifecycle),
@@ -3646,6 +3859,7 @@ pub def markPersistentTurnStart(h: PersistentHandle): Void = {
 /// Mark the start of a re-attached turn on `h`, preserving restored steers/turn ID while arming liveness.
 pub def markPersistentTurnReattachStart(h: PersistentHandle): Void = {
     armPersistentClocks(h);
+    recordPersistentEventType(h, "turn_reattach");
     updatePersistentState(h, (s: PersistentState) -> PersistentState {
         ..s,
         lifecycle: lifecycleStartTurn(s.lifecycle),
@@ -3654,21 +3868,24 @@ pub def markPersistentTurnReattachStart(h: PersistentHandle): Void = {
 
 /// Mark the end of an active turn on `h`, refreshing `lastUsedMonoMs` for idle TTL reaping.
 pub def markPersistentTurnEnd(h: PersistentHandle): Void = {
-    let now = monotonicMs();
-    atomicStore(h.lastActivityMonoMs, now);
+    let nowAwake = awakeMs();
+    let nowMono = monotonicMs();
+    atomicStore(h.lastActivityMonoMs, nowAwake);
+    atomicStore(h.lastActivityWallMs, nowMs());
     updatePersistentState(h, (s: PersistentState) -> PersistentState {
         ..s,
         lifecycle: lifecycleEndTurn(s.lifecycle),
         openToolCalls: 0,
         activeSubagents: 0,
-        lastUsedMonoMs: now,
+        lastUsedMonoMs: nowMono,
         activeTurnId: "",
     })
 }
 
 /// Record streaming activity on `h` to reset the silent-hang stall watchdog.
 pub def touchPersistentActivity(h: PersistentHandle): Void = {
-    atomicStore(h.lastActivityMonoMs, monotonicMs());
+    atomicStore(h.lastActivityMonoMs, awakeMs());
+    atomicStore(h.lastActivityWallMs, nowMs());
     updatePersistentState(h, (s: PersistentState) -> PersistentState {
         ..s,
         lifecycle: lifecycleClearToolNudged(s.lifecycle),
@@ -3679,13 +3896,14 @@ pub def touchPersistentActivity(h: PersistentHandle): Void = {
 /// (independent of transport heartbeats, steer acknowledgements, or upstream retry noise).
 pub def touchPersistentModelProgress(h: PersistentHandle): Void =
     match h.modelProgressMonoMs {
-        Some(clock) -> atomicStore(clock, monotonicMs()),
+        Some(clock) -> atomicStore(clock, awakeMs()),
         None -> (),
     }
 
 /// Increment active foreground tool call count on `h` (disarms stall watchdog while a tool runs).
 pub def incPersistentOpenCalls(h: PersistentHandle): Void = {
-    atomicStore(h.lastActivityMonoMs, monotonicMs());
+    atomicStore(h.lastActivityMonoMs, awakeMs());
+    atomicStore(h.lastActivityWallMs, nowMs());
     updatePersistentState(h, (s: PersistentState) -> PersistentState {
         ..s,
         lifecycle: lifecycleClearToolNudged(s.lifecycle),
@@ -3695,7 +3913,8 @@ pub def incPersistentOpenCalls(h: PersistentHandle): Void = {
 
 /// Decrement active foreground tool call count on `h` (clamped at 0).
 pub def decPersistentOpenCalls(h: PersistentHandle): Void = {
-    atomicStore(h.lastActivityMonoMs, monotonicMs());
+    atomicStore(h.lastActivityMonoMs, awakeMs());
+    atomicStore(h.lastActivityWallMs, nowMs());
     updatePersistentState(h, (s: PersistentState) -> PersistentState {
         ..s,
         lifecycle: lifecycleClearToolNudged(s.lifecycle),
@@ -3958,8 +4177,9 @@ pub def abortPersistentSession(hub: RuntimeHub, key: String): Bool =
 /// Bound silent inference by the same interval used for Router watchdog alerts.
 pub def routerStaleLimitMs(limitMs: Int): Int = if (limitMs < 180000) limitMs else 180000
 
-/// Sweep persistent CLI sessions for closed handles, idle TTL expiration, or hung silent turns.
-pub def reapPersistentSessions(hub: RuntimeHub, currentMonoMs: Int): Int = {
+/// Sweep persistent CLI sessions for closed handles, idle TTL expiration (`currentMonoMs`),
+/// or hung silent turns (`currentAwakeMs`). Defers stall reaping while buffered stdout frames remain.
+pub def reapPersistentSessionsAt(hub: RuntimeHub, currentAwakeMs: Int, currentMonoMs: Int): Int = {
     let toDispose = actorAsk(hub.stateActor, (st: HubState) -> {
         let out = vecNew();
         forEach(mapEntries(st.persistentSessions), (pair: (String, PersistentHandle)) -> match pair {
@@ -3968,26 +4188,55 @@ pub def reapPersistentSessions(hub: RuntimeHub, currentMonoMs: Int): Int = {
                 let isClosed = lifecycleIsClosed(snap.lifecycle);
                 let isBusy = lifecycleIsBusy(snap.lifecycle);
                 let lastAct = atomicLoad(h.lastActivityMonoMs);
-                let idleExpired = !isBusy && h.idleTtlMs > 0 && snap.lastUsedMonoMs > 0 && (currentMonoMs - snap.lastUsedMonoMs) >= h.idleTtlMs;
                 let (progress, limit) = match h.modelProgressMonoMs {
                     Some(clock) -> (atomicLoad(clock), routerStaleLimitMs(h.stallTimeoutMs)),
                     None -> (lastAct, h.stallTimeoutMs),
                 };
-                let stalled = isBusy && snap.openToolCalls <= 0 && snap.activeSubagents <= 0
-                    && limit > 0 && progress > 0 && currentMonoMs - progress >= limit;
-                let toolStalled = isBusy && snap.openToolCalls > 0 && snap.activeSubagents <= 0 && h.openToolStallTimeoutMs > 0 && lastAct > 0 && (currentMonoMs - lastAct) >= h.openToolStallTimeoutMs;
-                if (isClosed || idleExpired || stalled || toolStalled) {
-                    let stallKind = if (toolStalled) OpenToolStall else if (stalled) IdleTurnStall else NoStall;
-                    let _ = mapRemove(st.persistentSessions, k);
-                    vecPush(out, (h, stallKind))
+                let decision = evalPersistentWatchdog(
+                    isClosed,
+                    isBusy,
+                    h.idleTtlMs,
+                    snap.lastUsedMonoMs,
+                    snap.openToolCalls,
+                    snap.activeSubagents,
+                    atomicLoad(h.bufferedFrames),
+                    lastAct,
+                    progress,
+                    limit,
+                    h.openToolStallTimeoutMs,
+                    currentAwakeMs,
+                    currentMonoMs
+                );
+                match decision {
+                    WdKeep -> (),
+                    WdClose -> {
+                        let _ = mapRemove(st.persistentSessions, k);
+                        vecPush(out, (h, NoStall))
+                    },
+                    WdIdleExpire -> {
+                        let _ = mapRemove(st.persistentSessions, k);
+                        vecPush(out, (h, NoStall))
+                    },
+                    WdStall(stallKind) -> {
+                        let _ = mapRemove(st.persistentSessions, k);
+                        vecPush(out, (h, stallKind))
+                    },
                 }
             },
         });
         vecToList(out)
     });
+    let wallNow = match toDispose {
+        Nil -> 0,
+        Cons(_, _) -> nowMs(),
+    };
     listFold(toDispose, 0, (count: Int, pair: (PersistentHandle, HandleStallKind)) -> {
         let (h, stallKind) = pair;
-        disposePersistentHandleWithStall(h, stallKind);
+        disposePersistentHandleWithStallAt(h, stallKind, currentAwakeMs, wallNow);
         count + 1
     })
 }
+
+/// Sweep persistent CLI sessions using `currentAwakeMs` for stall watchdogs and `monotonicMs()` for idle TTL.
+pub def reapPersistentSessions(hub: RuntimeHub, currentAwakeMs: Int): Int =
+    reapPersistentSessionsAt(hub, currentAwakeMs, monotonicMs())
