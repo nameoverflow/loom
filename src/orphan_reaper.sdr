@@ -1,0 +1,466 @@
+/// Full-lifecycle orphan process reaper (`orphan_reaper`):
+/// - Thin OS glue driven by `orphan_reaper_kernel` (single source of truth).
+/// - On Task terminal states (`done` / `failed` / `cancelled`), after the worker's
+///   process group (`-pgid`) has been terminated, scans for escaped `PPID=1` orphan
+///   grandchildren carrying the exact environment entry `LOOM_TASK_ID=<tid>`.
+/// - Protects `pid <= 1`, `selfPid`, `loomdPid`, and all live `bg_job` PIDs/PGIDs.
+/// - Reaps matched orphans via strict two-phase escalation: `SIGTERM -> grace -> SIGKILL`,
+///   repeating up to `maxPasses` (default 2) to catch multi-level `setsid()` chains.
+
+use std.control.{forEach}
+use std.list.{listAny, listAppend, listFilter, listLen, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strJoin, strSplitChar, strTrim}
+use sys.fs.{isDir, readDir, readFile}
+use sys.proc.{Exited, Output, cmdOwnGroup, command, runTimeout}
+use sys.time.{monotonicMs, sleepMs}
+use types.*
+use util.{stripSidraThreadEnv}
+use shim.{currentPid}
+use orphan_reaper_kernel.{nextReapSignalCode, shouldReapOrphanPid, shouldTriggerTaskReap}
+
+extern "kill" def c_orphan_kill(pid: Int32, sig: Int32): Int32
+
+/// Summary of an orphan reaper sweep for diagnostics and regression tests.
+pub data OrphanReapReport {
+    matchedPids: List Int,
+    termSentPids: List Int,
+    killSentPids: List Int,
+    remainingPids: List Int,
+} : Eq
+
+/// Return an empty `OrphanReapReport`.
+pub def emptyOrphanReapReport(): OrphanReapReport = OrphanReapReport {
+    matchedPids: Nil,
+    termSentPids: Nil,
+    killSentPids: Nil,
+    remainingPids: Nil,
+}
+
+/// Map `TaskStatus` to the integer code used by `task_lifecycle_kernel` (`0..5`).
+pub def taskStatusCode(st: TaskStatus): Int = match st {
+    TaskRunning -> 0,
+    TaskWaiting(_) -> 1,
+    TaskNeedsInput(_) -> 2,
+    TaskDone -> 3,
+    TaskFailed(_) -> 4,
+    TaskCancelled -> 5,
+}
+
+/// Validate that `taskId` is safe to match as an exact `LOOM_TASK_ID=<tid>` token.
+pub def isValidTaskIdForReap(taskId: String): Bool = {
+    let tid = strTrim(taskId);
+    let n = strLen(tid);
+    if (n == 0) {
+        false
+    } else {
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let b = strByteAt(tid, @i) & 255;
+            if (b <= 32 || b == 61 || b == 127) {
+                ok <- false
+            };
+            i <- @i + 1
+        };
+        @ok
+    }
+}
+
+def isAsciiSpace(b: Int): Bool =
+    b == 32 || b == 9 || b == 13 || b == 10
+
+/// Check whether `haystack` (macOS `ps -Eww` output line) contains the exact
+/// whitespace-delimited token `<key>=<value>`.
+/// Rejects prefixes (`LOOM_TASK_ID=foo` vs `LOOM_TASK_ID=foobar`) and quoted
+/// JSON substrings (`"LOOM_TASK_ID=foo"`).
+pub def hasExactEnvToken(haystack: String, key: String, value: String): Bool = {
+    if (strLen(key) == 0 || strLen(value) == 0) {
+        false
+    } else {
+        let needle = key + "=" + value;
+        let hLen = strLen(haystack);
+        let nLen = strLen(needle);
+        if (nLen > hLen) {
+            false
+        } else {
+            let found = cell false;
+            let i = cell 0;
+            while (@i + nLen <= hLen && !@found) {
+                let leftOk = @i == 0 || isAsciiSpace(strByteAt(haystack, @i - 1) & 255);
+                if (leftOk) {
+                    let rightIdx = @i + nLen;
+                    let rightOk = rightIdx == hLen || isAsciiSpace(strByteAt(haystack, rightIdx) & 255);
+                    if (rightOk && strSlice(haystack, @i, rightIdx) == needle) {
+                        found <- true
+                    }
+                };
+                i <- @i + 1
+            };
+            @found
+        }
+    }
+}
+
+/// Check whether a Linux NUL-delimited `/proc/<pid>/environ` payload contains
+/// an exact entry `<key>=<value>`.
+pub def environBlobHasExact(blob: String, key: String, value: String): Bool = {
+    if (strLen(key) == 0 || strLen(value) == 0) {
+        false
+    } else {
+        let needle = key + "=" + value;
+        let n = strLen(blob);
+        let found = cell false;
+        let start = cell 0;
+        let i = cell 0;
+        while (@i <= n && !@found) {
+            let atEnd = @i == n || (strByteAt(blob, @i) & 255) == 0;
+            if (atEnd) {
+                if (@i > @start && strSlice(blob, @start, @i) == needle) {
+                    found <- true
+                };
+                start <- @i + 1
+            };
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+/// Candidate process table row parsed from OS process metadata.
+data ProcEntry {
+    pid: Int,
+    ppid: Int,
+    pgid: Int,
+    rest: String,
+}
+
+def skipWs(s: String, start: Int): Int = {
+    let n = strLen(s);
+    let i = cell start;
+    while (@i < n && isAsciiSpace(strByteAt(s, @i) & 255)) {
+        i <- @i + 1
+    };
+    @i
+}
+
+def scanIntField(s: String, start: Int): Option (Int, Int) = {
+    let i0 = skipWs(s, start);
+    let n = strLen(s);
+    let i = cell i0;
+    while (@i < n && !isAsciiSpace(strByteAt(s, @i) & 255)) {
+        i <- @i + 1
+    };
+    if (@i == i0) None
+    else match parseInt(strSlice(s, i0, @i)) {
+        Ok(v) -> Some((v, @i)),
+        Err(_) -> None,
+    }
+}
+
+def parseProcLine(line: String): Option ProcEntry =
+    match scanIntField(line, 0) {
+        None -> None,
+        Some((pid, i1)) -> match scanIntField(line, i1) {
+            None -> None,
+            Some((ppid, i2)) -> match scanIntField(line, i2) {
+                None -> None,
+                Some((pgid, i3)) -> Some(ProcEntry {
+                    pid: pid,
+                    ppid: ppid,
+                    pgid: pgid,
+                    rest: strSlice(line, skipWs(line, i3), strLen(line)),
+                }),
+            },
+        },
+    }
+
+def listContainsInt(xs: List Int, target: Int): Bool =
+    listAny(xs, (v: Int) -> v == target)
+
+def dedupInts(xs: List Int): List Int = {
+    let acc = cell Nil;
+    forEach(xs, (v: Int) -> {
+        if (!listContainsInt(@acc, v)) {
+            acc <- Cons(v, @acc)
+        }
+    });
+    listRev(@acc)
+}
+
+def isPidAlive(pid: Int): Bool =
+    if (pid <= 1) false
+    else c_orphan_kill(intToI32(pid), 0i32) == 0i32
+
+def parseLinuxStatPpidPgid(statText: String): Option (Int, Int) = {
+    // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> <pgrp> ...`
+    // Locate the LAST `)` so process names containing spaces/parens parse safely.
+    let n = strLen(statText);
+    let lastRparen = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if ((strByteAt(statText, @i) & 255) == 41) {
+            lastRparen <- @i
+        };
+        i <- @i + 1
+    };
+    if (@lastRparen < 0 || @lastRparen + 2 >= n) None
+    else {
+        let after = strSlice(statText, @lastRparen + 1, n);
+        let stateStart = skipWs(after, 0);
+        let stateEnd = cell stateStart;
+        while (@stateEnd < strLen(after) && !isAsciiSpace(strByteAt(after, @stateEnd) & 255)) {
+            stateEnd <- @stateEnd + 1
+        };
+        match scanIntField(after, @stateEnd) {
+            None -> None,
+            Some((ppid, i2)) -> match scanIntField(after, i2) {
+                None -> None,
+                Some((pgid, _)) -> Some((ppid, pgid)),
+            },
+        }
+    }
+}
+
+def findOrphanPidsLinux(
+    taskId: String,
+    selfPid: Int,
+    loomdPid: Int,
+    protectedPids: List Int,
+    protectedPgids: List Int
+): List Int = {
+    let found = cell Nil;
+    match readDir("/proc") {
+        Err(_) -> Nil,
+        Ok(entries) -> {
+            forEach(entries, (name: String) -> match parseInt(name) {
+                Ok(pid) if (pid > 1) -> {
+                    let statPath = pathJoin("/proc", pathJoin(name, "stat"));
+                    match readFile(statPath) {
+                        Ok(statTxt) -> match parseLinuxStatPpidPgid(statTxt) {
+                            Some((ppid, pgid)) if (ppid == 1 && pgid >= 0) -> {
+                                let envPath = pathJoin("/proc", pathJoin(name, "environ"));
+                                match readFile(envPath) {
+                                    Ok(blob) -> {
+                                        let matched = environBlobHasExact(blob, "LOOM_TASK_ID", taskId);
+                                        if (shouldReapOrphanPid(
+                                            pid, ppid, pgid, selfPid, loomdPid, matched,
+                                            listContainsInt(protectedPids, pid),
+                                            listContainsInt(protectedPgids, pgid)
+                                        )) {
+                                            found <- Cons(pid, @found)
+                                        }
+                                    },
+                                    Err(_) -> (),
+                                }
+                            },
+                            _ -> (),
+                        },
+                        Err(_) -> (),
+                    }
+                },
+                _ -> (),
+            });
+            dedupInts(listRev(@found))
+        },
+    }
+}
+
+def takeChunks64(xs: List Int): List (List Int) = {
+    let chunks = cell Nil;
+    let cur = cell Nil;
+    let count = cell 0;
+    let rem = cell xs;
+    while (match @rem { Cons(_, _) -> true, Nil -> false }) {
+        match @rem {
+            Cons(h, t) -> {
+                cur <- Cons(h, @cur);
+                count <- @count + 1;
+                rem <- t;
+                if (@count >= 64) {
+                    chunks <- Cons(listRev(@cur), @chunks);
+                    cur <- Nil;
+                    count <- 0
+                }
+            },
+            Nil -> (),
+        }
+    };
+    match @cur {
+        Cons(_, _) -> chunks <- Cons(listRev(@cur), @chunks),
+        Nil -> (),
+    };
+    listRev(@chunks)
+}
+
+def findOrphanPidsDarwin(
+    taskId: String,
+    selfPid: Int,
+    loomdPid: Int,
+    protectedPids: List Int,
+    protectedPgids: List Int
+): List Int = {
+    // Stage 1: fast `ps -axo pid=,ppid=,pgid=` without env/argv overhead.
+    let stage1Cmd = stripSidraThreadEnv(cmdOwnGroup(command("ps", ["-axo", "pid=,ppid=,pgid="]), true));
+    let candPids = match runTimeout(stage1Cmd, 5000) {
+        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+            let acc = cell Nil;
+            forEach(strSplitChar(stdout, '\n'), (line: String) -> match parseProcLine(line) {
+                Some(e) if (e.ppid == 1 && e.pgid >= 0) -> {
+                    if (shouldReapOrphanPid(
+                        e.pid, e.ppid, e.pgid, selfPid, loomdPid, true,
+                        listContainsInt(protectedPids, e.pid),
+                        listContainsInt(protectedPgids, e.pgid)
+                    )) {
+                        acc <- Cons(e.pid, @acc)
+                    }
+                },
+                _ -> (),
+            });
+            dedupInts(listRev(@acc))
+        },
+        _ -> Nil,
+    };
+    match candPids {
+        Nil -> Nil,
+        _ -> {
+            // Stage 2: inspect full env ONLY for PPID=1 candidates in chunks of 64.
+            let found = cell Nil;
+            forEach(takeChunks64(candPids), (chunk: List Int) -> {
+                let csv = strJoin(listMapInt(chunk), ",");
+                let stage2Cmd = stripSidraThreadEnv(cmdOwnGroup(
+                    command("ps", ["-Eww", "-p", csv, "-o", "pid=,ppid=,pgid=,command="]),
+                    true
+                ));
+                match runTimeout(stage2Cmd, 5000) {
+                    Ok(Some(Output { status: _, stdout, stderr: _ })) -> {
+                        forEach(strSplitChar(stdout, '\n'), (line: String) -> match parseProcLine(line) {
+                            Some(e) if (e.ppid == 1 && e.pgid >= 0) -> {
+                                let matched = hasExactEnvToken(e.rest, "LOOM_TASK_ID", taskId);
+                                if (shouldReapOrphanPid(
+                                    e.pid, e.ppid, e.pgid, selfPid, loomdPid, matched,
+                                    listContainsInt(protectedPids, e.pid),
+                                    listContainsInt(protectedPgids, e.pgid)
+                                )) {
+                                    found <- Cons(e.pid, @found)
+                                }
+                            },
+                            _ -> (),
+                        })
+                    },
+                    _ -> (),
+                }
+            });
+            dedupInts(listRev(@found))
+        },
+    }
+}
+
+def listMapInt(xs: List Int): List String = {
+    let acc = cell Nil;
+    forEach(xs, (v: Int) -> acc <- Cons(intToStr(v), @acc));
+    listRev(@acc)
+}
+
+/// Find escaped `PPID=1` orphan processes matching exact `LOOM_TASK_ID=<taskId>`,
+/// filtering every candidate through `orphan_reaper_kernel.shouldReapOrphanPid`.
+pub def findOrphanPidsForTask(
+    taskId: String,
+    selfPid: Int,
+    loomdPid: Int,
+    protectedPids: List Int,
+    protectedPgids: List Int
+): List Int = {
+    let tid = strTrim(taskId);
+    if (!isValidTaskIdForReap(tid)) {
+        Nil
+    } else if (isDir("/proc")) {
+        findOrphanPidsLinux(tid, selfPid, loomdPid, protectedPids, protectedPgids)
+    } else {
+        findOrphanPidsDarwin(tid, selfPid, loomdPid, protectedPids, protectedPgids)
+    }
+}
+
+def waitPidsExit(pids: List Int, timeoutMs: Int): List Int = {
+    let deadline = monotonicMs() + (if (timeoutMs < 0) 0 else timeoutMs);
+    let alive = cell pids;
+    while (match @alive { Cons(_, _) -> true, Nil -> false } && monotonicMs() < deadline) {
+        sleepMs(25);
+        alive <- listFilter(@alive, isPidAlive)
+    };
+    listFilter(@alive, isPidAlive)
+}
+
+/// Sweep and terminate escaped `PPID=1` orphan processes carrying `LOOM_TASK_ID=<taskId>`
+/// using strict two-phase escalation (`SIGTERM -> graceMs -> SIGKILL -> killWaitMs`).
+/// Runs up to `maxPasses` passes (clamped to `1..3`) to catch multi-level `setsid()` chains.
+pub def reapTaskOrphansWithConfig(
+    taskId: String,
+    loomdPid: Int,
+    protectedPids: List Int,
+    protectedPgids: List Int,
+    graceMs: Int,
+    killWaitMs: Int,
+    maxPasses: Int
+): OrphanReapReport = {
+    let tid = strTrim(taskId);
+    if (!isValidTaskIdForReap(tid)) {
+        emptyOrphanReapReport()
+    } else {
+        let selfPid = currentPid();
+        let effPasses = if (maxPasses < 1) 1 else if (maxPasses > 3) 3 else maxPasses;
+        let allMatched = cell Nil;
+        let allTerm = cell Nil;
+        let allKill = cell Nil;
+        let pass = cell 0;
+        let keepGoing = cell true;
+        while (@pass < effPasses && @keepGoing) {
+            let pids = findOrphanPidsForTask(tid, selfPid, loomdPid, protectedPids, protectedPgids);
+            match pids {
+                Nil -> keepGoing <- false,
+                Cons(_, _) -> {
+                    // Phase 0 -> 1: SIGTERM via verified `nextReapSignalCode`.
+                    let termList = cell Nil;
+                    forEach(pids, (pid: Int) -> {
+                        let sig = nextReapSignalCode(0, isPidAlive(pid));
+                        if (sig > 0) {
+                            let _ = c_orphan_kill(intToI32(pid), intToI32(sig));
+                            termList <- Cons(pid, @termList)
+                        }
+                    });
+                    let termed = listRev(@termList);
+                    allMatched <- listAppend(@allMatched, pids);
+                    allTerm <- listAppend(@allTerm, termed);
+                    // Grace wait after SIGTERM.
+                    let survivors = match termed {
+                        Nil -> Nil,
+                        _ -> waitPidsExit(termed, graceMs),
+                    };
+                    // Phase 1 -> 2: SIGKILL survivors via verified `nextReapSignalCode`.
+                    let killList = cell Nil;
+                    forEach(survivors, (pid: Int) -> {
+                        let sig = nextReapSignalCode(1, isPidAlive(pid));
+                        if (sig > 0) {
+                            let _ = c_orphan_kill(intToI32(pid), intToI32(sig));
+                            killList <- Cons(pid, @killList)
+                        }
+                    });
+                    let killed = listRev(@killList);
+                    allKill <- listAppend(@allKill, killed);
+                    let _ = match killed {
+                        Nil -> Nil,
+                        _ -> waitPidsExit(killed, killWaitMs),
+                    };
+                    pass <- @pass + 1
+                },
+            }
+        };
+        let remaining = findOrphanPidsForTask(tid, selfPid, loomdPid, protectedPids, protectedPgids);
+        OrphanReapReport {
+            matchedPids: dedupInts(@allMatched),
+            termSentPids: dedupInts(@allTerm),
+            killSentPids: dedupInts(@allKill),
+            remainingPids: remaining,
+        }
+    }
+}

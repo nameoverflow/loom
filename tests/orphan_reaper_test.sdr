@@ -1,0 +1,282 @@
+/// Regression tests for `orphan_reaper_kernel` and `orphan_reaper`:
+/// 1. Pure safety predicates & exact env matching (including prefix/JSON rejection).
+/// 2. Real OS tests proving a `setsid()`-detached, `SIGTERM`-ignoring grandchild
+///    is reaped via `SIGTERM -> grace -> SIGKILL` while:
+///    - sibling processes with prefix-overlapping `LOOM_TASK_ID` stay alive, and
+///    - explicitly protected `bg_job` PID/PGID processes stay alive.
+/// 3. Full `runCliWorkerEx` lifecycle test: a worker completing normally (`TaskDone`)
+///    automatically reaps its escaped `setsid()` + `SIGTERM`-ignoring grandchild (0 residue).
+
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.list.{listAny, listLen}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strTrim}
+use sys.fs.{fileExists, mkdirAll, readFile, removeDirAll, writeFileAtomic}
+use sys.proc.{Exited, Output, cmdEnv, cmdOwnGroup, command, runTimeout, spawn as procSpawn, childWait}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use types.*
+use store.{ensureLayout, loadTask, saveTask}
+use runtime.{newStandaloneHub, registerJobChild, unregisterJobChild}
+use shim.{currentPid}
+use cli_worker.{runCliWorkerEx}
+use orphan_reaper_kernel.{
+    isProtectedSystemPid, nextReapSignalCode, shouldReapOrphanPid, shouldTriggerTaskReap,
+}
+use orphan_reaper.{
+    OrphanReapReport, environBlobHasExact, findOrphanPidsForTask, hasExactEnvToken,
+    isValidTaskIdForReap, reapTaskOrphansWithConfig,
+}
+
+extern "kill" def c_test_kill(pid: Int32, sig: Int32): Int32
+
+def assert(cond: Bool): Void =
+    if (!cond) panic("orphan_reaper_test assertion failed")
+
+def listContains(xs: List Int, target: Int): Bool =
+    listAny(xs, (v: Int) -> v == target)
+
+def pidAlive(pid: Int): Bool =
+    pid > 1 && c_test_kill(intToI32(pid), 0i32) == 0i32
+
+def waitForPidFile(path: String, timeoutMs: Int): Int = {
+    let deadline = monotonicMs() + timeoutMs;
+    let found = cell 0;
+    while (@found <= 1 && monotonicMs() < deadline) {
+        if (fileExists(path)) {
+            match readFile(path) {
+                Ok(raw) -> match parseInt(strTrim(raw)) {
+                    Ok(p) if (p > 1) -> found <- p,
+                    _ -> sleepMs(20),
+                },
+                Err(_) -> sleepMs(20),
+            }
+        } else {
+            sleepMs(20)
+        }
+    };
+    @found
+}
+
+def waitForPpidOne(pid: Int, timeoutMs: Int): Bool = {
+    let deadline = monotonicMs() + timeoutMs;
+    let ok = cell false;
+    while (!@ok && monotonicMs() < deadline) {
+        let cmd = cmdOwnGroup(command("ps", ["-p", intToStr(pid), "-o", "ppid="]), true);
+        match runTimeout(cmd, 2000) {
+            Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) ->
+                if (strTrim(stdout) == "1") { ok <- true } else { sleepMs(25) },
+            _ -> sleepMs(25),
+        }
+    };
+    @ok
+}
+
+def waitForDead(pid: Int, timeoutMs: Int): Bool = {
+    let deadline = monotonicMs() + timeoutMs;
+    while (pidAlive(pid) && monotonicMs() < deadline) {
+        sleepMs(25)
+    };
+    !pidAlive(pid)
+}
+
+def forceKillAndCleanup(pid: Int): Void =
+    if (pid > 1) {
+        let _ = c_test_kill(intToI32(pid), 9i32);
+        let _ = waitForDead(pid, 1000);
+        ()
+    }
+
+def testKernelAndMatchers(): Void = {
+    // System PIDs
+    assert(isProtectedSystemPid(0));
+    assert(isProtectedSystemPid(1));
+    assert(!isProtectedSystemPid(2));
+
+    // Terminal state trigger matrix
+    assert(!shouldTriggerTaskReap(0)); // Running
+    assert(!shouldTriggerTaskReap(1)); // Waiting
+    assert(!shouldTriggerTaskReap(2)); // NeedsInput
+    assert(shouldTriggerTaskReap(3));  // Done
+    assert(shouldTriggerTaskReap(4));  // Failed
+    assert(shouldTriggerTaskReap(5));  // Cancelled
+
+    // Safety predicate
+    assert(shouldReapOrphanPid(500, 1, 500, 100, 100, true, false, false));
+    assert(!shouldReapOrphanPid(1, 1, 1, 100, 100, true, false, false));
+    assert(!shouldReapOrphanPid(0, 1, 0, 100, 100, true, false, false));
+    assert(!shouldReapOrphanPid(500, 2, 500, 100, 100, true, false, false));
+    assert(!shouldReapOrphanPid(100, 1, 100, 100, 200, true, false, false));
+    assert(!shouldReapOrphanPid(200, 1, 200, 100, 200, true, false, false));
+    assert(!shouldReapOrphanPid(500, 1, 500, 100, 100, false, false, false));
+    assert(!shouldReapOrphanPid(500, 1, 500, 100, 100, true, true, false));
+    assert(!shouldReapOrphanPid(500, 1, 500, 100, 100, true, false, true));
+
+    // Two-phase escalation
+    assert(nextReapSignalCode(0, true) == 15);
+    assert(nextReapSignalCode(1, true) == 9);
+    assert(nextReapSignalCode(2, true) == 0);
+    assert(nextReapSignalCode(3, true) == 0);
+    assert(nextReapSignalCode(0, false) == 0);
+    assert(nextReapSignalCode(1, false) == 0);
+
+    // Task ID validation
+    assert(isValidTaskIdForReap("sidra-verify-diff-and-gates"));
+    assert(!isValidTaskIdForReap(""));
+    assert(!isValidTaskIdForReap("   "));
+    assert(!isValidTaskIdForReap("bad id"));
+    assert(!isValidTaskIdForReap("bad=id"));
+
+    // Exact macOS ps token matching
+    assert(hasExactEnvToken("python3 foo.py LOOM_TASK_ID=tid-1 HOME=/tmp", "LOOM_TASK_ID", "tid-1"));
+    assert(hasExactEnvToken("LOOM_TASK_ID=tid-1", "LOOM_TASK_ID", "tid-1"));
+    assert(hasExactEnvToken("python3 foo.py LOOM_TASK_ID=tid-1", "LOOM_TASK_ID", "tid-1"));
+    assert(!hasExactEnvToken("python3 foo.py LOOM_TASK_ID=tid-10 HOME=/tmp", "LOOM_TASK_ID", "tid-1"));
+    assert(!hasExactEnvToken("python3 foo.py \"LOOM_TASK_ID=tid-1\" HOME=/tmp", "LOOM_TASK_ID", "tid-1"));
+    assert(!hasExactEnvToken("python3 foo.py X_LOOM_TASK_ID=tid-1 HOME=/tmp", "LOOM_TASK_ID", "tid-1"));
+
+    // Exact Linux NUL-delimited environ matching (built via bytes helper without escape literals)
+    let bOk = bytesNew();
+    bytesPushStr(bOk, "A=1"); bytesPushByte(bOk, 0);
+    bytesPushStr(bOk, "LOOM_TASK_ID=tid-1"); bytesPushByte(bOk, 0);
+    bytesPushStr(bOk, "B=2"); bytesPushByte(bOk, 0);
+    let bPrefix = bytesNew();
+    bytesPushStr(bPrefix, "A=1"); bytesPushByte(bPrefix, 0);
+    bytesPushStr(bPrefix, "LOOM_TASK_ID=tid-10"); bytesPushByte(bPrefix, 0);
+    assert(environBlobHasExact(bytesToString(bOk), "LOOM_TASK_ID", "tid-1"));
+    assert(!environBlobHasExact(bytesToString(bPrefix), "LOOM_TASK_ID", "tid-1"));
+
+    printLn("PASS: testKernelAndMatchers")
+}
+
+def spawnDetachedTermIgnoringLoop(pidFile: String, taskId: String, markerFile: String): Int = {
+    let py = "import os, signal, subprocess, sys\n"
+        + "pid_file, marker_file = sys.argv[1], sys.argv[2]\n"
+        + "child_code = (\n"
+        + "  'import os, signal, time\\n'\n"
+        + "  'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+        + "  f'open({marker_file!r}, \"w\").write(\"ready\")\\n'\n"
+        + "  f'open({pid_file!r}, \"w\").write(str(os.getpid()))\\n'\n"
+        + "  't0 = time.monotonic()\\n'\n"
+        + "  'while time.monotonic() - t0 < 60:\\n'\n"
+        + "  '    x = 0\\n'\n"
+        + "  '    for _ in range(100000): x += 1\\n'\n"
+        + ")\n"
+        + "subprocess.Popen([sys.executable, '-c', child_code], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n";
+    let c = cmdEnv(cmdOwnGroup(command("python3", ["-c", py, pidFile, markerFile]), true), [("LOOM_TASK_ID", taskId)]);
+    match procSpawn(c) {
+        Err(e) -> panic("failed to spawn detached helper: " + e),
+        Ok(ch) -> {
+            let _ = childWait(ch);
+            let pid = waitForPidFile(pidFile, 5000);
+            assert(pid > 1);
+            assert(waitForPpidOne(pid, 5000));
+            pid
+        },
+    }
+}
+
+def testReaperSelectiveAndTwoPhaseEscalation(): Void = {
+    let stamp = intToStr(nowMs()) + "_" + intToStr(currentPid());
+    let dir = "/tmp/loom_orphan_sel_" + stamp;
+    let _ = mkdirAll(dir);
+    let tid = "reap-sel-" + stamp;
+    let sibTid = tid + "-other";
+
+    let targetPid = spawnDetachedTermIgnoringLoop(pathJoin(dir, "target.pid"), tid, pathJoin(dir, "target.ready"));
+    let sibPid = spawnDetachedTermIgnoringLoop(pathJoin(dir, "sib.pid"), sibTid, pathJoin(dir, "sib.ready"));
+    let protPid = spawnDetachedTermIgnoringLoop(pathJoin(dir, "prot.pid"), tid, pathJoin(dir, "prot.ready"));
+
+    let selfPid = currentPid();
+    let matchedBefore = findOrphanPidsForTask(tid, selfPid, selfPid, [protPid], [protPid]);
+    assert(listContains(matchedBefore, targetPid));
+    assert(!listContains(matchedBefore, sibPid));
+    assert(!listContains(matchedBefore, protPid));
+
+    let rep: OrphanReapReport = reapTaskOrphansWithConfig(tid, selfPid, [protPid], [protPid], 250, 500, 2);
+    let targetDead = waitForDead(targetPid, 1500);
+    let sibStillAlive = pidAlive(sibPid);
+    let protStillAlive = pidAlive(protPid);
+
+    // Defensive cleanup before assertions.
+    forceKillAndCleanup(targetPid);
+    forceKillAndCleanup(sibPid);
+    forceKillAndCleanup(protPid);
+    let _ = removeDirAll(dir);
+
+    assert(listContains(rep.matchedPids, targetPid));
+    assert(listContains(rep.termSentPids, targetPid));
+    assert(listContains(rep.killSentPids, targetPid));
+    assert(listLen(rep.remainingPids) == 0);
+    assert(targetDead);
+    assert(sibStillAlive);
+    assert(protStillAlive);
+
+    printLn("PASS: testReaperSelectiveAndTwoPhaseEscalation")
+}
+
+def testNormalTaskDoneReapsEscapedGrandchild(): Void = {
+    let stamp = intToStr(nowMs()) + "_" + intToStr(currentPid());
+    let dataDir = "/tmp/loom_orphan_e2e_" + stamp;
+    let _ = ensureLayout(dataDir);
+    let cfg = LoomConfig { ..defaultConfig(dataDir), cliWorkerTimeoutMs: 15000 };
+    let hub = newStandaloneHub();
+    let tid = "reap-e2e-" + stamp;
+    let gcPidFile = pathJoin(dataDir, "gc.pid");
+    let gcReadyFile = pathJoin(dataDir, "gc.ready");
+
+    let workerScript = pathJoin(dataDir, "worker.py");
+    let cmdStr = "python3 '" + workerScript + "' '" + gcPidFile + "' '" + gcReadyFile + "'";
+    let task = TaskRecord {
+        ..newJobTask(tid, "Orphan reaper e2e", "spawn detached grandchild and exit 0", CliWorker(cmdStr), dataDir, nowMs()),
+        status: TaskRunning,
+    };
+    let _ = saveTask(dataDir, task);
+
+    // Custom worker launches a setsid() + SIGTERM-ignoring busy-looping grandchild,
+    // waits until its PID file is written, prints OK, and exits 0 (`TaskDone`).
+    let py = "import os, signal, subprocess, sys, time\n"
+        + "pid_file, ready_file = sys.argv[1], sys.argv[2]\n"
+        + "child_code = (\n"
+        + "  'import os, signal, time\\n'\n"
+        + "  'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+        + "  f'open({ready_file!r}, \"w\").write(\"ok\")\\n'\n"
+        + "  f'open({pid_file!r}, \"w\").write(str(os.getpid()))\\n'\n"
+        + "  't0 = time.monotonic()\\n'\n"
+        + "  'while time.monotonic() - t0 < 60:\\n'\n"
+        + "  '    x = 0\\n'\n"
+        + "  '    for _ in range(100000): x += 1\\n'\n"
+        + ")\n"
+        + "subprocess.Popen([sys.executable, '-c', child_code], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        + "deadline = time.monotonic() + 5.0\n"
+        + "while time.monotonic() < deadline and not os.path.exists(pid_file):\n"
+        + "    time.sleep(0.02)\n"
+        + "time.sleep(0.15)\n"
+        + "print('WORKER_FINISHED_CLEANLY')\n";
+    let _ = writeFileAtomic(workerScript, py);
+
+    let res = runCliWorkerEx(cfg, hub, task, cmdStr, "run test", nowMs());
+
+    let gcPid = waitForPidFile(gcPidFile, 1000);
+    let gcDead = if (gcPid > 1) waitForDead(gcPid, 1500) else false;
+    let remaining = findOrphanPidsForTask(tid, currentPid(), currentPid(), Nil, Nil);
+
+    // Defensive cleanup before assertions.
+    forceKillAndCleanup(gcPid);
+    let _ = removeDirAll(dataDir);
+
+    match res {
+        Ok(doneT) -> assert(doneT.status == TaskDone),
+        Err(e) -> panic("runCliWorkerEx failed: " + e),
+    };
+    assert(gcPid > 1);
+    assert(gcDead);
+    assert(listLen(remaining) == 0);
+
+    printLn("PASS: testNormalTaskDoneReapsEscapedGrandchild")
+}
+
+pub def main(): Void = {
+    testKernelAndMatchers();
+    testReaperSelectiveAndTwoPhaseEscalation();
+    testNormalTaskDoneReapsEscapedGrandchild()
+}
