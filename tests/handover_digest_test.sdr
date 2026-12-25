@@ -1,0 +1,453 @@
+/// Backend test suite for Post-Handover asynchronous digestion:
+/// 1. Single-flight coalescing state machine + live concurrent burst merging
+/// 2. Three-tier storage (`HANDOVER.md` warm+hot K=3 + `handovers/gen-NNNN.md` cold archive)
+/// 3. Main vs named Space isolation
+/// 4. `unifiedSearchInSpace` cold-archive search (single-space & `space="all"`)
+/// 5. Prompt cache invariance within a generation & snapshot refresh on next generation
+/// 6. Failure degradation (cursor stays unadvanced, next handover catches up full range)
+/// 7. Input truncation, warm-state byte cap, round-trip parsing, and `manualHandoverForSpaceWithHub`
+
+use std.conc.{atomicAdd, atomicLoad, atomicNew, mvarNew, mvarPut, mvarTake}
+use std.list.{listLen}
+use std.str.{intToStr, strContains, strJoin}
+use sys.fs.{fileExists, readFile, removeDirAll}
+use sys.time.{nowMs, sleepMs}
+use types.*
+use handover_digest_kernel.{
+    DigestFlight, DigestIdle, DigestRunning, DigestRunningWithPending,
+    flightFinishErr, flightFinishOk, flightSchedule,
+    handoverDigestEntryMaxBytes, handoverHotKeepCount, handoverWarmMaxBytes,
+    splitHotAndCold,
+}
+use store.{
+    HandoverDigestEntry, applyHandoverDigestResult, appendSessionEntry, boundWarmState,
+    ensureLayout, freezeHandoverSnapshotForGen, handoverColdFilePath, handoverDocPath,
+    loadHandoverDoc, loadOrFreezeHandoverSnapshot, loadSession,
+    parseHandoverDoc, renderHandoverDoc, saveSpaces, searchColdHandovers,
+}
+use handover_digest.{
+    buildDigestInputText, isHandoverDigestRunning, parseDigestModelOutput,
+    runHandoverDigestSyncWithRunner, schedulePostHandoverDigestWithRunner,
+}
+use router.{
+    buildRouterSessionContextWithHandoverForSpace, manualHandoverForSpaceWithHub,
+    unifiedSearchInSpace,
+}
+use runtime.{RuntimeHub, newStandaloneHub}
+use test_support.{freshDir}
+
+def assertTrue(cond: Bool, msg: String): Void =
+    if (!cond) { panic("ASSERTION FAILED: " + msg) }
+
+def assertEq(actual: a, expected: a, msg: String): Void =
+    if (actual != expected) { panic("ASSERTION FAILED: " + msg) }
+
+def mockCfg(dataDir: String): LoomConfig = LoomConfig {
+    ..defaultConfig(dataDir),
+    providerKind: ProviderMock,
+    model: "mock-loom-v1",
+}
+
+def tmpDir(name: String): String = freshDir(name)
+
+def makeEntry(seq: Int, gen: Int, role: EntryRole, content: String): TranscriptEntry =
+    plainEntry(seq, 1000 + seq * 10, gen, role, content, "", "")
+
+def seedRouterEntries(dataDir: String, spaceId: String, entries: List TranscriptEntry): Void = {
+    let sessId = routerSessionIdForSpace(normalizeSpaceId(spaceId));
+    let cur = cell loadSession(dataDir, sessId);
+    for e in entries {
+        match appendSessionEntry(dataDir, @cur, e) {
+            Ok(nextS) -> cur <- nextS,
+            Err(err) -> panic("seedRouterEntries failed: " + err),
+        }
+    }
+}
+
+def repeatStr(unit: String, count: Int): String = {
+    let i = cell 0;
+    let parts = cell Nil;
+    while (@i < count) {
+        parts <- Cons(unit, @parts);
+        i <- @i + 1
+    };
+    strJoin(@parts, "")
+}
+
+def testKernelSingleFlightAndWindow(): Void = {
+    // Single-flight coalescing transitions
+    let (f1, spawn1) = flightSchedule(DigestIdle, 0, 10, 2);
+    assertTrue(spawn1, "idle -> running should spawn worker");
+    assertEq(f1, DigestRunning { activeFrom: 1, activeTo: 10, activeGen: 2 }, "f1 state");
+
+    let (f2, spawn2) = flightSchedule(f1, 0, 20, 3);
+    assertTrue(!spawn2, "running -> pending must NOT spawn second worker");
+    assertEq(
+        f2,
+        DigestRunningWithPending { activeFrom: 1, activeTo: 10, activeGen: 2, pendingTo: 20, pendingGen: 3 },
+        "f2 state"
+    );
+
+    let (f3, spawn3) = flightSchedule(f2, 0, 35, 4);
+    assertTrue(!spawn3, "pending coalescing must NOT spawn second worker");
+    assertEq(
+        f3,
+        DigestRunningWithPending { activeFrom: 1, activeTo: 10, activeGen: 2, pendingTo: 35, pendingGen: 4 },
+        "f3 coalesced pending upper bound"
+    );
+
+    let (f4, proc4, cont4) = flightFinishOk(f3, 0);
+    assertTrue(cont4, "finishing with pending range should continue immediately");
+    assertEq(proc4, 10, "processedThrough advances to activeTo");
+    assertEq(f4, DigestRunning { activeFrom: 11, activeTo: 35, activeGen: 4 }, "f4 continues with gap-free tail");
+
+    let (f5, proc5, cont5) = flightFinishOk(f4, proc4);
+    assertTrue(!cont5, "no more pending work");
+    assertEq(proc5, 35, "processedThrough advances to 35");
+    assertEq(f5, DigestIdle, "returns to Idle");
+
+    // Error rollback preserves processedThrough
+    let (fe, spawnE) = flightSchedule(DigestIdle, 35, 50, 5);
+    assertTrue(spawnE, "error test spawns worker");
+    let (fAfterErr, procAfterErr) = flightFinishErr(fe, 35);
+    assertEq(fAfterErr, DigestIdle, "failure returns Idle");
+    assertEq(procAfterErr, 35, "failure does NOT advance processedThrough");
+
+    // Sliding window preserves order and keeps exact K = 3 newest
+    let (cold, hot) = splitHotAndCold([1, 2, 3, 4, 5], handoverHotKeepCount());
+    assertEq(cold, [1, 2], "oldest 2 archived in order");
+    assertEq(hot, [3, 4, 5], "newest 3 kept in hot window");
+}
+
+def testAsyncSingleFlightCoalescing(): Void = {
+    let dir = tmpDir("loom_ho_coalesce");
+    let _ = ensureLayout(dir);
+    let cfg = mockCfg(dir);
+    let hub = newStandaloneHub();
+    seedRouterEntries(dir, "main", [
+        makeEntry(1, 1, RoleUser, "task alpha"),
+        makeEntry(2, 1, RoleAssistant, "done alpha"),
+        makeEntry(3, 2, RoleUser, "task beta"),
+        makeEntry(4, 2, RoleAssistant, "done beta"),
+        makeEntry(5, 3, RoleUser, "task gamma"),
+        makeEntry(6, 3, RoleAssistant, "done gamma"),
+    ]);
+
+    let firstEntered = mvarNew(false);
+    let releaseFirst = mvarNew(false);
+    let activeNow = atomicNew(0);
+    let maxActive = atomicNew(0);
+    let callCount = atomicNew(0);
+    let rangesBox = mvarNew(Nil);
+
+    let gatedRunner = (
+        _c: LoomConfig,
+        _h: RuntimeHub,
+        _sid: String,
+        prevWarm: String,
+        _slice: String,
+        gen: Int,
+        fromSeq: Int,
+        toSeq: Int
+    ) -> {
+        let curAct = atomicAdd(activeNow, 1) + 1;
+        if (curAct > atomicLoad(maxActive)) {
+            let _ = atomicAdd(maxActive, curAct - atomicLoad(maxActive));
+            ()
+        };
+        let n = atomicAdd(callCount, 1) + 1;
+        let prevRanges = mvarTake(rangesBox);
+        mvarPut(rangesBox, Cons(intToStr(fromSeq) + ".." + intToStr(toSeq), prevRanges));
+        if (n == 1) {
+            let _ = mvarTake(firstEntered);
+            mvarPut(firstEntered, true);
+            // Wait until test sends burst handovers 2 and 3.
+            let waiting = cell true;
+            while (@waiting) {
+                let rel = mvarTake(releaseFirst);
+                mvarPut(releaseFirst, rel);
+                if (rel) { waiting <- false } else { sleepMs(5) }
+            }
+        };
+        let _ = atomicAdd(activeNow, -1);
+        Ok((prevWarm + "\n- gen " + intToStr(gen), "summary for " + intToStr(fromSeq) + ".." + intToStr(toSeq)))
+    };
+
+    let spawned1 = schedulePostHandoverDigestWithRunner(cfg, hub, "main", 2, 2, gatedRunner);
+    assertTrue(spawned1, "first handover starts background digest");
+
+    // Wait for worker 1 to enter runner before bursting handovers 2 and 3.
+    let entered = cell false;
+    let tries = cell 0;
+    while (!@entered && @tries < 200) {
+        let v = mvarTake(firstEntered);
+        mvarPut(firstEntered, v);
+        if (v) { entered <- true } else { sleepMs(5); tries <- @tries + 1 }
+    };
+    assertTrue(@entered, "worker 1 entered runner");
+
+    let spawned2 = schedulePostHandoverDigestWithRunner(cfg, hub, "main", 3, 4, gatedRunner);
+    let spawned3 = schedulePostHandoverDigestWithRunner(cfg, hub, "main", 4, 6, gatedRunner);
+    assertTrue(!spawned2, "handover 2 coalesced into running flight");
+    assertTrue(!spawned3, "handover 3 coalesced into pending upper bound");
+    assertTrue(isHandoverDigestRunning(dir, "main"), "flight reported running");
+
+    // Release worker 1 and wait for coalesced follow-up [3..6] to complete.
+    let _ = mvarTake(releaseFirst);
+    mvarPut(releaseFirst, true);
+    let waitTries = cell 0;
+    while (isHandoverDigestRunning(dir, "main") && @waitTries < 400) {
+        sleepMs(5);
+        waitTries <- @waitTries + 1
+    };
+    assertTrue(!isHandoverDigestRunning(dir, "main"), "flight finishes back to Idle");
+    assertEq(atomicLoad(maxActive), 1, "strict single-flight: never more than 1 concurrent runner");
+    assertEq(atomicLoad(callCount), 2, "3 burst handovers coalesced into exactly 2 runner calls");
+
+    let doc = loadHandoverDoc(dir, "main");
+    assertEq(doc.processedThrough, 6, "coalesced cursor advances to 6");
+    let ranges = mvarTake(rangesBox);
+    mvarPut(rangesBox, ranges);
+    assertTrue(strContains(strJoin(ranges, ","), "1..2"), "first run digested 1..2");
+    assertTrue(strContains(strJoin(ranges, ","), "3..6"), "coalesced run digested 3..6");
+
+    let _ = removeDirAll(dir);
+    ()
+}
+
+def testRollingHotWindowColdArchiveAndSearch(): Void = {
+    let dir = tmpDir("loom_ho_tiers");
+    let _ = ensureLayout(dir);
+    let cfg = mockCfg(dir);
+    let spQuant = SpaceConfig {
+        id: "quant",
+        name: "Quant",
+        workdir: "",
+        model: "",
+        thinkingLevel: "",
+        workerModel: "",
+        workerThinkingLevel: "",
+        accountId: "",
+        accounts: Nil,
+        allowMachineAccounts: None,
+        instructions: "",
+        createdAtMs: 1000,
+    };
+    let _ = saveSpaces(dir, [defaultMainSpace(), spQuant]);
+
+    // Write 5 sequential generations in Main Space.
+    let doc0 = loadHandoverDoc(dir, "main");
+    let d1 = match applyHandoverDigestResult(dir, "main", doc0, 1, 1, 10, "- active: main-init", "Initial setup with cobalt-anchor-9917 decision", 1001) {
+        Ok(d) -> d, Err(e) -> panic(e),
+    };
+    let d2 = match applyHandoverDigestResult(dir, "main", d1, 2, 11, 20, "- active: parser-work", "Parser rewrite with amber-needle-2244 note", 1002) {
+        Ok(d) -> d, Err(e) -> panic(e),
+    };
+    let d3 = match applyHandoverDigestResult(dir, "main", d2, 3, 21, 30, "- active: verifier-pass", "Verifier checks complete", 1003) {
+        Ok(d) -> d, Err(e) -> panic(e),
+    };
+    let d4 = match applyHandoverDigestResult(dir, "main", d3, 4, 31, 40, "- active: cache-lock", "Prompt cache pinning validated", 1004) {
+        Ok(d) -> d, Err(e) -> panic(e),
+    };
+    let d5 = match applyHandoverDigestResult(dir, "main", d4, 5, 41, 50, "- active: final-ship", "Final release preparation", 1005) {
+        Ok(d) -> d, Err(e) -> panic(e),
+    };
+
+    assertEq(d5.processedThrough, 50, "processedThrough reaches 50");
+    assertEq(d5.lastGeneration, 5, "lastGeneration reaches 5");
+    assertEq(listLen(d5.recentEntries), 3, "hot tier retains exactly K=3 entries");
+
+    // Verify Main Space layout & round-trip parsing.
+    let mainDocPath = handoverDocPath(dir, "main");
+    assertTrue(fileExists(mainDocPath), "Main HANDOVER.md exists at dataDir root");
+    let rawMain = match readFile(mainDocPath) { Ok(s) -> s, Err(e) -> panic(e) };
+    assertTrue(!strContains(rawMain, "cobalt-anchor-9917"), "rolled-out gen 1 NOT in hot HANDOVER.md");
+    assertTrue(!strContains(rawMain, "amber-needle-2244"), "rolled-out gen 2 NOT in hot HANDOVER.md");
+    assertTrue(strContains(rawMain, "### Generation 3 [#21..#30]"), "gen 3 kept verbatim");
+    assertTrue(strContains(rawMain, "### Generation 4 [#31..#40]"), "gen 4 kept verbatim");
+    assertTrue(strContains(rawMain, "### Generation 5 [#41..#50]"), "gen 5 kept verbatim");
+    let reparsed = parseHandoverDoc(renderHandoverDoc(d5));
+    assertEq(reparsed.processedThrough, 50, "round-trip processedThrough");
+    assertEq(reparsed.lastGeneration, 5, "round-trip lastGeneration");
+    assertEq(listLen(reparsed.recentEntries), 3, "round-trip hot count");
+
+    // Verify cold archive files exist only for rolled-out generations.
+    assertTrue(fileExists(handoverColdFilePath(dir, "main", 1)), "gen-0001.md archived");
+    assertTrue(fileExists(handoverColdFilePath(dir, "main", 2)), "gen-0002.md archived");
+    assertTrue(!fileExists(handoverColdFilePath(dir, "main", 3)), "gen-0003.md still hot, not archived");
+
+    // Verify named Space isolation (`spaces/quant/HANDOVER.md` + `spaces/quant/handovers/`).
+    let q0 = loadHandoverDoc(dir, "quant");
+    let q1 = match applyHandoverDigestResult(dir, "quant", q0, 1, 1, 5, "- quant warm", "Quant alpha signal emerald-quant-7711", 2001) { Ok(d) -> d, Err(e) -> panic(e) };
+    let q2 = match applyHandoverDigestResult(dir, "quant", q1, 2, 6, 10, "- quant warm", "Quant gen 2", 2002) { Ok(d) -> d, Err(e) -> panic(e) };
+    let q3 = match applyHandoverDigestResult(dir, "quant", q2, 3, 11, 15, "- quant warm", "Quant gen 3", 2003) { Ok(d) -> d, Err(e) -> panic(e) };
+    let _ = match applyHandoverDigestResult(dir, "quant", q3, 4, 16, 20, "- quant warm", "Quant gen 4", 2004) { Ok(d) -> d, Err(e) -> panic(e) };
+    assertTrue(fileExists(handoverDocPath(dir, "quant")), "quant HANDOVER.md exists under spaces/quant/");
+    assertTrue(fileExists(handoverColdFilePath(dir, "quant", 1)), "quant gen-0001.md archived under spaces/quant/handovers/");
+
+    // Verify unifiedSearchInSpace hits cold archive in current space and across all spaces.
+    let hitsMain = searchColdHandovers(dir, "main", "COBALT-ANCHOR-9917", 5);
+    assertEq(listLen(hitsMain), 1, "case-insensitive cold hit in main");
+    let searchMain = unifiedSearchInSpace(dir, "main", Nil, "cobalt-anchor-9917", "", "", 0, 10);
+    assertTrue(strContains(searchMain, "## Archived Handovers"), "search output includes Archived Handovers section");
+    assertTrue(strContains(searchMain, "gen-0001.md"), "search output cites gen-0001.md");
+
+    let searchIsolated = unifiedSearchInSpace(dir, "main", Nil, "emerald-quant-7711", "", "", 0, 10);
+    assertTrue(!strContains(searchIsolated, "emerald-quant-7711"), "main search does not leak quant cold archive");
+
+    let searchAll = unifiedSearchInSpace(dir, "main", Nil, "emerald-quant-7711", "all", "", 0, 10);
+    assertTrue(strContains(searchAll, "Archived Handovers (All Spaces)"), "all-spaces search includes Archived Handovers");
+    assertTrue(strContains(searchAll, "emerald-quant-7711"), "all-spaces search hits quant cold archive");
+
+    let _ = removeDirAll(dir);
+    ()
+}
+
+def testPromptCacheSnapshotIsolation(): Void = {
+    let dir = tmpDir("loom_ho_cache");
+    let _ = ensureLayout(dir);
+    let cfg = mockCfg(dir);
+
+    // Seed gen 1 digest on disk.
+    let d0 = loadHandoverDoc(dir, "main");
+    let d1 = match applyHandoverDigestResult(dir, "main", d0, 1, 1, 10, "- warm: gen1-baseline", "Gen1 baseline summary", 1000) {
+        Ok(d) -> d, Err(e) -> panic(e),
+    };
+
+    // Generation 2 starts and freezes the snapshot BEFORE gen 2's async digest runs.
+    let snapAtGen2Start = match freezeHandoverSnapshotForGen(dir, "main", 2) {
+        Ok(s) -> s, Err(e) -> panic(e),
+    };
+    let ctxBefore = buildRouterSessionContextWithHandoverForSpace(
+        cfg, defaultMainSpace(), [defaultMainSpace()], emptyWorkspaceMemory(), emptyWorkspaceMemory(), Nil, snapAtGen2Start
+    );
+    assertTrue(strContains(ctxBefore, "gen1-baseline"), "gen 2 sees gen 1 snapshot");
+
+    // Async digest finishes mid-generation 2 and updates HANDOVER.md on disk.
+    let _ = match applyHandoverDigestResult(dir, "main", d1, 2, 11, 20, "- warm: gen2-updated-async", "Async gen2 digest marker-xyz", 2000) {
+        Ok(d) -> d, Err(e) -> panic(e),
+    };
+
+    // While STILL in generation 2, snapshot & rendered prompt prefix MUST be byte-for-byte identical.
+    let snapMidGen2 = loadOrFreezeHandoverSnapshot(dir, "main", 2);
+    assertEq(snapMidGen2, snapAtGen2Start, "snapshot frozen throughout generation 2");
+    assertTrue(!strContains(snapMidGen2, "marker-xyz"), "gen 2 prompt MUST NOT see async mid-gen update");
+    let ctxMid = buildRouterSessionContextWithHandoverForSpace(
+        cfg, defaultMainSpace(), [defaultMainSpace()], emptyWorkspaceMemory(), emptyWorkspaceMemory(), Nil, snapMidGen2
+    );
+    assertEq(ctxMid, ctxBefore, "Router sessionContext prefix is byte-for-byte stable within generation 2");
+
+    // Once generation 3 starts, it snapshots the updated HANDOVER.md.
+    let snapGen3 = loadOrFreezeHandoverSnapshot(dir, "main", 3);
+    assertTrue(strContains(snapGen3, "marker-xyz"), "generation 3 picks up gen 2 digest");
+    assertTrue(strContains(snapGen3, "gen2-updated-async"), "generation 3 picks up updated warm state");
+
+    let _ = removeDirAll(dir);
+    ()
+}
+
+def testFailureDegradationAndCatchUp(): Void = {
+    let dir = tmpDir("loom_ho_fail");
+    let _ = ensureLayout(dir);
+    let cfg = mockCfg(dir);
+    let hub = newStandaloneHub();
+    seedRouterEntries(dir, "main", [
+        makeEntry(1, 1, RoleUser, "first failed segment message"),
+        makeEntry(2, 1, RoleAssistant, "first response"),
+        makeEntry(3, 2, RoleUser, "second catch-up segment message"),
+        makeEntry(4, 2, RoleAssistant, "second response"),
+    ]);
+
+    let failRunner = (
+        _c: LoomConfig, _h: RuntimeHub, _sid: String, _w: String, _s: String, _g: Int, _f: Int, _t: Int
+    ) -> Err("simulated digest timeout");
+
+    let resFail = runHandoverDigestSyncWithRunner(cfg, hub, "main", 2, 2, 1000, failRunner);
+    assertTrue(match resFail { Err(_) -> true, Ok(_) -> false }, "failing runner returns Err");
+    let docAfterFail = loadHandoverDoc(dir, "main");
+    assertEq(docAfterFail.processedThrough, 0, "failure MUST NOT advance processedThrough");
+
+    let seenRange = cell "";
+    let catchUpRunner = (
+        _c: LoomConfig, _h: RuntimeHub, _sid: String, _w: String, slice: String, _g: Int, f: Int, t: Int
+    ) -> {
+        seenRange <- intToStr(f) + ".." + intToStr(t);
+        assertTrue(strContains(slice, "first failed segment message"), "catch-up includes failed segment");
+        assertTrue(strContains(slice, "second catch-up segment message"), "catch-up includes new segment");
+        Ok(("- warm: caught up", "Combined catch-up digest"))
+    };
+    let resOk = runHandoverDigestSyncWithRunner(cfg, hub, "main", 3, 4, 2000, catchUpRunner);
+    assertTrue(match resOk { Ok(Some(_)) -> true, _ -> false }, "catch-up succeeds");
+    assertEq(@seenRange, "1..4", "next handover covers entire backlog 1..4 without holes");
+    assertEq(loadHandoverDoc(dir, "main").processedThrough, 4, "cursor advances to 4 after catch-up");
+
+    let _ = removeDirAll(dir);
+    ()
+}
+
+def testBoundsAndManualHandoverIntegration(): Void = {
+    let dir = tmpDir("loom_ho_bounds");
+    let _ = ensureLayout(dir);
+    let cfg = mockCfg(dir);
+    let hub = newStandaloneHub();
+
+    // Oversized entry truncated per-entry.
+    let huge = repeatStr("abcdefghij", 400); // 4000 bytes
+    let slice = buildDigestInputText([makeEntry(1, 1, RoleUser, huge)], 1, 1);
+    assertTrue(strLen(slice) <= handoverDigestEntryMaxBytes() + 64, "oversized entry bounded");
+    assertTrue(strContains(slice, "truncated"), "truncation marker emitted");
+
+    // Oversized warm state clamped.
+    let hugeWarm = repeatStr("line-item ", 600);
+    let boundedWarm = boundWarmState(hugeWarm);
+    assertTrue(strLen(boundedWarm) <= handoverWarmMaxBytes(), "warm state capped under budget");
+
+    // Output parser handles structured Markdown & fallback.
+    let (pw, pd) = parseDigestModelOutput(
+        "## Long-Term Router State\n- track A\n\n## Digest\n- shipped A",
+        "- old"
+    );
+    assertEq(pw, "- track A", "parsed warm state");
+    assertEq(pd, "- shipped A", "parsed digest");
+    let (pwFb, pdFb) = parseDigestModelOutput("plain summary fallback", "- old");
+    assertEq(pwFb, "- old", "fallback keeps previous warm state");
+    assertEq(pdFb, "plain summary fallback", "fallback uses raw output as digest");
+
+    // End-to-end manualHandoverForSpaceWithHub stays fast (Zero-LLM) and triggers async mock digest.
+    seedRouterEntries(dir, "main", [
+        makeEntry(1, 1, RoleUser, "deploy staging build"),
+        makeEntry(2, 1, RoleAssistant, "staging build green"),
+    ]);
+    let rec = match manualHandoverForSpaceWithHub(cfg, hub, "main", "continue release", nowMs()) {
+        Ok(r) -> r,
+        Err(e) -> panic("manualHandoverForSpaceWithHub failed: " + e),
+    };
+    assertEq(rec.generation, 2, "handover advances to gen 2");
+    assertEq(rec.compactedThrough, 2, "compactedThrough == 2");
+
+    // Snapshot for gen 2 was frozen BEFORE async digest wrote HANDOVER.md.
+    let waitTries = cell 0;
+    while (isHandoverDigestRunning(dir, "main") && @waitTries < 200) {
+        sleepMs(5);
+        waitTries <- @waitTries + 1
+    };
+    let snap2 = loadOrFreezeHandoverSnapshot(dir, "main", 2);
+    assertEq(snap2, "", "gen 2 snapshot stays empty (frozen pre-digest)");
+    let docAfter = loadHandoverDoc(dir, "main");
+    assertEq(docAfter.processedThrough, 2, "async mock digest processed through seq 2");
+    let snap3 = loadOrFreezeHandoverSnapshot(dir, "main", 3);
+    assertTrue(strContains(snap3, "Generation 2"), "gen 3 snapshot receives gen 2 digest");
+
+    let _ = removeDirAll(dir);
+    ()
+}
+
+pub def main(): Void = {
+    testKernelSingleFlightAndWindow();
+    testAsyncSingleFlightCoalescing();
+    testRollingHotWindowColdArchiveAndSearch();
+    testPromptCacheSnapshotIsolation();
+    testFailureDegradationAndCatchUp();
+    testBoundsAndManualHandoverIntegration();
+    printLn("handover_digest_test: ok")
+}

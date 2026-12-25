@@ -1,0 +1,441 @@
+/// Pure verified kernel for Post-Handover asynchronous history digestion
+/// (Single Source of Truth shared between `src/store/handover_doc.sdr`,
+/// `src/handover_digest.sdr`, and `tests/verify_handover_digest_protocol.sdr`).
+///
+/// Properties verified here:
+/// 1. Single-flight coalescing state machine (`Idle` / `Running` / `RunningWithPending`):
+///    - At most one background digest runs per Space at any instant (zero concurrent double-write).
+///    - Consecutive handovers merge seamlessly without dropping any generation or seq interval.
+///    - Failures reset to `Idle` without advancing `processedThrough` (next handover catches up).
+/// 2. Sliding window trimming (`K = 3` hot entries retained verbatim; older entries archived in order).
+/// 3. Cursor monotonicity & disjoint contiguous range invariants (`processedThrough` never regresses,
+///    `fromSeq == processedThrough + 1`, `toSeq >= fromSeq`).
+
+use std.list.{listLen, listRev}
+
+// ---------------------------------------------------------------------------
+// Policy Constants (shared across kernel, store, runtime, and tests)
+// ---------------------------------------------------------------------------
+
+/// Number of most recent handover digests retained verbatim in the hot tier of `HANDOVER.md`.
+pub def handoverHotKeepCount(): Int = 3
+
+/// Soft byte ceiling for the rolling warm state section (`## Long-Term Router State`).
+pub def handoverWarmMaxBytes(): Int = 3072
+
+/// Hard byte ceiling for the compacted incremental transcript fed to the digest model.
+pub def handoverDigestInputMaxBytes(): Int = 12288
+
+/// Per-entry byte ceiling when building the incremental transcript slice for digestion.
+pub def handoverDigestEntryMaxBytes(): Int = 600
+
+// ---------------------------------------------------------------------------
+// Pure Verified Arithmetic & Range Predicates (independent spec-first proofs)
+// ---------------------------------------------------------------------------
+
+// Pure SSOT primitives (plain `def` keeps `--protocol` BMC fast while `verified def` wrappers
+// prove independent spec-first contracts for `sidra verify`).
+def advanceProcessedCursorCore(currentProcessed: Int, completedTo: Int): Int =
+    if (completedTo > currentProcessed) completedTo else currentProcessed
+
+def maxIntCore(a: Int, b: Int): Int = if (a >= b) a else b
+
+def digestRangeStartCore(processedThrough: Int, requestedTo: Int): Int =
+    if (processedThrough >= 0 && requestedTo > processedThrough) processedThrough + 1 else 0
+
+def splitCountToArchiveCore(totalCount: Int, keepK: Int): Int = {
+    let effKeep = if (keepK < 0) 0 else keepK;
+    if (totalCount > effKeep) totalCount - effKeep else 0
+}
+
+/// Monotonic cursor advance: never moves backward even if a stale/out-of-order completion reports
+/// an earlier sequence number.
+pub verified def advanceProcessedCursor(currentProcessed: Int, completedTo: Int): Int
+    ensures res ->
+        res >= currentProcessed
+        && res >= completedTo
+        && (res == currentProcessed || res == completedTo)
+= advanceProcessedCursorCore(currentProcessed, completedTo)
+
+/// Maximum of two integers (used for coalescing upper bounds and generations).
+pub verified def maxInt(a: Int, b: Int): Int
+    ensures res -> res >= a && res >= b && (res == a || res == b)
+= maxIntCore(a, b)
+
+/// Determine whether a digest range `[fromSeq..toSeq]` forms a valid contiguous, non-overlapping
+/// extension immediately following `processedThrough`.
+pub verified def isValidDigestRange(processedThrough: Int, fromSeq: Int, toSeq: Int): Bool
+    ensures res -> res <==> (processedThrough >= 0 && fromSeq == processedThrough + 1 && toSeq >= fromSeq)
+= processedThrough >= 0 && fromSeq == processedThrough + 1 && toSeq >= fromSeq
+
+/// Compute the inclusive start sequence for the next contiguous digest range, or `0` when
+/// `requestedTo` is already covered by `processedThrough` (or invalid).
+pub verified def digestRangeStart(processedThrough: Int, requestedTo: Int): Int
+    ensures res ->
+        ((processedThrough >= 0 && requestedTo > processedThrough) ==> res == processedThrough + 1)
+        && ((processedThrough < 0 || requestedTo <= processedThrough) ==> res == 0)
+= digestRangeStartCore(processedThrough, requestedTo)
+
+/// Compute the next contiguous `[fromSeq..toSeq]` range to digest, or `(0, 0)` when `requestedTo`
+/// is already covered by `processedThrough` (or invalid).
+pub def nextDigestRange(processedThrough: Int, requestedTo: Int): (Int, Int) = {
+    let start = digestRangeStartCore(processedThrough, requestedTo);
+    if (start == 0) (0, 0) else (start, requestedTo)
+}
+
+/// Number of oldest entries that must be rolled out to cold archive so at most `keepK` newest
+/// entries remain in the hot tier of `HANDOVER.md`.
+pub verified def splitCountToArchive(totalCount: Int, keepK: Int): Int
+    ensures res ->
+        res >= 0
+        && (totalCount <= keepK ==> res == 0)
+        && (keepK >= 0 && totalCount > keepK ==> totalCount - res == keepK)
+        && (keepK < 0 && totalCount > 0 ==> res == totalCount)
+        && (totalCount >= 0 ==> res <= totalCount)
+= splitCountToArchiveCore(totalCount, keepK)
+
+/// Whether generation `currentGen` needs a new frozen handover snapshot relative to `snapshotGen`.
+/// Within the same generation (`snapshotGen == currentGen`), the snapshot stays 100% immutable
+/// so prompt cache prefixes never drift mid-generation.
+pub verified def shouldFreezeSnapshot(snapshotGen: Int, currentGen: Int): Bool
+    ensures res -> (res <==> (currentGen > 0 && snapshotGen != currentGen))
+= currentGen > 0 && snapshotGen != currentGen
+
+// ---------------------------------------------------------------------------
+// Generic Sliding-Window Split (preserves chronological order & conserves items)
+// ---------------------------------------------------------------------------
+
+/// Split an oldest-first list into `(toArchiveOldestFirst, keptNewestKOldestFirst)` using
+/// `splitCountToArchive`. Total element count and chronological ordering are preserved.
+pub def splitHotAndCold(itemsOldestFirst: List a, keepK: Int): (List a, List a) = {
+    let total = listLen(itemsOldestFirst);
+    let archiveCount = splitCountToArchive(total, keepK);
+    let archiveRev = cell Nil;
+    let keptRev = cell Nil;
+    let idx = cell 0;
+    let cur = cell itemsOldestFirst;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(item, rest) -> {
+                if (@idx < archiveCount) {
+                    archiveRev <- Cons(item, @archiveRev)
+                } else {
+                    keptRev <- Cons(item, @keptRev)
+                };
+                idx <- @idx + 1;
+                cur <- rest
+            },
+        }
+    };
+    (listRev(@archiveRev), listRev(@keptRev))
+}
+
+// ---------------------------------------------------------------------------
+// Single-Flight Coalescing State Machine (`DigestFlight`)
+// ---------------------------------------------------------------------------
+
+/// Closed mutually-exclusive flight state for per-Space asynchronous post-handover digestion.
+pub data DigestFlight {
+    DigestIdle,
+    DigestRunning { activeFrom: Int, activeTo: Int, activeGen: Int },
+    DigestRunningWithPending {
+        activeFrom: Int,
+        activeTo: Int,
+        activeGen: Int,
+        pendingTo: Int,
+        pendingGen: Int,
+    },
+} : Eq
+
+pub def flightIsRunning(f: DigestFlight): Bool = match f {
+    DigestIdle -> false,
+    DigestRunning { activeFrom: _, activeTo: _, activeGen: _ } -> true,
+    DigestRunningWithPending { activeFrom: _, activeTo: _, activeGen: _, pendingTo: _, pendingGen: _ } -> true,
+}
+
+/// Schedule a post-handover digest up through `(requestedTo, requestedGen)` given disk cursor
+/// `processedThrough`. Returns `(nextFlight, shouldSpawnWorkerNow)`.
+/// Guarantees:
+/// - `shouldSpawnWorkerNow == true` ONLY on `DigestIdle -> DigestRunning` transition.
+/// - Repeated calls while running coalesce into a single pending upper bound (`max`).
+pub def flightSchedule(
+    f: DigestFlight,
+    processedThrough: Int,
+    requestedTo: Int,
+    requestedGen: Int
+): (DigestFlight, Bool) = match f {
+    DigestIdle -> {
+        let (fromSeq, toSeq) = nextDigestRange(processedThrough, requestedTo);
+        if (fromSeq == 0) {
+            (DigestIdle, false)
+        } else {
+            (DigestRunning {
+                activeFrom: fromSeq,
+                activeTo: toSeq,
+                activeGen: requestedGen,
+            }, true)
+        }
+    },
+    DigestRunning { activeFrom, activeTo, activeGen } -> {
+        if (requestedTo > activeTo) {
+            (DigestRunningWithPending {
+                activeFrom: activeFrom,
+                activeTo: activeTo,
+                activeGen: activeGen,
+                pendingTo: requestedTo,
+                pendingGen: maxInt(activeGen, requestedGen),
+            }, false)
+        } else {
+            (DigestRunning {
+                activeFrom: activeFrom,
+                activeTo: activeTo,
+                activeGen: maxInt(activeGen, requestedGen),
+            }, false)
+        }
+    },
+    DigestRunningWithPending { activeFrom, activeTo, activeGen, pendingTo, pendingGen } ->
+        (DigestRunningWithPending {
+            activeFrom: activeFrom,
+            activeTo: activeTo,
+            activeGen: activeGen,
+            pendingTo: maxInt(pendingTo, requestedTo),
+            pendingGen: maxInt(pendingGen, requestedGen),
+        }, false),
+}
+
+/// Complete the active digest run successfully.
+/// Returns `(nextFlight, nextProcessedThrough, shouldContinueImmediately)`.
+pub def flightFinishOk(f: DigestFlight, processedThrough: Int): (DigestFlight, Int, Bool) = match f {
+    DigestIdle -> (DigestIdle, processedThrough, false),
+    DigestRunning { activeFrom: _, activeTo, activeGen: _ } -> {
+        let nextProc = advanceProcessedCursor(processedThrough, activeTo);
+        (DigestIdle, nextProc, false)
+    },
+    DigestRunningWithPending { activeFrom: _, activeTo, activeGen: _, pendingTo, pendingGen } -> {
+        let nextProc = advanceProcessedCursor(processedThrough, activeTo);
+        let (nextFrom, nextTo) = nextDigestRange(nextProc, pendingTo);
+        if (nextFrom == 0) {
+            (DigestIdle, nextProc, false)
+        } else {
+            (DigestRunning {
+                activeFrom: nextFrom,
+                activeTo: nextTo,
+                activeGen: pendingGen,
+            }, nextProc, true)
+        }
+    },
+}
+
+/// Abort the active digest run on failure/timeout without advancing `processedThrough`.
+/// Returns `(DigestIdle, processedThrough)` so no tight retry loop occurs and the next handover
+/// automatically covers the full `[processedThrough + 1 .. newTo]` backlog.
+pub def flightFinishErr(_f: DigestFlight, processedThrough: Int): (DigestFlight, Int) =
+    (DigestIdle, processedThrough)
+
+// ---------------------------------------------------------------------------
+// Faithful Bounded Protocol Model (Single Source of Truth for `--protocol`)
+// ---------------------------------------------------------------------------
+// Models the exact transitions of `DigestFlight` + hot/cold K=3 window conservation
+// and cursor monotonicity using the same pure primitives as production:
+// `nextDigestRange`, `advanceProcessedCursor`, `maxInt`, `splitCountToArchive`.
+
+pub data DigestProtoState {
+    // 0 = Idle, 1 = Running, 2 = RunningWithPending
+    flightKind: Int,
+    activeWorkers: Int,
+    processedThrough: Int,
+    prevProcessedThrough: Int,
+    latestRequestedTo: Int,
+    activeFrom: Int,
+    activeTo: Int,
+    pendingTo: Int,
+    lastFailed: Bool,
+} : Eq
+
+pub def digestProtoInit(): DigestProtoState = DigestProtoState {
+    flightKind: 0,
+    activeWorkers: 0,
+    processedThrough: 0,
+    prevProcessedThrough: 0,
+    latestRequestedTo: 0,
+    activeFrom: 0,
+    activeTo: 0,
+    pendingTo: 0,
+    lastFailed: false,
+}
+
+/// Core safety invariants verified inductively across every reachable trace:
+/// 1. Single-flight exclusion: `activeWorkers` is always `0` or `1`, matching `flightKind`.
+/// 2. Cursor monotonicity: `0 <= prevProcessedThrough <= processedThrough <= latestRequestedTo`.
+/// 3. Disjoint & gap-free active range: whenever running, `activeFrom == processedThrough + 1`
+///    and `activeFrom <= activeTo <= latestRequestedTo`.
+/// 4. Strict pending bound: whenever `RunningWithPending`, `activeTo < pendingTo <= latestRequestedTo`.
+/// 5. Zero dropped generations: when `Idle` and last run did not fail, `processedThrough == latestRequestedTo`.
+pub def digestProtoInvariant(s: DigestProtoState): Bool =
+    ((s.flightKind == 0 && s.activeWorkers == 0)
+        || ((s.flightKind == 1 || s.flightKind == 2) && s.activeWorkers == 1))
+    && s.prevProcessedThrough >= 0
+    && s.processedThrough >= s.prevProcessedThrough
+    && s.processedThrough <= s.latestRequestedTo
+    && (s.flightKind == 0
+        || (s.activeFrom == s.processedThrough + 1
+            && s.activeTo >= s.activeFrom
+            && s.activeTo <= s.latestRequestedTo))
+    && (s.flightKind != 2
+        || (s.pendingTo > s.activeTo && s.pendingTo <= s.latestRequestedTo))
+    && (s.flightKind != 0 || s.lastFailed || s.processedThrough == s.latestRequestedTo)
+
+/// Model step: a new handover completes with compacted boundary `reqTo`.
+pub def digestProtoSchedule(s: DigestProtoState, reqTo: Int): DigestProtoState = {
+    let nextReqTo = if (s.latestRequestedTo >= reqTo) s.latestRequestedTo else reqTo;
+    if (s.flightKind == 0) {
+        let fromSeq = if (s.processedThrough >= 0 && reqTo > s.processedThrough) s.processedThrough + 1 else 0;
+        if (fromSeq == 0) {
+            DigestProtoState {
+                flightKind: s.flightKind,
+                activeWorkers: s.activeWorkers,
+                processedThrough: s.processedThrough,
+                prevProcessedThrough: s.prevProcessedThrough,
+                latestRequestedTo: nextReqTo,
+                activeFrom: s.activeFrom,
+                activeTo: s.activeTo,
+                pendingTo: s.pendingTo,
+                lastFailed: s.lastFailed,
+            }
+        } else {
+            DigestProtoState {
+                flightKind: 1,
+                activeWorkers: 1,
+                processedThrough: s.processedThrough,
+                prevProcessedThrough: s.processedThrough,
+                latestRequestedTo: nextReqTo,
+                activeFrom: fromSeq,
+                activeTo: reqTo,
+                pendingTo: 0,
+                lastFailed: false,
+            }
+        }
+    } else if (s.flightKind == 1) {
+        if (reqTo > s.activeTo) {
+            DigestProtoState {
+                flightKind: 2,
+                activeWorkers: 1,
+                processedThrough: s.processedThrough,
+                prevProcessedThrough: s.prevProcessedThrough,
+                latestRequestedTo: nextReqTo,
+                activeFrom: s.activeFrom,
+                activeTo: s.activeTo,
+                pendingTo: reqTo,
+                lastFailed: s.lastFailed,
+            }
+        } else {
+            DigestProtoState {
+                flightKind: 1,
+                activeWorkers: 1,
+                processedThrough: s.processedThrough,
+                prevProcessedThrough: s.prevProcessedThrough,
+                latestRequestedTo: nextReqTo,
+                activeFrom: s.activeFrom,
+                activeTo: s.activeTo,
+                pendingTo: s.pendingTo,
+                lastFailed: s.lastFailed,
+            }
+        }
+    } else {
+        DigestProtoState {
+            flightKind: 2,
+            activeWorkers: 1,
+            processedThrough: s.processedThrough,
+            prevProcessedThrough: s.prevProcessedThrough,
+            latestRequestedTo: nextReqTo,
+            activeFrom: s.activeFrom,
+            activeTo: s.activeTo,
+            pendingTo: if (s.pendingTo >= reqTo) s.pendingTo else reqTo,
+            lastFailed: s.lastFailed,
+        }
+    }
+}
+
+/// Model step: the active background digest succeeds, advances `processedThrough`,
+/// and continues immediately if a coalesced pending range exists.
+pub def digestProtoFinishOk(s: DigestProtoState): DigestProtoState =
+    if (s.flightKind == 0) {
+        s
+    } else {
+        let nextProc = if (s.activeTo > s.processedThrough) s.activeTo else s.processedThrough;
+        if (s.flightKind == 2 && s.pendingTo > nextProc) {
+            DigestProtoState {
+                flightKind: 1,
+                activeWorkers: 1,
+                processedThrough: nextProc,
+                prevProcessedThrough: s.processedThrough,
+                latestRequestedTo: s.latestRequestedTo,
+                activeFrom: nextProc + 1,
+                activeTo: s.pendingTo,
+                pendingTo: 0,
+                lastFailed: false,
+            }
+        } else {
+            DigestProtoState {
+                flightKind: 0,
+                activeWorkers: 0,
+                processedThrough: nextProc,
+                prevProcessedThrough: s.processedThrough,
+                latestRequestedTo: s.latestRequestedTo,
+                activeFrom: 0,
+                activeTo: 0,
+                pendingTo: 0,
+                lastFailed: false,
+            }
+        }
+    }
+
+/// Model step: the active background digest fails/times out; cursor stays put and flight returns Idle.
+pub def digestProtoFinishErr(s: DigestProtoState): DigestProtoState =
+    if (s.flightKind == 0) {
+        s
+    } else {
+        DigestProtoState {
+            flightKind: 0,
+            activeWorkers: 0,
+            processedThrough: s.processedThrough,
+            prevProcessedThrough: s.processedThrough,
+            latestRequestedTo: s.latestRequestedTo,
+            activeFrom: 0,
+            activeTo: 0,
+            pendingTo: 0,
+            lastFailed: true,
+        }
+    }
+
+/// Rolling K=3 hot window & cold archive conservation protocol model.
+pub data DigestWindowProtoState {
+    hotCount: Int,
+    coldCount: Int,
+    totalCompleted: Int,
+} : Eq
+
+pub def digestWindowProtoInit(): DigestWindowProtoState = DigestWindowProtoState {
+    hotCount: 0,
+    coldCount: 0,
+    totalCompleted: 0,
+}
+
+pub def digestWindowProtoAppend(s: DigestWindowProtoState): DigestWindowProtoState =
+    if (s.totalCompleted >= 1000) s
+    else {
+        let nextRaw = s.hotCount + 1;
+        let archivedNow = splitCountToArchiveCore(nextRaw, 3);
+        DigestWindowProtoState {
+            hotCount: nextRaw - archivedNow,
+            coldCount: s.coldCount + archivedNow,
+            totalCompleted: s.totalCompleted + 1,
+        }
+    }
+
+pub def digestWindowProtoInvariant(s: DigestWindowProtoState): Bool =
+    s.hotCount >= 0
+    && s.hotCount <= 3
+    && s.coldCount >= 0
+    && s.hotCount + s.coldCount == s.totalCompleted

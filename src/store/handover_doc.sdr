@@ -1,0 +1,604 @@
+/// Three-tier Post-Handover persistence (`store.handover_doc`):
+/// - Warm + Hot document: `HANDOVER.md` (Main: `<dataDir>/HANDOVER.md`, Space: `<dataDir>/spaces/<id>/HANDOVER.md`)
+/// - Cold archive directory: `handovers/gen-NNNN.md` (Main: `<dataDir>/handovers/`, Space: `<dataDir>/spaces/<id>/handovers/`)
+/// - Generation-frozen prompt snapshot: `<dataDir>/sessions/<sessId>.handover_snapshot.md`
+///   (guaranteeing byte-for-byte identical prompt prefixes throughout each running generation).
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.control.{forEach}
+use std.list.{listAny, listFilter, listFold, listLen, listMap, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strSplitChar, strStartsWith, strTrim}
+use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, writeFileAtomic}
+use types.{normalizeSpaceId, routerSessionIdForSpace}
+use util.{compactText, sortBy, toLowerAscii, utf8SafeCut}
+use handover_digest_kernel.{
+    advanceProcessedCursor, handoverHotKeepCount, handoverWarmMaxBytes, maxInt,
+    shouldFreezeSnapshot, splitHotAndCold,
+}
+use store.io.{ensureLayout}
+
+// ---------------------------------------------------------------------------
+// Data Types
+// ---------------------------------------------------------------------------
+
+/// One structured generation digest entry retained verbatim in the hot tier or archived cold.
+pub data HandoverDigestEntry {
+    generation: Int,
+    fromSeq: Int,
+    toSeq: Int,
+    summary: String,
+} : Eq
+
+/// Parsed contents of `HANDOVER.md` (header metadata + bounded warm state + last K hot entries).
+pub data HandoverDoc {
+    version: Int,
+    processedThrough: Int,
+    lastGeneration: Int,
+    updatedAtMs: Int,
+    warmState: String,
+    recentEntries: List HandoverDigestEntry,
+} : Eq
+
+/// One cold-archive search match under `handovers/gen-NNNN.md`.
+pub data ColdHandoverHit {
+    generation: Int,
+    fileName: String,
+    snippet: String,
+} : Eq
+
+pub def emptyHandoverDoc(): HandoverDoc = HandoverDoc {
+    version: 0,
+    processedThrough: 0,
+    lastGeneration: 0,
+    updatedAtMs: 0,
+    warmState: "",
+    recentEntries: Nil,
+}
+
+// ---------------------------------------------------------------------------
+// Path Layout (Main at `<dataDir>/`, named Spaces at `<dataDir>/spaces/<id>/`)
+// ---------------------------------------------------------------------------
+
+def spaceRootDir(dataDir: String, spaceId: String): String = {
+    let sid = normalizeSpaceId(spaceId);
+    if (sid == "main") dataDir else pathJoin(pathJoin(dataDir, "spaces"), sid)
+}
+
+/// Path to the warm+hot `HANDOVER.md` for `spaceId`.
+pub def handoverDocPath(dataDir: String, spaceId: String): String =
+    pathJoin(spaceRootDir(dataDir, spaceId), "HANDOVER.md")
+
+/// Path to the cold archive directory `handovers/` for `spaceId`.
+pub def handoverColdDir(dataDir: String, spaceId: String): String =
+    pathJoin(spaceRootDir(dataDir, spaceId), "handovers")
+
+/// Format a generation number as `gen-NNNN.md` (minimum 4 zero-padded digits).
+pub def formatHandoverGenFileName(generation: Int): String = {
+    let g = if (generation < 0) 0 else generation;
+    let s = intToStr(g);
+    let pad = if (strLen(s) == 1) "000"
+        else if (strLen(s) == 2) "00"
+        else if (strLen(s) == 3) "0"
+        else "";
+    "gen-" + pad + s + ".md"
+}
+
+/// Path to a specific cold-archived generation file `handovers/gen-NNNN.md`.
+pub def handoverColdFilePath(dataDir: String, spaceId: String, generation: Int): String =
+    pathJoin(handoverColdDir(dataDir, spaceId), formatHandoverGenFileName(generation))
+
+/// Path to the generation-frozen prompt snapshot for `spaceId`'s Router session.
+/// Lives inside `<dataDir>/sessions/` so `HANDOVER.md` can evolve asynchronously without
+/// ever mutating the active generation's prompt cache prefix.
+pub def handoverSnapshotPath(dataDir: String, spaceId: String): String =
+    pathJoin(pathJoin(dataDir, "sessions"), routerSessionIdForSpace(normalizeSpaceId(spaceId)) + ".handover_snapshot.md")
+
+// ---------------------------------------------------------------------------
+// Parsing & Rendering Helpers
+// ---------------------------------------------------------------------------
+
+def parsePositiveIntPrefix(s: String): Int = {
+    let n = strLen(s);
+    let end = cell 0;
+    while (@end < n) {
+        let ch = strByteAt(s, @end);
+        if (ch >= 48 && ch <= 57) {
+            end <- @end + 1
+        } else {
+            end <- n + 1
+        }
+    };
+    let cleanEnd = if (@end > n) {
+        let e = cell 0;
+        while (@e < n && strByteAt(s, @e) >= 48 && strByteAt(s, @e) <= 57) {
+            e <- @e + 1
+        };
+        @e
+    } else {
+        @end
+    };
+    if (cleanEnd == 0) 0
+    else match parseInt(strSlice(s, 0, cleanEnd)) {
+        Ok(v) if (v >= 0) -> v,
+        _ -> 0,
+    }
+}
+
+def findSubstrByte(s: String, needle: String): Int = {
+    let sn = strLen(s);
+    let nn = strLen(needle);
+    if (nn == 0) {
+        0
+    } else if (nn > sn) {
+        -1
+    } else {
+        let limit = sn - nn;
+        let i = cell 0;
+        let found = cell (-1);
+        while (@i <= limit && @found < 0) {
+            if (strSlice(s, @i, @i + nn) == needle) {
+                found <- @i
+            };
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+/// Parse `### Generation N [#fromSeq..#toSeq]` heading line.
+def parseGenerationHeading(line: String): Option (Int, Int, Int) = {
+    let t = strTrim(line);
+    if (!strStartsWith(t, "### Generation ")) {
+        None
+    } else {
+        let rest = strTrim(strSlice(t, 15, strLen(t)));
+        let gen = parsePositiveIntPrefix(rest);
+        if (gen <= 0) {
+            None
+        } else {
+            let fromIdx = findSubstrByte(rest, "[#");
+            if (fromIdx < 0) {
+                Some((gen, 0, 0))
+            } else {
+                let afterFrom = strSlice(rest, fromIdx + 2, strLen(rest));
+                let fromSeq = parsePositiveIntPrefix(afterFrom);
+                let dotIdx = findSubstrByte(afterFrom, "..#");
+                let toSeq = if (dotIdx >= 0) {
+                    parsePositiveIntPrefix(strSlice(afterFrom, dotIdx + 3, strLen(afterFrom)))
+                } else {
+                    fromSeq
+                };
+                Some((gen, fromSeq, toSeq))
+            }
+        }
+    }
+}
+
+/// Parse `<!-- loom-handover:v=N:processed_through=SEQ:gen=GEN:ts=TS -->` header.
+def parseHandoverHeader(line: String): (Int, Int, Int, Int) = {
+    let ver = cell 0;
+    let procThrough = cell 0;
+    let lastGen = cell 0;
+    let ts = cell 0;
+    forEach(strSplitChar(line, ':'), (part: String) -> {
+        let p = strTrim(part);
+        if (strStartsWith(p, "v=")) {
+            ver <- parsePositiveIntPrefix(strSlice(p, 2, strLen(p)))
+        } else if (strStartsWith(p, "processed_through=")) {
+            procThrough <- parsePositiveIntPrefix(strSlice(p, 18, strLen(p)))
+        } else if (strStartsWith(p, "gen=")) {
+            lastGen <- parsePositiveIntPrefix(strSlice(p, 4, strLen(p)))
+        } else if (strStartsWith(p, "ts=")) {
+            ts <- parsePositiveIntPrefix(strSlice(p, 3, strLen(p)))
+        }
+    });
+    (@ver, @procThrough, @lastGen, @ts)
+}
+
+/// Parse `HANDOVER.md` raw Markdown into a structured `HandoverDoc` in a single pass.
+pub def parseHandoverDoc(raw: String): HandoverDoc = {
+    let lines = strSplitChar(raw, '\n');
+    let ver = cell 0;
+    let procThrough = cell 0;
+    let lastGen = cell 0;
+    let ts = cell 0;
+    let first = cell true;
+    // 0 = none, 1 = warm, 2 = recent-entries
+    let section = cell 0;
+    let warmBuf = bytesNew();
+    let parsedEntriesRev: Cell (List HandoverDigestEntry) = cell Nil;
+    let activeMeta: Cell (Option (Int, Int, Int)) = cell None;
+    let activeLinesRev: Cell (List String) = cell Nil;
+    let commitActive = () -> {
+        match @activeMeta {
+            None -> (),
+            Some((g, f, t)) -> {
+                let bodyBuf = bytesNew();
+                forEach(listRev(@activeLinesRev), (ln: String) -> {
+                    let _ = bytesPushStr(bodyBuf, ln);
+                    let _ = bytesPushStr(bodyBuf, "\n");
+                    ()
+                });
+                parsedEntriesRev <- Cons(HandoverDigestEntry {
+                    generation: g,
+                    fromSeq: f,
+                    toSeq: t,
+                    summary: strTrim(bytesToString(bodyBuf)),
+                }, @parsedEntriesRev);
+                activeMeta <- None;
+                activeLinesRev <- Nil
+            },
+        }
+    };
+    forEach(lines, (line: String) -> {
+        if (@first && strStartsWith(strTrim(line), "<!-- loom-handover:")) {
+            let (v, p, g, t) = parseHandoverHeader(line);
+            ver <- v;
+            procThrough <- p;
+            lastGen <- g;
+            ts <- t;
+            first <- false
+        } else {
+            first <- false;
+            let trimmed = strTrim(line);
+            if (trimmed == "## Long-Term Router State") {
+                commitActive();
+                section <- 1
+            } else if (trimmed == "## Recent Handovers") {
+                commitActive();
+                section <- 2
+            } else if (@section == 1) {
+                let _ = bytesPushStr(warmBuf, line);
+                let _ = bytesPushStr(warmBuf, "\n");
+                ()
+            } else if (@section == 2) {
+                match parseGenerationHeading(trimmed) {
+                    Some(meta) -> {
+                        commitActive();
+                        activeMeta <- Some(meta);
+                        activeLinesRev <- Nil
+                    },
+                    None -> match @activeMeta {
+                        Some(_) -> activeLinesRev <- Cons(line, @activeLinesRev),
+                        None -> (),
+                    },
+                }
+            }
+        }
+    });
+    commitActive();
+    let entries = listRev(@parsedEntriesRev);
+    let maxGenFromEntries = listFold(entries, @lastGen, (acc: Int, e: HandoverDigestEntry) -> maxInt(acc, e.generation));
+    let maxToFromEntries = listFold(entries, @procThrough, (acc: Int, e: HandoverDigestEntry) -> maxInt(acc, e.toSeq));
+    HandoverDoc {
+        version: @ver,
+        processedThrough: maxToFromEntries,
+        lastGeneration: maxGenFromEntries,
+        updatedAtMs: @ts,
+        warmState: strTrim(bytesToString(warmBuf)),
+        recentEntries: entries,
+    }
+}
+
+/// Format a single `HandoverDigestEntry` as Markdown (shared by hot tier and cold archive files).
+pub def renderHandoverDigestEntry(e: HandoverDigestEntry): String = {
+    let rangeStr = if (e.fromSeq > 0 || e.toSeq > 0) {
+        " [#" + intToStr(e.fromSeq) + "..#" + intToStr(e.toSeq) + "]"
+    } else {
+        ""
+    };
+    "### Generation " + intToStr(e.generation) + rangeStr + "\n" + strTrim(e.summary)
+}
+
+/// Render the human/LLM-facing body of `HANDOVER.md` (without the HTML comment metadata line).
+/// Returns `""` when both warm state and recent entries are empty.
+pub def renderHandoverSnapshotBody(doc: HandoverDoc): String = {
+    let warm = strTrim(doc.warmState);
+    let hasWarm = warm != "";
+    let hasRecent = match doc.recentEntries { Nil -> false, Cons(_, _) -> true };
+    if (!hasWarm && !hasRecent) {
+        ""
+    } else {
+        let b = bytesNew();
+        if (hasWarm) {
+            let _ = bytesPushStr(b, "## Long-Term Router State\n");
+            let _ = bytesPushStr(b, warm);
+            let _ = bytesPushStr(b, "\n");
+            if (hasRecent) {
+                let _ = bytesPushStr(b, "\n");
+                ()
+            }
+        };
+        if (hasRecent) {
+            let _ = bytesPushStr(b, "## Recent Handovers\n");
+            let first = cell true;
+            forEach(doc.recentEntries, (e: HandoverDigestEntry) -> {
+                if (!@first) {
+                    let _ = bytesPushStr(b, "\n\n");
+                    ()
+                };
+                first <- false;
+                let _ = bytesPushStr(b, renderHandoverDigestEntry(e));
+                ()
+            });
+            let _ = bytesPushStr(b, "\n");
+            ()
+        };
+        strTrim(bytesToString(b))
+    }
+}
+
+/// Render a full `HANDOVER.md` file with machine-readable cursor metadata header.
+pub def renderHandoverDoc(doc: HandoverDoc): String = {
+    let header = "<!-- loom-handover:v=" + intToStr(doc.version)
+        + ":processed_through=" + intToStr(doc.processedThrough)
+        + ":gen=" + intToStr(doc.lastGeneration)
+        + ":ts=" + intToStr(doc.updatedAtMs)
+        + " -->\n";
+    let body = renderHandoverSnapshotBody(doc);
+    if (body == "") header else header + body + "\n"
+}
+
+/// Load `HANDOVER.md` for `spaceId` (returns empty `HandoverDoc` when absent or unreadable).
+pub def loadHandoverDoc(dataDir: String, spaceId: String): HandoverDoc = {
+    let p = handoverDocPath(dataDir, spaceId);
+    if (!fileExists(p)) {
+        emptyHandoverDoc()
+    } else match readFile(p) {
+        Ok(raw) -> parseHandoverDoc(raw),
+        Err(_) -> emptyHandoverDoc(),
+    }
+}
+
+/// Clamp warm state to `handoverWarmMaxBytes()` on a UTF-8 safe boundary.
+pub def boundWarmState(raw: String): String = {
+    let trimmed = strTrim(raw);
+    let maxBytes = handoverWarmMaxBytes();
+    if (strLen(trimmed) <= maxBytes) {
+        trimmed
+    } else {
+        strTrim(strSlice(trimmed, 0, utf8SafeCut(trimmed, maxBytes)))
+    }
+}
+
+/// Merge a new generation digest into `prevDoc`, archive any entries beyond `K = handoverHotKeepCount()`
+/// atomically into `handovers/gen-NNNN.md`, advance `processedThrough` monotonically, and atomically
+/// write `HANDOVER.md`.
+///
+/// IMPORTANT: Never modifies `sessions/<sessId>.handover_snapshot.md`, so the currently running
+/// generation's prompt cache prefix remains 100% byte-for-byte stable until the next generation.
+pub def applyHandoverDigestResult(
+    dataDir: String,
+    spaceId: String,
+    prevDoc: HandoverDoc,
+    newGen: Int,
+    fromSeq: Int,
+    toSeq: Int,
+    nextWarmRaw: String,
+    newSummaryRaw: String,
+    nowMs: Int
+): Result HandoverDoc String = {
+    let _ = ensureLayout(dataDir)?;
+    let sid = normalizeSpaceId(spaceId);
+    let spRoot = spaceRootDir(dataDir, sid);
+    let _ = mkdirAll(spRoot)?;
+
+    let cleanSummary = strTrim(newSummaryRaw);
+    let cleanWarm = if (strTrim(nextWarmRaw) != "") boundWarmState(nextWarmRaw) else boundWarmState(prevDoc.warmState);
+    let newEntry = HandoverDigestEntry {
+        generation: newGen,
+        fromSeq: fromSeq,
+        toSeq: toSeq,
+        summary: cleanSummary,
+    };
+    // Deduplicate by generation so retries never duplicate the same generation entry.
+    let withoutSameGen = listFilter(prevDoc.recentEntries, (e: HandoverDigestEntry) -> e.generation != newGen);
+    let unsorted = listRev(Cons(newEntry, listRev(withoutSameGen)));
+    let ordered = sortBy(unsorted, (a: HandoverDigestEntry, b: HandoverDigestEntry) ->
+        a.generation < b.generation || (a.generation == b.generation && a.toSeq < b.toSeq)
+    );
+    let (toArchive, keptHot) = splitHotAndCold(ordered, handoverHotKeepCount());
+
+    // Archive rolled-out entries in strict chronological order before shrinking HANDOVER.md.
+    match toArchive {
+        Nil -> (),
+        Cons(_, _) -> {
+            let cDir = handoverColdDir(dataDir, sid);
+            let _ = mkdirAll(cDir)?;
+            let errCell: Cell (Option String) = cell None;
+            forEach(toArchive, (e: HandoverDigestEntry) -> {
+                if (match @errCell { None -> true, Some(_) -> false }) {
+                    let archivePath = handoverColdFilePath(dataDir, sid, e.generation);
+                    let content = "<!-- loom-handover-archive:gen=" + intToStr(e.generation)
+                        + ":from=" + intToStr(e.fromSeq)
+                        + ":to=" + intToStr(e.toSeq)
+                        + ":ts=" + intToStr(nowMs)
+                        + " -->\n"
+                        + renderHandoverDigestEntry(e) + "\n";
+                    match writeFileAtomic(archivePath, content) {
+                        Ok(()) -> (),
+                        Err(err) -> errCell <- Some(err),
+                    }
+                }
+            });
+            match @errCell {
+                Some(err) -> Err(err)?,
+                None -> (),
+            }
+        },
+    };
+
+    let nextDoc = HandoverDoc {
+        version: prevDoc.version + 1,
+        processedThrough: advanceProcessedCursor(prevDoc.processedThrough, toSeq),
+        lastGeneration: maxInt(prevDoc.lastGeneration, newGen),
+        updatedAtMs: nowMs,
+        warmState: cleanWarm,
+        recentEntries: keptHot,
+    };
+    let _ = writeFileAtomic(handoverDocPath(dataDir, sid), renderHandoverDoc(nextDoc))?;
+    Ok(nextDoc)
+}
+
+// ---------------------------------------------------------------------------
+// Generation-Frozen Prompt Snapshot (100% Prompt Cache Preservation)
+// ---------------------------------------------------------------------------
+
+def parseSnapshotHeaderGen(raw: String): Int = {
+    let firstLine = match strSplitChar(raw, '\n') {
+        Cons(h, _) -> strTrim(h),
+        Nil -> "",
+    };
+    if (!strStartsWith(firstLine, "<!-- loom-handover-snap:")) {
+        0
+    } else {
+        let gIdx = findSubstrByte(firstLine, "gen=");
+        if (gIdx < 0) 0 else parsePositiveIntPrefix(strSlice(firstLine, gIdx + 4, strLen(firstLine)))
+    }
+}
+
+def stripSnapshotHeader(raw: String): String =
+    if (!strStartsWith(strTrim(raw), "<!-- loom-handover-snap:")) {
+        strTrim(raw)
+    } else {
+        match strSplitChar(raw, '\n') {
+            Cons(_, rest) -> {
+                let b = bytesNew();
+                forEach(rest, (ln: String) -> {
+                    let _ = bytesPushStr(b, ln);
+                    let _ = bytesPushStr(b, "\n");
+                    ()
+                });
+                strTrim(bytesToString(b))
+            },
+            Nil -> "",
+        }
+    }
+
+/// Snapshot the current `HANDOVER.md` body and pin it immutably to `generation`.
+/// Must be called during handover (BEFORE spawning the async digest for `generation`).
+pub def freezeHandoverSnapshotForGen(dataDir: String, spaceId: String, generation: Int): Result String String = {
+    let _ = ensureLayout(dataDir)?;
+    let doc = loadHandoverDoc(dataDir, spaceId);
+    let body = renderHandoverSnapshotBody(doc);
+    let header = "<!-- loom-handover-snap:gen=" + intToStr(generation) + " -->\n";
+    let payload = if (body == "") header else header + body + "\n";
+    let _ = writeFileAtomic(handoverSnapshotPath(dataDir, spaceId), payload)?;
+    Ok(body)
+}
+
+/// Return the immutable handover digest snapshot pinned to `generation`.
+/// - If a snapshot already exists for `generation`: returns it verbatim (even if `HANDOVER.md`
+///   changed asynchronously in the background).
+/// - Otherwise (cold start or new generation): snapshots current `HANDOVER.md`, pins it to
+///   `generation`, and returns that frozen text.
+pub def loadOrFreezeHandoverSnapshot(dataDir: String, spaceId: String, generation: Int): String = {
+    let snapPath = handoverSnapshotPath(dataDir, spaceId);
+    let cached = if (fileExists(snapPath)) {
+        match readFile(snapPath) {
+            Ok(raw) -> {
+                let snapGen = parseSnapshotHeaderGen(raw);
+                if (!shouldFreezeSnapshot(snapGen, generation)) {
+                    Some(stripSnapshotHeader(raw))
+                } else {
+                    None
+                }
+            },
+            Err(_) -> None,
+        }
+    } else {
+        None
+    };
+    match cached {
+        Some(body) -> body,
+        None -> match freezeHandoverSnapshotForGen(dataDir, spaceId, generation) {
+            Ok(body) -> body,
+            Err(_) -> renderHandoverSnapshotBody(loadHandoverDoc(dataDir, spaceId)),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cold Archive Search (`handovers/gen-NNNN.md` -> `unifiedSearchCoreInSpace`)
+// ---------------------------------------------------------------------------
+
+def parseGenFromFileName(name: String): Int =
+    if (strStartsWith(name, "gen-")) {
+        parsePositiveIntPrefix(strSlice(name, 4, strLen(name)))
+    } else {
+        0
+    }
+
+def extractMatchingSnippet(raw: String, qLower: String): String = {
+    let lines = strSplitChar(raw, '\n');
+    let hit = cell "";
+    forEach(lines, (ln: String) -> {
+        if (@hit == "" && !strStartsWith(strTrim(ln), "<!-- loom-handover-archive:") && strContains(toLowerAscii(ln), qLower)) {
+            hit <- compactText(ln, 180)
+        }
+    });
+    if (@hit != "") @hit else compactText(raw, 180)
+}
+
+/// Case-insensitive substring search over cold-archived generation digests in `handovers/gen-*.md`,
+/// returning newest matching generations first (capped at `limit`).
+pub def searchColdHandovers(dataDir: String, spaceId: String, query: String, limit: Int): List ColdHandoverHit = {
+    let q = strTrim(query);
+    let cDir = handoverColdDir(dataDir, spaceId);
+    if (q == "" || limit <= 0 || !isDir(cDir)) {
+        Nil
+    } else match readDir(cDir) {
+        Err(_) -> Nil,
+        Ok(names) -> {
+            let genFiles = sortBy(
+                listFilter(names, (nm: String) -> strStartsWith(nm, "gen-") && strContains(nm, ".md")),
+                (a: String, b: String) -> parseGenFromFileName(a) > parseGenFromFileName(b)
+            );
+            let qLower = toLowerAscii(q);
+            let hitsRev: Cell (List ColdHandoverHit) = cell Nil;
+            let found = cell 0;
+            let cur = cell genFiles;
+            while (@found < limit && match @cur { Nil -> false, Cons(_, _) -> true }) {
+                match @cur {
+                    Nil -> (),
+                    Cons(nm, rest) -> {
+                        let full = pathJoin(cDir, nm);
+                        match readFile(full) {
+                            Ok(raw) if (strContains(toLowerAscii(raw), qLower)) -> {
+                                hitsRev <- Cons(ColdHandoverHit {
+                                    generation: parseGenFromFileName(nm),
+                                    fileName: nm,
+                                    snippet: extractMatchingSnippet(raw, qLower),
+                                }, @hitsRev);
+                                found <- @found + 1
+                            },
+                            _ -> (),
+                        };
+                        cur <- rest
+                    },
+                }
+            };
+            listRev(@hitsRev)
+        },
+    }
+}
+
+/// Format cold-archive search hits as Markdown lines (empty string when no hits).
+pub def formatColdHandoverHits(hits: List ColdHandoverHit): String = match hits {
+    Nil -> "",
+    Cons(_, _) -> {
+        let b = bytesNew();
+        forEach(hits, (h: ColdHandoverHit) -> {
+            let _ = bytesPushStr(b, "- gen-");
+            let _ = bytesPushStr(b, intToStr(h.generation));
+            let _ = bytesPushStr(b, " (`handovers/");
+            let _ = bytesPushStr(b, h.fileName);
+            let _ = bytesPushStr(b, "`) ");
+            let _ = bytesPushStr(b, h.snippet);
+            let _ = bytesPushStr(b, "\n");
+            ()
+        });
+        bytesToString(b)
+    },
+}

@@ -1,0 +1,412 @@
+/// Asynchronous Post-Handover history digest coordinator (`handover_digest`):
+/// - Keeps `performHandover*` 100% Zero-LLM and zero-latency on the handover switch path.
+/// - Runs a single-flight background worker per `(dataDir, spaceId)` governed by the verified
+///   `DigestFlight` state machine (`src/handover_digest_kernel.sdr`).
+/// - Reads only `[processedThrough + 1 .. activeTo]` (bounded & per-entry truncated), updates
+///   `HANDOVER.md` (warm ~2–3 KB state + hot latest K=3 digests) and cold-archives rolled-out
+///   generations to `handovers/gen-NNNN.md`.
+/// - Never mutates the active generation's frozen `sessions/<sessId>.handover_snapshot.md`.
+/// - Fails quietly without advancing `processedThrough` so the next handover catches up cleanly.
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.conc.{Actor, MVar, actorAsk, actorSpawn, mvarNew, mvarPut, mvarTake, spawn}
+use std.control.{forEach}
+use std.list.{listFilter, listLen, listRev}
+use std.map.{Map, mapGet, mapInsert, mapNew}
+use std.str.{intToStr, strContains, strSplitChar, strStartsWith, strTrim}
+use sys.io.{eprintLn}
+use sys.time.{nowMs}
+use types.*
+use util.{compactText, utf8SafeCut}
+use handover_digest_kernel.{
+    DigestFlight, DigestIdle, DigestRunning, DigestRunningWithPending,
+    flightFinishErr, flightFinishOk, flightSchedule,
+    handoverDigestEntryMaxBytes, handoverDigestInputMaxBytes, handoverWarmMaxBytes,
+    nextDigestRange,
+}
+use store.{
+    HandoverDoc, applyHandoverDigestResult, loadHandoverDoc, loadSession,
+}
+use provider.{LlmReply, ModelCallOutcome, callModelWithHubSessionWithPolicy}
+use cli_worker.{cliDigestTextWithHub, cliEngineForProvider}
+use runtime.{RuntimeHub}
+
+// ---------------------------------------------------------------------------
+// Bounded Transcript Slice Builder & Digest Prompt / Output Codec
+// ---------------------------------------------------------------------------
+
+def isDigestVisibleEntry(e: TranscriptEntry): Bool = match e.role {
+    RoleUser -> true,
+    RoleAssistant -> e.toolName == "" || e.toolName == "send_message",
+    RoleWorkerMessage -> true,
+    RoleSystem -> e.toolName != "cli_recovery" && e.toolName != "external_state_sync",
+    RoleHandover -> false,
+    RoleToolCall -> false,
+    RoleToolResult -> false,
+}
+
+def formatDigestEntryLine(e: TranscriptEntry): String = {
+    let cap = handoverDigestEntryMaxBytes();
+    let bodyRaw = strTrim(e.content);
+    let body = if (strLen(bodyRaw) <= cap) {
+        bodyRaw
+    } else {
+        strTrim(strSlice(bodyRaw, 0, utf8SafeCut(bodyRaw, cap - 32))) + " ... [truncated " + intToStr(strLen(bodyRaw)) + "B]"
+    };
+    let tag = if (e.toolName != "") entryRoleLabel(e.role) + ":" + e.toolName else entryRoleLabel(e.role);
+    "[#" + intToStr(e.seq) + " " + tag + "] " + body
+}
+
+/// Extract a bounded, per-entry-truncated incremental transcript slice strictly within
+/// `[fromSeq..toSeq]`. Oversized ranges keep recent tail entries plus an explicit omission marker
+/// so digest calls always have bounded prompt cost.
+pub def buildDigestInputText(entries: List TranscriptEntry, fromSeq: Int, toSeq: Int): String = {
+    if (fromSeq <= 0 || toSeq < fromSeq) {
+        ""
+    } else {
+        let maxBytes = handoverDigestInputMaxBytes();
+        let filtered = listFilter(entries, (e: TranscriptEntry) ->
+            e.seq >= fromSeq && e.seq <= toSeq && isDigestVisibleEntry(e) && strTrim(e.content) != ""
+        );
+        // Walk newest-first so recent decisions survive if the slice exceeds `maxBytes`.
+        let keptRev: Cell (List String) = cell Nil;
+        let used = cell 0;
+        let omitted = cell 0;
+        let cur = cell listRev(filtered);
+        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(e, rest) -> {
+                    let line = formatDigestEntryLine(e);
+                    let len = strLen(line) + 1;
+                    if (@used + len <= maxBytes || match @keptRev { Nil -> true, Cons(_, _) -> false }) {
+                        keptRev <- Cons(line, @keptRev);
+                        used <- @used + len
+                    } else {
+                        omitted <- @omitted + 1
+                    };
+                    cur <- rest
+                },
+            }
+        };
+        let b = bytesNew();
+        if (@omitted > 0) {
+            let _ = bytesPushStr(b, "[... ");
+            let _ = bytesPushStr(b, intToStr(@omitted));
+            let _ = bytesPushStr(b, " earlier entries in #");
+            let _ = bytesPushStr(b, intToStr(fromSeq));
+            let _ = bytesPushStr(b, "..#");
+            let _ = bytesPushStr(b, intToStr(toSeq));
+            let _ = bytesPushStr(b, " omitted for size ...]\n");
+            ()
+        };
+        forEach(listRev(@keptRev), (ln: String) -> {
+            let _ = bytesPushStr(b, ln);
+            let _ = bytesPushStr(b, "\n");
+            ()
+        });
+        strTrim(bytesToString(b))
+    }
+}
+
+/// Build the compact single-turn prompt sent to the lightweight digest model.
+pub def buildDigestPrompt(
+    prevWarmState: String,
+    transcriptSlice: String,
+    generation: Int,
+    fromSeq: Int,
+    toSeq: Int
+): String = {
+    let warmBudget = handoverWarmMaxBytes();
+    let prevSection = if (strTrim(prevWarmState) != "") strTrim(prevWarmState) else "(empty)";
+    "You maintain Loom's rolling handover memory for a Router session.\n"
+        + "Update the two Markdown sections below using ONLY the new transcript segment "
+        + "[#" + intToStr(fromSeq) + "..#" + intToStr(toSeq) + "] (Generation " + intToStr(generation) + ").\n"
+        + "Rules:\n"
+        + "- Output ONLY the two sections `## Long-Term Router State` and `## Digest`.\n"
+        + "- `## Long-Term Router State` must stay under " + intToStr(warmBudget) + " bytes: keep active workstreams, "
+        + "unresolved decisions, and cross-topic links; deduplicate and prune completed items. "
+        + "Do NOT repeat permanent user rules (those live in WORKSPACE_MEMORY.md).\n"
+        + "- `## Digest` must be a concise factual summary (3-8 bullet lines) of what happened in this segment.\n"
+        + "- Do not invoke any tools.\n\n"
+        + "=== PREVIOUS LONG-TERM ROUTER STATE ===\n"
+        + prevSection + "\n\n"
+        + "=== NEW TRANSCRIPT SEGMENT (#" + intToStr(fromSeq) + "..#" + intToStr(toSeq) + ") ===\n"
+        + transcriptSlice + "\n"
+}
+
+/// Parse the digest model's Markdown response into `(nextWarmState, generationSummary)`.
+/// Falls back gracefully if headings are omitted (keeps `prevWarmState` and uses trimmed output as summary).
+pub def parseDigestModelOutput(raw: String, prevWarmState: String): (String, String) = {
+    let trimmed = strTrim(raw);
+    if (trimmed == "") {
+        (strTrim(prevWarmState), "")
+    } else {
+        // 0 = preamble, 1 = warm, 2 = digest
+        let sec = cell 0;
+        let warmRev: Cell (List String) = cell Nil;
+        let digestRev: Cell (List String) = cell Nil;
+        forEach(strSplitChar(trimmed, '\n'), (ln: String) -> {
+            let t = strTrim(ln);
+            if (strStartsWith(t, "## Long-Term Router State")) {
+                sec <- 1
+            } else if (strStartsWith(t, "## Digest") || strStartsWith(t, "## Summary") || strStartsWith(t, "## Generation ")) {
+                sec <- 2
+            } else if (@sec == 1) {
+                warmRev <- Cons(ln, @warmRev)
+            } else if (@sec == 2) {
+                digestRev <- Cons(ln, @digestRev)
+            }
+        });
+        let joinLines = (revLines: List String) -> {
+            let b = bytesNew();
+            forEach(listRev(revLines), (ln: String) -> {
+                let _ = bytesPushStr(b, ln);
+                let _ = bytesPushStr(b, "\n");
+                ()
+            });
+            strTrim(bytesToString(b))
+        };
+        let parsedWarm = joinLines(@warmRev);
+        let parsedDigest = joinLines(@digestRev);
+        if (parsedDigest != "") {
+            (if (parsedWarm != "") parsedWarm else strTrim(prevWarmState), parsedDigest)
+        } else {
+            (strTrim(prevWarmState), trimmed)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Default Model Runner (Mock deterministic + HTTP + CLI one-shot)
+// ---------------------------------------------------------------------------
+
+/// Build a concise deterministic digest for `ProviderMock` (zero network, bounded, testable).
+def buildMockDigest(prevWarmState: String, transcriptSlice: String, generation: Int, fromSeq: Int, toSeq: Int): (String, String) = {
+    let lines = listFilter(strSplitChar(transcriptSlice, '\n'), (ln: String) -> strTrim(ln) != "");
+    let count = listLen(lines);
+    let previewRev: Cell (List String) = cell Nil;
+    let shown = cell 0;
+    forEach(lines, (ln: String) -> {
+        if (@shown < 4) {
+            previewRev <- Cons("- " + compactText(ln, 140), @previewRev);
+            shown <- @shown + 1
+        }
+    });
+    let sb = bytesNew();
+    let _ = bytesPushStr(sb, "Archived " + intToStr(count) + " message(s) in #" + intToStr(fromSeq) + "..#" + intToStr(toSeq) + ".\n");
+    forEach(listRev(@previewRev), (pl: String) -> {
+        let _ = bytesPushStr(sb, pl);
+        let _ = bytesPushStr(sb, "\n");
+        ()
+    });
+    let summary = strTrim(bytesToString(sb));
+    let warmLine = "- Gen " + intToStr(generation) + " (#" + intToStr(fromSeq) + "..#" + intToStr(toSeq) + "): " + intToStr(count) + " entry/entries";
+    let nextWarm = if (strTrim(prevWarmState) == "") warmLine else strTrim(prevWarmState) + "\n" + warmLine;
+    (nextWarm, summary)
+}
+
+/// Callback signature for generating `(nextWarmState, genSummary)` from an incremental transcript slice.
+pub type DigestRunner = (LoomConfig, RuntimeHub, String, String, String, Int, Int, Int) -> Result (String, String) String
+
+/// Default lightweight production digest runner supporting Mock, HTTP API, and CLI providers.
+pub def defaultDigestModelRunner(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    prevWarmState: String,
+    transcriptSlice: String,
+    generation: Int,
+    fromSeq: Int,
+    toSeq: Int
+): Result (String, String) String =
+    if (cfg.providerKind == ProviderMock) {
+        Ok(buildMockDigest(prevWarmState, transcriptSlice, generation, fromSeq, toSeq))
+    } else match cliEngineForProvider(cfg.providerKind) {
+        Some(_) -> {
+            let prompt = buildDigestPrompt(prevWarmState, transcriptSlice, generation, fromSeq, toSeq);
+            let raw = cliDigestTextWithHub(cfg, hub, spaceId, prompt, 60000)?;
+            let (warm, sum) = parseDigestModelOutput(raw, prevWarmState);
+            if (sum == "") Err("digest model returned empty summary") else Ok((warm, sum))
+        },
+        None -> {
+            let prompt = buildDigestPrompt(prevWarmState, transcriptSlice, generation, fromSeq, toSeq);
+            let msg = plainEntry(1, nowMs(), generation, RoleUser, prompt, "", "");
+            let outcome = callModelWithHubSessionWithPolicy(
+                cfg, hub, "handover-digest:" + normalizeSpaceId(spaceId),
+                "", Nil, None,
+                "You are a concise memory-compaction assistant. Output plain Markdown only with no tool calls.",
+                "",
+                [msg],
+                Nil,
+                emptyRouterCliSession(),
+                generation
+            )?;
+            let ModelCallOutcome { reply, accountId: _, model: _, cliSessionId: _ } = outcome;
+            let LlmReply { text, toolCalls: _, usage: _ } = reply;
+            let (warm, sum) = parseDigestModelOutput(text, prevWarmState);
+            if (sum == "") Err("digest model returned empty summary") else Ok((warm, sum))
+        },
+    }
+
+// ---------------------------------------------------------------------------
+// Per-Space Single-Flight Async Coordinator (Actor-owned `DigestFlight` Map)
+// ---------------------------------------------------------------------------
+
+data DigestCoordState {
+    flights: Map String DigestFlight,
+}
+
+def digestCoordBox: MVar (Option (Actor DigestCoordState)) = mvarNew(None)
+
+def getDigestCoordActor(): Actor DigestCoordState = {
+    let cur = mvarTake(digestCoordBox);
+    match cur {
+        Some(a) -> {
+            mvarPut(digestCoordBox, Some(a));
+            a
+        },
+        None -> {
+            let a = actorSpawn(() -> DigestCoordState { flights: mapNew() });
+            mvarPut(digestCoordBox, Some(a));
+            a
+        },
+    }
+}
+
+def digestCoordKey(dataDir: String, spaceId: String): String =
+    dataDir + "::" + normalizeSpaceId(spaceId)
+
+def runDigestIteration(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    activeGen: Int,
+    activeTo: Int,
+    nowTs: Int,
+    runner: DigestRunner
+): Result (Option HandoverDoc) String = {
+    let sid = normalizeSpaceId(spaceId);
+    let prevDoc = loadHandoverDoc(cfg.dataDir, sid);
+    let (effFrom, effTo) = nextDigestRange(prevDoc.processedThrough, activeTo);
+    if (effFrom == 0) {
+        Ok(None)
+    } else {
+        let sess = loadSession(cfg.dataDir, routerSessionIdForSpace(sid));
+        let slice = buildDigestInputText(sess.entries, effFrom, effTo);
+        let effSlice = if (strTrim(slice) != "") slice else "(no visible user/assistant entries in range)";
+        let (nextWarm, summary) = runner(cfg, hub, sid, prevDoc.warmState, effSlice, activeGen, effFrom, effTo)?;
+        if (strTrim(summary) == "") {
+            Err("empty digest summary")
+        } else {
+            let saved = applyHandoverDigestResult(
+                cfg.dataDir, sid, prevDoc, activeGen, effFrom, effTo, nextWarm, summary, nowTs
+            )?;
+            Ok(Some(saved))
+        }
+    }
+}
+
+/// Execute one synchronous post-handover digest step using a caller-provided runner
+/// (useful for deterministic unit tests and manual catch-up).
+pub def runHandoverDigestSyncWithRunner(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    generation: Int,
+    compactedThrough: Int,
+    nowTs: Int,
+    runner: DigestRunner
+): Result (Option HandoverDoc) String =
+    runDigestIteration(cfg, hub, spaceId, generation, compactedThrough, nowTs, runner)
+
+/// Return whether a background post-handover digest is currently in flight for `(dataDir, spaceId)`.
+pub def isHandoverDigestRunning(dataDir: String, spaceId: String): Bool = {
+    let key = digestCoordKey(dataDir, spaceId);
+    let coord = getDigestCoordActor();
+    actorAsk(coord, (st: DigestCoordState) -> match mapGet(st.flights, key) {
+        None -> false,
+        Some(DigestIdle) -> false,
+        Some(_) -> true,
+    })
+}
+
+/// Schedule an asynchronous single-flight post-handover digest for `(dataDir, spaceId)` using `runner`.
+/// Returns `true` if a new background worker was spawned, or `false` if the request was coalesced
+/// into an already-running flight (or already covered by `processedThrough`).
+pub def schedulePostHandoverDigestWithRunner(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    generation: Int,
+    compactedThrough: Int,
+    runner: DigestRunner
+): Bool = {
+    let sid = normalizeSpaceId(spaceId);
+    let key = digestCoordKey(cfg.dataDir, sid);
+    let doc0 = loadHandoverDoc(cfg.dataDir, sid);
+    let coord = getDigestCoordActor();
+    let (shouldSpawn, startGen, startTo) = actorAsk(coord, (st: DigestCoordState) -> {
+        let cur = match mapGet(st.flights, key) { Some(f) -> f, None -> DigestIdle };
+        let (next, spawnNow) = flightSchedule(cur, doc0.processedThrough, compactedThrough, generation);
+        mapInsert(st.flights, key, next);
+        let (g, t) = match next {
+            DigestRunning { activeFrom: _, activeTo, activeGen } -> (activeGen, activeTo),
+            _ -> (generation, compactedThrough),
+        };
+        (spawnNow, g, t)
+    });
+    if (!shouldSpawn) {
+        false
+    } else {
+        let _ = spawn(() -> {
+            let keepGoing = cell true;
+            let curGen = cell startGen;
+            let curTo = cell startTo;
+            while (@keepGoing) {
+                match runDigestIteration(cfg, hub, sid, @curGen, @curTo, nowMs(), runner) {
+                    Ok(_) -> {
+                        let latestDoc = loadHandoverDoc(cfg.dataDir, sid);
+                        let (cont, nextG, nextT) = actorAsk(coord, (st: DigestCoordState) -> {
+                            let curF = match mapGet(st.flights, key) { Some(f) -> f, None -> DigestIdle };
+                            let (nextF, _nextProc, shouldCont) = flightFinishOk(curF, latestDoc.processedThrough);
+                            mapInsert(st.flights, key, nextF);
+                            match nextF {
+                                DigestRunning { activeFrom: _, activeTo, activeGen } if (shouldCont) ->
+                                    (true, activeGen, activeTo),
+                                _ -> (false, 0, 0),
+                            }
+                        });
+                        if (cont) {
+                            curGen <- nextG;
+                            curTo <- nextT
+                        } else {
+                            keepGoing <- false
+                        }
+                    },
+                    Err(e) -> {
+                        eprintLn("[handover-digest] space=" + sid + " gen=" + intToStr(@curGen) + " to=" + intToStr(@curTo) + " failed: " + e);
+                        let _ = actorAsk(coord, (st: DigestCoordState) -> {
+                            let curF = match mapGet(st.flights, key) { Some(f) -> f, None -> DigestIdle };
+                            let (nextF, _keepProc) = flightFinishErr(curF, doc0.processedThrough);
+                            mapInsert(st.flights, key, nextF);
+                            ()
+                        });
+                        keepGoing <- false
+                    },
+                }
+            }
+        });
+        true
+    }
+}
+
+/// Schedule an asynchronous single-flight post-handover digest using the default lightweight model runner.
+pub def schedulePostHandoverDigest(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    generation: Int,
+    compactedThrough: Int
+): Bool =
+    schedulePostHandoverDigestWithRunner(cfg, hub, spaceId, generation, compactedThrough, defaultDigestModelRunner)
