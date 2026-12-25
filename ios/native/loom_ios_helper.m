@@ -3845,6 +3845,14 @@ int32_t loom_ios_supports_media_actions(void) {
 #endif
 }
 
+int32_t loom_is_desktop(void) {
+#if TARGET_OS_IPHONE
+    return 0;
+#else
+    return 1;
+#endif
+}
+
 #if TARGET_OS_IPHONE
 
 static BOOL loom_file_looks_like_svg(NSURL *fileURL) {

@@ -1,0 +1,363 @@
+/// Desktop-only local `loom serve` priority discovery and loopback auth-token helper.
+///
+/// Safety invariants:
+/// - Never runs on iOS (`loom_is_desktop()` returns `0` when `TARGET_OS_IPHONE` is set).
+/// - Reads `auth_token` from same-user `<dataDir>/loom.toml` strictly on desktop and
+///   strictly for verified loopback origins (`127.0.0.1`, `localhost`, `::1`).
+/// - Does NOT bypass authentication: verifies `/api/health`, `/api/capabilities` (404),
+///   `/api/auth/status`, and `/api/state?space=main&limit=1` before reporting ready.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.codec.{VArr, VBool, VInt}
+use std.conc.{chanClose, chanRecv, chanSend, chanUnbounded, spawn, waitAll}
+use std.list.{listLen, listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strStartsWith, strTrim}
+use sys.fs.{fileExists, readFile}
+use sys.time.{monotonicMs}
+use json_sdr.{parse as jsonParse}
+use net.http.{parseUrl}
+use loom_wire.{valField}
+use loom_wire.node_protocol.{NodeProfile, directOriginValid}
+use transport.direct.{directHeaders}
+use transport.state.{PayloadText, asciiLowerStr, readEnvTrim}
+use transport.cf_auth.{nativeHttpRequest}
+use profiles.{newProfile, paired}
+
+extern "loom_is_desktop" def c_loom_is_desktop(): Int32
+
+pub def isDesktopPlatform(): Bool =
+    c_loom_is_desktop() != 0i32
+
+pub def localDefaultPort(): Int = 7420
+
+pub def localNodeDefaultAlias(isZh: Bool): String =
+    if (isZh) "本机" else "Local"
+
+pub data LocalProbeOutcome {
+    LocalSkipped,
+    LocalNotFound,
+    LocalReady { origin: String, token: String, rttMs: Int, needsToken: Bool },
+} : Eq
+
+/// Strict loopback check: only `http://` or `https://` origins targeting `127.0.0.1`,
+/// `localhost`, or `[::1]` / `::1` with a valid port.
+pub def isLoopbackOrigin(origin: String): Bool = {
+    let t = strTrim(origin);
+    if (!directOriginValid(t)) false
+    else match parseUrl(t) {
+        Ok(u) -> {
+            let h = asciiLowerStr(u.host);
+            (h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]")
+                && u.port > 0 && u.port <= 65535
+        },
+        Err(_) -> false,
+    }
+}
+
+/// Candidate loopback ports to probe: optional valid `PORT` env var followed by default `7420`,
+/// deduplicated while preserving priority order.
+pub def localCandidatePorts(portEnv: String): List Int = {
+    let defPort = localDefaultPort();
+    match parseInt(strTrim(portEnv)) {
+        Ok(p) if (p > 0 && p <= 65535 && p != defPort) -> [p, defPort],
+        _ -> [defPort],
+    }
+}
+
+/// Default local Loom data directory matching `src/main.sdr` (`LOOM_DATA_DIR`, `HOME/.loom`,
+/// or `USERPROFILE/.loom` on Windows).
+pub def defaultLocalDataDir(): String = {
+    let envDir = readEnvTrim("LOOM_DATA_DIR");
+    if (strLen(envDir) > 0) envDir
+    else {
+        let home = readEnvTrim("HOME");
+        if (strLen(home) > 0) pathJoin(home, ".loom")
+        else {
+            let up = readEnvTrim("USERPROFILE");
+            if (strLen(up) > 0) pathJoin(up, ".loom") else ""
+        }
+    }
+}
+
+def stripLineCommentAndTrim(line: String): String = {
+    let n = strLen(line);
+    let inDouble = cell false;
+    let inSingle = cell false;
+    let escaped = cell false;
+    let cut = cell n;
+    let i = cell 0;
+    while (@i < n && @cut == n) {
+        let b = strByteAt(line, @i);
+        if (@inDouble) {
+            if (@escaped) escaped <- false
+            else if (b == 92) escaped <- true
+            else if (b == 34) inDouble <- false
+        } else if (@inSingle) {
+            if (b == 39) inSingle <- false
+        } else if (b == 34) {
+            inDouble <- true
+        } else if (b == 39) {
+            inSingle <- true
+        } else if (b == 35) {
+            cut <- @i
+        };
+        i <- @i + 1
+    };
+    strTrim(strSlice(line, 0, @cut))
+}
+
+def decodeTomlStringValue(rawVal: String): String = {
+    let v = strTrim(rawVal);
+    let n = strLen(v);
+    if (n < 2) ""
+    else {
+        let q = strByteAt(v, 0);
+        if (q == 39) {
+            // Single-quoted literal TOML string (no escapes).
+            let endIdx = cell -1;
+            let i = cell 1;
+            while (@i < n && @endIdx < 0) {
+                if (strByteAt(v, @i) == 39) endIdx <- @i;
+                i <- @i + 1
+            };
+            if (@endIdx > 1) strTrim(strSlice(v, 1, @endIdx)) else ""
+        } else if (q == 34) {
+            // Double-quoted basic TOML string with common escapes (`\"`, `\\`, `\n`, `\r`, `\t`).
+            let out = bytesNew();
+            let escaped = cell false;
+            let done = cell false;
+            let closed = cell false;
+            let i = cell 1;
+            while (@i < n && !@done) {
+                let b = strByteAt(v, @i);
+                if (@escaped) {
+                    escaped <- false;
+                    let mapped = if (b == 110) 10
+                        else if (b == 114) 13
+                        else if (b == 116) 9
+                        else b;
+                    bytesPushByte(out, mapped)
+                } else if (b == 92) {
+                    escaped <- true
+                } else if (b == 34) {
+                    closed <- true;
+                    done <- true
+                } else {
+                    bytesPushByte(out, b)
+                };
+                i <- @i + 1
+            };
+            if (@closed) strTrim(bytesToString(out)) else ""
+        } else ""
+    }
+}
+
+/// Extract top-level `auth_token` from `loom.toml` contents without needing `toml_sdr` in `ios/`.
+/// Stops before the first `[table]` header so nested keys can never shadow the server token.
+pub def parseLocalTomlAuthToken(raw: String): String = {
+    let n = strLen(raw);
+    let pos = cell 0;
+    let found = cell "";
+    let stop = cell false;
+    while (@pos < n && !@stop) {
+        let start = @pos;
+        let end = cell start;
+        while (@end < n && strByteAt(raw, @end) != 10) {
+            end <- @end + 1
+        };
+        let lineRaw = strSlice(raw, start, @end);
+        pos <- if (@end < n) @end + 1 else n;
+        let line = stripLineCommentAndTrim(lineRaw);
+        if (strLen(line) == 0) {
+            ()
+        } else if (strStartsWith(line, "[")) {
+            stop <- true
+        } else if (strStartsWith(line, "auth_token")) {
+            let rest = strTrim(strSlice(line, 10, strLen(line)));
+            if (strStartsWith(rest, "=")) {
+                let valStr = strSlice(rest, 1, strLen(rest));
+                found <- decodeTomlStringValue(valStr);
+                stop <- true
+            }
+        }
+    };
+    @found
+}
+
+/// Read `<dataDir>/loom.toml`'s top-level `auth_token` on desktop platforms only.
+pub def readLocalAuthToken(isDesktop: Bool, dataDir: String): String =
+    if (!isDesktop || strLen(strTrim(dataDir)) == 0) ""
+    else {
+        let cfgPath = pathJoin(strTrim(dataDir), "loom.toml");
+        if (!fileExists(cfgPath)) ""
+        else match readFile(cfgPath) {
+            Ok(raw) -> parseLocalTomlAuthToken(raw),
+            Err(_) -> "",
+        }
+    }
+
+/// Read local `auth_token` strictly when running on desktop and connecting to a loopback origin.
+pub def readLocalAuthTokenForOrigin(isDesktop: Bool, dataDir: String, origin: String): String =
+    if (!isDesktop || !isLoopbackOrigin(origin)) ""
+    else readLocalAuthToken(isDesktop, dataDir)
+
+pub def parseLocalHealthOk(body: String): Bool = match jsonParse(body) {
+    Ok(v) -> match (valField(v, "ok"), valField(v, "version")) {
+        (Some(VBool(true)), Some(VInt(_))) -> true,
+        _ -> false,
+    },
+    Err(_) -> false,
+}
+
+pub def parseLocalAuthStatus(body: String): Option (Bool, Bool) = match jsonParse(body) {
+    Ok(v) -> match (valField(v, "required"), valField(v, "authenticated")) {
+        (Some(VBool(req)), Some(VBool(auth))) -> Some((req, auth)),
+        _ -> None,
+    },
+    Err(_) -> None,
+}
+
+pub def parseLocalStateOk(body: String): Bool = match jsonParse(body) {
+    Ok(v) -> match (valField(v, "tasks"), valField(v, "version")) {
+        (Some(VArr(_)), Some(VInt(_))) -> true,
+        _ -> false,
+    },
+    Err(_) -> false,
+}
+
+/// Probe a single loopback origin using injected HTTP and token-reader callbacks.
+/// Returns `Some(LocalReady { ... })` when the origin is a live Loom server, or `None` otherwise.
+pub def probeLocalOriginWith(
+    origin: String,
+    httpGet: (String, String, Int) -> (Int, String),
+    readAuthToken: () -> String,
+    timeoutMs: Int,
+): Option LocalProbeOutcome = {
+    if (!isLoopbackOrigin(origin)) None
+    else {
+        let t0 = monotonicMs();
+        let (hCode, hBody) = httpGet(origin + "/api/health", "{}", timeoutMs);
+        if (hCode != 200 || !parseLocalHealthOk(hBody)) None
+        else {
+            let (capsCode, _) = httpGet(origin + "/api/capabilities", "{}", timeoutMs);
+            if (capsCode != 404) None
+            else {
+                let (aCode, aBody) = httpGet(origin + "/api/auth/status", "{}", timeoutMs);
+                match (if (aCode == 200) parseLocalAuthStatus(aBody) else None) {
+                    None -> None,
+                    Some((_, true)) -> {
+                        let (sCode, sBody) = httpGet(origin + "/api/state?space=main&limit=1", "{}", timeoutMs);
+                        if (sCode == 200 && parseLocalStateOk(sBody)) {
+                            Some(LocalReady { origin: origin, token: "", rttMs: monotonicMs() - t0, needsToken: false })
+                        } else None
+                    },
+                    Some((true, false)) -> {
+                        let tok = strTrim(readAuthToken());
+                        if (strLen(tok) == 0) {
+                            Some(LocalReady { origin: origin, token: "", rttMs: monotonicMs() - t0, needsToken: true })
+                        } else {
+                            let hdr = directHeaders(tok, "{}");
+                            let (a2Code, a2Body) = httpGet(origin + "/api/auth/status", hdr, timeoutMs);
+                            match (if (a2Code == 200) parseLocalAuthStatus(a2Body) else None) {
+                                Some((_, true)) -> {
+                                    let (sCode, sBody) = httpGet(origin + "/api/state?space=main&limit=1", hdr, timeoutMs);
+                                    if (sCode == 200 && parseLocalStateOk(sBody)) {
+                                        Some(LocalReady { origin: origin, token: tok, rttMs: monotonicMs() - t0, needsToken: false })
+                                    } else {
+                                        Some(LocalReady { origin: origin, token: "", rttMs: monotonicMs() - t0, needsToken: true })
+                                    }
+                                },
+                                _ -> Some(LocalReady { origin: origin, token: "", rttMs: monotonicMs() - t0, needsToken: true }),
+                            }
+                        }
+                    },
+                    Some((false, false)) -> None,
+                }
+            }
+        }
+    }
+}
+
+/// Probe candidate loopback ports (parallel when > 1 port) strictly on desktop.
+/// Returns the highest-priority hit (first matching port order) or `LocalNotFound`.
+pub def probeLocalBackendWith(
+    isDesktop: Bool,
+    ports: List Int,
+    httpGet: (String, String, Int) -> (Int, String),
+    readAuthToken: () -> String,
+    timeoutMs: Int,
+): LocalProbeOutcome =
+    if (!isDesktop) LocalSkipped
+    else match ports {
+        Nil -> LocalNotFound,
+        Cons(onlyPort, Nil) -> match probeLocalOriginWith("http://127.0.0.1:" + intToStr(onlyPort), httpGet, readAuthToken, timeoutMs) {
+            Some(hit) -> hit,
+            None -> LocalNotFound,
+        },
+        _ -> {
+            let total = listLen(ports);
+            let ch = chanUnbounded();
+            let tasks = cell Nil;
+            let idx = cell 0;
+            for p in ports {
+                let myIdx = @idx;
+                idx <- myIdx + 1;
+                let origin = "http://127.0.0.1:" + intToStr(p);
+                let t = spawn(() -> {
+                    let res = probeLocalOriginWith(origin, httpGet, readAuthToken, timeoutMs);
+                    let _ = chanSend(ch, (myIdx, res));
+                    ()
+                });
+                tasks <- Cons(t, @tasks)
+            };
+            let bestIdx = cell total;
+            let bestRes: Cell (Option LocalProbeOutcome) = cell None;
+            let got = cell 0;
+            while (@got < total) {
+                match chanRecv(ch) {
+                    Some((myIdx, Some(hit))) -> {
+                        if (myIdx < @bestIdx) {
+                            bestIdx <- myIdx;
+                            bestRes <- Some(hit)
+                        };
+                        got <- @got + 1
+                    },
+                    Some((_, None)) -> got <- @got + 1,
+                    None -> got <- total,
+                }
+            };
+            let _ = waitAll(listRev(@tasks));
+            chanClose(ch);
+            match @bestRes {
+                Some(hit) -> hit,
+                None -> LocalNotFound,
+            }
+        },
+    }
+
+/// Production desktop entry point: short timeout (`800ms`), never runs on iOS.
+pub def probeLocalBackend(): LocalProbeOutcome = {
+    let isDesk = isDesktopPlatform();
+    if (!isDesk) LocalSkipped
+    else {
+        let ports = localCandidatePorts(readEnvTrim("PORT"));
+        let dataDir = defaultLocalDataDir();
+        probeLocalBackendWith(
+            true,
+            ports,
+            (url, headersJson, timeoutMs) -> nativeHttpRequest(0, "GET", url, headersJson, PayloadText(""), timeoutMs),
+            () -> readLocalAuthToken(true, dataDir),
+            800,
+        )
+    }
+}
+
+/// Reuse an existing saved legacy profile matching `origin` (preserving its id and custom alias),
+/// or construct a new local legacy profile if none exists yet.
+pub def findOrCreateLocalProfile(rows: List NodeProfile, origin: String, defaultAlias: String): NodeProfile = match rows {
+    Nil -> newProfile(origin, defaultAlias),
+    Cons(p, rest) -> if (!paired(p) && p.origin == origin) p else findOrCreateLocalProfile(rest, origin, defaultAlias),
+}
