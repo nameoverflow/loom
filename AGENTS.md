@@ -4,17 +4,22 @@
 
 ## Architecture & Visual Identity
 
-1. **Single Binary + Embedded Carafe WasmGC UI**:
+1. **Pure-Sidra Business Logic, Minimal Platform Glue Only (Hard Constraint)**:
+   - Loom（含守护进程、UI、iOS/macOS/Windows 客户端、Cloudflare Workers/控制面、CLI/MCP 工具等）**严禁使用非 Sidra 语言（JS/TS/Swift/ObjC/C/Python 等）编写业务逻辑**；
+   - 仅允许保留无法由 Sidra 直接表达的**最小平台宿主胶水**（如 Web Canvas/WebRTC/WebCrypto 薄桥、Apple/Windows OS 系统 API 最小壳、底层文件锁 PAL）及构建/测试脚本；
+   - 当 Sidra 对某目标平台（如 Cloudflare Workers、Web、Apple/Windows 原生）的支持不足时，**必须先补齐 Sidra 编译器或标准库/生态库能力**，严禁绕道用 JS/TS/Swift/ObjC/C/Python 写业务代码；
+   - 严禁继续向现有历史遗留非 Sidra 文件（如 `ui/web/{pair,nodes}.mjs`、`cf-signal/*.js`、`ios/native/loom_ios_helper.m`）追加新业务逻辑，应随相关改动逐步收口回 Sidra。
+2. **Single Binary + Embedded Carafe WasmGC UI**:
    - Backend (`src/*.sdr`) serves HTTP/SSE (`webui.sdr`, `webui/`), manages Router/Spaces/Tasks/Triggers/Jobs/IM, and embeds the compiled WebUI in `src/ui_assets.sdr` and starter skills in `src/builtin_skill_assets.sdr`.
    - Frontend (`ui/src/*.sdr`, `ui/web/*`) builds to WasmGC (`ui/build/web/loom_ui.wasm`) using Carafe (`~/code/carafe`).
-2. **Flat Plain-File Persistence (`~/.loom`)**:
+3. **Flat Plain-File Persistence (`~/.loom`)**:
    - No database or external daemon required: `loom.toml`, `WORKSPACE_MEMORY.md`, `spaces.json`, `spaces/<id>/MEMORY.md`, `sessions/*.jsonl`, `tasks/*.json`, `skills/<id>/SKILL.md`, `artifacts/`, `workspaces/`, and `jobs/`.
    - CLI Workers do **not** use dedicated Memory/Skill MCP tools — they read and edit plain Markdown files directly when needed.
-3. **Flat Content, Floating Surfaces & Clean Typography**:
+4. **Flat Content, Floating Surfaces & Clean Typography**:
    - **Flat content** must stay frameless and shadow-free. Structure lists, metrics, charts and settings with whitespace, typography and subtle separators. Use solid fills and no gradients anywhere.
    - **Floating surfaces** (popovers, dropdowns, tooltips and modals) use restrained, soft diffuse shadows and a faint translucent hairline. Reuse Carafe’s `floatingSurface` or `drawFloatingSurface` for consistent light and dark themes.
    - Use clean sans-serif typography for non-code UI (status rows, tool execution history, metadata); avoid overusing bold monospace outside code/IDs.
-4. **Framework-First vNext Primitives, 120Hz Compositing & Transition Invariants**:
+5. **Framework-First vNext Primitives, 120Hz Compositing & Transition Invariants**:
    - Loom `ui/src/` consumes Carafe vNext public primitives directly (**zero `carafe.flex` imports in `ui/src/`**):
      - Platform capabilities: L1 `LoomPlatform` effects (`ui/src/platform.sdr`) injected by Web and iOS hosts (zero global hook singletons).
      - Theme & tokens: unified Carafe `Theme` via `palette.loomTheme` + `LT.*` domain token lenses.
@@ -25,10 +30,10 @@
    - **Mandatory Smooth Enter/Exit Transitions (Hard Constraint)**: Every newly added or refactored popup menu, floating overlay, drawer, sheet, panel, collapsible section, and visibility toggle in Loom UI MUST wire up unified smooth enter and exit transitions — reusing Carafe/Loom GPU-composited motion primitives (`popover` / `modal` / `adaptiveSheet` / `presentOverlay` / `present` / `crossfadeReveal` with `smoothPanelEnterMotion()` & `panelExitMotion()`, animating `opacity` + `offsetY`/`scale` with `pointerEvents` disabled during exit to prevent click-through or double-triggers). Never ship bare conditional mount/unmount hard cuts (`when` or un-animated portals) for interactive surfaces.
    - All continuous frame-driven interactions (scroll, drag, tab/page transitions, overlays) must run on Carafe's GPU compositor fast path (`DirtyComposite` / promoted layer transforms, demoting back to Base Layer 0 at rest) with zero per-frame Base/page `DirtyLayout`, `DirtyPaint`, or rebuilds.
    - Any new or changed interactive transition must include `ui/` regression tests asserting active enter/exit transition states, exit `pointerEvents` isolation, zero per-frame Base/page repaint/relayout during motion, and cross-transition state fidelity (scroll position preservation, zero blank first frame, preview-to-settled alignment).
-5. **Verify-First (Formal Verification Default Discipline)**:
+6. **Verify-First (Formal Verification Default Discipline)**:
    - Core pure algorithms, billing/quota arithmetic, index/slice bounds, and permission policy checks default to `verified def` (with `requires`/`ensures`/`invariant`/`modifies`).
    - Critical protocol handshakes, queues, and scheduler state machines should extract a pure kernel sharing a single source of truth with production code (e.g. `src/acp_handshake_kernel.sdr`, `src/steer_queue_kernel.sdr`) and ship a bounded model-checking harness verified with `sidra verify --protocol --steps N`.
-6. **Sidra Conventions**:
+7. **Sidra Conventions**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Foo { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
    - Never hand-edit auto-generated `src/ui_assets.sdr` or `src/builtin_skill_assets.sdr`.
