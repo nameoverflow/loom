@@ -61,7 +61,8 @@ fi
     echo ']'
     echo ''
     echo '[deps]'
-    printf 'carafe = { path = "%s" }\n' "$CARAFE_DIR"
+    grep '^carafe ' "$UI_DIR/sidra.toml"
+    grep '^carafe_components ' "$UI_DIR/sidra.toml"
     printf 'loom_wire = { path = "%s" }\n' "$WIRE_DIR"
     grep '^json_sdr ' "$UI_DIR/sidra.toml"
     grep '^crypto_sdr ' "$UI_DIR/sidra.toml"
