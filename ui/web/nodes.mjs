@@ -859,6 +859,9 @@ export class NodeRuntime {
 export function hostBridge(runtime, command, report, beforeSend) {
   return {
     async fetchImpl(path, init) {
+      if (path.startsWith("https://") || path.startsWith("http://127.0.0.1:") || path.startsWith("http://localhost:")) {
+        return fetch(path, { ...init, credentials: "include" });
+      }
       if (path.split("?")[0] === "/api/events") return runtime.subscribe(path, init);
       if (init.method === "POST" && /^\/api\/(chat|tasks\/[^/]+\/message)$/.test(path)) await beforeSend?.();
       return runtime.request(path, init);

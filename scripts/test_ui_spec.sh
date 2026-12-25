@@ -64,6 +64,7 @@ fi
     printf 'carafe = { path = "%s" }\n' "$CARAFE_DIR"
     printf 'loom_wire = { path = "%s" }\n' "$WIRE_DIR"
     grep '^json_sdr ' "$UI_DIR/sidra.toml"
+    grep '^crypto_sdr ' "$UI_DIR/sidra.toml"
 } > "$TMP_DIR/sidra.toml"
 
 cd "$TMP_DIR"

@@ -1,0 +1,645 @@
+// Pure-Sidra Client Control-Plane Integration (`control_plane`).
+//
+// Zero non-Sidra business logic:
+//   - Optional `loom-cloud` URL configuration (empty = pure local / P2P / legacy `cf-signal`)
+//   - GitHub / Google OAuth start (`/v1/auth/:provider/start`), session check (`/v1/auth/me`), logout (`/v1/auth/logout`)
+//   - Pure-Sidra zero-knowledge E2EE node-list encryption (`lne1.<iter>.<salt>.<nonce>.<ct>.<tag>`)
+//     using Encrypt-then-MAC (stretched HMAC-SHA256 KDF + SHA-256 CTR + constant-time HMAC-SHA256)
+//   - Optimistic concurrency `GET/PUT /v1/nodes` with verified `409 VERSION_CONFLICT` merge-and-retry
+//   - On-demand `POST /v1/relay/ticket` with strict SSRF validation and graceful fallback to `cf-signal`
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.codec.{Value, VObj, VStr}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, parseInt, strSplitChar, strStartsWith, strTrim}
+use sys.time.{monotonicMs, nowMs}
+use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
+use crypto_sdr.{
+    Bytes as CBytes,
+    base64UrlDecodeBytes, base64UrlEncodeBytesNoPad,
+    bytesFromString as cBytesFromString, bytesGet as cBytesGet, bytesLen as cBytesLen,
+    bytesToString as cBytesToString, constantTimeEqBytes, hexDecodeBytes, hmacSha256HexBytes,
+}
+use carafe.signal.{get, peek, (:=)}
+use carafe.{openUrl}
+use carafe.async.{httpRequest}
+use loom_wire.control_plane.{
+    CloudAccountInfo, CloudNodesBlob, CloudNodesPutOutcome, CloudPutConflict, CloudPutError, CloudPutOk,
+    CloudTicketPair,
+    buildCloudNodesPutValue, buildCloudRelayTicketReqValue,
+    cloudUrlValid, decideNodesSyncCode, decideRelayRouteCode,
+    normalizeCloudUrl, parseCloudAuthMeValue, parseCloudAuthStartValue, parseCloudErrorValue,
+    parseCloudNodesGetValue, parseCloudNodesPutValue, parseCloudRelayTicketValueOpt,
+    resolveConflictExpectedVersion,
+}
+use state.{AppStore, CloudAccountState}
+
+/// Injectable HTTP transport signature matching `carafe.async.httpRequest`.
+pub type CloudHttpFn = (String, String, String, String, (Int, String) -> Void) -> Int
+
+def defaultCloudHttp: CloudHttpFn = httpRequest
+
+// ============================================================================
+// Pure-Sidra Zero-Knowledge E2EE Node-List Envelope (`lne1.*`)
+// ============================================================================
+
+def rngCounter: Cell Int = cell 1
+
+def cBytesFromRawBytes(raw: List Int): CBytes = {
+    let hex = "0123456789abcdef";
+    let b = bytesNew();
+    for x in raw {
+        let v = x & 255;
+        bytesPushByte(b, strByteAt(hex, (v / 16) & 15));
+        bytesPushByte(b, strByteAt(hex, v & 15))
+    };
+    match hexDecodeBytes(bytesToString(b)) {
+        Ok(cb) -> cb,
+        Err(_) -> cBytesFromString(""),
+    }
+}
+
+def cBytesFromStdStr(s: String): CBytes = {
+    let hex = "0123456789abcdef";
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let v = strByteAt(s, @i) & 255;
+        bytesPushByte(b, strByteAt(hex, (v / 16) & 15));
+        bytesPushByte(b, strByteAt(hex, v & 15));
+        i <- @i + 1
+    };
+    match hexDecodeBytes(bytesToString(b)) {
+        Ok(cb) -> cb,
+        Err(_) -> cBytesFromString(""),
+    }
+}
+
+def cBytesConcat(a: CBytes, b: CBytes): CBytes = {
+    let hex = "0123456789abcdef";
+    let out = bytesNew();
+    let pushAll = (cb: CBytes) -> {
+        let n = cBytesLen(cb);
+        let i = cell 0;
+        while (@i < n) {
+            let v = cBytesGet(cb, @i) & 255;
+            bytesPushByte(out, strByteAt(hex, (v / 16) & 15));
+            bytesPushByte(out, strByteAt(hex, v & 15));
+            i <- @i + 1
+        }
+    };
+    pushAll(a);
+    pushAll(b);
+    match hexDecodeBytes(bytesToString(out)) {
+        Ok(cb) -> cb,
+        Err(_) -> cBytesFromString(""),
+    }
+}
+
+def cBytesSlice(cb: CBytes, start: Int, len: Int): CBytes = {
+    let hex = "0123456789abcdef";
+    let total = cBytesLen(cb);
+    let end = if (start + len < total) start + len else total;
+    let out = bytesNew();
+    let i = cell start;
+    while (@i < end) {
+        let v = cBytesGet(cb, @i) & 255;
+        bytesPushByte(out, strByteAt(hex, (v / 16) & 15));
+        bytesPushByte(out, strByteAt(hex, v & 15));
+        i <- @i + 1
+    };
+    match hexDecodeBytes(bytesToString(out)) {
+        Ok(res) -> res,
+        Err(_) -> cBytesFromString(""),
+    }
+}
+
+def hmacRaw(key: CBytes, msg: CBytes): CBytes = {
+    let h = hmacSha256HexBytes(key, msg);
+    match hexDecodeBytes(h) {
+        Ok(cb) -> cb,
+        Err(_) -> cBytesFromString(""),
+    }
+}
+
+def u32beBytes(n: Int): CBytes =
+    cBytesFromRawBytes([(n / 16777216) & 255, (n / 65536) & 255, (n / 256) & 255, n & 255])
+
+def deriveNodeSyncKeys(passphrase: String, salt: CBytes, iterations: Int): (CBytes, CBytes) = {
+    let effIter = if (iterations >= 1 && iterations <= 100000) iterations else 1024;
+    let passBytes = cBytesFromStdStr(passphrase);
+    let block = cell (hmacRaw(passBytes, cBytesConcat(salt, cBytesFromStdStr("loom/nodes/kdf/v1"))));
+    let i = cell 1;
+    while (@i < effIter) {
+        block <- hmacRaw(passBytes, @block);
+        i <- @i + 1
+    };
+    let master = @block;
+    let encKey = hmacRaw(master, cBytesFromStdStr("loom/nodes/enc/v1"));
+    let macKey = hmacRaw(master, cBytesFromStdStr("loom/nodes/mac/v1"));
+    (encKey, macKey)
+}
+
+def xorCtrStream(encKey: CBytes, nonce: CBytes, input: CBytes): CBytes = {
+    let total = cBytesLen(input);
+    let hex = "0123456789abcdef";
+    let out = bytesNew();
+    let offset = cell 0;
+    let counter = cell 0;
+    while (@offset < total) {
+        let ks = hmacRaw(encKey, cBytesConcat(nonce, u32beBytes(@counter)));
+        let ksLen = cBytesLen(ks);
+        let j = cell 0;
+        while (@j < ksLen && @offset < total) {
+            let v = (cBytesGet(input, @offset) ^ cBytesGet(ks, @j)) & 255;
+            bytesPushByte(out, strByteAt(hex, (v / 16) & 15));
+            bytesPushByte(out, strByteAt(hex, v & 15));
+            offset <- @offset + 1;
+            j <- @j + 1
+        };
+        counter <- @counter + 1
+    };
+    match hexDecodeBytes(bytesToString(out)) {
+        Ok(cb) -> cb,
+        Err(_) -> cBytesFromString(""),
+    }
+}
+
+def computeBlobTag(macKey: CBytes, iter: Int, salt: CBytes, nonce: CBytes, ct: CBytes): CBytes = {
+    let aad = cBytesFromStdStr("loom/nodes/e2ee/v1|" + intToStr(iter) + "|");
+    let m1 = cBytesConcat(aad, salt);
+    let m2 = cBytesConcat(m1, cBytesFromStdStr("|"));
+    let m3 = cBytesConcat(m2, nonce);
+    let m4 = cBytesConcat(m3, cBytesFromStdStr("|"));
+    hmacRaw(macKey, cBytesConcat(m4, ct))
+}
+
+def generatePseudoRandom16(seedHint: String): CBytes = {
+    let c = @rngCounter;
+    rngCounter <- c + 1;
+    let material = seedHint + "|" + intToStr(nowMs()) + "|" + intToStr(monotonicMs()) + "|" + intToStr(c);
+    let d = hmacRaw(cBytesFromStdStr("loom/nodes/rng/v1"), cBytesFromStdStr(material));
+    cBytesSlice(d, 0, 16)
+}
+
+/// Encrypt plaintext node-list JSON into an opaque zero-knowledge envelope:
+/// `lne1.<iter>.<salt_b64url>.<nonce_b64url>.<ct_b64url>.<tag_b64url>`
+pub def encryptNodeBlobWithParams(
+    plaintext: String,
+    passphrase: String,
+    salt: CBytes,
+    nonce: CBytes,
+    iterations: Int
+): Result String String = {
+    if (strLen(passphrase) == 0) Err("empty sync passphrase")
+    else if (cBytesLen(salt) != 16 || cBytesLen(nonce) != 16) Err("invalid salt or nonce length")
+    else {
+        let effIter = if (iterations >= 1 && iterations <= 100000) iterations else 1024;
+        let (encKey, macKey) = deriveNodeSyncKeys(passphrase, salt, effIter);
+        let ptBytes = cBytesFromStdStr(plaintext);
+        let ctBytes = xorCtrStream(encKey, nonce, ptBytes);
+        let tagBytes = computeBlobTag(macKey, effIter, salt, nonce, ctBytes);
+        Ok("lne1."
+            + intToStr(effIter) + "."
+            + base64UrlEncodeBytesNoPad(salt) + "."
+            + base64UrlEncodeBytesNoPad(nonce) + "."
+            + base64UrlEncodeBytesNoPad(ctBytes) + "."
+            + base64UrlEncodeBytesNoPad(tagBytes))
+    }
+}
+
+/// Encrypt plaintext node-list JSON with fresh random salt & nonce.
+pub def encryptNodeBlob(plaintext: String, passphrase: String, seedHint: String): Result String String = {
+    let salt = generatePseudoRandom16(seedHint + ":salt");
+    let nonce = generatePseudoRandom16(seedHint + ":nonce");
+    encryptNodeBlobWithParams(plaintext, passphrase, salt, nonce, 1024)
+}
+
+/// Decrypt and authenticate a zero-knowledge `lne1.*` node-list envelope.
+pub def decryptNodeBlob(envelope: String, passphrase: String): Result String String = {
+    let trimmed = strTrim(envelope);
+    if (strLen(passphrase) == 0) Err("empty sync passphrase")
+    else if (!strStartsWith(trimmed, "lne1.")) Err("unsupported node blob format")
+    else match strSplitChar(trimmed, '.') {
+        Cons("lne1", Cons(iterStr, Cons(saltB64, Cons(nonceB64, Cons(ctB64, Cons(tagB64, Nil)))))) ->
+            match parseInt(iterStr) {
+                Ok(iter) if (iter >= 1 && iter <= 100000) -> {
+                    let salt = base64UrlDecodeBytes(saltB64)?;
+                    let nonce = base64UrlDecodeBytes(nonceB64)?;
+                    let ct = base64UrlDecodeBytes(ctB64)?;
+                    let gotTag = base64UrlDecodeBytes(tagB64)?;
+                    if (cBytesLen(salt) != 16 || cBytesLen(nonce) != 16 || cBytesLen(gotTag) != 32) {
+                        Err("malformed node blob parameters")
+                    } else {
+                        let (encKey, macKey) = deriveNodeSyncKeys(passphrase, salt, iter);
+                        let expectedTag = computeBlobTag(macKey, iter, salt, nonce, ct);
+                        if (!constantTimeEqBytes(gotTag, expectedTag)) {
+                            Err("node blob authentication failed")
+                        } else {
+                            let pt = xorCtrStream(encKey, nonce, ct);
+                            Ok(cBytesToString(pt))
+                        }
+                    }
+                },
+                _ -> Err("invalid node blob iterations"),
+            },
+        _ -> Err("malformed node blob envelope"),
+    }
+}
+
+// ============================================================================
+// Pure Control-Plane Request Helpers
+// ============================================================================
+
+/// Build HTTP JSON headers including optional `Authorization: Bearer <token>`.
+pub def cloudHeadersJson(token: String): String = {
+    let tok = strTrim(token);
+    if (strLen(tok) > 0) {
+        jsonStringify(VObj([
+            ("Content-Type", VStr("application/json")),
+            ("Authorization", VStr("Bearer " + tok)),
+        ]))
+    } else {
+        jsonStringify(VObj([("Content-Type", VStr("application/json"))]))
+    }
+}
+
+def cloudClearSessionState(c: CloudAccountState): Void = {
+    c.sessionToken := "";
+    c.loggedIn := false;
+    c.ownerId := "";
+    c.provider := "";
+    c.tier := "";
+    c.banned := false;
+    c.quotaDailyLimit := 0;
+    c.quotaPerMinLimit := 0;
+    c.syncVersion := 0;
+    c.syncStatus := ""
+}
+
+def cloudApplyAccountInfo(c: CloudAccountState, info: CloudAccountInfo): Void = {
+    c.loggedIn := true;
+    c.ownerId := info.ownerId;
+    c.provider := info.provider;
+    c.tier := info.tier;
+    c.banned := info.banned;
+    c.quotaDailyLimit := info.quotaDailyLimit;
+    c.quotaPerMinLimit := info.quotaPerMinLimit;
+    c.error := ""
+}
+
+def cloudErrorFromResponse(status: Int, body: String): String =
+    match parseWithMaxDepth(6, strTrim(body)) {
+        Ok(v) -> {
+            let (code, msg) = parseCloudErrorValue(v);
+            if (strLen(msg) > 0) code + ": " + msg else code
+        },
+        Err(_) -> "HTTP " + intToStr(status),
+    }
+
+/// Save or clear the optional control-plane URL (`""` returns cleanly to local-only mode).
+pub def cloudSaveUrlWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
+    let draft = strTrim(peek(c.cloudUrlDraft));
+    if (strLen(draft) == 0) {
+        c.cloudUrl := "";
+        c.cloudUrlDraft := "";
+        c.error := "";
+        cloudClearSessionState(c)
+    } else if (!cloudUrlValid(draft)) {
+        c.error := "Invalid control-plane URL (use https://origin)"
+    } else {
+        let norm = normalizeCloudUrl(draft);
+        c.cloudUrl := norm;
+        c.cloudUrlDraft := norm;
+        c.error := "";
+        cloudRefreshMeWithHttp(c, httpFn)
+    }
+}
+
+pub def cloudSaveUrl(st: AppStore): Void =
+    cloudSaveUrlWithHttp(st.settings.cloud, defaultCloudHttp)
+
+/// Query `GET /v1/auth/me` to verify session status, tier, and ticket quotas.
+pub def cloudRefreshMeWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (strLen(baseUrl) == 0) {
+        cloudClearSessionState(c)
+    } else {
+        c.busy := true;
+        c.error := "";
+        let hdrs = cloudHeadersJson(peek(c.sessionToken));
+        let _ = httpFn("GET", baseUrl + "/v1/auth/me", hdrs, "", (status, body) -> {
+            c.busy := false;
+            if (status == 200) {
+                match parseWithMaxDepth(6, strTrim(body)) {
+                    Ok(v) -> match parseCloudAuthMeValue(v) {
+                        Ok(info) -> cloudApplyAccountInfo(c, info),
+                        Err(e) -> c.error := e,
+                    },
+                    Err(e) -> c.error := e,
+                }
+            } else if (status == 401) {
+                cloudClearSessionState(c)
+            } else {
+                c.error := cloudErrorFromResponse(status, body)
+            }
+        });
+        ()
+    }
+}
+
+pub def cloudRefreshMe(st: AppStore): Void =
+    cloudRefreshMeWithHttp(st.settings.cloud, defaultCloudHttp)
+
+/// Start GitHub or Google OAuth login (`GET /v1/auth/:provider/start?format=json&mode=bearer`).
+pub def cloudStartOAuthWithHttp(
+    c: CloudAccountState,
+    provider: String,
+    httpFn: CloudHttpFn,
+    openFn: String -> Void
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (provider != "github" && provider != "google") {
+        c.error := "Unsupported OAuth provider"
+    } else if (!cloudUrlValid(baseUrl)) {
+        c.error := "Configure a valid control-plane URL first"
+    } else {
+        c.busy := true;
+        c.error := "";
+        let url = baseUrl + "/v1/auth/" + provider + "/start?format=json&mode=bearer";
+        let _ = httpFn("GET", url, "{\"Accept\":\"application/json\"}", "", (status, body) -> {
+            c.busy := false;
+            if (status == 200) {
+                match parseWithMaxDepth(6, strTrim(body)) {
+                    Ok(v) -> match parseCloudAuthStartValue(v) {
+                        Ok(startInfo) -> openFn(startInfo.authUrl),
+                        Err(e) -> c.error := e,
+                    },
+                    Err(e) -> c.error := e,
+                }
+            } else {
+                c.error := cloudErrorFromResponse(status, body)
+            }
+        });
+        ()
+    }
+}
+
+pub def cloudStartOAuth(st: AppStore, provider: String): Void =
+    cloudStartOAuthWithHttp(st.settings.cloud, provider, defaultCloudHttp, openUrl)
+
+/// Apply a pasted bearer `session_token` from the OAuth callback and verify it via `/v1/auth/me`.
+pub def cloudApplySessionTokenWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
+    let tok = strTrim(peek(c.sessionTokenDraft));
+    if (strLen(tok) == 0) {
+        c.error := "Session token is empty"
+    } else {
+        c.sessionToken := tok;
+        c.sessionTokenDraft := "";
+        cloudRefreshMeWithHttp(c, httpFn)
+    }
+}
+
+pub def cloudApplySessionToken(st: AppStore): Void =
+    cloudApplySessionTokenWithHttp(st.settings.cloud, defaultCloudHttp)
+
+/// Log out from `loom-cloud` (`POST /v1/auth/logout`) and clear local account state.
+pub def cloudLogoutWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    let hdrs = cloudHeadersJson(peek(c.sessionToken));
+    cloudClearSessionState(c);
+    c.error := "";
+    if (cloudUrlValid(baseUrl)) {
+        let _ = httpFn("POST", baseUrl + "/v1/auth/logout", hdrs, "", (_, _) -> ());
+        ()
+    }
+}
+
+pub def cloudLogout(st: AppStore): Void =
+    cloudLogoutWithHttp(st.settings.cloud, defaultCloudHttp)
+
+// ============================================================================
+// Pure-Sidra E2EE Node-List Sync (`GET/PUT /v1/nodes` + `409` Merge Retry)
+// ============================================================================
+
+/// Pull and decrypt the user's zero-knowledge node-list blob from `GET /v1/nodes`.
+pub def cloudPullNodesWithHttp(
+    c: CloudAccountState,
+    httpFn: CloudHttpFn,
+    onDone: (Result (Option String, Int) String) -> Void
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    let pass = peek(c.syncPassphrase);
+    if (!peek(c.loggedIn) || !cloudUrlValid(baseUrl)) {
+        onDone(Err("not signed in"))
+    } else if (strLen(pass) == 0) {
+        onDone(Err("sync passphrase required"))
+    } else {
+        let hdrs = cloudHeadersJson(peek(c.sessionToken));
+        let _ = httpFn("GET", baseUrl + "/v1/nodes", hdrs, "", (status, body) -> {
+            if (status == 200) {
+                match parseWithMaxDepth(6, strTrim(body)) {
+                    Ok(v) -> match parseCloudNodesGetValue(v) {
+                        Err(e) -> onDone(Err(e)),
+                        Ok(blob) -> {
+                            c.syncVersion := blob.version;
+                            if (strLen(blob.ciphertext) == 0) {
+                                onDone(Ok((None, blob.version)))
+                            } else {
+                                match decryptNodeBlob(blob.ciphertext, pass) {
+                                    Ok(pt) -> onDone(Ok((Some(pt), blob.version))),
+                                    Err(e) -> onDone(Err(e)),
+                                }
+                            }
+                        },
+                    },
+                    Err(e) -> onDone(Err(e)),
+                }
+            } else {
+                onDone(Err(cloudErrorFromResponse(status, body)))
+            }
+        });
+        ()
+    }
+}
+
+def cloudPushNodesAttempt(
+    c: CloudAccountState,
+    httpFn: CloudHttpFn,
+    localPlaintext: String,
+    expectedVer: Int,
+    retriesLeft: Int,
+    seedHint: String,
+    mergeFn: (String, String) -> String,
+    onDone: (Result Int String) -> Void
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    let pass = peek(c.syncPassphrase);
+    match encryptNodeBlob(localPlaintext, pass, seedHint + ":" + intToStr(retriesLeft)) {
+        Err(e) -> {
+            c.syncStatus := "error";
+            c.error := e;
+            onDone(Err(e))
+        },
+        Ok(ct) -> {
+            let hdrs = cloudHeadersJson(peek(c.sessionToken));
+            let payload = jsonStringify(buildCloudNodesPutValue(ct, expectedVer));
+            let _ = httpFn("PUT", baseUrl + "/v1/nodes", hdrs, payload, (status, body) -> {
+                let parsedOutcome = match parseWithMaxDepth(6, strTrim(body)) {
+                    Ok(v) -> parseCloudNodesPutValue(status, v),
+                    Err(_) -> CloudPutError("INVALID_JSON", "HTTP " + intToStr(status)),
+                };
+                match parsedOutcome {
+                    CloudPutOk(newVer, _) -> {
+                        c.syncVersion := newVer;
+                        c.syncStatus := "synced";
+                        c.error := "";
+                        onDone(Ok(newVer))
+                    },
+                    CloudPutConflict(curVer, _) -> {
+                        let usedRetries = 3 - retriesLeft;
+                        let code = decideNodesSyncCode(expectedVer, true, curVer, curVer, usedRetries, 3);
+                        if (code == 4) {
+                            c.syncStatus := "error";
+                            c.error := "VERSION_CONFLICT: max retries exceeded";
+                            onDone(Err("VERSION_CONFLICT"))
+                        } else {
+                            c.syncStatus := "conflict";
+                            cloudPullNodesWithHttp(c, httpFn, pullRes -> match pullRes {
+                                Err(e) -> {
+                                    c.syncStatus := "error";
+                                    c.error := e;
+                                    onDone(Err(e))
+                                },
+                                Ok((remoteOpt, remoteVer)) -> {
+                                    let merged = match remoteOpt {
+                                        Some(remotePt) -> mergeFn(localPlaintext, remotePt),
+                                        None -> localPlaintext,
+                                    };
+                                    let nextExpected = resolveConflictExpectedVersion(remoteVer, curVer);
+                                    cloudPushNodesAttempt(c, httpFn, merged, nextExpected, retriesLeft - 1, seedHint, mergeFn, onDone)
+                                },
+                            })
+                        }
+                    },
+                    CloudPutError(code, msg) -> {
+                        let errStr = if (strLen(msg) > 0) code + ": " + msg else code;
+                        c.syncStatus := "error";
+                        c.error := errStr;
+                        onDone(Err(errStr))
+                    },
+                }
+            });
+            ()
+        },
+    }
+}
+
+/// Encrypt and push local node list to `PUT /v1/nodes` with optimistic locking and `409` merge-retry.
+pub def cloudPushNodesWithHttp(
+    c: CloudAccountState,
+    httpFn: CloudHttpFn,
+    localPlaintext: String,
+    seedHint: String,
+    mergeFn: (String, String) -> String,
+    onDone: (Result Int String) -> Void
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    let pass = peek(c.syncPassphrase);
+    if (!peek(c.loggedIn) || !cloudUrlValid(baseUrl)) {
+        onDone(Err("not signed in"))
+    } else if (strLen(pass) == 0) {
+        onDone(Err("sync passphrase required"))
+    } else {
+        c.syncStatus := "syncing";
+        c.error := "";
+        cloudPushNodesAttempt(c, httpFn, localPlaintext, peek(c.syncVersion), 3, seedHint, mergeFn, onDone)
+    }
+}
+
+/// Trigger a manual node-list sync from the Settings UI (pulls remote version or pushes local placeholder).
+pub def cloudSyncNodesNow(st: AppStore): Void = {
+    let c = st.settings.cloud;
+    let pass = peek(c.syncPassphrase);
+    if (!peek(c.loggedIn)) {
+        c.error := "Sign in first"
+    } else if (strLen(pass) == 0) {
+        c.error := "Enter a local sync passphrase first"
+    } else {
+        c.syncStatus := "syncing";
+        c.error := "";
+        cloudPullNodesWithHttp(c, defaultCloudHttp, res -> match res {
+            Ok((_, ver)) -> {
+                c.syncVersion := ver;
+                c.syncStatus := "synced";
+                c.error := ""
+            },
+            Err(e) -> {
+                c.syncStatus := "error";
+                c.error := e
+            },
+        })
+    }
+}
+
+// ============================================================================
+// On-Demand Relay Ticket Acquisition (`POST /v1/relay/ticket`)
+// ============================================================================
+
+/// Routing decision wrapper delegating to the verified kernel in `loom_wire.control_plane`.
+/// Returns `"direct"` | `"cloud_ticket"` | `"legacy_signal"`.
+pub def chooseClientRelayPath(directOk: Bool, c: CloudAccountState, pairProofFresh: Bool): String = {
+    let active = peek(c.loggedIn) && cloudUrlValid(peek(c.cloudUrl));
+    let code = decideRelayRouteCode(directOk, active, pairProofFresh);
+    if (code == 0) "direct"
+    else if (code == 1) "cloud_ticket"
+    else "legacy_signal"
+}
+
+/// Request a `{ client_ticket, node_ticket, relay_url }` pair from `loom-cloud`.
+/// Strictly validates SSRF safety and `lrt1.*` format before invoking `onDone`.
+pub def cloudRequestRelayTicketWithHttp(
+    c: CloudAccountState,
+    httpFn: CloudHttpFn,
+    srcDeviceId: String,
+    dstNodeId: String,
+    sid: String,
+    pairProof: Value,
+    ttlSec: Int,
+    allowLoopbackWs: Bool,
+    onDone: (Result CloudTicketPair String) -> Void
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (!peek(c.loggedIn) || !cloudUrlValid(baseUrl)) {
+        onDone(Err("CLOUD_NOT_SIGNED_IN"))
+    } else {
+        let hdrs = cloudHeadersJson(peek(c.sessionToken));
+        let bodyJson = jsonStringify(buildCloudRelayTicketReqValue(srcDeviceId, dstNodeId, sid, pairProof, ttlSec));
+        let _ = httpFn("POST", baseUrl + "/v1/relay/ticket", hdrs, bodyJson, (status, body) -> {
+            if (status == 200) {
+                match parseWithMaxDepth(6, strTrim(body)) {
+                    Ok(v) -> onDone(parseCloudRelayTicketValueOpt(v, allowLoopbackWs)),
+                    Err(e) -> onDone(Err(e)),
+                }
+            } else {
+                onDone(Err(cloudErrorFromResponse(status, body)))
+            }
+        });
+        ()
+    }
+}
+
+pub def cloudRequestRelayTicket(
+    st: AppStore,
+    srcDeviceId: String,
+    dstNodeId: String,
+    sid: String,
+    pairProof: Value,
+    ttlSec: Int,
+    onDone: (Result CloudTicketPair String) -> Void
+): Void =
+    cloudRequestRelayTicketWithHttp(
+        st.settings.cloud, defaultCloudHttp, srcDeviceId, dstNodeId, sid, pairProof, ttlSec, false, onDone
+    )

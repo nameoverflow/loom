@@ -28,9 +28,10 @@ use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
 use crypto_box.{mlkem768CtBytes, mlkem768Keypair, randomBytes, seal, unseal, xPublic}
 use loom_wire.{valBool, valField, valStr, valStrList}
 use loom_wire.node_protocol.{
-    canonical, fallbackUrlValid, normalizeFallbackUrl, relayLargeTransferBlocked,
+    canonical, fallbackUrlValid, normalizeFallbackUrl, normalizeRelayUrl, relayLargeTransferBlocked,
     relayLargeTransferNoticeZh, relayMaxTransferBytesDefault,
 }
+use loom_wire.control_plane.{relayUrlSafeForClientTicketOpt, ticketFormatValid}
 use loom_relay.crypto.{
     RelayCipher, newRelayCipherFromDh, newRelayCipherV2Client, relayOpenFrame, relaySealFrame,
     relaySigAlgEd25519, relaySuiteV2Hybrid,
@@ -491,6 +492,44 @@ def dispatchRelayHeartbeat(rl: RelayLink): Void = {
     }
 }
 
+def buildRelayOfferEnvelopeEx(
+    p: Profile,
+    sid: String,
+    c: String,
+    prev: String,
+    ephPk: String,
+    pqEk: String,
+    offerV2: Bool,
+    suppliedRelayUrl: String,
+    suppliedNodeTicket: String
+): Result Value String = {
+    let domain = "loom/signal/1/offer";
+    let outer = VObj([("t", VStr("offer")), ("v", VInt(1)), ("sid", VStr(sid)), ("from", VStr(p.device.id)),
+        ("to", VStr(p.node)), ("exp", VInt(seconds() + 60)), ("prev", VStr(prev))]);
+    let baseFields = if (offerV2) {
+        [
+            ("path", VStr("relay")), ("c", VStr(c)), ("versions", VArr([VInt(2), VInt(1)])),
+            ("relay_suite", VStr(relaySuiteV2Hybrid())),
+            ("relay_sig_alg", VStr(relaySigAlgEd25519())),
+            ("relay_x", VStr(b64(ephPk))),
+            ("relay_pq_ek", VStr(b64(pqEk))),
+            ("end", VBool(true)), ("grant_epoch", VInt(p.epoch)),
+        ]
+    } else {
+        [
+            ("path", VStr("relay")), ("c", VStr(c)), ("versions", VArr([VInt(1)])),
+            ("relay_x", VStr(b64(ephPk))), ("end", VBool(true)), ("grant_epoch", VInt(p.epoch)),
+        ]
+    };
+    let fields = if (suppliedRelayUrl != "" || suppliedNodeTicket != "") {
+        Cons(("relay_url", VStr(suppliedRelayUrl)), Cons(("node_ticket", VStr(suppliedNodeTicket)), baseFields))
+    } else {
+        baseFields
+    };
+    let (enc, ct) = seal(decode(p.box, 32)?, domain, canonical(outer)?, canonical(VObj(fields))?)?;
+    sign(p.device, domain, plus(outer, [("enc", VStr(b64(enc))), ("ct", VStr(b64(ct)))]))
+}
+
 def buildRelayOfferEnvelope(
     p: Profile,
     sid: String,
@@ -499,27 +538,119 @@ def buildRelayOfferEnvelope(
     ephPk: String,
     pqEk: String,
     offerV2: Bool
-): Result Value String = {
-    let domain = "loom/signal/1/offer";
-    let outer = VObj([("t", VStr("offer")), ("v", VInt(1)), ("sid", VStr(sid)), ("from", VStr(p.device.id)),
-        ("to", VStr(p.node)), ("exp", VInt(seconds() + 60)), ("prev", VStr(prev))]);
-    let inner = if (offerV2) {
-        VObj([
-            ("path", VStr("relay")), ("c", VStr(c)), ("versions", VArr([VInt(2), VInt(1)])),
-            ("relay_suite", VStr(relaySuiteV2Hybrid())),
-            ("relay_sig_alg", VStr(relaySigAlgEd25519())),
-            ("relay_x", VStr(b64(ephPk))),
-            ("relay_pq_ek", VStr(b64(pqEk))),
-            ("end", VBool(true)), ("grant_epoch", VInt(p.epoch)),
-        ])
-    } else {
-        VObj([
-            ("path", VStr("relay")), ("c", VStr(c)), ("versions", VArr([VInt(1)])),
-            ("relay_x", VStr(b64(ephPk))), ("end", VBool(true)), ("grant_epoch", VInt(p.epoch)),
-        ])
+): Result Value String =
+    buildRelayOfferEnvelopeEx(p, sid, c, prev, ephPk, pqEk, offerV2, "", "")
+
+/// Build an E2EE-signed `offer(relay)` carrying control-plane-issued `{ relay_url, node_ticket }`.
+/// Returns `(offerEnvelope, ephSk, ephPk, pqDk, pqEk)`.
+pub def buildSuppliedTicketOffer(
+    p: Profile,
+    sid: String,
+    c: String,
+    relayUrl: String,
+    nodeTicket: String,
+    offerV2: Bool,
+    allowLoopbackWs: Bool
+): Result (Value, String, String, String, String) String = {
+    let normUrl = normalizeRelayUrl(relayUrl);
+    require(relayUrlSafeForClientTicketOpt(normUrl, allowLoopbackWs), "INVALID_RELAY_URL")?;
+    require(ticketFormatValid(nodeTicket), "INVALID_NODE_TICKET")?;
+    let ephSk = randomBytes(32)?;
+    let ephPk = xPublic(ephSk)?;
+    let (pqDk, pqEk) = if (offerV2) mlkem768Keypair()? else ("", "");
+    let offer = buildRelayOfferEnvelopeEx(p, sid, c, "", ephPk, pqEk, offerV2, normUrl, nodeTicket)?;
+    Ok((offer, ephSk, ephPk, pqDk, pqEk))
+}
+
+/// Complete a relay tunnel using a control-plane `{ client_ticket, node_ticket, relay_url }` pair.
+/// The client sends `{ relay_url, node_ticket }` inside the E2EE signaling offer, then authenticates
+/// on `relay_url` (`role="src"`) using its own `client_ticket`.
+pub def connectRelayWithSuppliedTicketCancelable(
+    open: Open,
+    openSock: RelaySocketOpen,
+    p: Profile,
+    sid: String,
+    clientTicket: String,
+    nodeTicket: String,
+    relayUrl: String,
+    cancelled: () ->[Send] Bool,
+    timeoutMs: Int,
+    offerV2: Bool,
+    allowLoopbackWs: Bool
+): Result RelayLink String = {
+    let normUrl = normalizeRelayUrl(relayUrl);
+    require(!cancelled(), "cancelled")?;
+    require(validSignal(p.url), tr("Invalid signaling URL", "无效信令地址"))?;
+    require(relayUrlSafeForClientTicketOpt(normUrl, allowLoopbackWs), "INVALID_RELAY_URL")?;
+    require(ticketFormatValid(clientTicket) && ticketFormatValid(nodeTicket), "INVALID_TICKET")?;
+    require(clientTicket != nodeTicket, "TICKET_PAIR_REUSED")?;
+    let started = monotonicMs();
+    let deadline = started + (if (timeoutMs > 1000) timeoutMs else 10000);
+    let c = nonce()?;
+    let (offer, ephSk, ephPk, pqDk, pqEk) = buildSuppliedTicketOffer(p, sid, c, normUrl, nodeTicket, offerV2, allowLoopbackWs)?;
+
+    let mb = open(p.url + "?room=" + p.node)?;
+    let closeMb = mb.close;
+    let mbDone = atomicNew(0);
+    let _ = spawn(() -> {
+        while (atomicLoad(mbDone) == 0 && !cancelled() && monotonicMs() < deadline) { sleepMs(40) };
+        if (atomicLoad(mbDone) == 0) closeMb()
+    });
+    let sigRes = {
+        let ch = exchangeMailbox(mb, "")?;
+        require(number(ch, "v") == 1 && field(ch, "t") == "challenge", "bad signal challenge")?;
+        let join = VObj([("t", VStr("join")), ("v", VInt(1)), ("room", VStr(p.node)), ("sid", VStr(sid)),
+            ("nonce", VStr(field(ch, "nonce"))), ("ws", VStr(field(ch, "ws")))]);
+        let joined = exchangeMailbox(mb, canonical(join)?)?;
+        require(field(joined, "t") == "joined" && field(joined, "sid") == sid, "node unreachable")?;
+        let reply = exchangeMailbox(mb, canonical(offer)?)?;
+        Ok(reply)
     };
-    let (enc, ct) = seal(decode(p.box, 32)?, domain, canonical(outer)?, canonical(inner)?)?;
-    sign(p.device, domain, plus(outer, [("enc", VStr(b64(enc))), ("ct", VStr(b64(ct)))]))
+    atomicStore(mbDone, 1);
+    mb.close();
+    let reply = sigRes?;
+    require(!cancelled(), "cancelled")?;
+
+    let (s, _ansTicket, ansRelayUrl, answerDigest, isPublic, effMaxTransfer, cipher) =
+        verifyRelayAnswerAndDeriveCipher(p, sid, c, ephSk, ephPk, pqDk, pqEk, offerV2, offer, reply)?;
+    require(normalizeRelayUrl(ansRelayUrl) == normUrl, "RELAY_URL_MISMATCH")?;
+
+    require(!cancelled(), "cancelled")?;
+    let remConnect = deadline - monotonicMs();
+    require(remConnect > 0, "relay connect timeout")?;
+    let sockTimeout = if (remConnect < 6000) remConnect else 6000;
+    let sock = openSock(normUrl, sockTimeout)?;
+    let authMsg = jsonStringify(VObj([
+        ("t", VStr("auth")), ("role", VStr("src")), ("node_id", VStr(p.device.id)), ("ticket", VStr(clientTicket)),
+    ]));
+    let readyRes = {
+        require(!cancelled(), "cancelled")?;
+        (sock.sendText)(authMsg)?;
+        let readyOk = cell false;
+        let readyErr = cell "";
+        while (!@readyOk && @readyErr == "" && !cancelled() && monotonicMs() < deadline) {
+            match (sock.recvTimeout)(100) {
+                Err(e) -> readyErr <- e,
+                Ok(None) -> (),
+                Ok(Some(RSockText(raw))) -> match parseWithMaxDepth(6, raw) {
+                    Ok(v) if (field(v, "t") == "ready") -> readyOk <- true,
+                    Ok(v) -> readyErr <- (if (field(v, "code") != "") field(v, "code") else "RELAY_REJECTED"),
+                    Err(e) -> readyErr <- e,
+                },
+                Ok(Some(RSockBinary(_))) -> readyErr <- "unexpected binary before ready",
+                Ok(Some(RSockClose(_, _))) -> readyErr <- "relay handshake closed",
+            }
+        };
+        if (cancelled()) Err("cancelled")
+        else if (!@readyOk) Err(if (@readyErr != "") @readyErr else "relay ready timeout")
+        else Ok(())
+    };
+    match readyRes {
+        Err(e) -> { (sock.close)(); Err(e) },
+        Ok(()) -> finishRelayLinkSetup(
+            p, sid, c, s, answerDigest, isPublic, effMaxTransfer, started, deadline, sock, cipher, false, () -> Ok(()), cancelled
+        ),
+    }
 }
 
 def verifyRelayAnswerAndDeriveCipher(

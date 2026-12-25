@@ -20,8 +20,10 @@ use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
 use net_sdr.http.{parseUrl}
 use net_sdr.tls.{TlsStream, tlsClose, tlsConnectWithTimeout, tlsPollRead, tlsRead, tlsWrite}
 use crypto_box.{mlkem768EkBytes, randomBytes, xPublic}
-use loom_wire.{valField, valStr, valStrList}
+use crypto_sdr.{base64UrlDecode}
+use loom_wire.{valField, valInt, valStr, valStrList}
 use loom_wire.node_protocol.{canonical, normalizeRelayUrl, relayMaxTransferBytesDefault, relayUrlValid}
+use loom_wire.control_plane.{isPublicTicketTier, isShortToken22, relayUrlSafeForClientTicketOpt, ticketFormatValid}
 use loom_relay.limiter.{shortLogSid, utcTimestampIso}
 use loom_relay.ticket.{
     AlgHs256, RelayTicket, TierSelfHosted, signStandbyAuth, signTicketHs256,
@@ -537,7 +539,63 @@ def buildRelayAnswerAndCipher(
     Ok((msg, b, cipher))
 }
 
-pub def acceptRelayOffer(ctx: Context, a: Attempt, cfg: RemoteConfig, st: WebState): Result Value String = {
+def parseSuppliedNodeTicketPayload(
+    ticketRaw: String,
+    expectedSrc: String,
+    expectedDst: String,
+    expectedSid: String,
+    expectedRelayUrl: String,
+    nowSec: Int,
+    allowLoopbackWs: Bool
+): Result String String = {
+    require(ticketFormatValid(ticketRaw), "INVALID_NODE_TICKET")?;
+    let parts = std.str.strSplitChar(ticketRaw, '.');
+    match parts {
+        Cons(prefix, Cons(payloadB64, Cons(_, Nil))) -> {
+            require(prefix == "lrt1", "INVALID_NODE_TICKET")?;
+            let payloadRaw = base64UrlDecode(payloadB64)?;
+            let v = parseWithMaxDepth(6, payloadRaw)?;
+            let version = valInt(v, "v", -1);
+            let alg = valStr(v, "alg", "");
+            let tier = valStr(v, "tier", "");
+            let src = valStr(v, "src_node_id", "");
+            let dst = valStr(v, "dst_node_id", "");
+            let sid = valStr(v, "sid", "");
+            let jti = valStr(v, "jti", "");
+            let exp = valInt(v, "exp", -1);
+            let rUrl = normalizeRelayUrl(valStr(v, "relay_url", ""));
+            require(version == 1 && (alg == "ed25519" || alg == "hs256"), "INVALID_NODE_TICKET")?;
+            require(tier == "owner" || tier == "standard" || tier == "self_hosted", "INVALID_NODE_TICKET")?;
+            require(src == expectedSrc && dst == expectedDst && sid == expectedSid, "NODE_TICKET_BINDING_MISMATCH")?;
+            require(rUrl == normalizeRelayUrl(expectedRelayUrl), "NODE_TICKET_RELAY_MISMATCH")?;
+            require(relayUrlSafeForClientTicketOpt(rUrl, allowLoopbackWs), "INVALID_RELAY_URL")?;
+            require(isShortToken22(jti), "INVALID_NODE_TICKET")?;
+            require(exp > nowSec, "NODE_TICKET_EXPIRED")?;
+            Ok(tier)
+        },
+        _ -> Err("INVALID_NODE_TICKET"),
+    }
+}
+
+/// Public helper for unit tests verifying client-supplied `node_ticket` payload validation.
+pub def validateSuppliedNodeTicketForTest(
+    ticketRaw: String,
+    expectedSrc: String,
+    expectedDst: String,
+    expectedSid: String,
+    expectedRelayUrl: String,
+    nowSec: Int,
+    allowLoopbackWs: Bool
+): Result String String =
+    parseSuppliedNodeTicketPayload(ticketRaw, expectedSrc, expectedDst, expectedSid, expectedRelayUrl, nowSec, allowLoopbackWs)
+
+pub def acceptRelayOfferWithLoopbackOpt(
+    ctx: Context,
+    a: Attempt,
+    cfg: RemoteConfig,
+    st: WebState,
+    allowLoopbackWs: Bool
+): Result Value String = {
     require(a.transport == "relay", "invalid relay transport")?;
     let p = a.principal;
     let mode = match a.ticket { Some(_) -> "pair", None -> "resume" };
@@ -547,6 +605,40 @@ pub def acceptRelayOffer(ctx: Context, a: Attempt, cfg: RemoteConfig, st: WebSta
     } else if (!cfg.relayEnabled) {
         logRelayWarn("[remote.relay] offer rejected", p.sid, "dev=" + shortLogSid(p.device.id) + " mode=" + mode + " err=RELAY_DISABLED");
         encryptedAnswer(ctx, a, VObj([("error", VStr("RELAY_DISABLED")), ("c", VStr(a.c))]))
+    } else if (a.suppliedNodeTicket != "" || a.suppliedRelayUrl != "") {
+        // Control-plane client-supplied `{ relay_url, node_ticket }` flow (paired devices only).
+        if (match a.ticket { Some(_) -> true, None -> false }) {
+            encryptedAnswer(ctx, a, VObj([("error", VStr("PAIRING_REQUIRED")), ("c", VStr(a.c))]))
+        } else if (!relayUrlSafeForClientTicketOpt(a.suppliedRelayUrl, allowLoopbackWs)) {
+            logRelayWarn("[remote.relay] supplied relay_url blocked", p.sid, "dev=" + shortLogSid(p.device.id));
+            encryptedAnswer(ctx, a, VObj([("error", VStr("INVALID_RELAY_URL")), ("c", VStr(a.c))]))
+        } else {
+            match parseSuppliedNodeTicketPayload(
+                a.suppliedNodeTicket, p.device.id, ctx.root.id, p.sid, a.suppliedRelayUrl, seconds(), allowLoopbackWs
+            ) {
+                Err(code) -> {
+                    logRelayWarn("[remote.relay] supplied node_ticket rejected", p.sid, "dev=" + shortLogSid(p.device.id) + " err=" + code);
+                    encryptedAnswer(ctx, a, VObj([("error", VStr(code)), ("c", VStr(a.c))]))
+                },
+                Ok(tier) -> {
+                    let isPublic = isPublicTicketTier(tier == "owner", tier == "self_hosted");
+                    let maxBytes = if (isPublic) {
+                        if (cfg.relayMaxTransferBytes > 0) cfg.relayMaxTransferBytes else relayMaxTransferBytesDefault()
+                    } else 0;
+                    // Return empty `ticket` in the E2EE answer so the client keeps its own `client_ticket`.
+                    let (msg, b, cipher) = buildRelayAnswerAndCipher(
+                        ctx, a, a.suppliedRelayUrl, "", isPublic, maxBytes, st
+                    )?;
+                    logRelayWarn("[remote.relay] offer ok (client-ticket)", p.sid,
+                        "dev=" + shortLogSid(p.device.id)
+                        + " tier=" + tier
+                        + " pub=" + (if (isPublic) "1" else "0")
+                        + " v=" + intToStr(a.relayVersion));
+                    let _ = spawn(() -> serveRelayTunnel(b, a.suppliedRelayUrl, a.suppliedNodeTicket, cipher, isPublic, maxBytes));
+                    Ok(msg)
+                },
+            }
+        }
     } else {
         match acquireRelayTicket(ctx, cfg, ctx.root, p.device.id, p.sid) {
             Err(code) -> {
@@ -567,6 +659,9 @@ pub def acceptRelayOffer(ctx: Context, a: Attempt, cfg: RemoteConfig, st: WebSta
         }
     }
 }
+
+pub def acceptRelayOffer(ctx: Context, a: Attempt, cfg: RemoteConfig, st: WebState): Result Value String =
+    acceptRelayOfferWithLoopbackOpt(ctx, a, cfg, st, false)
 
 /// Handle one zero-signaling `incoming_dial` received over a persistent standby relay WS.
 def handleStandbyIncomingDial(
