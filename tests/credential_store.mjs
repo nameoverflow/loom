@@ -15,18 +15,26 @@ for (const browser of [chromium, webkit])
         : " IndexedDB private keys survive reload"),
     { timeout: 18000 },
     async (t) => {
-      const assets = new Map(
-        await Promise.all(
+      const assets = new Map([
+        ...(await Promise.all(
           ["pair.mjs", "nodes.mjs", "p2p.js"].map(async (name) => [
             "/" + name,
-            await readFile(new URL("../ui/web/" + name, import.meta.url)),
+            { type: "text/javascript", body: await readFile(new URL("../ui/web/" + name, import.meta.url)) },
           ]),
-        ),
-      );
+        )),
+        ...(await Promise.all(
+          [["loom_ui.mjs", "text/javascript"], ["loom_ui.wasm", "application/wasm"]].map(async ([name, type]) => [
+            "/" + name,
+            { type, body: await readFile(new URL("../ui/build/web/" + name, import.meta.url)) },
+          ]),
+        )),
+      ]);
       const server = createServer((req, res) => {
-        if (assets.has(req.url))
-          res.writeHead(200, { "Content-Type": "text/javascript" }).end(assets.get(req.url));
-        else res.writeHead(200, { "Content-Type": "text/html" }).end("<title>Loom storage test</title>");
+        const path = (req.url || "/").split("?")[0];
+        if (assets.has(path)) {
+          const item = assets.get(path);
+          res.writeHead(200, { "Content-Type": item.type }).end(item.body);
+        } else res.writeHead(200, { "Content-Type": "text/html" }).end("<title>Loom storage test</title>");
       }).listen(0, "127.0.0.1");
       await once(server, "listening");
       t.after(() => server.close());

@@ -5,14 +5,20 @@ import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 const session = randomUUID();
-const assets = new Map(
-  await Promise.all(
+const assets = new Map([
+  ...(await Promise.all(
     ["pair.mjs", "nodes.mjs", "p2p.js"].map(async (name) => [
       "/" + name,
-      await readFile(new URL("../ui/web/" + name, import.meta.url)),
+      { type: "text/javascript", body: await readFile(new URL("../ui/web/" + name, import.meta.url)) },
     ]),
-  ),
-);
+  )),
+  ...(await Promise.all(
+    [["loom_ui.mjs", "text/javascript"], ["loom_ui.wasm", "application/wasm"]].map(async ([name, type]) => [
+      "/" + name,
+      { type, body: await readFile(new URL("../ui/build/web/" + name, import.meta.url)) },
+    ]),
+  )),
+]);
 const page =
   '<!doctype html><meta charset="utf-8"><title>Loom · 本机配对存储测试</title><p>正在检查此浏览器的设备密钥存储…</p><script type=module>' +
   String.raw`
@@ -62,8 +68,11 @@ try{
 }
 </script>`;
 const server = createServer((req, res) => {
-  if (assets.has(req.url))
-    return res.writeHead(200, { "Content-Type": "text/javascript" }).end(assets.get(req.url));
+  const path = (req.url || "/").split("?")[0];
+  if (assets.has(path)) {
+    const item = assets.get(path);
+    return res.writeHead(200, { "Content-Type": item.type }).end(item.body);
+  }
   if (req.url === "/" + session) return res.writeHead(200, { "Content-Type": "text/html" }).end(page);
   if (req.method === "POST" && req.url.startsWith("/" + session + "/")) {
     const blocked = req.url.endsWith("/blocked");
