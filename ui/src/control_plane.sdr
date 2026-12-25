@@ -9,10 +9,12 @@
 //   - On-demand `POST /v1/relay/ticket` with strict SSRF validation and graceful fallback to `cf-signal`
 
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
-use std.codec.{Value, VObj, VStr}
+use std.codec.{Value, VArr, VObj, VStr}
+use std.list.{listRev}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.str.{intToStr, parseInt, strSplitChar, strStartsWith, strTrim}
+use std.str.{intToStr, parseInt, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.env.{hostOs}
 use sys.time.{monotonicMs, nowMs}
 use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
 use crypto_sdr.{
@@ -24,6 +26,7 @@ use crypto_sdr.{
 use carafe.signal.{get, peek, (:=)}
 use carafe.{openUrl}
 use carafe.async.{httpRequest}
+use loom_wire.{valStr}
 use loom_wire.control_plane.{
     CloudAccountInfo, CloudNodesBlob, CloudNodesPutOutcome, CloudPutConflict, CloudPutError, CloudPutOk,
     CloudTicketPair,
@@ -34,6 +37,11 @@ use loom_wire.control_plane.{
     resolveConflictExpectedVersion,
 }
 use state.{AppStore, CloudAccountState}
+use state.types.{CloudSyncedNode}
+
+/// Default `loom-cloud` control-plane origin used when starting login from `app.loomd.dev`
+/// without a custom server override.
+pub def defaultCloudUrl(): String = "https://cloud.loomd.dev"
 
 /// Injectable HTTP transport signature matching `carafe.async.httpRequest`.
 pub type CloudHttpFn = (String, String, String, String, (Int, String) -> Void) -> Int
@@ -253,6 +261,233 @@ pub def decryptNodeBlob(envelope: String, passphrase: String): Result String Str
 // Pure Control-Plane Request Helpers
 // ============================================================================
 
+def isUnreservedUriByte(b: Int): Bool =
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        || b == 45 || b == 46 || b == 95 || b == 126
+
+def hexDigitVal(b: Int): Int =
+    if (b >= 48 && b <= 57) b - 48
+    else if (b >= 65 && b <= 70) b - 55
+    else if (b >= 97 && b <= 102) b - 87
+    else -1
+
+def urlEncodeQuery(s: String): String = {
+    let hex = "0123456789ABCDEF";
+    let n = strLen(s);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i) & 255;
+        if (isUnreservedUriByte(b)) {
+            bytesPushByte(out, b)
+        } else {
+            bytesPushByte(out, 37);
+            bytesPushByte(out, strByteAt(hex, (b / 16) & 15));
+            bytesPushByte(out, strByteAt(hex, b & 15))
+        };
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+def urlDecodeQuery(s: String): String = {
+    let n = strLen(s);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i) & 255;
+        if (b == 43) {
+            bytesPushByte(out, 32);
+            i <- @i + 1
+        } else if (b == 37 && @i + 2 < n) {
+            let hi = hexDigitVal(strByteAt(s, @i + 1));
+            let lo = hexDigitVal(strByteAt(s, @i + 2));
+            if (hi >= 0 && lo >= 0) {
+                bytesPushByte(out, hi * 16 + lo);
+                i <- @i + 3
+            } else {
+                bytesPushByte(out, b);
+                i <- @i + 1
+            }
+        } else {
+            bytesPushByte(out, b);
+            i <- @i + 1
+        }
+    };
+    bytesToString(out)
+}
+
+def isCloudCallbackParamKey(k: String): Bool =
+    k == "session_token" || k == "cloud_token" || k == "loom_cloud_token"
+        || k == "cloud_url" || k == "cloud_error" || k == "error_description"
+
+def lookupParamInPart(part: String, keys: List String): Option String =
+    if (strLen(part) == 0) None
+    else {
+        let found = cell None;
+        for pair in strSplitChar(part, '&') {
+            if (match @found { None -> true, Some(_) -> false }) {
+                match strIndexOfByte(pair, 61, 0) {
+                    Some(eq) -> {
+                        let k = urlDecodeQuery(strSlice(pair, 0, eq));
+                        let matchKey = cell false;
+                        for cand in keys {
+                            if (cand == k) matchKey <- true
+                        };
+                        if (@matchKey) {
+                            let v = strTrim(urlDecodeQuery(strSlice(pair, eq + 1, strLen(pair))));
+                            if (strLen(v) > 0) found <- Some(v)
+                        }
+                    },
+                    None -> (),
+                }
+            }
+        };
+        @found
+    }
+
+def splitUrlParts(url: String): (String, String, String) = {
+    let n = strLen(url);
+    match strIndexOfByte(url, 35, 0) {
+        Some(h) -> {
+            let beforeHash = strSlice(url, 0, h);
+            let frag = strSlice(url, h + 1, n);
+            match strIndexOfByte(beforeHash, 63, 0) {
+                Some(q) -> (strSlice(beforeHash, 0, q), strSlice(beforeHash, q + 1, strLen(beforeHash)), frag),
+                None -> (beforeHash, "", frag),
+            }
+        },
+        None -> match strIndexOfByte(url, 63, 0) {
+            Some(q) -> (strSlice(url, 0, q), strSlice(url, q + 1, n), ""),
+            None -> (url, "", ""),
+        },
+    }
+}
+
+def stripParamsFromPart(part: String): (String, Bool) = {
+    if (strLen(part) == 0) ("", false)
+    else {
+        let keptRev = cell Nil;
+        let removed = cell false;
+        for pair in strSplitChar(part, '&') {
+            if (strLen(pair) > 0) {
+                let k = match strIndexOfByte(pair, 61, 0) {
+                    Some(eq) -> urlDecodeQuery(strSlice(pair, 0, eq)),
+                    None -> urlDecodeQuery(pair),
+                };
+                if (isCloudCallbackParamKey(k)) {
+                    removed <- true
+                } else {
+                    keptRev <- Cons(pair, @keptRev)
+                }
+            }
+        };
+        let joined = cell "";
+        let first = cell true;
+        for p in listRev(@keptRev) {
+            if (@first) { joined <- p; first <- false }
+            else { joined <- @joined + "&" + p }
+        };
+        (@joined, @removed)
+    }
+}
+
+/// Extract an OAuth callback bearer token from `#fragment` (preferred) or `?query`.
+pub def extractCloudCallbackToken(url: String): Option String = {
+    let (_, query, frag) = splitUrlParts(url);
+    let keys = ["session_token", "cloud_token", "loom_cloud_token"];
+    match lookupParamInPart(frag, keys) {
+        Some(tok) -> Some(tok),
+        None -> lookupParamInPart(query, keys),
+    }
+}
+
+/// Extract an optional `cloud_url` override from an OAuth callback URL.
+pub def extractCloudCallbackUrl(url: String): Option String = {
+    let (_, query, frag) = splitUrlParts(url);
+    let raw = match lookupParamInPart(frag, ["cloud_url"]) {
+        Some(u) -> Some(u),
+        None -> lookupParamInPart(query, ["cloud_url"]),
+    };
+    match raw {
+        Some(u) if cloudUrlValid(u) -> Some(normalizeCloudUrl(u)),
+        _ -> None,
+    }
+}
+
+/// Extract an OAuth callback error message from `#fragment` or `?query`.
+pub def extractCloudCallbackError(url: String): Option String = {
+    let (_, query, frag) = splitUrlParts(url);
+    let keys = ["error_description", "cloud_error"];
+    match lookupParamInPart(frag, keys) {
+        Some(e) -> Some(e),
+        None -> lookupParamInPart(query, keys),
+    }
+}
+
+/// Remove sensitive cloud callback parameters from a URL while preserving unrelated query/hash state.
+pub def stripCloudCallbackParams(url: String): (String, Bool) = {
+    let (base, query, frag) = splitUrlParts(url);
+    let (cleanQ, remQ) = stripParamsFromPart(query);
+    let (cleanF, remF) = stripParamsFromPart(frag);
+    if (!remQ && !remF) (url, false)
+    else {
+        let withQ = if (strLen(cleanQ) > 0) base + "?" + cleanQ else base;
+        let withF = if (strLen(cleanF) > 0) withQ + "#" + cleanF else withQ;
+        (withF, true)
+    }
+}
+
+/// Parse decrypted `lne1.*` node-list JSON into `CloudSyncedNode` rows.
+pub def parseSyncedNodesJson(raw: String): Result (List CloudSyncedNode) String = {
+    let trimmed = strTrim(raw);
+    if (strLen(trimmed) == 0) Ok(Nil)
+    else match parseWithMaxDepth(6, trimmed) {
+        Err(e) -> Err(e),
+        Ok(VArr(items)) -> {
+            let outRev = cell Nil;
+            for it in items {
+                let nid = valStr(it, "node_id", valStr(it, "nodeId", ""));
+                if (strLen(nid) > 0) {
+                    let origin = valStr(it, "origin", "");
+                    let mode = valStr(it, "mode", if (strStartsWith(nid, "ln1_")) "paired" else "legacy");
+                    outRev <- Cons(CloudSyncedNode {
+                        nodeId: nid,
+                        alias: valStr(it, "alias", nid),
+                        origin: origin,
+                        fallbackUrl: valStr(it, "fallback_url", valStr(it, "fallbackUrl", "")),
+                        signalUrl: valStr(it, "signal_url", valStr(it, "signalUrl", "")),
+                        stunUrls: valStr(it, "stun_urls", valStr(it, "stunUrls", "")),
+                        mode: mode,
+                    }, @outRev)
+                }
+            };
+            Ok(listRev(@outRev))
+        },
+        Ok(_) -> Err("invalid synced node list format"),
+    }
+}
+
+/// Preferred display identity: verified email if provided by control plane, else `ownerId · provider`.
+pub def cloudDisplayIdentity(c: CloudAccountState): String = {
+    let em = strTrim(get(c.email));
+    if (strLen(em) > 0) em
+    else {
+        let oid = get(c.ownerId);
+        let prov = get(c.provider);
+        if (strLen(prov) > 0) oid + " · " + prov else oid
+    }
+}
+
+/// Persist `cloudUrl` and `sessionToken` on Web via the minimal `loom://cloud-state?` host hook.
+pub def cloudPersistState(c: CloudAccountState): Void = {
+    if (hostOs() == "wasm") {
+        let u = urlEncodeQuery(normalizeCloudUrl(peek(c.cloudUrl)));
+        let t = urlEncodeQuery(strTrim(peek(c.sessionToken)));
+        openUrl("loom://cloud-state?url=" + u + "&token=" + t)
+    }
+}
+
 /// Build HTTP JSON headers including optional `Authorization: Bearer <token>`.
 pub def cloudHeadersJson(token: String): String = {
     let tok = strTrim(token);
@@ -271,22 +506,27 @@ def cloudClearSessionState(c: CloudAccountState): Void = {
     c.loggedIn := false;
     c.ownerId := "";
     c.provider := "";
+    c.email := "";
     c.tier := "";
     c.banned := false;
     c.quotaDailyLimit := 0;
     c.quotaPerMinLimit := 0;
+    c.oauthPending := false;
     c.syncVersion := 0;
-    c.syncStatus := ""
+    c.syncStatus := "";
+    c.syncedNodes := Nil
 }
 
 def cloudApplyAccountInfo(c: CloudAccountState, info: CloudAccountInfo): Void = {
     c.loggedIn := true;
     c.ownerId := info.ownerId;
     c.provider := info.provider;
+    c.email := info.email;
     c.tier := info.tier;
     c.banned := info.banned;
     c.quotaDailyLimit := info.quotaDailyLimit;
     c.quotaPerMinLimit := info.quotaPerMinLimit;
+    c.oauthPending := false;
     c.error := ""
 }
 
@@ -306,7 +546,8 @@ pub def cloudSaveUrlWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = 
         c.cloudUrl := "";
         c.cloudUrlDraft := "";
         c.error := "";
-        cloudClearSessionState(c)
+        cloudClearSessionState(c);
+        cloudPersistState(c)
     } else if (!cloudUrlValid(draft)) {
         c.error := "Invalid control-plane URL (use https://origin)"
     } else {
@@ -314,12 +555,16 @@ pub def cloudSaveUrlWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = 
         c.cloudUrl := norm;
         c.cloudUrlDraft := norm;
         c.error := "";
+        cloudPersistState(c);
         cloudRefreshMeWithHttp(c, httpFn)
     }
 }
 
 pub def cloudSaveUrl(st: AppStore): Void =
     cloudSaveUrlWithHttp(st.settings.cloud, defaultCloudHttp)
+
+pub def cloudSaveUrlState(c: CloudAccountState): Void =
+    cloudSaveUrlWithHttp(c, defaultCloudHttp)
 
 /// Query `GET /v1/auth/me` to verify session status, tier, and ticket quotas.
 pub def cloudRefreshMeWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
@@ -335,13 +580,17 @@ pub def cloudRefreshMeWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void 
             if (status == 200) {
                 match parseWithMaxDepth(6, strTrim(body)) {
                     Ok(v) -> match parseCloudAuthMeValue(v) {
-                        Ok(info) -> cloudApplyAccountInfo(c, info),
+                        Ok(info) -> {
+                            cloudApplyAccountInfo(c, info);
+                            cloudPersistState(c)
+                        },
                         Err(e) -> c.error := e,
                     },
                     Err(e) -> c.error := e,
                 }
             } else if (status == 401) {
-                cloudClearSessionState(c)
+                cloudClearSessionState(c);
+                cloudPersistState(c)
             } else {
                 c.error := cloudErrorFromResponse(status, body)
             }
@@ -352,6 +601,9 @@ pub def cloudRefreshMeWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void 
 
 pub def cloudRefreshMe(st: AppStore): Void =
     cloudRefreshMeWithHttp(st.settings.cloud, defaultCloudHttp)
+
+pub def cloudRefreshMeState(c: CloudAccountState): Void =
+    cloudRefreshMeWithHttp(c, defaultCloudHttp)
 
 /// Start GitHub or Google OAuth login (`GET /v1/auth/:provider/start?format=json&mode=bearer`).
 pub def cloudStartOAuthWithHttp(
@@ -374,7 +626,10 @@ pub def cloudStartOAuthWithHttp(
             if (status == 200) {
                 match parseWithMaxDepth(6, strTrim(body)) {
                     Ok(v) -> match parseCloudAuthStartValue(v) {
-                        Ok(startInfo) -> openFn(startInfo.authUrl),
+                        Ok(startInfo) -> {
+                            c.oauthPending := true;
+                            openFn(startInfo.authUrl)
+                        },
                         Err(e) -> c.error := e,
                     },
                     Err(e) -> c.error := e,
@@ -387,8 +642,28 @@ pub def cloudStartOAuthWithHttp(
     }
 }
 
+/// Start OAuth using the configured `cloudUrl`, falling back to `https://cloud.loomd.dev` when unset.
+pub def cloudStartOAuthWithDefaultHttp(
+    c: CloudAccountState,
+    provider: String,
+    httpFn: CloudHttpFn,
+    openFn: String -> Void
+): Void = {
+    let cur = strTrim(peek(c.cloudUrl));
+    if (strLen(cur) == 0) {
+        let defUrl = defaultCloudUrl();
+        c.cloudUrl := defUrl;
+        c.cloudUrlDraft := defUrl;
+        cloudPersistState(c)
+    };
+    cloudStartOAuthWithHttp(c, provider, httpFn, openFn)
+}
+
 pub def cloudStartOAuth(st: AppStore, provider: String): Void =
     cloudStartOAuthWithHttp(st.settings.cloud, provider, defaultCloudHttp, openUrl)
+
+pub def cloudStartOAuthWithDefault(c: CloudAccountState, provider: String): Void =
+    cloudStartOAuthWithDefaultHttp(c, provider, defaultCloudHttp, openUrl)
 
 /// Apply a pasted bearer `session_token` from the OAuth callback and verify it via `/v1/auth/me`.
 pub def cloudApplySessionTokenWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
@@ -396,8 +671,15 @@ pub def cloudApplySessionTokenWithHttp(c: CloudAccountState, httpFn: CloudHttpFn
     if (strLen(tok) == 0) {
         c.error := "Session token is empty"
     } else {
+        if (strLen(strTrim(peek(c.cloudUrl))) == 0) {
+            let defUrl = defaultCloudUrl();
+            c.cloudUrl := defUrl;
+            c.cloudUrlDraft := defUrl
+        };
         c.sessionToken := tok;
         c.sessionTokenDraft := "";
+        c.oauthPending := false;
+        cloudPersistState(c);
         cloudRefreshMeWithHttp(c, httpFn)
     }
 }
@@ -405,12 +687,79 @@ pub def cloudApplySessionTokenWithHttp(c: CloudAccountState, httpFn: CloudHttpFn
 pub def cloudApplySessionToken(st: AppStore): Void =
     cloudApplySessionTokenWithHttp(st.settings.cloud, defaultCloudHttp)
 
+pub def cloudApplySessionTokenState(c: CloudAccountState): Void =
+    cloudApplySessionTokenWithHttp(c, defaultCloudHttp)
+
+/// Ingest an OAuth callback URL (`#session_token=...` or `?cloud_token=...` or error params).
+/// Returns `Some(cleanUrl)` when sensitive parameters were present and should be stripped via `replaceState`.
+pub def cloudIngestCallbackUrlWithHttp(
+    c: CloudAccountState,
+    pageUrl: String,
+    httpFn: CloudHttpFn
+): Option String = {
+    let tokOpt = extractCloudCallbackToken(pageUrl);
+    let urlOpt = extractCloudCallbackUrl(pageUrl);
+    let errOpt = extractCloudCallbackError(pageUrl);
+    let (cleanUrl, changed) = stripCloudCallbackParams(pageUrl);
+    match urlOpt {
+        Some(u) -> {
+            c.cloudUrl := u;
+            c.cloudUrlDraft := u
+        },
+        None -> (),
+    };
+    match tokOpt {
+        Some(tok) -> {
+            if (strLen(strTrim(peek(c.cloudUrl))) == 0) {
+                let defUrl = defaultCloudUrl();
+                c.cloudUrl := defUrl;
+                c.cloudUrlDraft := defUrl
+            };
+            c.sessionToken := tok;
+            c.sessionTokenDraft := "";
+            c.oauthPending := false;
+            c.error := "";
+            cloudPersistState(c);
+            cloudRefreshMeWithHttp(c, httpFn);
+            Some(cleanUrl)
+        },
+        None -> match errOpt {
+            Some(errMsg) -> {
+                c.oauthPending := false;
+                c.error := errMsg;
+                Some(cleanUrl)
+            },
+            None -> if (changed) Some(cleanUrl) else None,
+        },
+    }
+}
+
+pub def cloudIngestCallbackUrl(c: CloudAccountState, pageUrl: String): Void = {
+    match cloudIngestCallbackUrlWithHttp(c, pageUrl, defaultCloudHttp) {
+        Some(cleanUrl) if (hostOs() == "wasm") ->
+            openUrl("loom://cloud-replace-url?href=" + urlEncodeQuery(cleanUrl)),
+        _ -> (),
+    }
+}
+
+/// When the browser tab regains focus after starting OAuth, automatically check `/v1/auth/me`
+/// (sending the `cloud.loomd.dev` HttpOnly session cookie via `credentials: "include"`).
+pub def cloudOnHostFocusWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
+    if (peek(c.oauthPending) && !peek(c.loggedIn) && !peek(c.busy) && cloudUrlValid(peek(c.cloudUrl))) {
+        cloudRefreshMeWithHttp(c, httpFn)
+    }
+}
+
+pub def cloudOnHostFocus(c: CloudAccountState): Void =
+    cloudOnHostFocusWithHttp(c, defaultCloudHttp)
+
 /// Log out from `loom-cloud` (`POST /v1/auth/logout`) and clear local account state.
 pub def cloudLogoutWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
     let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
     let hdrs = cloudHeadersJson(peek(c.sessionToken));
     cloudClearSessionState(c);
     c.error := "";
+    cloudPersistState(c);
     if (cloudUrlValid(baseUrl)) {
         let _ = httpFn("POST", baseUrl + "/v1/auth/logout", hdrs, "", (_, _) -> ());
         ()
@@ -419,6 +768,9 @@ pub def cloudLogoutWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
 
 pub def cloudLogout(st: AppStore): Void =
     cloudLogoutWithHttp(st.settings.cloud, defaultCloudHttp)
+
+pub def cloudLogoutState(c: CloudAccountState): Void =
+    cloudLogoutWithHttp(c, defaultCloudHttp)
 
 // ============================================================================
 // Pure-Sidra E2EE Node-List Sync (`GET/PUT /v1/nodes` + `409` Merge Retry)
@@ -559,9 +911,8 @@ pub def cloudPushNodesWithHttp(
     }
 }
 
-/// Trigger a manual node-list sync from the Settings UI (pulls remote version or pushes local placeholder).
-pub def cloudSyncNodesNow(st: AppStore): Void = {
-    let c = st.settings.cloud;
+/// Pull, decrypt, and decode synced node entries into `c.syncedNodes`.
+pub def cloudPullSyncedNodesWithHttp(c: CloudAccountState, httpFn: CloudHttpFn): Void = {
     let pass = peek(c.syncPassphrase);
     if (!peek(c.loggedIn)) {
         c.error := "Sign in first"
@@ -570,11 +921,24 @@ pub def cloudSyncNodesNow(st: AppStore): Void = {
     } else {
         c.syncStatus := "syncing";
         c.error := "";
-        cloudPullNodesWithHttp(c, defaultCloudHttp, res -> match res {
-            Ok((_, ver)) -> {
+        cloudPullNodesWithHttp(c, httpFn, res -> match res {
+            Ok((None, ver)) -> {
                 c.syncVersion := ver;
+                c.syncedNodes := Nil;
                 c.syncStatus := "synced";
                 c.error := ""
+            },
+            Ok((Some(pt), ver)) -> match parseSyncedNodesJson(pt) {
+                Ok(nodes) -> {
+                    c.syncVersion := ver;
+                    c.syncedNodes := nodes;
+                    c.syncStatus := "synced";
+                    c.error := ""
+                },
+                Err(e) -> {
+                    c.syncStatus := "error";
+                    c.error := e
+                },
             },
             Err(e) -> {
                 c.syncStatus := "error";
@@ -583,6 +947,13 @@ pub def cloudSyncNodesNow(st: AppStore): Void = {
         })
     }
 }
+
+pub def cloudPullSyncedNodes(c: CloudAccountState): Void =
+    cloudPullSyncedNodesWithHttp(c, defaultCloudHttp)
+
+/// Trigger a manual node-list sync from the Settings UI (pulls and decodes remote nodes).
+pub def cloudSyncNodesNow(st: AppStore): Void =
+    cloudPullSyncedNodesWithHttp(st.settings.cloud, defaultCloudHttp)
 
 // ============================================================================
 // On-Demand Relay Ticket Acquisition (`POST /v1/relay/ticket`)
