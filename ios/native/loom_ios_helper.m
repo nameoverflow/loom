@@ -4250,6 +4250,9 @@ void loom_ios_begin_background_flush(int32_t max_ms) {
     else dispatch_async(dispatch_get_main_queue(), startTask);
 }
 
+static void loom_ios_drain_pending_open_urls(void);
+static void loom_ios_forward_open_url(NSString *urlStr);
+
 void loom_ios_install_lifecycle_observers(void) {
     void (^install)(void) = ^{
         pthread_mutex_lock(&g_bg_task_mu);
@@ -4259,6 +4262,7 @@ void loom_ios_install_lifecycle_observers(void) {
         }
         g_lifecycle_observers_installed = YES;
         pthread_mutex_unlock(&g_bg_task_mu);
+        loom_ios_drain_pending_open_urls();
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:UIApplicationWillResignActiveNotification
@@ -4293,11 +4297,176 @@ void loom_ios_install_lifecycle_observers(void) {
             }
         }];
     };
-    if (NSThread.isMainThread) install();
-    else dispatch_async(dispatch_get_main_queue(), install);
+    dispatch_async(dispatch_get_main_queue(), install);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Minimal iOS OAuth Glue (`ASWebAuthenticationSession` + URL Forwarding)
+//    Zero business logic: forwards raw callback URLs straight to pure Sidra.
+// ---------------------------------------------------------------------------
+
+#import <objc/runtime.h>
+
+extern void carafe_on_open_url(const char *url, void *fv) __attribute__((weak));
+
+@interface LoomOAuthAnchor : NSObject <ASWebAuthenticationPresentationContextProviding>
+@end
+
+@implementation LoomOAuthAnchor
+- (ASPresentationAnchor)presentationAnchorForWebAuthenticationSession:(ASWebAuthenticationSession *)session {
+    (void)session;
+    UIViewController *top = loom_top_presenting_vc();
+    if (top.view.window) return top.view.window;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if ([sc isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+                if (w.isKeyWindow) return w;
+            }
+        }
+    }
+    return [[UIWindow alloc] init];
+}
+@end
+
+static ASWebAuthenticationSession *g_loom_oauth_session = nil;
+static LoomOAuthAnchor *g_loom_oauth_anchor = nil;
+static NSMutableArray<NSString *> *g_loom_pending_open_urls = nil;
+static BOOL g_loom_url_hooks_installed = NO;
+
+static BOOL g_loom_sidra_ready = NO;
+
+static void loom_ios_forward_open_url(NSString *urlStr) {
+    if (!urlStr || urlStr.length == 0) return;
+    if (g_loom_sidra_ready && carafe_on_open_url) {
+        carafe_on_open_url(urlStr.UTF8String, NULL);
+    } else {
+        if (!g_loom_pending_open_urls) g_loom_pending_open_urls = [NSMutableArray array];
+        [g_loom_pending_open_urls addObject:urlStr];
+    }
+}
+
+static void loom_ios_drain_pending_open_urls(void) {
+    g_loom_sidra_ready = YES;
+    if (!carafe_on_open_url || g_loom_pending_open_urls.count == 0) return;
+    NSArray<NSString *> *copy = [g_loom_pending_open_urls copy];
+    [g_loom_pending_open_urls removeAllObjects];
+    for (NSString *u in copy) {
+        carafe_on_open_url(u.UTF8String, NULL);
+    }
+}
+
+static void loom_scene_open_url_contexts(id self, SEL _cmd, UIScene *scene, NSSet<UIOpenURLContext *> *urlContexts) {
+    (void)self; (void)_cmd; (void)scene;
+    for (UIOpenURLContext *ctx in urlContexts) {
+        if (ctx.URL.absoluteString.length > 0) {
+            loom_ios_forward_open_url(ctx.URL.absoluteString);
+        }
+    }
+}
+
+static BOOL loom_app_open_url(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary<UIApplicationOpenURLOptionsKey, id> *options) {
+    (void)self; (void)_cmd; (void)app; (void)options;
+    if (url.absoluteString.length > 0) {
+        loom_ios_forward_open_url(url.absoluteString);
+        return YES;
+    }
+    return NO;
+}
+
+static void (*g_orig_scene_will_connect)(id, SEL, UIScene *, UISceneSession *, UISceneConnectionOptions *) = NULL;
+static void loom_swizzled_scene_will_connect(id self, SEL _cmd, UIScene *scene, UISceneSession *session, UISceneConnectionOptions *opts) {
+    if (g_orig_scene_will_connect) {
+        g_orig_scene_will_connect(self, _cmd, scene, session, opts);
+    }
+    if (opts.URLContexts.count > 0) {
+        for (UIOpenURLContext *ctx in opts.URLContexts) {
+            if (ctx.URL.absoluteString.length > 0) {
+                loom_ios_forward_open_url(ctx.URL.absoluteString);
+            }
+        }
+    }
+}
+
+@interface LoomOAuthUrlHookLoader : NSObject
+@end
+
+@implementation LoomOAuthUrlHookLoader
++ (void)load {
+    if (g_loom_url_hooks_installed) return;
+    g_loom_url_hooks_installed = YES;
+    Class sceneCls = NSClassFromString(@"CarafeSceneDelegate");
+    if (sceneCls) {
+        SEL openSel = @selector(scene:openURLContexts:);
+        if (!class_getInstanceMethod(sceneCls, openSel)) {
+            class_addMethod(sceneCls, openSel, (IMP)loom_scene_open_url_contexts, "v@:@@");
+        }
+        SEL connSel = @selector(scene:willConnectToSession:options:);
+        Method connMethod = class_getInstanceMethod(sceneCls, connSel);
+        if (connMethod && !g_orig_scene_will_connect) {
+            g_orig_scene_will_connect = (void (*)(id, SEL, UIScene *, UISceneSession *, UISceneConnectionOptions *))
+                method_setImplementation(connMethod, (IMP)loom_swizzled_scene_will_connect);
+        }
+    }
+    Class appCls = NSClassFromString(@"CarafeIOSAppDelegate");
+    if (appCls) {
+        SEL appOpenSel = @selector(application:openURL:options:);
+        if (!class_getInstanceMethod(appCls, appOpenSel)) {
+            class_addMethod(appCls, appOpenSel, (IMP)loom_app_open_url, "B@:@@@");
+        }
+    }
+}
+@end
+
+int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) {
+    if (!url_c || url_c[0] == '\0' || !scheme_c || scheme_c[0] == '\0') return -1;
+    NSString *urlStr = [NSString stringWithUTF8String:url_c];
+    NSString *schemeStr = [NSString stringWithUTF8String:scheme_c];
+    NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
+    if (!url || schemeStr.length == 0) return -1;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        loom_ios_drain_pending_open_urls();
+        if (g_loom_oauth_session) {
+            [g_loom_oauth_session cancel];
+            g_loom_oauth_session = nil;
+        }
+        if (!g_loom_oauth_anchor) {
+            g_loom_oauth_anchor = [[LoomOAuthAnchor alloc] init];
+        }
+        ASWebAuthenticationSession *sess = [[ASWebAuthenticationSession alloc]
+            initWithURL:url
+            callbackURLScheme:schemeStr
+            completionHandler:^(NSURL * _Nullable callbackURL, NSError * _Nullable error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    g_loom_oauth_session = nil;
+                    if (callbackURL && callbackURL.absoluteString.length > 0) {
+                        loom_ios_forward_open_url(callbackURL.absoluteString);
+                        return;
+                    }
+                    if (error && [error.domain isEqualToString:ASWebAuthenticationSessionErrorDomain]
+                        && error.code == ASWebAuthenticationSessionErrorCodeCanceledLogin) {
+                        loom_ios_forward_open_url(@"loom://auth/callback#cloud_error=cancelled");
+                        return;
+                    }
+                    loom_ios_forward_open_url(@"loom://auth/callback#cloud_error=oauth_failed");
+                });
+            }];
+        sess.presentationContextProvider = g_loom_oauth_anchor;
+        sess.prefersEphemeralWebBrowserSession = NO;
+        g_loom_oauth_session = sess;
+        if (![sess start]) {
+            g_loom_oauth_session = nil;
+            loom_ios_forward_open_url(@"loom://auth/callback#cloud_error=oauth_failed");
+        }
+    });
+    return 0;
 }
 #else
 void loom_ios_begin_background_flush(int32_t max_ms) { (void)max_ms; }
 void loom_ios_end_background_flush(void) {}
+static void loom_ios_drain_pending_open_urls(void);
+static void loom_ios_forward_open_url(NSString *urlStr);
+
 void loom_ios_install_lifecycle_observers(void) {}
+int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) { (void)url_c; (void)scheme_c; return -1; }
 #endif
