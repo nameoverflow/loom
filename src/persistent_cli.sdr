@@ -18,7 +18,7 @@
 
 use std.bytes.{Bytes, bytesFromString, bytesNew, bytesPushStr, bytesToString}
 use std.codec.{Value, VArr, VBool, VFloat, VInt, VNull, VObj, VStr}
-use std.conc.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use std.conc.{AtomicInt, Chan, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, chanClose, chanRecv, chanSend, chanTryRecv, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
 use std.control.{contains, findMap, forEach}
 use pi_bridge.{buildPiInputJson, piBridgeSource}
 use std.hash.{hash}
@@ -38,6 +38,7 @@ use acp_handshake_kernel.{
     acpHsOnOpenError, acpHsOnSessionOpened, validateAcpConfigConfirmNorm,
 }
 use steer_queue_kernel.{isGrokSteerAccepted}
+use router_recovery_kernel.{routerShouldSkipFreshShimLine}
 use store.{loadConfig}
 use vault.{sensitiveVaultEnvVars}
 use sys.env.{getEnv}
@@ -2408,6 +2409,50 @@ def spawnPersistentHandleRaw(
     }
 }
 
+/// Drain any buffered pre-turn shim replay frames on an idle reattached handle up through `ReadReplayDone`.
+/// Returns `false` if the stream closed with EOF or reports the child dead before becoming ready for reuse.
+pub def drainIdleShimReplay(h: PersistentHandle, timeoutMs: Int): Bool = {
+    let effTimeout = if (timeoutMs > 0) timeoutMs else 2000;
+    let deadline = monotonicMs() + effTimeout;
+    let done = cell false;
+    let alive = cell true;
+    let advanceOff = (off: Int) -> if (off > 0) {
+        if (off > atomicLoad(h.latestOffset)) { atomicStore(h.latestOffset, off) };
+        if (off > atomicLoad(h.lastConsumedOffset)) { atomicStore(h.lastConsumedOffset, off) };
+        if (off > atomicLoad(h.savedOffset)) { atomicStore(h.savedOffset, off) }
+    };
+    while (!@done) {
+        match chanTryRecv(h.lineCh) {
+            Some(ReadShimLine { offset, line: _ }) -> {
+                advanceOff(offset);
+                markPersistentLineConsumed(h)
+            },
+            Some(ReadLine(_)) -> markPersistentLineConsumed(h),
+            Some(ReadHeartbeat) -> (),
+            Some(ReadReplayDone { latestOffset, alive: isAlive, exitCode: _, signal: _ }) -> {
+                advanceOff(latestOffset);
+                alive <- isAlive;
+                done <- true
+            },
+            Some(ReadEof(_)) -> {
+                alive <- false;
+                done <- true
+            },
+            None -> {
+                if (isPersistentHandleClosed(h)) {
+                    alive <- false;
+                    done <- true
+                } else if (monotonicMs() >= deadline) {
+                    done <- true
+                } else {
+                    sleepMs(5)
+                }
+            },
+        }
+    };
+    @alive
+}
+
 /// Re-attach to an existing `loom shim` runner (live socket or offline log tail) and reconstruct `PersistentHandle`.
 pub def reattachPersistentHandleFromShim(
     dataDir: String,
@@ -3713,6 +3758,7 @@ data TurnRunState {
     subagentLaunched: Cell (List (String, String)),
     subagentDoneIds: Cell (List String),
     linePending: Cell Bool,
+    freshStartOff: Cell Int,
 }
 
 def turnIsReattach(opts: PersistentTurnOptions): Bool = match opts.attach {
@@ -3777,6 +3823,7 @@ def newTurnRunState(
         subagentLaunched: cell Nil,
         subagentDoneIds: cell Nil,
         linePending: linePendingCell,
+        freshStartOff: cell 0,
     }
 }
 
@@ -4855,6 +4902,7 @@ def dispatchTurnPromptOrReattach(
     AttachFresh { onBeforeSendPrompt } -> {
         let h = st.handle;
         let turnStartOff = atomicLoad(h.latestOffset);
+        st.freshStartOff <- if (turnStartOff > 0) turnStartOff else 0;
         if (turnStartOff > atomicLoad(h.savedOffset)) {
             atomicStore(h.savedOffset, turnStartOff)
         };
@@ -4872,26 +4920,35 @@ def runPersistentTurnEventLoop(st: TurnRunState, ops: CliProtoOps): PersistentTu
     };
     let res: Cell (Option PersistentTurnResult) = cell None;
     let handleLineMsg = (rawLine: String, off: Int) -> {
-        if (off > 0) {
-            atomicStore(h.lastConsumedOffset, off);
-            st.isReplaying <- (replayUntil > 0 && off <= replayUntil)
-        };
-        atomicStore(h.lastConsumedAwakeMs, awakeMs());
-        atomicStore(h.lastConsumedWallMs, nowMs());
-        if (!@(st.isReplaying)) {
-            touchPersistentActivity(h)
-        };
-        st.linePending <- true;
-        match jsonParse(strTrim(rawLine)) {
-            Err(_) -> (),
-            Ok(v) -> match (ops.onJsonLine)(v) {
-                Some(finalRes) -> res <- Some(finalRes),
-                None -> (),
-            },
-        };
-        if (@(st.linePending)) {
-            st.linePending <- false;
+        let safeFreshStart = if (@(st.freshStartOff) > 0) @(st.freshStartOff) else 0;
+        let safeOff = if (off > 0) off else 0;
+        if (routerShouldSkipFreshShimLine(isReattach, safeFreshStart, safeOff)) {
+            if (off > atomicLoad(h.lastConsumedOffset)) {
+                atomicStore(h.lastConsumedOffset, off)
+            };
             markPersistentLineConsumed(h)
+        } else {
+            if (off > 0) {
+                atomicStore(h.lastConsumedOffset, off);
+                st.isReplaying <- (replayUntil > 0 && off <= replayUntil)
+            };
+            atomicStore(h.lastConsumedAwakeMs, awakeMs());
+            atomicStore(h.lastConsumedWallMs, nowMs());
+            if (!@(st.isReplaying)) {
+                touchPersistentActivity(h)
+            };
+            st.linePending <- true;
+            match jsonParse(strTrim(rawLine)) {
+                Err(_) -> (),
+                Ok(v) -> match (ops.onJsonLine)(v) {
+                    Some(finalRes) -> res <- Some(finalRes),
+                    None -> (),
+                },
+            };
+            if (@(st.linePending)) {
+                st.linePending <- false;
+                markPersistentLineConsumed(h)
+            }
         }
     };
     while (match @res { None -> true, Some(_) -> false }) {

@@ -40,7 +40,7 @@ use skills.{loadSkillsForConfig, renderSkillsSection, syncCliSkillLinks}
 use runtime.{
     PersistentHandle, PersistentProtocol, ProtoAgyAcp, ProtoClaudeStream, ProtoPiRpc, ProtoCodexAppServer, ProtoGrokAcp, ProtoOpencodeAcp, ProtoDshAcp, RuntimeHub, ShimTransport,
     advanceSpaceRouterStep, advanceSpaceRouterStepQuiet, advanceTaskStep, advanceTaskStepQuiet, awakeMs,
-    bumpHubVersion, bumpHubVersionEvent, clearSpaceRouterTurnContext, clearSpaceRouterTurnTopicCtx, clearTaskProgress, clearTaskSteerSeqs, disposePersistentSession, evictPersistentHandle,
+    bumpHubVersion, bumpHubVersionEvent, clearSpaceRouterTurnContext, clearSpaceRouterTurnTopicCtx, clearTaskProgress, clearTaskSteerSeqs, disposePersistentHandle, disposePersistentSession, evictPersistentHandle,
     getHubShimBin, getPersistentActiveTurnId, getPersistentCurrentModelId, getPersistentRemoteSessionId,
     getPersistentSession, getRouterApiEndpoint, getServerApiEndpoint, hubAccountPool, isHubDraining, isPersistentHandleClosed,
     isShimBackedPersistentHandle, isSpaceRouterAborted, markPersistentOffsetPersisted, markPersistentOffsetPersistedThrottled, markSpaceRouterShimHosted,
@@ -58,8 +58,12 @@ use persistent_cli.{
     AttachFresh, PersistentTurnOptions, PTurnAborted, PTurnDetached, PTurnErr, PTurnOk,
     PersistentEvent, PersistentOpenSpec, PersistentTurnResult, runFreshPersistentTurn,
     checkAgyLogFileExperimentsFailed, detectLoomToolsLost, detectRouterSilentMcpFailure,
-    isCorruptedPersistentSessionError, reattachPersistentHandleFromShim,
+    drainIdleShimReplay, isCorruptedPersistentSessionError, reattachPersistentHandleFromShim,
     runTurnOnPersistentHandleWithAttach, shouldResetPersistentResumeError,
+}
+use router_recovery_kernel.{
+    routerClassifyTriggerIsSystemWake, routerIdleAttachOffset, routerSendMessageSeqIsStaleReplay,
+    routerShouldDedupeThought, routerUnconfirmedDeliveryIsError,
 }
 use shim.{
     ActiveTurnCtx, ShimCtx, ShimCustom, ShimEvExit, ShimEvReplayDone, ShimEvStarted, ShimEvStderr,
@@ -1202,6 +1206,26 @@ def normalizeRouterToolCallEntry(isRouter: Bool, toolName: String, inputJson: St
         (toolName, inputJson, "call_")
     }
 
+/// Test-only wrapper around `makePersistentEventHandlerEx` with explicit `preseedFromSession` flag
+/// for exercising resume/reattach deduplication of `tool_call`, `tool_result`, and leading-prefix `thought`.
+pub def makePersistentEventHandlerForTestEx(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    targetId: String,
+    sessId: String,
+    spaceId: String,
+    providerLabel: String,
+    accountId: String,
+    accountName: String,
+    isRouter: Bool,
+    preseedFromSession: Bool
+): (PersistentEvent) -> Void =
+    makePersistentEventHandlerEx(
+        cfg, hub, if (isRouter) RouterTarget(spaceId) else WorkerTarget(targetId),
+        sessId, spaceId, targetId,
+        providerLabel, accountId, accountName, () -> "", (_: String) -> (), preseedFromSession, () -> ()
+    )
+
 /// Test-only wrapper around `makePersistentEventHandlerEx` for exercising worker tool-call deferral and enrichment.
 pub def makePersistentEventHandlerForTest(
     cfg: LoomConfig,
@@ -1236,6 +1260,9 @@ def makePersistentEventHandlerEx(
     let isRouter = match target { RouterTarget(_) -> true, WorkerTarget(_) -> false };
     let cursor: SessionAppendCursor = newSessionAppendCursor();
     let seenCallIds: Map String Bool = mapNew();
+    let seenResultCallIds: Map String Bool = mapNew();
+    let seenThoughts: Map String Bool = mapNew();
+    let sawFreshTurnActivity = cell false;
     let pendingToolCalls: Map String (String, String, Int) = mapNew();
     let callIdToTool: Map String String = mapNew();
     let openToolLiveLabels: Cell (List (String, String, Int)) = cell Nil;
@@ -1245,10 +1272,20 @@ def makePersistentEventHandlerEx(
     let lastActivityTouchMono = cell 0;
     if (preseedFromSession) {
         let existingSess = loadSession(cfg.dataDir, sessId);
+        let floorSeq = existingSess.compactedThrough;
         forEach(existingSess.entries, (e: TranscriptEntry) -> {
-            if (e.role == RoleToolCall && e.toolCallId != "") {
-                mapInsert(seenCallIds, e.toolCallId, true);
-                mapInsert(callIdToTool, e.toolCallId, e.toolName)
+            if (e.seq > floorSeq) {
+                if (e.role == RoleToolCall && e.toolCallId != "") {
+                    mapInsert(seenCallIds, e.toolCallId, true);
+                    mapInsert(callIdToTool, e.toolCallId, e.toolName)
+                } else if (e.role == RoleToolResult && e.toolCallId != "") {
+                    mapInsert(seenResultCallIds, e.toolCallId, true)
+                } else if (e.role == RoleAssistant && e.toolName == "thought") {
+                    let normTh = clipTraceText(strTrim(e.content), 4000);
+                    if (normTh != "") {
+                        mapInsert(seenThoughts, normTh, true)
+                    }
+                }
             }
         })
     };
@@ -1363,6 +1400,7 @@ def makePersistentEventHandlerEx(
                         || match mapGet(pendingToolCalls, effCid) { Some(_) -> true, None -> false }
                 );
                 if (!alreadySeen) {
+                    sawFreshTurnActivity <- true;
                     if (effCid != "") {
                         mapInsert(callIdToTool, effCid, cleanName)
                     };
@@ -1423,29 +1461,50 @@ def makePersistentEventHandlerEx(
             PEvToolResult { callId, toolName, output, isError, durationMs } -> {
                 flushPendingToolCall(callId);
                 removeOpenToolLabel(callId);
-                let resolved = lookupToolName(callId);
-                let effName = if (isRouter) {
-                    if (resolved != "") resolved
-                    else if (toolName != "") stripMcpLoomPrefix(toolName)
-                    else "tool"
-                } else {
-                    if (resolved != "") resolved
-                    else if (toolName != "") toolName
-                    else "tool"
+                let alreadySeenRes = callId != "" && match mapGet(seenResultCallIds, callId) {
+                    Some(_) -> true,
+                    None -> false,
                 };
-                appendLockedQuiet((sq, gn) -> toolResultEntry(
-                    sq, nowMs(), gn, clipTraceText(output, 4000), effName, callId, !isError, durationMs
-                ));
-                let _ = restoreActiveToolPhaseDisplayQuiet();
-                let _ = bumpHubVersionEvent(hub, "state", spaceId);
-                ()
+                if (!alreadySeenRes) {
+                    sawFreshTurnActivity <- true;
+                    if (callId != "") {
+                        mapInsert(seenResultCallIds, callId, true)
+                    };
+                    let resolved = lookupToolName(callId);
+                    let effName = if (isRouter) {
+                        if (resolved != "") resolved
+                        else if (toolName != "") stripMcpLoomPrefix(toolName)
+                        else "tool"
+                    } else {
+                        if (resolved != "") resolved
+                        else if (toolName != "") toolName
+                        else "tool"
+                    };
+                    appendLockedQuiet((sq, gn) -> toolResultEntry(
+                        sq, nowMs(), gn, clipTraceText(output, 4000), effName, callId, !isError, durationMs
+                    ));
+                    let _ = restoreActiveToolPhaseDisplayQuiet();
+                    let _ = bumpHubVersionEvent(hub, "state", spaceId);
+                    ()
+                } else {
+                    let _ = restoreActiveToolPhaseDisplayQuiet();
+                    ()
+                }
             },
             PEvThought(th) -> {
                 let cleanTh = strTrim(th);
                 if (cleanTh != "") {
-                    appendLocked((sq, gn) -> plainEntry(
-                        sq, nowMs(), gn, RoleAssistant, clipTraceText(cleanTh, 4000), "thought", ""
-                    ))
+                    let normTh = clipTraceText(cleanTh, 4000);
+                    let thoughtSeen = match mapGet(seenThoughts, normTh) {
+                        Some(_) -> true,
+                        None -> false,
+                    };
+                    if (!routerShouldDedupeThought(preseedFromSession, @sawFreshTurnActivity, thoughtSeen)) {
+                        sawFreshTurnActivity <- true;
+                        appendLocked((sq, gn) -> plainEntry(
+                            sq, nowMs(), gn, RoleAssistant, normTh, "thought", ""
+                        ))
+                    }
                 }
             },
             PEvContextUsage { promptTokens, contextWindow } -> {
@@ -4052,6 +4111,98 @@ data CliRouterAttemptResult {
     RouterAttemptDetached,
 }
 
+/// Parse `(seq: #N` from a `send_message` tool result string (returns `0` when absent).
+pub def parseSendMessageResultDeliveredSeq(content: String): Int = {
+    let marker = "(seq: #";
+    let idx = findSubstrIdx(content, marker);
+    if (idx < 0) {
+        0
+    } else {
+        let start = idx + strLen(marker);
+        let n = strLen(content);
+        let i = cell start;
+        let val = cell 0;
+        let digits = cell 0;
+        let scanning = cell true;
+        while (@scanning && @i < n) {
+            let ch = strByteAt(content, @i);
+            if (ch >= 48 && ch <= 57) {
+                val <- @val * 10 + (ch - 48);
+                digits <- @digits + 1;
+                i <- @i + 1
+            } else {
+                scanning <- false
+            }
+        };
+        if (@digits > 0) @val else 0
+    }
+}
+
+/// Pure helper checking whether the Router turn triggered at or before `sentMaxSeq` is a `system_wake`
+/// with no unanswered `RoleUser` message still awaiting a visible reply.
+pub def routerTurnIsSystemWakeOnly(entries: List TranscriptEntry, sentMaxSeq: Int): Bool = {
+    let lastUserSeq = cell 0;
+    let lastWakeSeq = cell 0;
+    let lastTerminalSeq = cell 0;
+    forEach(entries, (e: TranscriptEntry) -> {
+        if (e.seq <= sentMaxSeq) {
+            if (e.role == RoleUser) {
+                if (e.seq > @lastUserSeq) { lastUserSeq <- e.seq }
+            } else if (e.role == RoleSystem && e.toolName == "system_wake") {
+                if (e.seq > @lastWakeSeq) { lastWakeSeq <- e.seq }
+            } else if (
+                (e.role == RoleAssistant && e.toolName == "send_message")
+                || (e.role == RoleSystem && (e.toolName == "aborted" || e.toolName == "error"))
+                || e.role == RoleHandover
+            ) {
+                if (e.seq > @lastTerminalSeq) { lastTerminalSeq <- e.seq }
+            }
+        }
+    });
+    routerClassifyTriggerIsSystemWake(@lastUserSeq, @lastWakeSeq, @lastTerminalSeq)
+}
+
+/// Pure evaluator for whether a Router turn outcome should fail with `send_message delivery unconfirmed`
+/// or `Pi stopped without send_message`, exported for focused unit tests.
+pub def checkRouterDeliveryUnconfirmed(
+    entries: List TranscriptEntry,
+    sentMaxSeq: Int,
+    prompt: String,
+    effectiveText: String
+): Option String = {
+    let safeSentMax = if (sentMaxSeq > 0) sentMaxSeq else 0;
+    let after = listFilter(entries, (e: TranscriptEntry) -> e.seq > safeSentMax);
+    let visible = listAny(after, (e: TranscriptEntry) -> e.role == RoleAssistant && e.toolName == "send_message");
+    let pending = listAny(after, (e: TranscriptEntry) -> e.role == RoleUser);
+    let isSystemWakeTurn = routerTurnIsSystemWakeOnly(entries, safeSentMax);
+    let freshSent = cell false;
+    let sendErrored = cell false;
+    forEach(after, (e: TranscriptEntry) -> {
+        if (e.role == RoleToolResult && e.toolName == "send_message") {
+            let trimmed = strTrim(e.content);
+            if (!strStartsWith(trimmed, "ok: withdrew card") && !strStartsWith(trimmed, "held:")) {
+                let dSeq = parseSendMessageResultDeliveredSeq(trimmed);
+                let alreadyVis = dSeq > 0 && listAny(entries, (prev: TranscriptEntry) ->
+                    prev.seq == dSeq && prev.role == RoleAssistant && prev.toolName == "send_message"
+                );
+                if (!routerSendMessageSeqIsStaleReplay(safeSentMax, dSeq, alreadyVis)) {
+                    freshSent <- true;
+                    if (strStartsWith(trimmed, "error:")) {
+                        sendErrored <- true
+                    }
+                }
+            }
+        }
+    });
+    let isPiReplyExpected = strStartsWith(prompt, piReplyPrefix());
+    let piSilentNoReply = strTrim(effectiveText) == "NO_REPLY";
+    if (routerUnconfirmedDeliveryIsError(visible, pending, @freshSent, @sendErrored, isSystemWakeTurn, isPiReplyExpected, piSilentNoReply)) {
+        Some(if (@freshSent) " (send_message delivery unconfirmed)" else " (Pi stopped without send_message)")
+    } else {
+        None
+    }
+}
+
 // Verify delivery against the destination transcript. Both fresh
 // and reattached turns must see a new visible entry in the owning Space.
 def interpretRouterPersistentTurn(
@@ -4081,35 +4232,33 @@ def interpretRouterPersistentTurn(
             let entries = loadSession(dataDir, sessId).entries;
             let after = listFilter(entries, (e: TranscriptEntry) -> e.seq > sentMaxSeq);
             let visible = listAny(after, (e: TranscriptEntry) -> e.role == RoleAssistant && e.toolName == "send_message");
-            let pending = listAny(after, (e: TranscriptEntry) -> e.role == RoleUser);
-            let sent = listAny(after, (e: TranscriptEntry) ->
-                e.role == RoleToolResult && e.toolName == "send_message" && !strStartsWith(e.content, "ok: withdrew card"));
-            if (!visible && !pending && (sent || (strStartsWith(prompt, piReplyPrefix()) && strTrim(effectiveText) != "NO_REPLY"))) {
-                // The bridge has already had its one opportunity to continue.
-                // Never restart a turn with uncertain delivery or replay its tools.
-                RouterAttemptErr {
-                    err: "No visible reply in " + sessId + " after #" + intToStr(sentMaxSeq)
-                        + (if (sent) " (send_message delivery unconfirmed)" else " (Pi stopped without send_message)"),
-                    hadSideEffects: true,
-                }
-            } else if (!visible) {
-                let logText = if (strTrim(logFilePath) != "" && fileExists(logFilePath)) {
-                    match readFile(logFilePath) { Ok(s) -> s, Err(_) -> "" }
-                } else {
-                    ""
-                };
-                match detectRouterSilentMcpFailure(effectiveText, logText, toolsLost) {
-                    Some(reason) -> {
-                        let _ = disposePersistentSession(hub, sessId);
-                        RouterAttemptErr {
-                            err: "loom MCP tools lost: " + reason,
-                            hadSideEffects: hadSideEffects,
-                        }
+            match checkRouterDeliveryUnconfirmed(entries, sentMaxSeq, prompt, effectiveText) {
+                Some(suffix) ->
+                    // The bridge has already had its one opportunity to continue.
+                    // Never restart a turn with uncertain delivery or replay its tools.
+                    RouterAttemptErr {
+                        err: "No visible reply in " + sessId + " after #" + intToStr(sentMaxSeq) + suffix,
+                        hadSideEffects: true,
                     },
-                    None -> RouterAttemptOk { sid: finalSid, text: effectiveText },
-                }
-            } else {
-                RouterAttemptOk { sid: finalSid, text: effectiveText }
+                None -> if (!visible) {
+                    let logText = if (strTrim(logFilePath) != "" && fileExists(logFilePath)) {
+                        match readFile(logFilePath) { Ok(s) -> s, Err(_) -> "" }
+                    } else {
+                        ""
+                    };
+                    match detectRouterSilentMcpFailure(effectiveText, logText, toolsLost) {
+                        Some(reason) -> {
+                            let _ = disposePersistentSession(hub, sessId);
+                            RouterAttemptErr {
+                                err: "loom MCP tools lost: " + reason,
+                                hadSideEffects: hadSideEffects,
+                            }
+                        },
+                        None -> RouterAttemptOk { sid: finalSid, text: effectiveText },
+                    }
+                } else {
+                    RouterAttemptOk { sid: finalSid, text: effectiveText }
+                },
             }
         },
         PTurnErr { err, sessionId: _, hadSideEffects, toolsLost, stalled: _, resumeCorrupted: _, unconsumedSteers } -> {
@@ -4217,7 +4366,7 @@ def runSingleCliRouterAttempt(
                         acc.name,
                         resolveActiveModel,
                         (dsid: String) -> if (dsid != "") { discoveredSid <- dsid },
-                        false,
+                        strTrim(resumeSid) != "",
                         () -> markPersistentOffsetPersistedThrottled(handle, atomicLoad(handle.lastConsumedOffset), 2000)
                     );
                     let nowTurnTs = nowMs();
@@ -4696,12 +4845,22 @@ pub def reattachIdleShimSession(
     if (!meta.alive) {
         let _ = shimAckDone(meta.sockPath, true);
         removeRunnerFiles(cfg.dataDir, meta.id)
-    } else match reattachPersistentHandleFromShim(cfg.dataDir, meta, ctx, meta.latestOffset) {
-        Ok(handle) -> {
-            let _ = disposePersistentSession(hub, ctx.sessionKey);
-            putPersistentSession(hub, ctx.sessionKey, handle)
-        },
-        Err(_) -> (),
+    } else {
+        let fromOff = routerIdleAttachOffset(
+            if (meta.latestOffset > 0) meta.latestOffset else 0,
+            if (ctx.savedOffset > 0) ctx.savedOffset else 0
+        );
+        match reattachPersistentHandleFromShim(cfg.dataDir, meta, ctx, fromOff) {
+            Ok(handle) -> {
+                if (drainIdleShimReplay(handle, 2000)) {
+                    let _ = disposePersistentSession(hub, ctx.sessionKey);
+                    putPersistentSession(hub, ctx.sessionKey, handle)
+                } else {
+                    disposePersistentHandle(handle)
+                }
+            },
+            Err(_) -> (),
+        }
     }
 
 def isTerminalTaskStatus(st: TaskStatus): Bool = match st {
