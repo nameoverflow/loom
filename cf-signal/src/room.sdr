@@ -1,0 +1,831 @@
+/// Pure-Sidra `Room` Durable Object state machine & event handler (`room`).
+///
+/// Hibernation invariant: only live WebSocket metadata survives hibernation;
+/// frame payloads are never attached to sockets or written to SQLite.
+/// The thin JS `Room` shell only snapshots `ctx.getWebSockets()` attachments
+/// and executes the primitive actions (`save`, `send`, `close`, `accept_ws`, `alarm`)
+/// returned by `handleRoomEvent`.
+
+use std.codec.{Value, VNull, VBool, VInt, VStr, VArr, VObj}
+use std.list.{listRev, listLen, listMap}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{strStartsWith}
+use json.{parse as jsonParse, stringify as jsonStringify}
+use cloudflare.host.{HostIo, randomBytesB64Url}
+use policy.{
+    challengeTtlMs, nodeLeaseMs, deviceTtlMs, joinWindowMs,
+    isRawFrameSizeAllowed, isRouteFrameBudgetAllowed, nextAttemptTotalBytes,
+    isExpectedTurn, nextRouteStep, isSocketCapacityAllowed, isJoinAllowed,
+    isBindKeyAllowed, shouldIncrementFailure, shouldDeleteAlarmOnBind,
+    isSocketExpired, shouldUpdateAlarmOnFetch,
+}
+use wire.{
+    bindDomain, isNodeId, isToken22, isToken43, isToken86,
+    b64UrlDecodeBytes, deriveKeyId, canonicalJson, exactKeys, objWithoutKey,
+    jsonField, jsonStrOpt, jsonStrField, jsonIntOpt, jsonIntField,
+    validFrame, verifySignedObject,
+}
+
+data Policy {
+    polEd: String,
+    polJoins: List Int,
+    polFailures: Int,
+}
+
+data SocketEntry {
+    sockId: Int,
+    sockPhase: String,
+    sockRoom: String,
+    sockNonce: String,
+    sockWsId: String,
+    sockSid: String,
+    sockDeadline: Int,
+    sockStep: Int,
+    sockTotal: Int,
+    sockPolicy: Option Policy,
+    sockAutoTs: Option Int,
+    sockDirty: Bool,
+}
+
+data AcceptWsAction {
+    accState: Value,
+    accSendText: String,
+}
+
+data AlarmAction {
+    AlarmKeep,
+    AlarmDelete,
+    AlarmSet(Int),
+    AlarmSetIfEarlier(Int),
+}
+
+data RoomSnapshot {
+    snapNow: Int,
+    snapSockets: List SocketEntry,
+}
+
+data RoomActions {
+    actSave: List (Int, Value),
+    actSend: List (Int, String),
+    actClose: List (Int, Int),
+    actAccept: Option AcceptWsAction,
+    actAlarm: AlarmAction,
+    actHttpStatus: Option Int,
+}
+
+def emptyActions(): RoomActions = RoomActions {
+    actSave: Nil,
+    actSend: Nil,
+    actClose: Nil,
+    actAccept: None,
+    actAlarm: AlarmKeep,
+    actHttpStatus: None,
+}
+
+// ============================================================================
+// Attachment & Snapshot JSON Codecs
+// ============================================================================
+
+def decodePolicy(v: Value): Option Policy = match v {
+    VObj(_) -> {
+        let ed = jsonStrField(v, "ed", "");
+        if (strLen(ed) == 0) {
+            None
+        } else {
+            let joins = cell Nil;
+            match jsonField(v, "joins") {
+                Some(VArr(items)) -> {
+                    for it in items {
+                        match it {
+                            VInt(ts) -> joins <- Cons(ts, @joins),
+                            _ -> (),
+                        }
+                    }
+                },
+                _ -> (),
+            };
+            let failures = jsonIntField(v, "failures", 0);
+            Some(Policy { polEd: ed, polJoins: listRev(@joins), polFailures: failures })
+        }
+    },
+    _ -> None,
+}
+
+def encodePolicy(p: Policy): Value = VObj([
+    ("ed", VStr(p.polEd)),
+    ("failures", VInt(p.polFailures)),
+    ("joins", VArr(listMap(p.polJoins, (t: Int) -> VInt(t)))),
+])
+
+def encodeSocketState(s: SocketEntry): Value = {
+    let base = cell [
+        ("deadline", VInt(s.sockDeadline)),
+        ("phase", VStr(s.sockPhase)),
+        ("room", VStr(s.sockRoom)),
+    ];
+    if (s.sockPhase == "challenge" || s.sockPhase == "binding") {
+        base <- Cons(("id", VStr(s.sockWsId)), Cons(("nonce", VStr(s.sockNonce)), @base))
+    } else if (s.sockPhase == "device") {
+        base <- Cons(("sid", VStr(s.sockSid)),
+                Cons(("step", VInt(s.sockStep)),
+                Cons(("total", VInt(s.sockTotal)), @base)))
+    } else ();
+    match s.sockPolicy {
+        Some(p) -> base <- Cons(("policy", encodePolicy(p)), @base),
+        None -> (),
+    };
+    VObj(@base)
+}
+
+def decodeSocketEntry(v: Value): Option SocketEntry = match v {
+    VObj(_) -> {
+        let id = jsonIntField(v, "id", -1);
+        let autoTs = jsonIntOpt(v, "auto_ts");
+        match jsonField(v, "state") {
+            Some(st) -> {
+                let phase = jsonStrField(st, "phase", "closed");
+                if (id < 0 || phase == "closed") {
+                    None
+                } else {
+                    let pol = match jsonField(st, "policy") {
+                        Some(pv) -> decodePolicy(pv),
+                        None -> None,
+                    };
+                    Some(SocketEntry {
+                        sockId: id,
+                        sockPhase: phase,
+                        sockRoom: jsonStrField(st, "room", ""),
+                        sockNonce: jsonStrField(st, "nonce", ""),
+                        sockWsId: jsonStrField(st, "id", ""),
+                        sockSid: jsonStrField(st, "sid", ""),
+                        sockDeadline: jsonIntField(st, "deadline", 0),
+                        sockStep: jsonIntField(st, "step", 0),
+                        sockTotal: jsonIntField(st, "total", 0),
+                        sockPolicy: pol,
+                        sockAutoTs: autoTs,
+                        sockDirty: false,
+                    })
+                }
+            },
+            None -> None,
+        }
+    },
+    _ -> None,
+}
+
+def decodeSnapshot(v: Value): RoomSnapshot = {
+    let now = jsonIntField(v, "now", 0);
+    let out = cell Nil;
+    match jsonField(v, "sockets") {
+        Some(VArr(items)) -> {
+            for it in items {
+                match decodeSocketEntry(it) {
+                    Some(e) -> out <- Cons(e, @out),
+                    None -> (),
+                }
+            }
+        },
+        _ -> (),
+    };
+    RoomSnapshot { snapNow: now, snapSockets: listRev(@out) }
+}
+
+def encodeActions(a: RoomActions): String = {
+    let saves = listMap(a.actSave, (p: (Int, Value)) -> {
+        let (id, st) = p;
+        VObj([("id", VInt(id)), ("state", st)])
+    });
+    let sends = listMap(a.actSend, (p: (Int, String)) -> {
+        let (id, txt) = p;
+        VObj([("id", VInt(id)), ("text", VStr(txt))])
+    });
+    let closes = listMap(a.actClose, (p: (Int, Int)) -> {
+        let (id, code) = p;
+        VObj([("id", VInt(id)), ("code", VInt(code))])
+    });
+    let accVal = match a.actAccept {
+        None -> VNull,
+        Some(acc) -> VObj([
+            ("send_text", VStr(acc.accSendText)),
+            ("state", acc.accState),
+        ]),
+    };
+    let alarmVal = match a.actAlarm {
+        AlarmKeep -> VObj([("op", VStr("keep"))]),
+        AlarmDelete -> VObj([("op", VStr("delete"))]),
+        AlarmSet(at) -> VObj([("at", VInt(at)), ("op", VStr("set"))]),
+        AlarmSetIfEarlier(at) -> VObj([("at", VInt(at)), ("op", VStr("set_if_earlier"))]),
+    };
+    let statusVal = match a.actHttpStatus {
+        None -> VNull,
+        Some(code) -> VInt(code),
+    };
+    jsonStringify(VObj([
+        ("accept_ws", accVal),
+        ("alarm", alarmVal),
+        ("close", VArr(closes)),
+        ("http_status", statusVal),
+        ("save", VArr(saves)),
+        ("send", VArr(sends)),
+    ]))
+}
+
+// ============================================================================
+// Host Snapshot / Binding Ops (for async `bind` verification safety)
+// ============================================================================
+
+def hostMarkBinding(wsId: Int): Bool / HostIo = {
+    let raw = HostIo.hostCall(jsonStringify(VObj([
+        ("op", VStr("room_mark_binding")),
+        ("ws_id", VInt(wsId)),
+    ])));
+    match jsonParse(raw) {
+        Ok(v) -> match jsonField(v, "value") {
+            Some(VBool(b)) -> b,
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+def hostFreshSnapshot(): Option RoomSnapshot / HostIo = {
+    let raw = HostIo.hostCall(jsonStringify(VObj([("op", VStr("room_snapshot"))])));
+    match jsonParse(raw) {
+        Ok(v) -> match jsonField(v, "ok") {
+            Some(VBool(true)) -> match jsonField(v, "value") {
+                Some(sv) -> Some(decodeSnapshot(sv)),
+                None -> None,
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }
+}
+
+// ============================================================================
+// In-Memory Room State Operations (matching `cf-signal/room.js` exactly)
+// ============================================================================
+
+def findSocket(sockets: List SocketEntry, id: Int): Option SocketEntry = {
+    let found: Cell (Option SocketEntry) = cell None;
+    for s in sockets {
+        if (s.sockId == id && s.sockPhase != "closed") found <- Some(s) else ()
+    };
+    @found
+}
+
+def findHost(sockets: List SocketEntry): Option SocketEntry = {
+    let found: Cell (Option SocketEntry) = cell None;
+    for s in sockets {
+        if (s.sockPhase == "node") found <- Some(s) else ()
+    };
+    @found
+}
+
+def findPolicy(sockets: List SocketEntry): Option Policy = {
+    match findHost(sockets) {
+        Some(h) -> h.sockPolicy,
+        None -> {
+            let found: Cell (Option Policy) = cell None;
+            for s in sockets {
+                if (s.sockPhase != "closed") {
+                    match (s.sockPolicy, @found) {
+                        (Some(p), None) -> found <- Some(p),
+                        _ -> (),
+                    }
+                } else ()
+            };
+            @found
+        },
+    }
+}
+
+def findRoute(sockets: List SocketEntry, sid: String): Option SocketEntry = {
+    let found: Cell (Option SocketEntry) = cell None;
+    for s in sockets {
+        if (s.sockPhase == "device" && s.sockSid == sid) found <- Some(s) else ()
+    };
+    @found
+}
+
+def countActive(sockets: List SocketEntry): Int = {
+    let n = cell 0;
+    for s in sockets {
+        if (s.sockPhase != "closed") n <- @n + 1 else ()
+    };
+    @n
+}
+
+def countRoutes(sockets: List SocketEntry): Int = {
+    let n = cell 0;
+    for s in sockets {
+        if (s.sockPhase == "device") n <- @n + 1 else ()
+    };
+    @n
+}
+
+def replaceSocket(sockets: List SocketEntry, updated: SocketEntry): List SocketEntry =
+    listMap(sockets, (s: SocketEntry) -> if (s.sockId == updated.sockId) updated else s)
+
+def minPendingDeadline(sockets: List SocketEntry): Option Int = {
+    let best: Cell (Option Int) = cell None;
+    for s in sockets {
+        if (s.sockPhase != "closed" && s.sockPhase != "node") {
+            match @best {
+                None -> best <- Some(s.sockDeadline),
+                Some(b) -> if (s.sockDeadline < b) best <- Some(s.sockDeadline) else (),
+            }
+        } else ()
+    };
+    @best
+}
+
+def pruneJoins(joins: List Int, now: Int): List Int = {
+    let cutoff = now - joinWindowMs();
+    let kept = cell Nil;
+    for t in joins {
+        if (t > cutoff) kept <- Cons(t, @kept) else ()
+    };
+    listRev(@kept)
+}
+
+def collectDirtySaves(sockets: List SocketEntry): List (Int, Value) = {
+    let out = cell Nil;
+    for s in sockets {
+        if (s.sockDirty) {
+            out <- Cons((s.sockId, encodeSocketState(s)), @out)
+        } else ()
+    };
+    listRev(@out)
+}
+
+def closedEntry(s: SocketEntry): SocketEntry =
+    SocketEntry { ..s, sockPhase: "closed", sockDirty: true }
+
+def closeSocket(
+    socketsCell: Cell (List SocketEntry),
+    closesCell: Cell (List (Int, Int)),
+    targetId: Int,
+    code: Int,
+): Void = {
+    match findSocket(@socketsCell, targetId) {
+        None -> (),
+        Some(target) -> {
+            let wasHost = target.sockPhase == "node";
+            let savedPolicy = findPolicy(@socketsCell);
+            // Mark target closed first.
+            socketsCell <- replaceSocket(@socketsCell, closedEntry(target));
+            closesCell <- Cons((targetId, code), @closesCell);
+            if (wasHost) {
+                // Collect active device routes to close (host is already marked closed, so failures won't increment).
+                let routeIds = cell Nil;
+                for s in @socketsCell {
+                    if (s.sockPhase == "device") routeIds <- Cons(s.sockId, @routeIds) else ()
+                };
+                for rid in listRev(@routeIds) {
+                    closeSocket(socketsCell, closesCell, rid, 1008)
+                };
+                // Keep key pin & join limits on pending challenges across rebind.
+                socketsCell <- listMap(@socketsCell, (s: SocketEntry) ->
+                    if (s.sockPhase != "closed") {
+                        SocketEntry { ..s, sockPolicy: savedPolicy, sockDirty: true }
+                    } else s
+                )
+            } else if (target.sockPhase == "device") {
+                match findHost(@socketsCell) {
+                    Some(host) if (shouldIncrementFailure(true, strStartsWith(target.sockRoom, "i_"), code)) -> {
+                        let nextPol = match host.sockPolicy {
+                            Some(p) -> Some(Policy { ..p, polFailures: p.polFailures + 1 }),
+                            None -> None,
+                        };
+                        socketsCell <- replaceSocket(
+                            @socketsCell,
+                            SocketEntry { ..host, sockPolicy: nextPol, sockDirty: true },
+                        )
+                    },
+                    _ -> (),
+                }
+            } else ()
+        },
+    }
+}
+
+def expireSockets(
+    socketsCell: Cell (List SocketEntry),
+    closesCell: Cell (List (Int, Int)),
+    now: Int,
+): Void = {
+    let toClose = cell Nil;
+    for s in @socketsCell {
+        if (s.sockPhase != "closed") {
+            let (hasAuto, autoTs) = match s.sockAutoTs {
+                Some(t) -> (true, t),
+                None -> (false, 0),
+            };
+            if (isSocketExpired(now, s.sockDeadline, s.sockPhase == "node", hasAuto, autoTs)) {
+                toClose <- Cons(s.sockId, @toClose)
+            } else ()
+        } else ()
+    };
+    for id in listRev(@toClose) {
+        closeSocket(socketsCell, closesCell, id, 1008)
+    }
+}
+
+def finalizeActions(
+    sockets: List SocketEntry,
+    closes: List (Int, Int),
+    sends: List (Int, String),
+    acc: Option AcceptWsAction,
+    alarm: AlarmAction,
+    httpStatus: Option Int,
+): RoomActions =
+    RoomActions {
+        actSave: collectDirtySaves(sockets),
+        actSend: listRev(sends),
+        actClose: listRev(closes),
+        actAccept: acc,
+        actAlarm: alarm,
+        actHttpStatus: httpStatus,
+    }
+
+// ============================================================================
+// Event Handlers
+// ============================================================================
+
+def handleFetch(room: String, snap: RoomSnapshot): RoomActions / HostIo = {
+    let sockets = cell snap.snapSockets;
+    let closes: Cell (List (Int, Int)) = cell Nil;
+    expireSockets(sockets, closes, snap.snapNow);
+    if (!isSocketCapacityAllowed(countActive(@sockets))) {
+        finalizeActions(@sockets, @closes, Nil, None, AlarmKeep, Some(429))
+    } else {
+        match (randomBytesB64Url(16), randomBytesB64Url(16)) {
+            (Ok(nonce), Ok(wsId)) -> {
+                let deadline = snap.snapNow + challengeTtlMs();
+                let pol = match findHost(@sockets) {
+                    Some(_) -> None,
+                    None -> findPolicy(@sockets),
+                };
+                let stateFields = cell [
+                    ("deadline", VInt(deadline)),
+                    ("id", VStr(wsId)),
+                    ("nonce", VStr(nonce)),
+                    ("phase", VStr("challenge")),
+                    ("room", VStr(room)),
+                ];
+                match pol {
+                    Some(p) -> stateFields <- Cons(("policy", encodePolicy(p)), @stateFields),
+                    None -> (),
+                };
+                let stateVal = VObj(@stateFields);
+                let challengeJson = match canonicalJson(VObj([
+                    ("nonce", VStr(nonce)),
+                    ("t", VStr("challenge")),
+                    ("ttl", VInt(10)),
+                    ("v", VInt(1)),
+                    ("ws", VStr(wsId)),
+                ])) {
+                    Ok(s) -> s,
+                    Err(_) -> "",
+                };
+                finalizeActions(
+                    @sockets,
+                    @closes,
+                    Nil,
+                    Some(AcceptWsAction { accState: stateVal, accSendText: challengeJson }),
+                    AlarmSetIfEarlier(deadline),
+                    Some(101),
+                )
+            },
+            _ -> finalizeActions(@sockets, @closes, Nil, None, AlarmKeep, Some(500)),
+        }
+    }
+}
+
+def handleAlarm(snap: RoomSnapshot): RoomActions = {
+    let sockets = cell snap.snapSockets;
+    let closes: Cell (List (Int, Int)) = cell Nil;
+    expireSockets(sockets, closes, snap.snapNow);
+    let alarm = match minPendingDeadline(@sockets) {
+        Some(minDl) -> AlarmSet(minDl),
+        None -> AlarmKeep,
+    };
+    finalizeActions(@sockets, @closes, Nil, None, alarm, None)
+}
+
+def handleClose(wsId: Int, code: Int, snap: RoomSnapshot): RoomActions = {
+    let sockets = cell snap.snapSockets;
+    let closes: Cell (List (Int, Int)) = cell Nil;
+    closeSocket(sockets, closes, wsId, code);
+    finalizeActions(@sockets, @closes, Nil, None, AlarmKeep, None)
+}
+
+def verifyBindCrypto(m: Value): Result Bool String / HostIo = {
+    let roleOk = jsonStrField(m, "role", "") == "node";
+    let edOpt = jsonStrOpt(m, "ed");
+    let sigOpt = jsonStrOpt(m, "sig");
+    let room = jsonStrField(m, "room", "");
+    match (edOpt, sigOpt) {
+        (Some(ed), Some(sig))
+            if (exactKeys(m, "ed nonce role room sig t v ws")
+                && roleOk
+                && isToken86(sig)
+                && isToken43(ed)) -> {
+            match b64UrlDecodeBytes(ed) {
+                Ok(pkBytes) if (listLen(pkBytes) == 32) -> {
+                    let roomKeyOk =
+                        if (isNodeId(room)) {
+                            match deriveKeyId("ln1_", ed) {
+                                Ok(id) -> id == room,
+                                Err(_) -> false,
+                            }
+                        } else true;
+                    if (!roomKeyOk) {
+                        Ok(false)
+                    } else {
+                        let base = objWithoutKey(m, "sig");
+                        verifySignedObject(ed, bindDomain(), base, sig)
+                    }
+                },
+                _ -> Ok(false),
+            }
+        },
+        _ -> Ok(false),
+    }
+}
+
+def handleMessage(
+    wsId: Int,
+    isText: Bool,
+    rawData: String,
+    byteLen: Int,
+    snap: RoomSnapshot,
+): RoomActions / HostIo = {
+    let sockets = cell snap.snapSockets;
+    let closes: Cell (List (Int, Int)) = cell Nil;
+    let sends: Cell (List (Int, String)) = cell Nil;
+    expireSockets(sockets, closes, snap.snapNow);
+    match findSocket(@sockets, wsId) {
+        None -> finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None),
+        Some(state) -> {
+            let phase = state.sockPhase;
+            let room = state.sockRoom;
+            if (!isText) {
+                closeSocket(sockets, closes, wsId, 1008);
+                finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+            } else if (!isRawFrameSizeAllowed(byteLen)) {
+                closeSocket(sockets, closes, wsId, 1009);
+                finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+            } else {
+                match jsonParse(rawData) {
+                    Err(_) -> {
+                        closeSocket(sockets, closes, wsId, 1008);
+                        finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                    },
+                    Ok(m) -> match canonicalJson(m) {
+                        Ok(canon) if (canon == rawData) ->
+                            handleParsedMessage(wsId, state, phase, room, rawData, byteLen, m, snap.snapNow, sockets, closes, sends),
+                        _ -> {
+                            closeSocket(sockets, closes, wsId, 1008);
+                            finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                        },
+                    },
+                }
+            }
+        },
+    }
+}
+
+def handleParsedMessage(
+    wsId: Int,
+    state: SocketEntry,
+    phase: String,
+    room: String,
+    rawData: String,
+    byteLen: Int,
+    m: Value,
+    now: Int,
+    sockets: Cell (List SocketEntry),
+    closes: Cell (List (Int, Int)),
+    sends: Cell (List (Int, String)),
+): RoomActions / HostIo = {
+    if (phase == "challenge") {
+        let vOk = match jsonIntOpt(m, "v") { Some(1) -> true, _ -> false };
+        let nonceOk = jsonStrField(m, "nonce", "") == state.sockNonce;
+        let wsOk = jsonStrField(m, "ws", "") == state.sockWsId;
+        let roomOk = jsonStrField(m, "room", "") == room;
+        let msgType = jsonStrField(m, "t", "");
+        if (!vOk || !nonceOk || !wsOk || !roomOk) {
+            closeSocket(sockets, closes, wsId, 1008);
+            finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+        } else if (msgType == "bind") {
+            let _ = hostMarkBinding(wsId);
+            let verified = match verifyBindCrypto(m) {
+                Ok(true) -> true,
+                _ -> false,
+            };
+            // Refresh live snapshot & clock after async WebCrypto verification.
+            let postSnap = match hostFreshSnapshot() {
+                Some(ps) -> ps,
+                None -> RoomSnapshot { snapNow: now, snapSockets: @sockets },
+            };
+            let pSockets = cell postSnap.snapSockets;
+            let pCloses: Cell (List (Int, Int)) = cell Nil;
+            let pSends: Cell (List (Int, String)) = cell Nil;
+            let postNow = postSnap.snapNow;
+            let liveOpt = findSocket(@pSockets, wsId);
+            if (!verified) {
+                match liveOpt {
+                    Some(_) -> closeSocket(pSockets, pCloses, wsId, 1008),
+                    None -> (),
+                };
+                finalizeActions(@pSockets, @pCloses, @pSends, None, AlarmKeep, None)
+            } else {
+                match liveOpt {
+                    None -> finalizeActions(@pSockets, @pCloses, @pSends, None, AlarmKeep, None),
+                    Some(live) if (postNow >= live.sockDeadline) -> {
+                        closeSocket(pSockets, pCloses, wsId, 1008);
+                        finalizeActions(@pSockets, @pCloses, @pSends, None, AlarmKeep, None)
+                    },
+                    Some(live) -> {
+                        let ed = jsonStrField(m, "ed", "");
+                        let curPol = findPolicy(@pSockets);
+                        let (hasPol, polMatch) = match curPol {
+                            Some(p) -> (true, p.polEd == ed),
+                            None -> (false, true),
+                        };
+                        if (!isBindKeyAllowed(hasPol, polMatch)) {
+                            closeSocket(pSockets, pCloses, wsId, 1008);
+                            finalizeActions(@pSockets, @pCloses, @pSends, None, AlarmKeep, None)
+                        } else {
+                            let effPol = match curPol {
+                                Some(p) -> p,
+                                None -> Policy { polEd: ed, polJoins: Nil, polFailures: 0 },
+                            };
+                            // Evict any stale host socket owned by the same verified node key (code 4000).
+                            match findHost(@pSockets) {
+                                Some(oldHost) if (oldHost.sockId != wsId) ->
+                                    closeSocket(pSockets, pCloses, oldHost.sockId, 4000),
+                                _ -> (),
+                            };
+                            let boundEntry = SocketEntry {
+                                ..live,
+                                sockPhase: "node",
+                                sockRoom: room,
+                                sockDeadline: postNow + nodeLeaseMs(),
+                                sockPolicy: Some(effPol),
+                                sockDirty: true,
+                            };
+                            pSockets <- replaceSocket(@pSockets, boundEntry);
+                            let alarm = if (shouldDeleteAlarmOnBind(countActive(@pSockets))) AlarmDelete else AlarmKeep;
+                            pSends <- Cons((wsId, "{\"heartbeat\":20,\"lease\":90,\"t\":\"bound\"}"), @pSends);
+                            finalizeActions(@pSockets, @pCloses, @pSends, None, alarm, None)
+                        }
+                    },
+                }
+            }
+        } else if (msgType != "join" || !exactKeys(m, "nonce room sid t v ws") || !isToken22(jsonStrField(m, "sid", ""))) {
+            closeSocket(sockets, closes, wsId, 1008);
+            finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+        } else {
+            let sid = jsonStrField(m, "sid", "");
+            match findHost(@sockets) {
+                None -> {
+                    sends <- Cons((wsId, "{\"code\":\"UNAVAILABLE\",\"retry_after\":5,\"t\":\"error\"}"), @sends);
+                    closeSocket(sockets, closes, wsId, 1008);
+                    finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                },
+                Some(host) -> {
+                    let pol = match host.sockPolicy {
+                        Some(p) -> p,
+                        None -> Policy { polEd: "", polJoins: Nil, polFailures: 0 },
+                    };
+                    let prunedJoins = pruneJoins(pol.polJoins, now);
+                    let dupSid = match findRoute(@sockets, sid) { Some(_) -> true, None -> false };
+                    if (!isJoinAllowed(true, listLen(prunedJoins), countRoutes(@sockets), dupSid, pol.polFailures)) {
+                        let updatedPol = Policy { ..pol, polJoins: prunedJoins };
+                        sockets <- replaceSocket(@sockets, SocketEntry { ..host, sockPolicy: Some(updatedPol), sockDirty: true });
+                        sends <- Cons((wsId, "{\"code\":\"UNAVAILABLE\",\"retry_after\":5,\"t\":\"error\"}"), @sends);
+                        closeSocket(sockets, closes, wsId, 1008);
+                        finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                    } else {
+                        let updatedPol = Policy { ..pol, polJoins: listRev(Cons(now, listRev(prunedJoins))) };
+                        sockets <- replaceSocket(@sockets, SocketEntry { ..host, sockPolicy: Some(updatedPol), sockDirty: true });
+                        let devEntry = SocketEntry {
+                            ..state,
+                            sockPhase: "device",
+                            sockRoom: room,
+                            sockSid: sid,
+                            sockDeadline: now + deviceTtlMs(),
+                            sockStep: if (isNodeId(room)) 2 else 0,
+                            sockTotal: 0,
+                            sockPolicy: None,
+                            sockDirty: true,
+                        };
+                        sockets <- replaceSocket(@sockets, devEntry);
+                        sends <- Cons((wsId, "{\"sid\":\"" + sid + "\",\"t\":\"joined\"}"), @sends);
+                        finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                    }
+                },
+            }
+        }
+    } else if (phase != "node" && phase != "device") {
+        closeSocket(sockets, closes, wsId, 1008);
+        finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+    } else {
+        let sid = jsonStrField(m, "sid", "");
+        let msgType = jsonStrField(m, "t", "");
+        match findRoute(@sockets, sid) {
+            None if (phase == "node" && (msgType == "answer" || msgType == "pair.accept")) ->
+                finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None),
+            None -> {
+                closeSocket(sockets, closes, wsId, 1008);
+                finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+            },
+            Some(route) -> {
+                let isNode = phase == "node";
+                if ((!isNode && wsId != route.sockId)
+                    || route.sockStep < 0
+                    || route.sockStep > 3
+                    || !isExpectedTurn(route.sockStep, isNode)) {
+                    closeSocket(sockets, closes, wsId, 1008);
+                    finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                } else {
+                    let nextTotal = nextAttemptTotalBytes(route.sockTotal, byteLen);
+                    if (!isRouteFrameBudgetAllowed(route.sockStep, byteLen, nextTotal)) {
+                        closeSocket(sockets, closes, wsId, 1009);
+                        finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                    } else {
+                        let expectedType =
+                            if (route.sockStep == 0) "pair.init"
+                            else if (route.sockStep == 1) "pair.accept"
+                            else if (route.sockStep == 2) "offer"
+                            else "answer";
+                        if (!validFrame(m, expectedType, room)) {
+                            closeSocket(sockets, closes, wsId, 1008);
+                            finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                        } else {
+                            let targetId =
+                                if (isNode) route.sockId
+                                else match findHost(@sockets) { Some(h) -> h.sockId, None -> -1 };
+                            if (targetId >= 0) sends <- Cons((targetId, rawData), @sends) else ();
+                            let nextStep = nextRouteStep(route.sockStep);
+                            if (nextStep == 4) {
+                                closeSocket(sockets, closes, route.sockId, 1000)
+                            } else {
+                                let updatedRoute = SocketEntry {
+                                    ..route,
+                                    sockStep: nextStep,
+                                    sockTotal: nextTotal,
+                                    sockDirty: true,
+                                };
+                                sockets <- replaceSocket(@sockets, updatedRoute)
+                            };
+                            finalizeActions(@sockets, @closes, @sends, None, AlarmKeep, None)
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Dispatch a serialized Room Durable Object event JSON and return encoded `RoomActions`.
+pub def handleRoomEventJson(eventJson: String): String / HostIo =
+    match jsonParse(eventJson) {
+        Err(_) -> encodeActions(emptyActions()),
+        Ok(ev) -> {
+            let kind = jsonStrField(ev, "kind", "");
+            let snap = match jsonField(ev, "snapshot") {
+                Some(sv) -> decodeSnapshot(sv),
+                None -> RoomSnapshot { snapNow: 0, snapSockets: Nil },
+            };
+            let actions =
+                if (kind == "fetch") {
+                    handleFetch(jsonStrField(ev, "room", ""), snap)
+                } else if (kind == "alarm") {
+                    handleAlarm(snap)
+                } else if (kind == "close") {
+                    handleClose(jsonIntField(ev, "ws_id", -1), jsonIntField(ev, "code", 1008), snap)
+                } else if (kind == "error") {
+                    handleClose(jsonIntField(ev, "ws_id", -1), 1008, snap)
+                } else if (kind == "message") {
+                    let isText = match jsonField(ev, "is_text") {
+                        Some(VBool(b)) -> b,
+                        _ -> false,
+                    };
+                    handleMessage(
+                        jsonIntField(ev, "ws_id", -1),
+                        isText,
+                        jsonStrField(ev, "data", ""),
+                        jsonIntField(ev, "byte_len", 0),
+                        snap,
+                    )
+                } else {
+                    emptyActions()
+                };
+            encodeActions(actions)
+        },
+    }

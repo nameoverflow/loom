@@ -5,9 +5,15 @@ Tunnel route alone. A compatible self-hosted WSS implementation can replace it.
 
 ## Local validation and optional deployment
 
-Use Node 22 or later in this directory.
+Pure-Sidra (`cloudflare.sdr @ 78ec822eaeeb5ce2c34c5ec60b08171d84f1aef6`) compiled to WasmGC (`build/cf_signal.wasm`) with a thin platform glue shell in `src/worker.mjs`.
+
+Use Sidra and Node 22 or later in this directory.
 
 ~~~sh
+sidra check
+sidra verify
+sidra test
+sidra build --target wasm-gc
 npm ci
 npm test
 npx wrangler@4 deploy --dry-run
@@ -49,7 +55,7 @@ in paths, ["dc"], ["quic"], or ["relay"]. The signed HPKE exchange carries SDP
 for WebRTC, numeric UDP endpoints, ALPN and a SHA-256 certificate pin for QUIC,
 or ephemeral key material for encrypted relay fallback. All transports share the
 same frame budget and routing rules.
-Only canonical JSON text is accepted. See room.js and the local tests for
+Only canonical JSON text is accepted. See `src/wire.sdr`, `src/room.sdr` and the local tests for
 exact keys, lengths and direction checks.
 
 The room forgets the route after the answer, either disconnect or 60 seconds.

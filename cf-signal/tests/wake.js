@@ -1,6 +1,6 @@
 // Simulate eviction between every event. Only the runtime's sockets and alarm survive.
-import { Room as Implementation } from "../room.js";
-export { default } from "../worker.js";
+import { Room as Implementation } from "./worker.mjs";
+export { default } from "./worker.mjs";
 
 export class Room {
   constructor(ctx) {

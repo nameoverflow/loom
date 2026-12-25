@@ -1,0 +1,328 @@
+/// Pure-Sidra `/relay/ticket` & `/v1/relay/ticket` handler (`relay_ticket`).
+///
+/// Produces wire-identical `lrt1.<b64url(canonical_json)>.<b64url(sig)>` tickets
+/// matching `cf-signal/relay_ticket.js` and `loom-relay` SSOT.
+
+use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
+use std.list.{listLen, listMap}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{strStartsWith, strTrim}
+use json.{parse as jsonParse, stringify as jsonStringify}
+use cloudflare.worker.{
+    Post, Request, Response,
+    withHeader, reqHeader,
+}
+use cloudflare.host.{
+    HostIo, envGetOr, nowSec, randomBytesB64Url,
+    cryptoHmacSha256B64Url, cryptoEd25519SignB64Url,
+    cryptoB64UrlEncodeUtf8,
+}
+use policy.{
+    isSafeInt, isTicketBodySizeValid, isTimestampFresh, isProofFresh,
+    isOwnerWhitelisted, resolveClampedTicketTtl,
+}
+use wire.{
+    ticketReqDomain, ticketDomain, pairProofDomain, nulByte,
+    isNodeId, isDeviceId, isToken22, isToken43, isToken86,
+    parseRelayUrls, originAllowed, parseAllowOwners, parseNodeOwners,
+    lookupNodeOwner, listContainsStr, b64UrlDecodeBytes, deriveKeyId,
+    exactKeys, objWithoutKey, jsonField, jsonStrOpt, jsonIntOpt,
+    buildTicketPayloadJson, verifySignedObject,
+}
+
+def rateLimitAllowed(binding: String, key: String): Bool / HostIo = {
+    let raw = HostIo.hostCall(jsonStringify(VObj([
+        ("op", VStr("ratelimit")),
+        ("binding", VStr(binding)),
+        ("key", VStr(key)),
+    ])));
+    match jsonParse(raw) {
+        Ok(v) -> match jsonField(v, "ok") {
+            Some(VBool(true)) -> match jsonField(v, "value") {
+                Some(VBool(false)) -> false,
+                _ -> true,
+            },
+            _ -> true,
+        },
+        _ -> true,
+    }
+}
+
+def jsonResp(status: Int, fields: List (String, Value)): Response =
+    Response {
+        resStatus: status,
+        resHeaders: [
+            ("Cache-Control", "no-store"),
+            ("Content-Type", "application/json"),
+        ],
+        resBody: jsonStringify(VObj(fields)),
+    }
+
+def emptyResp(status: Int): Response =
+    Response { resStatus: status, resHeaders: Nil, resBody: "" }
+
+def verifyPairProof(
+    proof: Value,
+    expectedNodeId: String,
+    expectedDeviceId: String,
+    now: Int,
+): Result Bool String / HostIo =
+    if (!exactKeys(proof, "device_id exp grant_epoch node_ed node_id sig v")) {
+        Ok(false)
+    } else {
+        let verOk = match jsonIntOpt(proof, "v") { Some(1) -> true, _ -> false };
+        let nodeOk = match jsonStrOpt(proof, "node_id") { Some(s) -> s == expectedNodeId, _ -> false };
+        let devOk = match jsonStrOpt(proof, "device_id") { Some(s) -> s == expectedDeviceId, _ -> false };
+        let epochOk = match jsonIntOpt(proof, "grant_epoch") {
+            Some(n) -> isSafeInt(n) && n > 0,
+            _ -> false,
+        };
+        let expOk = match jsonIntOpt(proof, "exp") {
+            Some(n) -> isSafeInt(n) && isProofFresh(n, now),
+            _ -> false,
+        };
+        let nodeEdOpt = jsonStrOpt(proof, "node_ed");
+        let sigOpt = jsonStrOpt(proof, "sig");
+        match (nodeEdOpt, sigOpt) {
+            (Some(nodeEd), Some(sig)) if (verOk && nodeOk && devOk && epochOk && expOk && isToken43(nodeEd) && isToken86(sig)) -> {
+                match b64UrlDecodeBytes(nodeEd) {
+                    Ok(pkBytes) if (listLen(pkBytes) == 32) -> {
+                        match deriveKeyId("ln1_", nodeEd) {
+                            Ok(derived) if (derived == expectedNodeId) -> {
+                                let unsigned = objWithoutKey(proof, "sig");
+                                verifySignedObject(nodeEd, pairProofDomain(), unsigned, sig)
+                            },
+                            _ -> Ok(false),
+                        }
+                    },
+                    _ -> Ok(false),
+                }
+            },
+            _ -> Ok(false),
+        }
+    }
+
+def signTicketPayload(payloadStr: String): Result (String, String) String / HostIo = {
+    let signingInput = ticketDomain() + nulByte() + payloadStr;
+    let edSeed = strTrim(envGetOr("RELAY_TICKET_ED25519_KEY", ""));
+    if (strLen(edSeed) > 0) {
+        let seedBytes = b64UrlDecodeBytes(edSeed)?;
+        if (listLen(seedBytes) != 32) {
+            Err("invalid RELAY_TICKET_ED25519_KEY length")
+        } else {
+            let sig = cryptoEd25519SignB64Url(edSeed, signingInput)?;
+            Ok(("ed25519", sig))
+        }
+    } else {
+        let secret = envGetOr("RELAY_TICKET_SECRET", "");
+        if (strLen(secret) < 16) {
+            Err("RELAY_TICKET_SECRET not configured")
+        } else {
+            let sig = cryptoHmacSha256B64Url(secret, signingInput)?;
+            Ok(("hs256", sig))
+        }
+    }
+}
+
+pub def handleRelayTicketRequest(req: Request): Response / HostIo = {
+    if (req.reqMethod != Post) {
+        emptyResp(405)
+    } else {
+        let origin = reqHeader(req, "origin");
+        let originsRaw = envGetOr("ORIGINS", "");
+        if (strLen(origin) > 0 && strLen(originsRaw) > 0 && !originAllowed(originsRaw, origin)) {
+            jsonResp(403, [("error", VStr("ORIGIN_FORBIDDEN"))])
+        } else {
+            let ip = reqHeader(req, "cf-connecting-ip");
+            let rlKey = "relay:" + (if (strLen(ip) > 0) ip else "unknown");
+            if (!rateLimitAllowed("UPGRADES", rlKey)) {
+                Response {
+                    resStatus: 429,
+                    resHeaders: [
+                        ("Retry-After", "60"),
+                        ("Content-Type", "application/json"),
+                    ],
+                    resBody: jsonStringify(VObj([("error", VStr("RATE_LIMITED"))])),
+                }
+            } else {
+                let bodyText = req.reqBody;
+                if (!isTicketBodySizeValid(strLen(bodyText))) {
+                    jsonResp(400, [("error", VStr("BAD_BODY_SIZE"))])
+                } else {
+                    match jsonParse(bodyText) {
+                        Err(_) -> jsonResp(400, [("error", VStr("INVALID_JSON"))]),
+                        Ok(body) -> match body {
+                            VObj(_) -> handleRelayTicketBody(body),
+                            _ -> jsonResp(400, [("error", VStr("INVALID_JSON"))]),
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+def handleRelayTicketBody(body: Value): Response / HostIo = {
+    let now = nowSec();
+    let vOk = match jsonIntOpt(body, "v") { Some(1) -> true, _ -> false };
+    let srcOpt = jsonStrOpt(body, "src_node_id");
+    let dstOpt = jsonStrOpt(body, "dst_node_id");
+    let signerOpt = jsonStrOpt(body, "signer");
+    let edOpt = jsonStrOpt(body, "ed");
+    let sidOpt = jsonStrOpt(body, "sid");
+    let sigOpt = jsonStrOpt(body, "sig");
+    let tsOpt = jsonIntOpt(body, "ts");
+    match (srcOpt, dstOpt, signerOpt, edOpt, sidOpt, sigOpt, tsOpt) {
+        (Some(src), Some(dst), Some(signer), Some(ed), Some(sid), Some(sig), Some(ts))
+            if (vOk
+                && (isNodeId(src) || isDeviceId(src))
+                && isNodeId(dst)
+                && src != dst
+                && (signer == "dst" || signer == "src")
+                && isToken43(ed)
+                && isToken22(sid)
+                && isToken86(sig)
+                && isSafeInt(ts)
+                && isTimestampFresh(now, ts)) ->
+            processValidTicketReq(body, src, dst, signer, ed, sid, sig, now),
+        _ -> jsonResp(400, [("error", VStr("INVALID_REQUEST"))]),
+    }
+}
+
+def processValidTicketReq(
+    body: Value,
+    src: String,
+    dst: String,
+    signer: String,
+    ed: String,
+    sid: String,
+    sig: String,
+    now: Int,
+): Response / HostIo = {
+    // 1. Verify caller Ed25519 identity & request signature.
+    let expectedSignerId = if (signer == "dst") dst else src;
+    let expectedPrefix = if (strStartsWith(expectedSignerId, "ln1_")) "ln1_" else "ld1_";
+    let pkCheck = b64UrlDecodeBytes(ed);
+    match pkCheck {
+        Err(_) -> jsonResp(401, [("error", VStr("INVALID_SIGNATURE"))]),
+        Ok(pkBytes) if (listLen(pkBytes) != 32) -> jsonResp(401, [("error", VStr("INVALID_KEY"))]),
+        Ok(_) -> match deriveKeyId(expectedPrefix, ed) {
+            Err(_) -> jsonResp(401, [("error", VStr("INVALID_SIGNATURE"))]),
+            Ok(derived) if (derived != expectedSignerId) -> jsonResp(401, [("error", VStr("IDENTITY_MISMATCH"))]),
+            Ok(_) -> {
+                let unsignedReq = objWithoutKey(body, "sig");
+                match verifySignedObject(ed, ticketReqDomain(), unsignedReq, sig) {
+                    Ok(true) -> processAuthorizedTicketReq(body, src, dst, signer, sid, now),
+                    _ -> jsonResp(401, [("error", VStr("INVALID_SIGNATURE"))]),
+                }
+            },
+        },
+    }
+}
+
+def processAuthorizedTicketReq(
+    body: Value,
+    src: String,
+    dst: String,
+    signer: String,
+    sid: String,
+    now: Int,
+): Response / HostIo = {
+    // 2. Enforce pair_proof for device-signed (`signer == "src"`) requests.
+    let proofOk =
+        if (signer == "src") {
+            match jsonField(body, "pair_proof") {
+                Some(proof) -> match verifyPairProof(proof, dst, src, now) {
+                    Ok(true) -> true,
+                    _ -> false,
+                },
+                None -> false,
+            }
+        } else {
+            true
+        };
+    if (!proofOk) {
+        jsonResp(403, [
+            ("error", VStr("RELAY_PAIRING_REQUIRED")),
+            ("message", VStr("Valid node-signed pair_proof is required between src_node_id and dst_node_id")),
+        ])
+    } else {
+        // 3. Enforce Phase 1 Owner Whitelist (`RELAY_ALLOW_OWNERS`).
+        let allowOwners = parseAllowOwners(envGetOr("RELAY_ALLOW_OWNERS", ""));
+        let nodeOwners = parseNodeOwners(envGetOr("RELAY_NODE_OWNERS", ""));
+        let ownerId = match lookupNodeOwner(nodeOwners, dst) {
+            Some(oid) -> oid,
+            None -> dst,
+        };
+        let ownerMatched = listContainsStr(allowOwners, ownerId);
+        let dstMatched = listContainsStr(allowOwners, dst);
+        if (!isOwnerWhitelisted(ownerMatched, dstMatched)) {
+            jsonResp(403, [
+                ("error", VStr("RELAY_NOT_WHITELISTED")),
+                ("message", VStr("Public relay requires owner whitelist; use direct connection or configure custom relay_url")),
+            ])
+        } else {
+            // 4. Validate configured relay URLs & sign short-lived lrt1 ticket.
+            let relayUrls = parseRelayUrls(
+                envGetOr("RELAY_URLS", ""),
+                envGetOr("RELAY_URL", ""),
+            );
+            match relayUrls {
+                Nil -> jsonResp(503, [("error", VStr("RELAY_UNCONFIGURED"))]),
+                Cons(relayUrl, _) -> {
+                    let (hasTtl, reqTtl) = match jsonIntOpt(body, "ttl_s") {
+                        Some(n) if (isSafeInt(n)) -> (true, n),
+                        _ -> (false, 480),
+                    };
+                    let clampedTtl = resolveClampedTicketTtl(hasTtl, reqTtl);
+                    let exp = now + clampedTtl;
+                    match randomBytesB64Url(16) {
+                        Err(_) -> jsonResp(503, [("error", VStr("RELAY_SIGNER_UNCONFIGURED"))]),
+                        Ok(jti) -> issueSignedTicket(src, dst, ownerId, sid, jti, exp, relayUrl, relayUrls),
+                    }
+                },
+            }
+        }
+    }
+}
+
+def issueSignedTicket(
+    src: String,
+    dst: String,
+    ownerId: String,
+    sid: String,
+    jti: String,
+    exp: Int,
+    relayUrl: String,
+    relayUrls: List String,
+): Response / HostIo = {
+    let edSeed = strTrim(envGetOr("RELAY_TICKET_ED25519_KEY", ""));
+    let alg = if (strLen(edSeed) > 0) "ed25519" else "hs256";
+    match buildTicketPayloadJson(alg, src, dst, ownerId, sid, jti, exp, relayUrl) {
+        Err(_) -> jsonResp(503, [("error", VStr("RELAY_SIGNER_UNCONFIGURED"))]),
+        Ok(payloadStr) -> match signTicketPayload(payloadStr) {
+            Err(_) -> jsonResp(503, [("error", VStr("RELAY_SIGNER_UNCONFIGURED"))]),
+            Ok((_, ticketSig)) -> match cryptoB64UrlEncodeUtf8(payloadStr) {
+                Err(_) -> jsonResp(503, [("error", VStr("RELAY_SIGNER_UNCONFIGURED"))]),
+                Ok(payloadB64) -> {
+                    let encoded = "lrt1." + payloadB64 + "." + ticketSig;
+                    jsonResp(200, [
+                        ("ticket", VStr(encoded)),
+                        ("relay_url", VStr(relayUrl)),
+                        ("relay_urls", VArr(listMap(relayUrls, (u: String) -> VStr(u)))),
+                        ("exp", VInt(exp)),
+                        ("tier", VStr("owner")),
+                        ("alg", VStr(alg)),
+                    ])
+                },
+            },
+        },
+    }
+}
+
+/// Shared edge rate-limit helper exported for `router.sdr`.
+pub def checkUpgradeRateLimit(ip: String): Bool / HostIo = {
+    let key = if (strLen(ip) > 0) ip else "unknown";
+    rateLimitAllowed("UPGRADES", key)
+}
