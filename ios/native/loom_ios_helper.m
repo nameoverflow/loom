@@ -4176,6 +4176,7 @@ int32_t loom_ios_share_file(
 #endif
 }
 
+#if TARGET_OS_IPHONE
 static UIColor *loom_uicolor_from_rgba(uint32_t rgba) {
     CGFloat r = ((rgba >> 24) & 0xFF) / 255.0;
     CGFloat g = ((rgba >> 16) & 0xFF) / 255.0;
@@ -4183,6 +4184,7 @@ static UIColor *loom_uicolor_from_rgba(uint32_t rgba) {
     CGFloat a = (rgba & 0xFF) / 255.0;
     return [UIColor colorWithRed:r green:g blue:b alpha:a];
 }
+#endif
 
 int32_t loom_ios_copy_image_to_pasteboard(
     const char *file_path_c,
