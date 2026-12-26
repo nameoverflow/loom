@@ -1,0 +1,314 @@
+/// Backend tests for `stats_timeline_kernel` and `stats_timeline`:
+/// 1. Range normalization, bucket geometry, clamping, overlap, proportional attribution.
+/// 2. Sweep-line concurrency (overlapping, back-to-back sequential, multi-bucket bursts, speedup).
+/// 3. Cold-start empty state (zero NaN/div-by-zero).
+/// 4. End-to-end `buildStatsTimeline` with temp usage ledger shard + running/done tasks
+///    (verifies live tail non-double-counting, completed task window, and space filtering).
+/// 5. Wire JSON round-trip for `StatsTimelineDto`.
+
+use std.list.{listLen, listNth}
+use std.option.{Option, Some, None}
+use std.path.{pathJoin}
+use std.str.{intToStr}
+use sys.fs.{removeDirAll}
+use sys.time.{monotonicNanos}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use loom_wire.{StatsTimelineDto, TimelineBucketDto, wireFromVal, wireToVal}
+use types.*
+use runtime.{newStandaloneHub}
+use store.{appendUsageLedgerEntry, ensureLayout, saveTask}
+use usage.{epochMsToDayKey}
+use stats_timeline_kernel.{
+    TimelineInterval, TimelineSweepState, TimelineUsageSample,
+    aggregateTimeline, applySweepEventStep, bucketIndexForMs, cacheHitRateTenthsPct,
+    clampIntervalToWindow, computeSweepConcurrency, intervalOverlapMs,
+    normalizeTimelineRange, proportionalTokenShare, sweepEventComesBefore,
+    timelineBucketCount, timelineBucketMs, timelineWindowMs,
+}
+use stats_timeline.{buildStatsTimeline}
+
+def assert(cond: Bool, msg: String): Void =
+    if (!cond) panic("stats_timeline_test FAILED: " + msg)
+
+def approxEq(a: Float, b: Float, eps: Float): Bool = {
+    let d = a - b;
+    (if (d < 0.0) 0.0 - d else d) <= eps
+}
+
+def bucketAt(xs: List TimelineBucketDto, idx: Int): TimelineBucketDto =
+    match listNth(xs, idx) {
+        Some(b) -> b,
+        None -> panic("stats_timeline_test: bucket index out of range: " + intToStr(idx)),
+    }
+
+def testKernelGeometryAndHelpers(): Void = {
+    assert(normalizeTimelineRange("1h") == "1h", "range 1h");
+    assert(normalizeTimelineRange("60m") == "1h", "range 60m alias");
+    assert(normalizeTimelineRange("6H") == "6h", "range 6H");
+    assert(normalizeTimelineRange("24h") == "24h", "range 24h");
+    assert(normalizeTimelineRange("1d") == "24h", "range 1d alias");
+    assert(normalizeTimelineRange("7d") == "7d", "range 7d");
+    assert(normalizeTimelineRange("bogus") == "6h", "range default 6h");
+
+    assert(timelineBucketMs("1h") * timelineBucketCount("1h") == timelineWindowMs("1h"), "1h divisibility");
+    assert(timelineBucketMs("6h") * timelineBucketCount("6h") == timelineWindowMs("6h"), "6h divisibility");
+    assert(timelineBucketMs("24h") * timelineBucketCount("24h") == timelineWindowMs("24h"), "24h divisibility");
+    assert(timelineBucketMs("7d") * timelineBucketCount("7d") == timelineWindowMs("7d"), "7d divisibility");
+
+    assert(clampIntervalToWindow(100, 200, 200, 300) == None, "disjoint right edge");
+    assert(clampIntervalToWindow(150, 250, 200, 300) == Some((200, 250)), "clamp left");
+    assert(clampIntervalToWindow(220, 350, 200, 300) == Some((220, 300)), "clamp right");
+    assert(clampIntervalToWindow(250, 250, 200, 300) == None, "degenerate zero-len");
+
+    assert(bucketIndexForMs(900, 1000, 100, 10) == 0, "bucket clamp low");
+    assert(bucketIndexForMs(1000, 1000, 100, 10) == 0, "bucket start");
+    assert(bucketIndexForMs(1999, 1000, 100, 10) == 9, "bucket end-1");
+    assert(bucketIndexForMs(5000, 1000, 100, 10) == 9, "bucket clamp high");
+
+    assert(intervalOverlapMs(10, 50, 30, 80) == 20, "overlap 20");
+    assert(intervalOverlapMs(10, 20, 20, 30) == 0, "touching no overlap");
+
+    assert(sweepEventComesBefore(100, -1, 100, 1), "end before start at equal ts");
+    assert(!sweepEventComesBefore(100, 1, 100, -1), "start not before end at equal ts");
+
+    let s0 = TimelineSweepState { curRunning: 0, peakRunning: 0, activeMs: 0, lastTsMs: 0, hasLast: false };
+    let s1 = applySweepEventStep(s0, 100, 1, 0, 1000);
+    let s2 = applySweepEventStep(s1, 300, 1, 0, 1000);
+    let s3 = applySweepEventStep(s2, 500, -1, 0, 1000);
+    let s4 = applySweepEventStep(s3, 600, -1, 0, 1000);
+    assert(s4.curRunning == 0 && s4.peakRunning == 2 && s4.activeMs == 500, "sweep step sequence");
+
+    assert(proportionalTokenShare(1000, 250, 1000) == 250, "prop 1/4");
+    assert(proportionalTokenShare(1000, 1000, 1000) == 1000, "prop full");
+    assert(cacheHitRateTenthsPct(100, 900) == 900, "cache 90.0%");
+    assert(cacheHitRateTenthsPct(0, 0) == 0, "cache empty 0%");
+    ()
+}
+
+def testEmptyColdStart(): Void = {
+    let dto = aggregateTimeline("1h", 1798000000000, 480, 0, 0, Nil, Nil);
+    assert(dto.range == "1h", "empty range");
+    assert(listLen(dto.buckets) == 60, "empty 60 buckets");
+    assert(dto.summary.peakConcurrency == 0, "empty peak 0");
+    assert(dto.summary.currentRunning == 0, "empty current 0");
+    assert(approxEq(dto.summary.parallelSpeedup, 0.0, 0.001), "empty speedup 0");
+    assert(approxEq(dto.summary.avgOutputTps, 0.0, 0.001), "empty avg tps 0");
+    assert(approxEq(dto.summary.peakOutputTps, 0.0, 0.001), "empty peak tps 0");
+    assert(approxEq(dto.summary.cacheHitRatePct, 0.0, 0.001), "empty cache 0");
+    assert(dto.summary.completedTasks == 0, "empty completed 0");
+    ()
+}
+
+def testSweepConcurrencyAndHandoff(): Void = {
+    let winStart = 1000000;
+    let bucketMs = 60000; // 1 min
+    let winEnd = winStart + 10 * bucketMs;
+
+    // Back-to-back sequential handoff at +120s must stay peak == 1 (NOT 2).
+    let seq = [
+        TimelineInterval { startMs: winStart + 60000, endMs: winStart + 120000 },
+        TimelineInterval { startMs: winStart + 120000, endMs: winStart + 180000 },
+    ];
+    let (seqPeaks, _, seqGlobal, seqWorker, seqWall) = computeSweepConcurrency(seq, winStart, winEnd, bucketMs, 10);
+    assert(seqGlobal == 1, "back-to-back global peak must be 1");
+    assert(seqWorker == 120000 && seqWall == 120000, "back-to-back worker == wall == 120s");
+    assert(listNth(seqPeaks, 1) == Some(1) && listNth(seqPeaks, 2) == Some(1), "back-to-back bucket peaks");
+
+    // Overlapping 3-way burst spanning bucket 2..3.
+    let ov = [
+        TimelineInterval { startMs: winStart + 120000, endMs: winStart + 240000 }, // [2m, 4m] = 2m
+        TimelineInterval { startMs: winStart + 150000, endMs: winStart + 210000 }, // [2.5m, 3.5m] = 1m
+        TimelineInterval { startMs: winStart + 160000, endMs: winStart + 240000 }, // [2.67m, 4m] = 1.33m
+    ];
+    let (ovPeaks, _, ovGlobal, ovWorker, ovWall) = computeSweepConcurrency(ov, winStart, winEnd, bucketMs, 10);
+    assert(ovGlobal == 3, "3-way global peak == 3");
+    assert(listNth(ovPeaks, 2) == Some(3), "bucket 2 peak == 3");
+    assert(listNth(ovPeaks, 3) == Some(3), "bucket 3 peak == 3");
+    assert(listNth(ovPeaks, 4) == Some(0), "bucket 4 peak == 0");
+    assert(ovWorker == 260000, "total worker ms == 260000");
+    assert(ovWall == 120000, "wall active ms == 120000");
+    ()
+}
+
+def testTokenAttributionAndSpeedup(): Void = {
+    let now = 1798000000000;
+    let winStart = now - 3600000; // 1h, 60 x 60s
+    let samples = [
+        // Task A spans exactly 2 buckets: [now - 120s, now] (output 12000 => 100 tok/s per bucket)
+        TimelineUsageSample {
+            tsMs: now,
+            durationMs: 120000,
+            isTask: true,
+            outputTokens: 12000,
+            thinkingTokens: 2000,
+            inputTokens: 1000,
+            cachedTokens: 9000,
+            toolCalls: 10,
+        },
+        // Task B overlaps exact same 2 buckets: [now - 120s, now] (output 6000 => +50 tok/s per bucket)
+        TimelineUsageSample {
+            tsMs: now,
+            durationMs: 120000,
+            isTask: true,
+            outputTokens: 6000,
+            thinkingTokens: 1000,
+            inputTokens: 1000,
+            cachedTokens: 9000,
+            toolCalls: 4,
+        },
+        // Router zero-duration sample at bucket 50
+        TimelineUsageSample {
+            tsMs: winStart + 50 * 60000 + 15000,
+            durationMs: 0,
+            isTask: false,
+            outputTokens: 600,
+            thinkingTokens: 0,
+            inputTokens: 200,
+            cachedTokens: 800,
+            toolCalls: 2,
+        },
+    ];
+    let dto = aggregateTimeline("1h", now, 0, 2, 5, samples, Nil);
+    assert(dto.summary.peakConcurrency == 2, "two overlapping tasks peak 2");
+    assert(approxEq(dto.summary.parallelSpeedup, 2.0, 0.01), "speedup 2.0x");
+    assert(dto.summary.currentRunning == 2, "currentRunning passthrough");
+    assert(dto.summary.completedTasks == 5, "completedTasks passthrough");
+    assert(dto.summary.totalOutputTokens == 18600, "total output tokens");
+    assert(dto.summary.totalToolCalls == 16, "total tool calls");
+    assert(approxEq(dto.summary.cacheHitRatePct, (18800.0 / 21000.0) * 100.0, 0.2), "cache hit pct");
+
+    let b58 = bucketAt(dto.buckets, 58);
+    let b59 = bucketAt(dto.buckets, 59);
+    let b50 = bucketAt(dto.buckets, 50);
+    assert(b58.peakRunning == 2 && b59.peakRunning == 2, "last two buckets peak 2");
+    assert(b58.outputTokens == 9000 && b59.outputTokens == 9000, "split evenly across 2 buckets");
+    assert(approxEq(b58.outputTokPerSec, 150.0, 0.1), "bucket 58 tps == 150");
+    assert(b50.outputTokens == 600 && approxEq(b50.outputTokPerSec, 10.0, 0.1), "zero-dur sample in bucket 50");
+    assert(b50.peakRunning == 0, "router sample does not count as task concurrency");
+
+    // Wire JSON round-trip check.
+    let encoded = jsonStringify(wireToVal(dto));
+    match jsonParse(encoded) {
+        Ok(v) -> match wireFromVal(v) {
+            Ok(decoded) -> {
+                let d: StatsTimelineDto = decoded;
+                assert(d.range == "1h" && listLen(d.buckets) == 60, "wire roundtrip shape");
+                assert(d.summary.peakConcurrency == 2 && d.summary.completedTasks == 5, "wire roundtrip summary")
+            },
+            Err(_) -> assert(false, "wireFromVal failed"),
+        },
+        Err(e) -> assert(false, "jsonParse failed: " + e),
+    };
+    ()
+}
+
+def testBuildStatsTimelineFromDisk(): Void = {
+    let dir = "/tmp/loom-stats-timeline-test-" + intToStr(monotonicNanos());
+    match ensureLayout(dir) {
+        Ok(_) -> (),
+        Err(e) -> assert(false, "ensureLayout: " + e),
+    };
+    let hub = newStandaloneHub();
+    let cfg = defaultConfig(dir);
+    let now = 1798280000000;
+    let dayKey = epochMsToDayKey(now, 0);
+
+    // Task t1 (running, created 10m ago) already has a usage turn ending 5m ago (duration 5m).
+    // Its live tail should ONLY cover [now - 5m, now], NOT double-count [now - 10m, now - 5m]!
+    let _ = appendUsageLedgerEntry(dir, UsageLedgerEntry {
+        tsMs: now - 300000,
+        dayKey: dayKey,
+        sessionId: "task_t1",
+        targetKind: "task",
+        targetId: "t1",
+        spaceId: "main",
+        provider: "agy",
+        accountId: "a1",
+        accountName: "a1",
+        model: "gemini-4-neon-high",
+        inputTokens: 1000,
+        cachedTokens: 9000,
+        cacheWriteTokens: 0,
+        outputTokens: 6000,
+        thinkingTokens: 500,
+        modelCalls: 4,
+        durationMs: 300000,
+    });
+    // Usage entry in another space ("other") should be excluded when filtering space="main".
+    let _ = appendUsageLedgerEntry(dir, UsageLedgerEntry {
+        tsMs: now - 60000,
+        dayKey: dayKey,
+        sessionId: "task_t_other",
+        targetKind: "task",
+        targetId: "t_other",
+        spaceId: "other",
+        provider: "agy",
+        accountId: "a1",
+        accountName: "a1",
+        model: "gemini-4-neon-high",
+        inputTokens: 500,
+        cachedTokens: 500,
+        cacheWriteTokens: 0,
+        outputTokens: 9000,
+        thinkingTokens: 0,
+        modelCalls: 3,
+        durationMs: 120000,
+    });
+
+    let baseTask = (id: String, sp: String, st: TaskStatus, cAt: Int, uAt: Int, k: TaskKind) -> TaskRecord {
+        id: id,
+        title: id,
+        content: "",
+        kind: k,
+        status: st,
+        backend: CliWorker("agy"),
+        backendExplicit: false,
+        model: "",
+        thinkingLevel: "",
+        workdir: dir,
+        spaceId: sp,
+        project: "",
+        tags: Nil,
+        cliSessionId: "",
+        accountId: "",
+        parentTaskId: "",
+        archived: false,
+        workspaceDir: "",
+        origin: TaskOrigin { channel: "", platform: "", chatId: "", threadId: "", replyTo: "", replyToken: "" },
+        waitUntilMs: 0,
+        waitSeconds: 0,
+        createdAtMs: cAt,
+        updatedAtMs: uAt,
+        lastResult: "",
+    };
+
+    let _ = saveTask(dir, baseTask("t1", "main", TaskRunning, now - 600000, now - 600000, JobTask));
+    let _ = saveTask(dir, baseTask("t_done_in", "main", TaskDone, now - 500000, now - 100000, JobTask));
+    let _ = saveTask(dir, baseTask("t_done_old", "main", TaskDone, now - 7200000, now - 7000000, JobTask));
+    let _ = saveTask(dir, baseTask("t_other", "other", TaskRunning, now - 180000, now - 180000, JobTask));
+
+    let dtoMain = buildStatsTimeline(cfg, hub, "1h", "main", now);
+    assert(dtoMain.summary.currentRunning == 1, "main running == 1");
+    assert(dtoMain.summary.completedTasks == 1, "main completed in 1h == 1");
+    assert(dtoMain.summary.peakConcurrency == 1, "t1 live tail must NOT double-count completed turn");
+    assert(dtoMain.summary.totalOutputTokens == 6000, "main excludes other space tokens");
+    assert(dtoMain.summary.workerActiveMs == 600000, "t1 total active == 5m turn + 5m tail == 10m");
+
+    let dtoAll = buildStatsTimeline(cfg, hub, "1h", "all", now);
+    assert(dtoAll.summary.currentRunning == 2, "all running == 2");
+    assert(dtoAll.summary.peakConcurrency == 2, "all peak == 2");
+    assert(dtoAll.summary.workerActiveMs == 780000, "all worker active == 10m + 3m (no double count)");
+    assert(dtoAll.summary.totalOutputTokens == 15000, "all output tokens == 15000");
+
+    let _ = removeDirAll(dir);
+    ()
+}
+
+pub def main(): Void = {
+    testKernelGeometryAndHelpers();
+    testEmptyColdStart();
+    testSweepConcurrencyAndHandoff();
+    testTokenAttributionAndSpeedup();
+    testBuildStatsTimelineFromDisk();
+    ()
+}

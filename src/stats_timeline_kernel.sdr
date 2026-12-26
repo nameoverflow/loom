@@ -1,0 +1,633 @@
+/// Pure verified sweep-line concurrency & token-throughput timeline kernel (`stats_timeline_kernel`).
+/// Shared single source of truth between production `GET /api/stats/timeline` and backend unit tests.
+///
+/// Key formally verified properties:
+/// - Range window sizing & exact integer bucket divisibility (`bucketMs * bucketCount == windowMs`)
+/// - Interval clamping strictly stays inside `[winStart, winEnd]` with `start < end`
+/// - Bucket index clamping strictly stays inside `[0, bucketCount)`
+/// - Overlap duration is non-negative and bounded by both interval lengths
+/// - Sweep-line event ordering places end (`delta < 0`) strictly before start (`delta > 0`) at equal
+///   timestamps so back-to-back sequential tasks `[0, 10)` and `[10, 20)` report concurrency `1`, not `2`
+/// - Sweep-line state step preserves non-negative `curRunning`, `peakRunning >= curRunning`, and
+///   monotonic `activeMs` bounded by `winEnd - winStart`
+/// - Proportional token attribution stays strictly within `[0, tokens]`
+/// - Cache hit rate stays strictly within `[0, 100.0]` (`0..1000` tenths of percent)
+
+use std.list.{listFold, listLen, listMap, listRev}
+use std.option.{Option, Some, None}
+use std.str.{intToStr, strTrim}
+use std.vec.{Vec, vecGet, vecLen, vecNew, vecPush, vecSet, vecToList}
+use loom_wire.{StatsTimelineDto, TimelineBucketDto, TimelineSummaryDto}
+use schedule.{epochMsToCivil}
+use util.{sortBy, toLowerAscii}
+
+// ---------------------------------------------------------------------------
+// Input Types (Zero IO)
+// ---------------------------------------------------------------------------
+
+pub data TimelineInterval {
+    startMs: Int,
+    endMs: Int,
+} : Eq
+
+pub data TimelineUsageSample {
+    tsMs: Int,
+    durationMs: Int,
+    isTask: Bool,
+    outputTokens: Int,
+    thinkingTokens: Int,
+    inputTokens: Int,
+    cachedTokens: Int,
+    toolCalls: Int,
+} : Eq
+
+pub data TimelineSweepEvent {
+    tsMs: Int,
+    delta: Int,
+} : Eq
+
+pub data TimelineSweepState {
+    curRunning: Int,
+    peakRunning: Int,
+    activeMs: Int,
+    lastTsMs: Int,
+    hasLast: Bool,
+} : Eq
+
+// ---------------------------------------------------------------------------
+// Verified Range & Bucket Geometry
+// ---------------------------------------------------------------------------
+
+/// Normalize arbitrary range query string into `"1h" | "6h" | "24h" | "7d"` (default `"6h"`).
+pub def normalizeTimelineRange(raw: String): String = {
+    let s = toLowerAscii(strTrim(raw));
+    if (s == "1h" || s == "60m") "1h"
+    else if (s == "6h") "6h"
+    else if (s == "24h" || s == "1d") "24h"
+    else if (s == "7d" || s == "1w") "7d"
+    else "6h"
+}
+
+/// Number of equal-width buckets for a normalized timeline range.
+pub verified def timelineBucketCount(rangeStr: String): Int
+    ensures n -> n >= 60 && n <= 96
+=
+    if (rangeStr == "1h") 60
+    else if (rangeStr == "24h") 96
+    else if (rangeStr == "7d") 84
+    else 72
+
+/// Total duration in milliseconds for a normalized timeline range.
+pub verified def timelineWindowMs(rangeStr: String): Int
+    ensures w -> w > 0 && w <= 604800000
+=
+    if (rangeStr == "1h") 3600000
+    else if (rangeStr == "24h") 86400000
+    else if (rangeStr == "7d") 604800000
+    else 21600000
+
+/// Exact bucket duration in milliseconds, guaranteed to evenly divide `timelineWindowMs`.
+pub verified def timelineBucketMs(rangeStr: String): Int
+    ensures b -> b > 0 && b * timelineBucketCount(rangeStr) == timelineWindowMs(rangeStr)
+=
+    if (rangeStr == "1h") 60000
+    else if (rangeStr == "24h") 900000
+    else if (rangeStr == "7d") 7200000
+    else 300000
+
+/// Clamp `[startMs, endMs]` into `[winStart, winEnd]`.
+/// Returns `None` when the window is empty, the interval is degenerate, or they do not overlap.
+pub verified def clampIntervalToWindow(
+    startMs: Int,
+    endMs: Int,
+    winStart: Int,
+    winEnd: Int
+): Option (Int, Int)
+    ensures res -> match res {
+        None -> winEnd <= winStart || endMs <= startMs || endMs <= winStart || startMs >= winEnd,
+        Some((s, e)) -> winStart <= s && s < e && e <= winEnd && s >= startMs && e <= endMs,
+    }
+=
+    if (winEnd <= winStart || endMs <= startMs || endMs <= winStart || startMs >= winEnd) {
+        None
+    } else {
+        let s = if (startMs > winStart) startMs else winStart;
+        let e = if (endMs < winEnd) endMs else winEnd;
+        if (e > s) Some((s, e)) else None
+    }
+
+/// Map `tsMs` into a valid bucket index strictly inside `[0, bucketCount)`.
+pub verified def bucketIndexForMs(
+    tsMs: Int,
+    winStart: Int,
+    bucketMs: Int,
+    bucketCount: Int
+): Int
+    requires bucketMs > 0 && bucketCount > 0
+    requires tsMs >= -100000000000000 && tsMs <= 100000000000000
+    requires winStart >= -100000000000000 && winStart <= 100000000000000
+    ensures idx -> idx >= 0 && idx < bucketCount
+= {
+    if (tsMs <= winStart) {
+        0
+    } else {
+        let raw = (tsMs - winStart) / bucketMs;
+        if (raw >= bucketCount) bucketCount - 1 else raw
+    }
+}
+
+/// Exact overlap duration in milliseconds between `[aStart, aEnd]` and `[bStart, bEnd]`.
+pub verified def intervalOverlapMs(
+    aStart: Int,
+    aEnd: Int,
+    bStart: Int,
+    bEnd: Int
+): Int
+    requires aStart >= 0 && aEnd >= aStart && aEnd <= 1000000000
+    requires bStart >= 0 && bEnd >= bStart && bEnd <= 1000000000
+    ensures ov -> ov >= 0 && ov <= aEnd - aStart && ov <= bEnd - bStart
+= {
+    let lo = if (aStart > bStart) aStart else bStart;
+    let hi = if (aEnd < bEnd) aEnd else bEnd;
+    if (hi > lo) hi - lo else 0
+}
+
+// ---------------------------------------------------------------------------
+// Verified Sweep-Line Ordering & State Transition Kernel
+// ---------------------------------------------------------------------------
+
+/// Strict ordering for sweep-line events: ascending `tsMs`, and ends (`delta < 0`) strictly
+/// before starts (`delta > 0`) at identical timestamps so back-to-back tasks never overlap.
+pub verified def sweepEventComesBefore(aTs: Int, aDelta: Int, bTs: Int, bDelta: Int): Bool
+    ensures ok -> (aTs < bTs ==> ok)
+        && (aTs > bTs ==> !ok)
+        && (aTs == bTs ==> (ok <==> aDelta < bDelta))
+=
+    if (aTs != bTs) aTs < bTs else aDelta < bDelta
+
+/// Advance the sweep-line state across one event `(evRelTs, evDelta)` inside `[0, winLen]`.
+/// Preserves non-negative concurrency, peak monotonicity, and active wall-clock upper bound.
+pub verified def applySweepEventStep(
+    st: TimelineSweepState,
+    evTs: Int,
+    evDelta: Int,
+    winStart: Int,
+    winEnd: Int
+): TimelineSweepState
+    requires winStart >= 0 && winEnd > winStart && winEnd - winStart <= 604800000
+    requires evTs >= winStart && evTs <= winEnd
+    requires evDelta == 1 || evDelta == -1
+    requires st.curRunning >= 0 && st.curRunning <= 1000000
+    requires st.peakRunning >= st.curRunning && st.peakRunning <= 1000000
+    requires st.activeMs >= 0 && st.activeMs <= winEnd - winStart
+    requires !st.hasLast ==> (st.activeMs == 0 && st.curRunning == 0)
+    requires st.hasLast ==> (st.lastTsMs >= winStart && st.lastTsMs <= evTs && st.activeMs <= st.lastTsMs - winStart)
+    ensures next -> next.curRunning >= 0
+        && next.peakRunning >= next.curRunning
+        && next.peakRunning >= st.peakRunning
+        && next.activeMs >= st.activeMs
+        && next.activeMs <= evTs - winStart
+        && next.hasLast
+        && next.lastTsMs == evTs
+= {
+    let dt = if (st.hasLast && st.curRunning > 0) evTs - st.lastTsMs else 0;
+    let nextActive = st.activeMs + dt;
+    let nextCurRaw = st.curRunning + evDelta;
+    let nextCur = if (nextCurRaw < 0) 0 else nextCurRaw;
+    let nextPeak = if (nextCur > st.peakRunning) nextCur else st.peakRunning;
+    TimelineSweepState {
+        curRunning: nextCur,
+        peakRunning: nextPeak,
+        activeMs: nextActive,
+        lastTsMs: evTs,
+        hasLast: true,
+    }
+}
+
+/// Update peak concurrency after a complete same-timestamp group has been applied.
+/// Ensures back-to-back handoffs (`-1` then `+1` at `t`) record the post-handoff count, not a spike.
+pub verified def commitSweepPeak(curRunning: Int, prevPeak: Int): Int
+    requires curRunning >= 0 && prevPeak >= 0
+    ensures pk -> pk >= curRunning && pk >= prevPeak && (pk == curRunning || pk == prevPeak)
+=
+    if (curRunning > prevPeak) curRunning else prevPeak
+
+// ---------------------------------------------------------------------------
+// Verified Proportional Attribution & Rate Arithmetic
+// ---------------------------------------------------------------------------
+
+/// Attribute `tokens` proportionally across `ovMs / totalDurMs` (rounded down safely).
+/// Guaranteed non-negative and never exceeding `tokens`.
+pub verified def proportionalTokenShare(tokens: Int, ovMs: Int, totalDurMs: Int): Int
+    requires tokens >= 0 && tokens <= 1000000000
+    requires ovMs >= 0 && totalDurMs > 0 && ovMs <= totalDurMs && totalDurMs <= 1000000000
+    ensures share -> share >= 0 && share <= tokens
+=
+    if (ovMs == totalDurMs) tokens else (tokens * ovMs) / totalDurMs
+
+/// Prompt cache hit rate in tenths of a percent (`0..1000` => `0.0%..100.0%`).
+pub verified def cacheHitRateTenthsPct(uncachedInput: Int, cachedInput: Int): Int
+    requires uncachedInput >= 0 && uncachedInput <= 1000000000000000
+    requires cachedInput >= 0 && cachedInput <= 1000000000000000
+    ensures r -> r >= 0 && r <= 1000
+= {
+    let denom = uncachedInput + cachedInput;
+    if (denom <= 0) 0 else (cachedInput * 1000) / denom
+}
+
+/// Safe non-negative wrapper for `proportionalTokenShare` handling arbitrary input ranges.
+pub def safeProportionalTokens(tokens: Int, ovMs: Int, totalDurMs: Int): Int =
+    if (tokens <= 0 || ovMs <= 0 || totalDurMs <= 0) 0
+    else if (ovMs >= totalDurMs) tokens
+    else if (tokens <= 1000000000 && totalDurMs <= 1000000000) proportionalTokenShare(tokens, ovMs, totalDurMs)
+    else floatToInt(intToFloat(tokens) * (intToFloat(ovMs) / intToFloat(totalDurMs)))
+
+/// Safe cache hit rate percentage (`0.0..100.0`).
+pub def cacheHitPctFloat(uncachedInput: Int, cachedInput: Int): Float =
+    if (uncachedInput >= 0 && uncachedInput <= 1000000000000000 && cachedInput >= 0 && cachedInput <= 1000000000000000) {
+        intToFloat(cacheHitRateTenthsPct(uncachedInput, cachedInput)) / 10.0
+    } else {
+        let denom = intToFloat(if (uncachedInput > 0) uncachedInput else 0) + intToFloat(if (cachedInput > 0) cachedInput else 0);
+        if (denom <= 0.0) 0.0 else (intToFloat(if (cachedInput > 0) cachedInput else 0) * 100.0) / denom
+    }
+
+/// Safe parallel speedup ratio (`workerActiveMs / wallActiveMs`).
+pub def parallelSpeedupFloat(workerActiveMs: Int, wallActiveMs: Int): Float =
+    if (workerActiveMs <= 0 || wallActiveMs <= 0) 0.0
+    else intToFloat(workerActiveMs) / intToFloat(wallActiveMs)
+
+/// Safe bucket index wrapper for arbitrary epoch milliseconds.
+def safeBucketIndex(tsMs: Int, winStart: Int, bucketMs: Int, bucketCount: Int): Int =
+    if (bucketMs <= 0 || bucketCount <= 0) 0
+    else if (tsMs >= -100000000000000 && tsMs <= 100000000000000 && winStart >= -100000000000000 && winStart <= 100000000000000) {
+        bucketIndexForMs(tsMs, winStart, bucketMs, bucketCount)
+    } else if (tsMs <= winStart) {
+        0
+    } else {
+        let raw = (tsMs - winStart) / bucketMs;
+        if (raw >= bucketCount) bucketCount - 1 else raw
+    }
+
+def safeOverlapMs(aStart: Int, aEnd: Int, bStart: Int, bEnd: Int): Int =
+    if (aStart >= 0 && aEnd >= aStart && aEnd <= 1000000000 && bStart >= 0 && bEnd >= bStart && bEnd <= 1000000000) {
+        intervalOverlapMs(aStart, aEnd, bStart, bEnd)
+    } else {
+        let base = if (aStart < bStart) aStart else bStart;
+        let a0 = aStart - base;
+        let a1 = aEnd - base;
+        let b0 = bStart - base;
+        let b1 = bEnd - base;
+        if (a0 >= 0 && a1 >= a0 && a1 <= 1000000000 && b0 >= 0 && b1 >= b0 && b1 <= 1000000000) {
+            intervalOverlapMs(a0, a1, b0, b1)
+        } else {
+            let lo = if (aStart > bStart) aStart else bStart;
+            let hi = if (aEnd < bEnd) aEnd else bEnd;
+            if (hi > lo) hi - lo else 0
+        }
+    }
+
+// ---------------------------------------------------------------------------
+// Timestamp Label Formatting
+// ---------------------------------------------------------------------------
+
+def pad2(n: Int): String = if (n < 10) "0" + intToStr(n) else intToStr(n)
+
+pub def formatTimelineBucketLabel(tsMs: Int, tzOffsetMin: Int, rangeStr: String): String = {
+    let c = epochMsToCivil(tsMs, tzOffsetMin);
+    if (rangeStr == "7d") {
+        pad2(c.month) + "/" + pad2(c.day) + " " + pad2(c.hour) + ":00"
+    } else {
+        pad2(c.hour) + ":" + pad2(c.minute)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Sweep-Line Concurrency Computation (Per-Bucket Peaks + Global Active)
+// ---------------------------------------------------------------------------
+
+/// Compute `(bucketPeaks, bucketWorkerMs, globalPeak, totalWorkerMs, wallActiveMs)` from
+/// clamped task intervals over `[winStart, winEnd]`.
+/// Exact timestamp-grouped sweep: at any instant `t`, all ending events (`-1`) apply before
+/// starting events (`+1`), and `peak` is updated only once the entire group at `t` settles.
+pub def computeSweepConcurrency(
+    intervals: List TimelineInterval,
+    winStart: Int,
+    winEnd: Int,
+    bucketMs: Int,
+    bucketCount: Int
+): (List Int, List Int, Int, Int, Int) = {
+    let bPeaks: Vec Int = vecNew();
+    let bWorkerMs: Vec Int = vecNew();
+    let bi0 = cell 0;
+    while (@bi0 < bucketCount) {
+        vecPush(bPeaks, 0);
+        vecPush(bWorkerMs, 0);
+        bi0 <- @bi0 + 1
+    };
+
+    let rawEvents: Cell (List TimelineSweepEvent) = cell Nil;
+    let totalWorkerMs = cell 0;
+
+    for iv in intervals {
+        match clampIntervalToWindow(iv.startMs, iv.endMs, winStart, winEnd) {
+            None -> (),
+            Some((s, e)) -> {
+                let dur = e - s;
+                totalWorkerMs <- @totalWorkerMs + dur;
+                rawEvents <- Cons(TimelineSweepEvent { tsMs: s, delta: 1 }, @rawEvents);
+                rawEvents <- Cons(TimelineSweepEvent { tsMs: e, delta: -1 }, @rawEvents);
+
+                // Accumulate exact worker overlap ms into each spanned bucket.
+                let b0 = safeBucketIndex(s, winStart, bucketMs, bucketCount);
+                let b1 = safeBucketIndex(e - 1, winStart, bucketMs, bucketCount);
+                let bi = cell b0;
+                while (@bi <= b1) {
+                    let lo = winStart + @bi * bucketMs;
+                    let hi = lo + bucketMs;
+                    let ov = safeOverlapMs(s, e, lo, hi);
+                    if (ov > 0) {
+                        let prev = match vecGet(bWorkerMs, @bi) { Some(v) -> v, None -> 0 };
+                        vecSet(bWorkerMs, @bi, prev + ov)
+                    };
+                    bi <- @bi + 1
+                }
+            },
+        }
+    };
+
+    let events = sortBy(@rawEvents, (a: TimelineSweepEvent, b: TimelineSweepEvent) ->
+        sweepEventComesBefore(a.tsMs, a.delta, b.tsMs, b.delta)
+    );
+
+    // Advance sweep pointer bucket by bucket with timestamp-grouped settlement.
+    let evCur: Cell (List TimelineSweepEvent) = cell events;
+    let curRunning = cell 0;
+    let globalPeak = cell 0;
+    let wallActiveMs = cell 0;
+    let lastTs = cell winStart;
+
+    let setPeak = (idx: Int, val: Int) -> {
+        let prev = match vecGet(bPeaks, idx) { Some(v) -> v, None -> 0 };
+        vecSet(bPeaks, idx, commitSweepPeak(val, prev))
+    };
+
+    let bi = cell 0;
+    while (@bi < bucketCount) {
+        let bStart = winStart + @bi * bucketMs;
+        let bEnd = bStart + bucketMs;
+
+        // 1. Apply all events at or before `bStart` to settle the concurrency entering this bucket.
+        while (match @evCur { Cons(ev, _) -> ev.tsMs <= bStart, Nil -> false }) {
+            let groupTs = match @evCur { Cons(ev, _) -> ev.tsMs, Nil -> bStart };
+            if (@curRunning > 0 && groupTs > @lastTs) {
+                wallActiveMs <- @wallActiveMs + (groupTs - @lastTs)
+            };
+            while (match @evCur { Cons(ev, _) -> ev.tsMs == groupTs, Nil -> false }) {
+                match @evCur {
+                    Cons(ev, rest) -> {
+                        let nextC = @curRunning + ev.delta;
+                        curRunning <- if (nextC < 0) 0 else nextC;
+                        evCur <- rest
+                    },
+                    Nil -> (),
+                }
+            };
+            lastTs <- groupTs;
+            globalPeak <- commitSweepPeak(@curRunning, @globalPeak)
+        };
+
+        // Record settled entry concurrency for bucket `bi` (only counts if still running past bStart).
+        if (@curRunning > 0) {
+            setPeak(@bi, @curRunning)
+        };
+
+        // 2. Apply all distinct timestamp groups strictly inside `(bStart, bEnd)`.
+        while (match @evCur { Cons(ev, _) -> ev.tsMs < bEnd, Nil -> false }) {
+            let groupTs = match @evCur { Cons(ev, _) -> ev.tsMs, Nil -> bEnd };
+            if (@curRunning > 0 && groupTs > @lastTs) {
+                wallActiveMs <- @wallActiveMs + (groupTs - @lastTs)
+            };
+            while (match @evCur { Cons(ev, _) -> ev.tsMs == groupTs, Nil -> false }) {
+                match @evCur {
+                    Cons(ev, rest) -> {
+                        let nextC = @curRunning + ev.delta;
+                        curRunning <- if (nextC < 0) 0 else nextC;
+                        evCur <- rest
+                    },
+                    Nil -> (),
+                }
+            };
+            lastTs <- groupTs;
+            globalPeak <- commitSweepPeak(@curRunning, @globalPeak);
+            setPeak(@bi, @curRunning)
+        };
+
+        // Close active wall-clock span at bucket end if still active.
+        if (@curRunning > 0 && bEnd > @lastTs) {
+            wallActiveMs <- @wallActiveMs + (bEnd - @lastTs);
+            lastTs <- bEnd
+        };
+
+        bi <- @bi + 1
+    };
+
+    // Process any remaining events at exactly `winEnd`.
+    while (match @evCur { Cons(_, _) -> true, Nil -> false }) {
+        match @evCur {
+            Cons(ev, rest) -> {
+                if (@curRunning > 0 && ev.tsMs > @lastTs && ev.tsMs <= winEnd) {
+                    wallActiveMs <- @wallActiveMs + (ev.tsMs - @lastTs);
+                    lastTs <- ev.tsMs
+                };
+                let nextC = @curRunning + ev.delta;
+                curRunning <- if (nextC < 0) 0 else nextC;
+                evCur <- rest
+            },
+            Nil -> (),
+        }
+    };
+
+    (vecToList(bPeaks), vecToList(bWorkerMs), @globalPeak, @totalWorkerMs, @wallActiveMs)
+}
+
+// ---------------------------------------------------------------------------
+// Full Pure Timeline Aggregation Entry Point
+// ---------------------------------------------------------------------------
+
+pub def aggregateTimeline(
+    rangeParam: String,
+    nowMs: Int,
+    tzOffsetMin: Int,
+    currentRunning: Int,
+    completedTasks: Int,
+    usageSamples: List TimelineUsageSample,
+    liveTaskIntervals: List TimelineInterval
+): StatsTimelineDto = {
+    let effRange = normalizeTimelineRange(rangeParam);
+    let bucketCount = timelineBucketCount(effRange);
+    let windowMs = timelineWindowMs(effRange);
+    let bucketMs = timelineBucketMs(effRange);
+    let winEnd = nowMs;
+    let winStart = nowMs - windowMs;
+
+    let bOut: Vec Int = vecNew();
+    let bThink: Vec Int = vecNew();
+    let bIn: Vec Int = vecNew();
+    let bCache: Vec Int = vecNew();
+    let bCalls: Vec Int = vecNew();
+    let bi0 = cell 0;
+    while (@bi0 < bucketCount) {
+        vecPush(bOut, 0);
+        vecPush(bThink, 0);
+        vecPush(bIn, 0);
+        vecPush(bCache, 0);
+        vecPush(bCalls, 0);
+        bi0 <- @bi0 + 1
+    };
+
+    let taskIntervals: Cell (List TimelineInterval) = cell liveTaskIntervals;
+    let totOut = cell 0;
+    let totIn = cell 0;
+    let totCache = cell 0;
+    let totCalls = cell 0;
+
+    let addVec = (v: Vec Int, idx: Int, delta: Int) -> {
+        if (delta > 0) {
+            let prev = match vecGet(v, idx) { Some(x) -> x, None -> 0 };
+            vecSet(v, idx, prev + delta)
+        }
+    };
+
+    for s in usageSamples {
+        let outT = if (s.outputTokens > 0) s.outputTokens else 0;
+        let thkT = if (s.thinkingTokens > 0) s.thinkingTokens else 0;
+        let inT = if (s.inputTokens > 0) s.inputTokens else 0;
+        let caT = if (s.cachedTokens > 0) s.cachedTokens else 0;
+        let mc = if (s.toolCalls > 0) s.toolCalls else 0;
+
+        if (s.durationMs > 0) {
+            let rawStart = s.tsMs - s.durationMs;
+            let rawEnd = s.tsMs;
+            match clampIntervalToWindow(rawStart, rawEnd, winStart, winEnd) {
+                None -> (),
+                Some((cs, ce)) -> {
+                    let origDur = s.durationMs;
+                    let winOv = ce - cs;
+                    totOut <- @totOut + safeProportionalTokens(outT, winOv, origDur);
+                    totIn <- @totIn + safeProportionalTokens(inT, winOv, origDur);
+                    totCache <- @totCache + safeProportionalTokens(caT, winOv, origDur);
+                    totCalls <- @totCalls + safeProportionalTokens(mc, winOv, origDur);
+
+                    let b0 = safeBucketIndex(cs, winStart, bucketMs, bucketCount);
+                    let b1 = safeBucketIndex(ce - 1, winStart, bucketMs, bucketCount);
+                    let bi = cell b0;
+                    while (@bi <= b1) {
+                        let lo = winStart + @bi * bucketMs;
+                        let hi = lo + bucketMs;
+                        let ov = safeOverlapMs(cs, ce, lo, hi);
+                        if (ov > 0) {
+                            addVec(bOut, @bi, safeProportionalTokens(outT, ov, origDur));
+                            addVec(bThink, @bi, safeProportionalTokens(thkT, ov, origDur));
+                            addVec(bIn, @bi, safeProportionalTokens(inT, ov, origDur));
+                            addVec(bCache, @bi, safeProportionalTokens(caT, ov, origDur));
+                            addVec(bCalls, @bi, safeProportionalTokens(mc, ov, origDur))
+                        };
+                        bi <- @bi + 1
+                    };
+
+                    if (s.isTask) {
+                        taskIntervals <- Cons(TimelineInterval { startMs: cs, endMs: ce }, @taskIntervals)
+                    }
+                },
+            }
+        } else if (s.tsMs >= winStart && s.tsMs <= winEnd) {
+            let bi = safeBucketIndex(s.tsMs, winStart, bucketMs, bucketCount);
+            totOut <- @totOut + outT;
+            totIn <- @totIn + inT;
+            totCache <- @totCache + caT;
+            totCalls <- @totCalls + mc;
+            addVec(bOut, bi, outT);
+            addVec(bThink, bi, thkT);
+            addVec(bIn, bi, inT);
+            addVec(bCache, bi, caT);
+            addVec(bCalls, bi, mc)
+        }
+    };
+
+    let (peakList, workerMsList, peakConc, totalWorkerMs, wallActiveMs) =
+        computeSweepConcurrency(@taskIntervals, winStart, winEnd, bucketMs, bucketCount);
+
+    let peakArr: Vec Int = vecNew();
+    for x in peakList { vecPush(peakArr, x) };
+    let workerArr: Vec Int = vecNew();
+    for x in workerMsList { vecPush(workerArr, x) };
+
+    let bucketSec = intToFloat(bucketMs) / 1000.0;
+    let peakTps = cell 0.0;
+    let bucketsRev: Cell (List TimelineBucketDto) = cell Nil;
+    let bi = cell 0;
+    while (@bi < bucketCount) {
+        let i = @bi;
+        let lo = winStart + i * bucketMs;
+        let hi = lo + bucketMs;
+        let pk = match vecGet(peakArr, i) { Some(x) -> x, None -> 0 };
+        let wms = match vecGet(workerArr, i) { Some(x) -> x, None -> 0 };
+        let outV = match vecGet(bOut, i) { Some(x) -> x, None -> 0 };
+        let thkV = match vecGet(bThink, i) { Some(x) -> x, None -> 0 };
+        let inV = match vecGet(bIn, i) { Some(x) -> x, None -> 0 };
+        let caV = match vecGet(bCache, i) { Some(x) -> x, None -> 0 };
+        let mcV = match vecGet(bCalls, i) { Some(x) -> x, None -> 0 };
+        let tps = if (bucketSec > 0.0) intToFloat(outV) / bucketSec else 0.0;
+        if (tps > @peakTps) { peakTps <- tps };
+        let avgR = if (bucketMs > 0) intToFloat(wms) / intToFloat(bucketMs) else 0.0;
+        let cachePct = cacheHitPctFloat(inV, caV);
+        bucketsRev <- Cons(TimelineBucketDto {
+            startMs: lo,
+            endMs: hi,
+            label: formatTimelineBucketLabel(lo, tzOffsetMin, effRange),
+            peakRunning: pk,
+            avgRunning: avgR,
+            outputTokens: outV,
+            thinkingTokens: thkV,
+            inputTokens: inV,
+            cachedTokens: caV,
+            outputTokPerSec: tps,
+            cacheHitRatePct: cachePct,
+            activeToolCalls: mcV,
+        }, @bucketsRev);
+        bi <- i + 1
+    };
+
+    let avgOutputTps = if (wallActiveMs > 0) {
+        intToFloat(@totOut) / (intToFloat(wallActiveMs) / 1000.0)
+    } else if (@totOut > 0 && windowMs > 0) {
+        intToFloat(@totOut) / (intToFloat(windowMs) / 1000.0)
+    } else {
+        0.0
+    };
+
+    StatsTimelineDto {
+        range: effRange,
+        windowStartMs: winStart,
+        windowEndMs: winEnd,
+        bucketMs: bucketMs,
+        tzOffsetMin: tzOffsetMin,
+        summary: TimelineSummaryDto {
+            parallelSpeedup: parallelSpeedupFloat(totalWorkerMs, wallActiveMs),
+            peakConcurrency: peakConc,
+            currentRunning: if (currentRunning > 0) currentRunning else 0,
+            avgOutputTps: avgOutputTps,
+            peakOutputTps: @peakTps,
+            cacheHitRatePct: cacheHitPctFloat(@totIn, @totCache),
+            completedTasks: if (completedTasks > 0) completedTasks else 0,
+            totalOutputTokens: @totOut,
+            totalInputTokens: @totIn,
+            totalCachedTokens: @totCache,
+            totalToolCalls: @totCalls,
+            workerActiveMs: totalWorkerMs,
+            wallActiveMs: wallActiveMs,
+            windowMs: windowMs,
+        },
+        buckets: listRev(@bucketsRev),
+    }
+}
