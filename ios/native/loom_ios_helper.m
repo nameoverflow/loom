@@ -3851,27 +3851,190 @@ int32_t loom_ios_supports_video_player(void) {
 }
 
 #if TARGET_OS_IPHONE
-@interface LoomVideoPlayerViewController : AVPlayerViewController
-@property(nonatomic, copy) NSString *cleanupDir;
+@interface LoomShareFileItem : NSObject <UIActivityItemSource>
+@property(nonatomic, strong) NSURL *fileURL;
+@property(nonatomic, copy) NSString *displayTitle;
+- (instancetype)initWithFileURL:(NSURL *)url title:(NSString *)title;
 @end
 
-@implementation LoomVideoPlayerViewController
+@interface LoomVideoPlayerContainerViewController : UIViewController
+@property(nonatomic, strong) AVPlayerViewController *playerVC;
+@property(nonatomic, strong) NSURL *fileURL;
+@property(nonatomic, copy) NSString *displayTitle;
+@property(nonatomic, copy) NSString *cleanupDir;
+@property(nonatomic, strong) UIButton *shareButton;
+@property(nonatomic, assign) BOOL playerDismissed;
+@property(nonatomic, assign) NSInteger activeShareCount;
+@property(nonatomic, assign) BOOL didStartPlayback;
+@end
+
+@implementation LoomVideoPlayerContainerViewController
+
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return UIStatusBarStyleLightContent;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    UIColor *bg = [UIColor colorWithRed:9.0/255.0 green:9.0/255.0 blue:11.0/255.0 alpha:1.0];
+    self.view.backgroundColor = bg;
+
+    // Minimal dark header bar pinned below safe area so Share never overlaps system AVKit controls.
+    UIView *header = [[UIView alloc] init];
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+    header.backgroundColor = bg;
+    [self.view addSubview:header];
+
+    UIButton *closeBtn = [self makeHeaderIconButtonWithSymbol:@"xmark"
+                                           accessibilityLabel:(loom_apple_is_zh() ? @"关闭" : @"Close")
+                                                       action:@selector(onCloseTapped)];
+    [header addSubview:closeBtn];
+
+    UILabel *titleLbl = [[UILabel alloc] init];
+    titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLbl.text = self.displayTitle.length > 0 ? self.displayTitle : @"Video";
+    titleLbl.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+    titleLbl.textColor = [UIColor colorWithWhite:0.96 alpha:0.90];
+    titleLbl.textAlignment = NSTextAlignmentCenter;
+    titleLbl.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    titleLbl.numberOfLines = 1;
+    [header addSubview:titleLbl];
+
+    UIButton *shareBtn = [self makeHeaderIconButtonWithSymbol:@"square.and.arrow.up"
+                                           accessibilityLabel:(loom_apple_is_zh() ? @"分享" : @"Share")
+                                                       action:@selector(onShareTapped)];
+    self.shareButton = shareBtn;
+    [header addSubview:shareBtn];
+
+    UIView *sep = [[UIView alloc] init];
+    sep.translatesAutoresizingMaskIntoConstraints = NO;
+    sep.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    [header addSubview:sep];
+
+    AVPlayerViewController *pvc = self.playerVC;
+    [self addChildViewController:pvc];
+    pvc.view.translatesAutoresizingMaskIntoConstraints = NO;
+    pvc.view.backgroundColor = bg;
+    [self.view addSubview:pvc.view];
+    [pvc didMoveToParentViewController:self];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [header.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [header.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [header.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [header.heightAnchor constraintEqualToConstant:52.0],
+
+        [closeBtn.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+        [closeBtn.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [closeBtn.widthAnchor constraintEqualToConstant:36.0],
+        [closeBtn.heightAnchor constraintEqualToConstant:36.0],
+
+        [shareBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+        [shareBtn.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [shareBtn.widthAnchor constraintEqualToConstant:36.0],
+        [shareBtn.heightAnchor constraintEqualToConstant:36.0],
+
+        [titleLbl.leadingAnchor constraintEqualToAnchor:closeBtn.trailingAnchor constant:10.0],
+        [titleLbl.trailingAnchor constraintEqualToAnchor:shareBtn.leadingAnchor constant:-10.0],
+        [titleLbl.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+
+        [sep.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
+        [sep.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
+        [sep.bottomAnchor constraintEqualToAnchor:header.bottomAnchor],
+        [sep.heightAnchor constraintEqualToConstant:0.5],
+
+        [pvc.view.topAnchor constraintEqualToAnchor:header.bottomAnchor],
+        [pvc.view.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [pvc.view.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [pvc.view.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+}
+
+- (UIButton *)makeHeaderIconButtonWithSymbol:(NSString *)symbolName
+                          accessibilityLabel:(NSString *)label
+                                      action:(SEL)action {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14.5 weight:UIImageSymbolWeightSemibold];
+    UIImage *img = [UIImage systemImageNamed:symbolName withConfiguration:cfg];
+    [btn setImage:img forState:UIControlStateNormal];
+    btn.tintColor = [UIColor colorWithWhite:0.96 alpha:0.94];
+    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    btn.layer.cornerRadius = 18.0;
+    btn.layer.borderWidth = 0.5;
+    btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    btn.clipsToBounds = YES;
+    btn.accessibilityLabel = label;
+    [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.didStartPlayback) {
+        self.didStartPlayback = YES;
+        [self.playerVC.player play];
+    }
+}
+
+- (void)onCloseTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)onShareTapped {
+    if (!self.fileURL) return;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:self.fileURL.path]) return;
+
+    self.activeShareCount += 1;
+    LoomShareFileItem *item = [[LoomShareFileItem alloc] initWithFileURL:self.fileURL title:self.displayTitle];
+    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[item]
+                                                                      applicationActivities:nil];
+    UIPopoverPresentationController *pop = avc.popoverPresentationController;
+    if (pop) {
+        pop.sourceView = self.shareButton ?: self.view;
+        pop.sourceRect = self.shareButton ? self.shareButton.bounds : CGRectMake(CGRectGetMidX(self.view.bounds), 60.0, 1.0, 1.0);
+        pop.permittedArrowDirections = UIPopoverArrowDirectionUp;
+    }
+    __weak typeof(self) weakSelf = self;
+    avc.completionWithItemsHandler = ^(UIActivityType activityType, BOOL completed, NSArray *returnedItems, NSError *activityError) {
+        (void)activityType;
+        (void)completed;
+        (void)returnedItems;
+        (void)activityError;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (strongSelf.activeShareCount > 0) strongSelf.activeShareCount -= 1;
+            [strongSelf maybeCleanupDir];
+        });
+    };
+    [self presentViewController:avc animated:YES completion:nil];
+}
+
+- (void)maybeCleanupDir {
+    if (!self.playerDismissed || self.activeShareCount > 0) return;
+    NSString *dir = self.cleanupDir;
+    self.cleanupDir = nil;
+    if (dir.length > 0) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+            ^{ [[NSFileManager defaultManager] removeItemAtPath:dir error:nil]; }
+        );
+    }
+}
+
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     if (self.isBeingDismissed || self.movingFromParentViewController) {
-        [self.player pause];
-        self.player = nil;
-        NSString *dir = self.cleanupDir;
-        self.cleanupDir = nil;
-        if (dir.length > 0) {
-            dispatch_after(
-                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                ^{ [[NSFileManager defaultManager] removeItemAtPath:dir error:nil]; }
-            );
-        }
+        [self.playerVC.player pause];
+        self.playerVC.player = nil;
+        self.playerDismissed = YES;
+        [self maybeCleanupDir];
     }
 }
+
 @end
 #else
 @interface LoomMacVideoWindowController : NSWindowController <NSWindowDelegate>
@@ -3948,16 +4111,20 @@ int32_t loom_ios_play_video(
             [audio setCategory:AVAudioSessionCategoryPlayback error:nil];
             [audio setActive:YES error:nil];
             AVPlayer *player = [AVPlayer playerWithURL:fileURL];
-            LoomVideoPlayerViewController *pvc = [[LoomVideoPlayerViewController alloc] init];
+            AVPlayerViewController *pvc = [[AVPlayerViewController alloc] init];
             pvc.player = player;
             pvc.title = title;
-            pvc.cleanupDir = cleanupDir;
+            pvc.showsPlaybackControls = YES;
             pvc.allowsPictureInPicturePlayback = YES;
             pvc.entersFullScreenWhenPlaybackBegins = NO;
-            pvc.modalPresentationStyle = UIModalPresentationFullScreen;
-            [vc presentViewController:pvc animated:YES completion:^{
-                [player play];
-            }];
+
+            LoomVideoPlayerContainerViewController *container = [[LoomVideoPlayerContainerViewController alloc] init];
+            container.playerVC = pvc;
+            container.fileURL = fileURL;
+            container.displayTitle = title;
+            container.cleanupDir = cleanupDir;
+            container.modalPresentationStyle = UIModalPresentationFullScreen;
+            [vc presentViewController:container animated:YES completion:nil];
             presented = YES;
 #else
             if (!g_mac_video_controllers) {
@@ -4103,12 +4270,6 @@ static UIImage *loom_make_share_thumbnail(NSURL *fileURL) {
     CGImageRelease(thumb);
     return img;
 }
-
-@interface LoomShareFileItem : NSObject <UIActivityItemSource>
-@property(nonatomic, strong) NSURL *fileURL;
-@property(nonatomic, copy) NSString *displayTitle;
-- (instancetype)initWithFileURL:(NSURL *)url title:(NSString *)title;
-@end
 
 @implementation LoomShareFileItem
 
@@ -4351,11 +4512,67 @@ int32_t loom_ios_share_file(
         return 0;
     }
 #else
-    (void)file_path_c;
-    (void)title_c;
-    (void)cleanup_dir_c;
-    loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
-    return -1;
+    @autoreleasepool {
+        if (!NSApp || !file_path_c || file_path_c[0] == '\0') {
+            if (cleanup_dir_c && cleanup_dir_c[0] != '\0') {
+                NSString *cd = [NSString stringWithUTF8String:cleanup_dir_c];
+                if (cd.length > 0) [[NSFileManager defaultManager] removeItemAtPath:cd error:nil];
+            }
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        NSString *path = [NSString stringWithUTF8String:file_path_c];
+        NSString *cleanupDir = (cleanup_dir_c && cleanup_dir_c[0] != '\0') ? [NSString stringWithUTF8String:cleanup_dir_c] : @"";
+        (void)title_c;
+        BOOL isDir = NO;
+        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+            if (cleanupDir.length > 0) {
+                [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
+            }
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        NSURL *fileURL = [NSURL fileURLWithPath:path isDirectory:NO];
+        __block BOOL presented = NO;
+        void (^presentBlock)(void) = ^{
+            NSWindow *win = NSApp.keyWindow ?: NSApp.mainWindow ?: NSApp.windows.firstObject;
+            NSView *anchorView = win.contentView;
+            if (!anchorView) {
+                if (cleanupDir.length > 0) {
+                    [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
+                }
+                return;
+            }
+            NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:@[fileURL]];
+            NSRect b = anchorView.bounds;
+            NSRect anchor = NSMakeRect(NSMidX(b) - 1.0, NSMidY(b) - 1.0, 2.0, 2.0);
+            [picker showRelativeToRect:anchor ofView:anchorView preferredEdge:NSRectEdgeMinY];
+            presented = YES;
+            if (cleanupDir.length > 0) {
+                NSString *cleanupCopy = [cleanupDir copy];
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC)),
+                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                    ^{ [[NSFileManager defaultManager] removeItemAtPath:cleanupCopy error:nil]; }
+                );
+            }
+        };
+        if (NSThread.isMainThread) {
+            presentBlock();
+        } else {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                presentBlock();
+                dispatch_semaphore_signal(sem);
+            });
+            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+        }
+        if (!presented) {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        return 0;
+    }
 #endif
 }
 
