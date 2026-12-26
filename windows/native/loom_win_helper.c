@@ -622,7 +622,11 @@ int32_t loom_ios_touch_file(const char *path) {
 }
 
 int32_t loom_ios_supports_media_actions(void) { return 0; }
+int32_t loom_ios_supports_video_player(void) { return 0; }
 int32_t loom_is_desktop(void) { return 1; }
+int32_t loom_ios_play_video(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
+    (void)path; (void)title; (void)cleanup; win_set_out_str("desktop", out, len); return -1;
+}
 int32_t loom_ios_save_image_to_photos(const char *path, uint8_t **out, int32_t *len) {
     (void)path; win_set_out_str("desktop", out, len); return -1;
 }

@@ -3415,6 +3415,7 @@ void loom_relay_ws_close(int64_t handle) {
 }
 
 #import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
 #if TARGET_OS_IPHONE
 @interface LoomQR : UIViewController <AVCaptureMetadataOutputObjectsDelegate>
 #else
@@ -3843,6 +3844,188 @@ int32_t loom_ios_supports_media_actions(void) {
 #else
     return 0;
 #endif
+}
+
+int32_t loom_ios_supports_video_player(void) {
+    return 1;
+}
+
+#if TARGET_OS_IPHONE
+@interface LoomVideoPlayerViewController : AVPlayerViewController
+@property(nonatomic, copy) NSString *cleanupDir;
+@end
+
+@implementation LoomVideoPlayerViewController
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || self.movingFromParentViewController) {
+        [self.player pause];
+        self.player = nil;
+        NSString *dir = self.cleanupDir;
+        self.cleanupDir = nil;
+        if (dir.length > 0) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                ^{ [[NSFileManager defaultManager] removeItemAtPath:dir error:nil]; }
+            );
+        }
+    }
+}
+@end
+#else
+@interface LoomMacVideoWindowController : NSWindowController <NSWindowDelegate>
+@property(nonatomic, strong) AVPlayerView *playerView;
+@property(nonatomic, copy) NSString *cleanupDir;
+@end
+
+static NSMutableArray<LoomMacVideoWindowController *> *g_mac_video_controllers = nil;
+
+@implementation LoomMacVideoWindowController
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    [self.window close];
+}
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    if (self.playerView.player) {
+        [self.playerView.player pause];
+        self.playerView.player = nil;
+    }
+    NSString *dir = self.cleanupDir;
+    self.cleanupDir = nil;
+    if (dir.length > 0) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+            ^{ [[NSFileManager defaultManager] removeItemAtPath:dir error:nil]; }
+        );
+    }
+    [g_mac_video_controllers removeObject:self];
+}
+@end
+#endif
+
+int32_t loom_ios_play_video(
+    const char *file_path_c,
+    const char *title_c,
+    const char *cleanup_dir_c,
+    uint8_t **out_err,
+    int32_t *out_err_len
+) {
+    if (out_err) *out_err = NULL;
+    if (out_err_len) *out_err_len = 0;
+    @autoreleasepool {
+        if (!file_path_c || file_path_c[0] == '\0') {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        NSString *path = [NSString stringWithUTF8String:file_path_c];
+        NSString *title = (title_c && title_c[0] != '\0') ? [NSString stringWithUTF8String:title_c] : @"Video";
+        NSString *cleanupDir = (cleanup_dir_c && cleanup_dir_c[0] != '\0') ? [NSString stringWithUTF8String:cleanup_dir_c] : @"";
+        BOOL isDir = NO;
+        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+            if (cleanupDir.length > 0) {
+                [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
+            }
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+
+        NSURL *fileURL = [NSURL fileURLWithPath:path isDirectory:NO];
+        __block BOOL presented = NO;
+
+        void (^presentBlock)(void) = ^{
+#if TARGET_OS_IPHONE
+            UIViewController *vc = loom_top_presenting_vc();
+            if (!vc) {
+                if (cleanupDir.length > 0) {
+                    [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
+                }
+                return;
+            }
+            AVAudioSession *audio = [AVAudioSession sharedInstance];
+            [audio setCategory:AVAudioSessionCategoryPlayback error:nil];
+            [audio setActive:YES error:nil];
+            AVPlayer *player = [AVPlayer playerWithURL:fileURL];
+            LoomVideoPlayerViewController *pvc = [[LoomVideoPlayerViewController alloc] init];
+            pvc.player = player;
+            pvc.title = title;
+            pvc.cleanupDir = cleanupDir;
+            pvc.allowsPictureInPicturePlayback = YES;
+            pvc.entersFullScreenWhenPlaybackBegins = NO;
+            pvc.modalPresentationStyle = UIModalPresentationFullScreen;
+            [vc presentViewController:pvc animated:YES completion:^{
+                [player play];
+            }];
+            presented = YES;
+#else
+            if (!g_mac_video_controllers) {
+                g_mac_video_controllers = [NSMutableArray array];
+            }
+            NSScreen *scr = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+            NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+            CGFloat winW = MIN(960.0, vis.size.width * 0.85);
+            CGFloat winH = MIN(560.0, vis.size.height * 0.85);
+            NSRect frame = NSMakeRect(
+                vis.origin.x + (vis.size.width - winW) * 0.5,
+                vis.origin.y + (vis.size.height - winH) * 0.5,
+                winW, winH
+            );
+            NSWindowStyleMask mask = NSWindowStyleMaskTitled
+                | NSWindowStyleMaskClosable
+                | NSWindowStyleMaskResizable
+                | NSWindowStyleMaskMiniaturizable
+                | NSWindowStyleMaskFullSizeContentView;
+            NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                        styleMask:mask
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+            win.title = title;
+            win.titlebarAppearsTransparent = YES;
+            win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+            win.backgroundColor = [NSColor colorWithSRGBRed:9.0/255.0 green:9.0/255.0 blue:11.0/255.0 alpha:1.0];
+            win.releasedWhenClosed = NO;
+
+            AVPlayerView *pv = [[AVPlayerView alloc] initWithFrame:win.contentView.bounds];
+            pv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            pv.controlsStyle = AVPlayerViewControlsStyleFloating;
+            pv.showsFullScreenToggleButton = YES;
+            pv.showsSharingServiceButton = YES;
+            pv.videoGravity = AVLayerVideoGravityResizeAspect;
+            AVPlayer *player = [AVPlayer playerWithURL:fileURL];
+            pv.player = player;
+            win.contentView = pv;
+
+            LoomMacVideoWindowController *wc = [[LoomMacVideoWindowController alloc] initWithWindow:win];
+            wc.playerView = pv;
+            wc.cleanupDir = cleanupDir;
+            win.delegate = wc;
+            [g_mac_video_controllers addObject:wc];
+            [wc showWindow:nil];
+            [win makeKeyAndOrderFront:nil];
+            [player play];
+            presented = YES;
+#endif
+        };
+
+        if (NSThread.isMainThread) {
+            presentBlock();
+        } else {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                presentBlock();
+                dispatch_semaphore_signal(sem);
+            });
+            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+        }
+
+        if (!presented) {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        return 0;
+    }
 }
 
 int32_t loom_is_desktop(void) {
