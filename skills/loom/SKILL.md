@@ -29,7 +29,7 @@ loom watch-ci [--repo <owner/repo>] (--pr <N> | --sha <SHA>) [--interval 30] [--
 loom handover [note] | skills | memory | trigger-tick
 ```
 
-- **IM 零 Token 斜杠命令**：`/help`、`/status`、`/accounts`、`/spaces`、`/space <id>`、`/tasks`、`/cancel <tid>`、`/bind <tid|space:id>`、`/unbind`、`/handover [note]`。
+- **IM 零 Token 斜杠命令**（每个 IM 渠道 N:1 固定绑定到一个 Space，支持 Slack/Telegram/Discord/微信/企微/飞书/Webhook）：`/help`、`/status`、`/accounts`、`/tasks`、`/cancel <tid>`、`/bind <tid>`、`/unbind`、`/handover [note]`。
 
 ## 运维与排障速查
 

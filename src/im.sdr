@@ -12,10 +12,10 @@
 ///   and zero-token slash commands (`/help`, `/status`, `/tasks`, `/cancel`, `/bind`, `/unbind`, `/handover`).
 
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
-use std.codec.{Value, VArr, VInt, VObj, VStr}
+use std.codec.{Value, VArr, VBool, VInt, VNull, VObj, VStr}
 use std.conc.{AtomicInt, Chan, MVar, atomicLoad, atomicNew, atomicStore, chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarTake, spawn}
 use std.control.{contains, findMap, forEach}
-use std.list.{listFilter, listFold, listLen, listMap, listRev}
+use std.list.{listAppend, listFilter, listFold, listLen, listMap, listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strIndexOfByte, strJoin, strSplitChar, strStartsWith, strTrim}
 use sys.fs.{fileExists, mkdirAll, readFile, removeFile, writeFileAtomic}
@@ -25,17 +25,18 @@ use net_sdr.tls.{tlsClose, tlsConnectWithTimeout}
 use net_sdr.ws.{WsClose, WsPing, WsPong, WsText, wsClose, wsRecv, wsSendPong, wsSendTextMasked, wsUpgradeClient}
 use types.*
 use util.{takeFirstN}
+use im_gateway_kernel.{imChannelBindingAllowed, imRecoverTaskOriginCode, imTaskBindSpaceMatches}
 use store.{
     appendNotification, findImBinding, findPendingCardForSpaceScope, findSpace, listOpenTasks, listTasks, loadConfig,
-    loadSpaces, loadTask, lookupCardOptionByNumber, parseImCardOptionsReply, removeImBinding, resolveCardById, resolveCardByIdWithLabels, updateImChannelDefaultSpaceInToml,
-    upsertImBinding, upsertImSpaceBinding, valBool, valField, valInt, valStr, valStrList,
+    loadSpaces, loadTask, lookupCardOptionByNumber, parseImCardOptionsReply, removeImBinding, resolveCardById, resolveCardByIdWithLabels, saveTask, updateImChannelDefaultSpaceInToml,
+    upsertImBinding, valBool, valField, valInt, valStr, valStrList,
 }
 use runtime.{ImSinkReq, RuntimeHub, bumpHubVersion, getImTxCount, hubAccountPool, registerImSink, unregisterImSink, withCardsLock, withSpaceChatLock}
 use accounts.{formatAccountsSummary}
 use media.{mimeTypeFromName, readBinaryFile, sanitizeFragment, saveNamedBytesAttachment}
 use im_send.{
     WeChatCreds, curlDownloadToFile, curlGetWithHeaders, curlPostJson, defaultWeChatBaseUrl,
-    feishuApiHost, fetchFeishuTenantToken, findImChannel, loadWeChatCreds, mergeSavedWeChatChannels,
+    discordBotHeaders, feishuApiHost, fetchFeishuTenantToken, findImChannel, loadWeChatCreds, mergeSavedWeChatChannels,
     safeWeChatChannelName, saveWeChatCreds, sendImOutbound, splitImMessage, telegramApiBase,
     validateWeChatOrigin, wechatBaseInfo, wechatCredsToChannelConfig, wechatHeaders,
 }
@@ -133,7 +134,7 @@ pub opaque data ImHub {
     stateMu: MVar ImPersistState,
     statsMu: MVar(List ImChannelStatus),
     routesMu: MVar(List ImTaskRoute),
-    startedChannelsMu: MVar(List String),
+    channelWorkersMu: MVar(List (String, AtomicInt)),
     stopFlag: AtomicInt,
     startedFlag: AtomicInt,
 }
@@ -141,13 +142,26 @@ pub opaque data ImHub {
 def imChannelMode(p: ImPlatform): String = match p {
     ImPlatformTelegram -> "long_poll",
     ImPlatformSlack -> "socket_mode",
+    ImPlatformDiscord -> "gateway_ws",
     ImPlatformWeCom -> "ws_long_conn",
     ImPlatformFeishu -> "http_webhook",
     ImPlatformWeChat -> "ilink_long_poll",
     ImPlatformWebhook -> "http_webhook",
 }
 
-/// Resolve the effective default Space ID for an IM channel, falling back cleanly to `"main"` if unset or deleted.
+/// Check whether `chCfg.defaultSpace` points to a valid existing Space (or defaults cleanly to `"main"`).
+pub def isImChannelSpaceValid(dataDir: String, chCfg: ImChannelConfig): Bool = {
+    let raw = strTrim(chCfg.defaultSpace);
+    if (raw == "" || normalizeSpaceId(raw) == "main") {
+        true
+    } else {
+        let sid = normalizeSpaceId(raw);
+        findSpace(dataDir, sid).id == sid
+    }
+}
+
+/// Resolve the effective fixed Space ID for an IM channel (N:1 — every IM channel binds to one Space;
+/// multiple IM channels may share the same Space).
 pub def resolveImChannelDefaultSpace(dataDir: String, chCfg: ImChannelConfig): String = {
     let raw = strTrim(chCfg.defaultSpace);
     if (raw == "") "main" else findSpace(dataDir, raw).id
@@ -216,7 +230,7 @@ pub def newImHub(dataDir: String, chatLock: MVar Void): ImHub = ImHub {
     stateMu: mvarNew(loadImPersistState(dataDir)),
     statsMu: mvarNew(Nil),
     routesMu: mvarNew(Nil),
-    startedChannelsMu: mvarNew(Nil),
+    channelWorkersMu: mvarNew(Nil),
     stopFlag: atomicNew(0),
     startedFlag: atomicNew(0),
 }
@@ -338,10 +352,59 @@ pub def lookupTaskImRoute(imHub: ImHub, taskId: String): Option ImReplyTarget = 
     }
 }
 
+/// Durable task IM reply target resolver (backed by verified `imRecoverTaskOriginCode`):
+/// combines persisted `TaskRecord.origin` on disk with any fresher volatile `replyToken`
+/// in `ImHub.routesMu`, surviving daemon restarts and hot-reloads losslessly.
+pub def resolveTaskImReplyTarget(dataDir: String, imHub: ImHub, taskId: String): Option ImReplyTarget = {
+    let tid = strTrim(taskId);
+    if (tid == "") {
+        None
+    } else {
+        let volOpt = lookupTaskImRoute(imHub, tid);
+        let diskOpt = match loadTask(dataDir, tid) {
+            Ok(t) if (strTrim(t.origin.channel) != "" && strTrim(t.origin.chatId) != "") ->
+                Some(ImReplyTarget {
+                    channelName: strTrim(t.origin.channel),
+                    chatId: strTrim(t.origin.chatId),
+                    threadId: strTrim(t.origin.threadId),
+                    replyToMessageId: strTrim(t.origin.replyTo),
+                    replyToken: strTrim(t.origin.replyToken),
+                }),
+            _ -> None,
+        };
+        let volCode = match volOpt { Some(_) -> 1, None -> -1 };
+        let diskCode = match diskOpt { Some(_) -> 2, None -> -1 };
+        let chosen = imRecoverTaskOriginCode(volCode, diskCode);
+        if (chosen == 2) {
+            match diskOpt {
+                Some(d) -> {
+                    let fresherTok = match volOpt {
+                        Some(v) if (v.channelName == d.channelName && v.chatId == d.chatId && strTrim(v.replyToken) != "") ->
+                            strTrim(v.replyToken),
+                        _ -> d.replyToken,
+                    };
+                    Some(ImReplyTarget { ..d, replyToken: fresherTok })
+                },
+                None -> None,
+            }
+        } else if (chosen == 1) {
+            volOpt
+        } else {
+            None
+        }
+    }
+}
+
 /// Fail-closed chat authorization (mirrors Comma's `Telegram.chat_allowed?`).
 pub def isChatAllowed(chCfg: ImChannelConfig, chatId: String): Bool =
     if (chCfg.allowAll) true
     else contains(chCfg.allowedChatIds, strTrim(chatId))
+
+/// Discord chat authorization: allows `allowAll`, exact `channel_id`, or `"guild:<guild_id>"`.
+pub def isDiscordChatAllowed(chCfg: ImChannelConfig, chatId: String, guildId: String): Bool =
+    if (chCfg.allowAll) true
+    else contains(chCfg.allowedChatIds, strTrim(chatId))
+        || (strTrim(guildId) != "" && contains(chCfg.allowedChatIds, "guild:" + strTrim(guildId)))
 
 // ---------------------------------------------------------------------------
 // Platform Parsers (Pure, Unit-Testable)
@@ -393,7 +456,54 @@ pub def parseTelegramUpdate(channelName: String, upd: Value): Option (Int, ImInb
                     },
                     None -> Nil,
                 };
-                let hasFiles = match docFiles { Nil -> false, Cons(_, _) -> true };
+                let photoFiles = match valField(msg, "photo") {
+                    Some(VArr(ps)) -> {
+                        let lastPhoto = listFold(ps, None, (_acc: Option Value, p: Value) -> Some(p));
+                        match lastPhoto {
+                            Some(p) -> {
+                                let fid = strTrim(valStr(p, "file_id", ""));
+                                if (fid != "") {
+                                    let pName = "photo_" + intToStr(if (msgId > 0) msgId else updateId) + ".jpg";
+                                    [ImPendingFile { fileId: fid, fileName: pName, mimeType: "image/jpeg", downloadUrl: "" }]
+                                } else Nil
+                            },
+                            None -> Nil,
+                        }
+                    },
+                    _ -> Nil,
+                };
+                let mediaFiles = match valField(msg, "audio") {
+                    Some(au) -> {
+                        let fid = strTrim(valStr(au, "file_id", ""));
+                        if (fid != "") {
+                            let fnm = strTrim(valStr(au, "file_name", "audio.mp3"));
+                            let mm = strTrim(valStr(au, "mime_type", mimeTypeFromName(fnm)));
+                            [ImPendingFile { fileId: fid, fileName: fnm, mimeType: mm, downloadUrl: "" }]
+                        } else Nil
+                    },
+                    None -> match valField(msg, "voice") {
+                        Some(vc) -> {
+                            let fid = strTrim(valStr(vc, "file_id", ""));
+                            if (fid != "") {
+                                let mm = strTrim(valStr(vc, "mime_type", "audio/ogg"));
+                                [ImPendingFile { fileId: fid, fileName: "voice.ogg", mimeType: mm, downloadUrl: "" }]
+                            } else Nil
+                        },
+                        None -> match valField(msg, "video") {
+                            Some(vd) -> {
+                                let fid = strTrim(valStr(vd, "file_id", ""));
+                                if (fid != "") {
+                                    let fnm = strTrim(valStr(vd, "file_name", "video.mp4"));
+                                    let mm = strTrim(valStr(vd, "mime_type", "video/mp4"));
+                                    [ImPendingFile { fileId: fid, fileName: fnm, mimeType: mm, downloadUrl: "" }]
+                                } else Nil
+                            },
+                            None -> Nil,
+                        },
+                    },
+                };
+                let allFiles = listAppend(docFiles, listAppend(photoFiles, mediaFiles));
+                let hasFiles = match allFiles { Nil -> false, Cons(_, _) -> true };
                 if (isBot || chatId == "" || (text == "" && !hasFiles)) {
                     None
                 } else {
@@ -406,7 +516,7 @@ pub def parseTelegramUpdate(channelName: String, upd: Value): Option (Int, ImInb
                         sender: sender,
                         text: text,
                         replyToken: "",
-                        files: docFiles,
+                        files: allFiles,
                     }))
                 }
             },
@@ -524,16 +634,19 @@ pub def parseSlackSocketEnvelope(channelName: String, frame: Value): (String, Op
                 Some(ev) -> {
                     let evType = valStr(ev, "type", "");
                     let botId = valStr(ev, "bot_id", "");
+                    let hasBotProfile = match valField(ev, "bot_profile") { Some(_) -> true, None -> false };
                     let subType = valStr(ev, "subtype", "");
                     let subTypeOk = subType == "" || subType == "file_share";
-                    if ((evType != "message" && evType != "app_mention") || botId != "" || !subTypeOk) {
+                    if ((evType != "message" && evType != "app_mention") || botId != "" || hasBotProfile || !subTypeOk) {
                         (envId, None)
                     } else {
                         let ch = valStr(ev, "channel", "");
+                        let chType = valStr(ev, "channel_type", "");
                         let ts = valStr(ev, "ts", "");
                         let threadTs = valStr(ev, "thread_ts", "");
                         let user = valStr(ev, "user", "user");
                         let text = strTrim(valStr(ev, "text", ""));
+                        let effThread = if (threadTs != "") threadTs else if (chType == "im") "" else ts;
                         let slackFiles = match valField(ev, "files") {
                             Some(VArr(items)) -> listRev(listFold(items, Nil, (acc: List ImPendingFile, fObj: Value) -> {
                                 let dl = strTrim(valStr(fObj, "url_private_download", valStr(fObj, "url_private", "")));
@@ -560,7 +673,7 @@ pub def parseSlackSocketEnvelope(channelName: String, frame: Value): (String, Op
                                 channelName: channelName,
                                 platform: ImPlatformSlack,
                                 chatId: ch,
-                                threadId: if (threadTs != "") threadTs else ts,
+                                threadId: effThread,
                                 messageId: if (ts != "") ts else envId,
                                 sender: user,
                                 text: text,
@@ -571,6 +684,89 @@ pub def parseSlackSocketEnvelope(channelName: String, frame: Value): (String, Op
                     }
                 },
             },
+        }
+    }
+}
+
+/// Strip leading Discord bot `@mention` (`<@botUserId>` or `<@!botUserId>`) from message text.
+pub def stripDiscordBotMention(text: String, botUserId: String): String = {
+    let t = strTrim(text);
+    let bid = strTrim(botUserId);
+    if (bid == "") {
+        t
+    } else {
+        let m1 = "<@" + bid + ">";
+        let m2 = "<@!" + bid + ">";
+        if (strStartsWith(t, m1)) strTrim(strSlice(t, strLen(m1), strLen(t)))
+        else if (strStartsWith(t, m2)) strTrim(strSlice(t, strLen(m2), strLen(t)))
+        else t
+    }
+}
+
+/// Parse a Discord Gateway `MESSAGE_CREATE` dispatch payload (`d`) into `(ImInboundMsg, guildId)`.
+/// Supports DMs, guild channels, Threads, `@mention`, and CDN file attachments; ignores bot messages.
+pub def parseDiscordMessageCreate(
+    channelName: String,
+    botUserId: String,
+    d: Value
+): Option (ImInboundMsg, String) = {
+    let (authorId, isBot, sender) = match valField(d, "author") {
+        Some(a) -> {
+            let aid = strTrim(valStr(a, "id", ""));
+            let bot = valBool(a, "bot", false);
+            let gname = strTrim(valStr(a, "global_name", ""));
+            let uname = strTrim(valStr(a, "username", ""));
+            let disp = if (gname != "") gname else if (uname != "") uname else aid;
+            (aid, bot, disp)
+        },
+        None -> ("", false, "user"),
+    };
+    let bid = strTrim(botUserId);
+    if (isBot || (bid != "" && authorId == bid)) {
+        None
+    } else {
+        let chatId = strTrim(valStr(d, "channel_id", ""));
+        let guildId = strTrim(valStr(d, "guild_id", ""));
+        let msgId = strTrim(valStr(d, "id", ""));
+        let rawContent = strTrim(valStr(d, "content", ""));
+        let text = stripDiscordBotMention(rawContent, bid);
+        let threadId = match valField(d, "thread") {
+            Some(th) -> strTrim(valStr(th, "id", "")),
+            None -> "",
+        };
+        let files = match valField(d, "attachments") {
+            Some(VArr(items)) -> listRev(listFold(items, Nil, (acc: List ImPendingFile, fObj: Value) -> {
+                let dl = strTrim(valStr(fObj, "url", valStr(fObj, "proxy_url", "")));
+                if (dl != "") {
+                    let fnm = strTrim(valStr(fObj, "filename", "attachment.bin"));
+                    let mm = strTrim(valStr(fObj, "content_type", mimeTypeFromName(fnm)));
+                    Cons(ImPendingFile {
+                        fileId: strTrim(valStr(fObj, "id", "")),
+                        fileName: fnm,
+                        mimeType: mm,
+                        downloadUrl: dl,
+                    }, acc)
+                } else {
+                    acc
+                }
+            })),
+            _ -> Nil,
+        };
+        let hasFiles = match files { Nil -> false, Cons(_, _) -> true };
+        if (chatId == "" || (text == "" && !hasFiles)) {
+            None
+        } else {
+            Some((ImInboundMsg {
+                channelName: channelName,
+                platform: ImPlatformDiscord,
+                chatId: chatId,
+                threadId: threadId,
+                messageId: msgId,
+                sender: sender,
+                text: text,
+                replyToken: "",
+                files: files,
+            }, guildId))
         }
     }
 }
@@ -748,57 +944,41 @@ pub def tryHandleImCommandInChatWithDefaultSpace(
                     None -> rawCmd,
                 };
                 if (cmd == "/help" || cmd == "/start") {
-                    Some("Loom IM commands:\n- /status — runtime & channel summary\n- /accounts — multi-account pool & quota summary\n- /spaces — list Spaces\n- /space <id> — route this chat/thread to a Space Router\n- /tasks — list open & recent tasks\n- /cancel <task_id> — cancel a running task\n- /bind <task_id|space:id> — route this chat/thread directly to a Task or Space\n- /unbind — restore routing to channel default Space\n- /handover [note] — start next Router generation\nOr send any natural language message to talk to Loom Router.")
-                } else if (cmd == "/spaces") {
-                    let sps = loadSpaces(cfg.dataDir);
-                    let names = listMap(sps, (s: SpaceConfig) -> "- `" + s.id + "` — " + s.name + (if (s.workdir != "") " (" + s.workdir + ")" else "") + (if (s.id == effDefaultSp) " [default]" else ""));
-                    Some("Spaces:\n" + strJoin(names, "\n") + "\nUse `/space <id>` to bind this chat to a Space.")
-                } else if (cmd == "/space") {
-                    match (target, args) {
-                        (Some(t), Cons(spArg, _)) -> {
-                            let sid = normalizeSpaceId(spArg);
-                            let sp = findSpace(cfg.dataDir, sid);
-                            if (sp.id != sid && sid != "main") {
-                                Some("Unknown space `" + sid + "`. Run `/spaces` to see available spaces.")
-                            } else match upsertImSpaceBinding(cfg.dataDir, t.channelName, t.chatId, t.threadId, sp.id, nowTs) {
-                                Ok(_) -> Some("Bound this chat/thread to Space `" + sp.id + "` (" + sp.name + "). Send `/unbind` to return to " + unbindDestLabel + "."),
-                                Err(e) -> Some("Bind space failed: " + e),
-                            }
-                        },
-                        _ -> Some("Usage: /space <space_id> (run `/spaces` to list spaces)"),
-                    }
+                    Some("Loom IM commands (Space `" + effDefaultSp + "`):\n- /status — runtime & channel summary\n- /accounts — multi-account pool & quota summary\n- /tasks — list tasks in Space `" + effDefaultSp + "`\n- /cancel <task_id> — cancel a running task\n- /bind <task_id> — route this chat/thread directly to a Task in Space `" + effDefaultSp + "`\n- /unbind — restore routing to " + unbindDestLabel + "\n- /handover [note] — start next Router generation\nOr send any natural language message to talk to Loom Router.")
+                } else if (cmd == "/spaces" || cmd == "/space") {
+                    Some("This IM channel is fixed to Space `" + effDefaultSp + "` (N:1 binding; dynamic `/space` switching is disabled to prevent cross-talk). Change the bound Space in Loom Settings -> IM Channels.")
                 } else if (cmd == "/bind") {
                     match (target, args) {
-                        (Some(t), Cons(arg0, _)) if (strStartsWith(arg0, "space:")) -> {
-                            let sid = normalizeSpaceId(strSlice(arg0, 6, strLen(arg0)));
-                            let sp = findSpace(cfg.dataDir, sid);
-                            match upsertImSpaceBinding(cfg.dataDir, t.channelName, t.chatId, t.threadId, sp.id, nowTs) {
-                                Ok(_) -> Some("Bound this chat/thread to Space `" + sp.id + "` (" + sp.name + "). Send `/unbind` to return to " + unbindDestLabel + "."),
-                                Err(e) -> Some("Bind failed: " + e),
-                            }
-                        },
+                        (Some(_), Cons(arg0, _)) if (strStartsWith(arg0, "space:")) ->
+                            Some("This IM channel is fixed to Space `" + effDefaultSp + "`; dynamic space bindings are disabled. Use `/bind <task_id>` or change the channel's Space in Loom Settings -> IM Channels."),
                         (Some(t), Cons(tid, _)) -> match loadTask(cfg.dataDir, tid) {
                             Err(e) -> Some("Bind failed: " + e),
-                            Ok(task) -> match upsertImBinding(cfg.dataDir, t.channelName, t.chatId, t.threadId, task.id, nowTs) {
-                                Ok(_) -> Some("Bound this chat/thread directly to Task " + task.id + " (" + task.title + "). Send `/unbind` to return to " + unbindDestLabel + "."),
-                                Err(e) -> Some("Bind failed: " + e),
+                            Ok(task) -> {
+                                let tSp = normalizeSpaceId(task.spaceId);
+                                if (!imTaskBindSpaceMatches(if (tSp == effDefaultSp) 1 else 0, 1)) {
+                                    Some("Bind failed: Task " + task.id + " belongs to Space `" + tSp + "`, but this IM channel is bound to Space `" + effDefaultSp + "`.")
+                                } else match upsertImBinding(cfg.dataDir, t.channelName, t.chatId, t.threadId, task.id, nowTs) {
+                                    Ok(_) -> Some("Bound this chat/thread directly to Task " + task.id + " (" + task.title + "). Send `/unbind` to return to " + unbindDestLabel + "."),
+                                    Err(e) -> Some("Bind failed: " + e),
+                                }
                             },
                         },
-                        _ -> Some("Usage: /bind <task_id> or /bind space:<space_id>"),
+                        _ -> Some("Usage: /bind <task_id>"),
                     }
                 } else if (cmd == "/unbind") {
                     match target {
                         Some(t) -> match removeImBinding(cfg.dataDir, t.channelName, t.chatId, t.threadId) {
                             Ok(true) -> Some("Unbound this chat/thread. Messages now return to " + unbindDestLabel + "."),
-                            Ok(false) -> Some("This chat/thread is not bound to any Task or Space."),
+                            Ok(false) -> Some("This chat/thread is not bound to any Task."),
                             Err(e) -> Some("Unbind failed: " + e),
                         },
                         None -> Some("No chat target available for /unbind."),
                     }
                 } else if (cmd == "/status") {
-                    let open = listOpenTasks(cfg.dataDir);
+                    let open = listFilter(listOpenTasks(cfg.dataDir), (t: TaskRecord) -> normalizeSpaceId(t.spaceId) == effDefaultSp);
                     let allChs = mergeSavedWeChatChannels(cfg.dataDir, cfg.imChannels);
-                    Some("Loom online | provider=" + providerKindLabel(cfg.providerKind)
+                    Some("Loom online | space=" + effDefaultSp
+                        + " | provider=" + providerKindLabel(cfg.providerKind)
                         + " | search_cli=" + (if (cfg.searchCli != "") cfg.searchCli else "auto")
                         + " | open_tasks=" + intToStr(listLen(open))
                         + " | mcp_servers=" + intToStr(listLen(cfg.mcpServers))
@@ -806,7 +986,8 @@ pub def tryHandleImCommandInChatWithDefaultSpace(
                 } else if (cmd == "/accounts") {
                     Some(formatAccountsSummary(hubAccountPool(hub), cfg, nowTs))
                 } else if (cmd == "/tasks") {
-                    Some(formatTaskBoard(listTasks(cfg.dataDir)))
+                    let spTasks = listFilter(listTasks(cfg.dataDir), (t: TaskRecord) -> normalizeSpaceId(t.spaceId) == effDefaultSp);
+                    Some(formatTaskBoard(spTasks))
                 } else if (cmd == "/cancel") {
                     match args {
                         Cons(tid, _) -> match humanCancelTaskWithHub(cfg, hub, tid, nowTs) {
@@ -817,15 +998,8 @@ pub def tryHandleImCommandInChatWithDefaultSpace(
                     }
                 } else if (cmd == "/handover") {
                     let note = if (strLen(trimmed) > strLen(rawCmd)) strTrim(strSlice(trimmed, strLen(rawCmd), strLen(trimmed))) else "";
-                    let targetSp = match target {
-                        Some(t) -> match findImBinding(cfg.dataDir, t.channelName, t.chatId, t.threadId) {
-                            Some(b) if (b.taskId == "" && b.spaceId != "") -> findSpace(cfg.dataDir, b.spaceId).id,
-                            _ -> effDefaultSp,
-                        },
-                        None -> effDefaultSp,
-                    };
-                    match manualHandoverForSpaceWithHub(cfg, hub, targetSp, note, nowTs) {
-                        Ok(rec) -> Some("Started Router (" + targetSp + ") GEN " + intToStr(rec.generation) + " (archived <= #" + intToStr(rec.compactedThrough) + ")."),
+                    match manualHandoverForSpaceWithHub(cfg, hub, effDefaultSp, note, nowTs) {
+                        Ok(rec) -> Some("Started Router (" + effDefaultSp + ") GEN " + intToStr(rec.generation) + " (archived <= #" + intToStr(rec.compactedThrough) + ")."),
                         Err(e) -> Some("Handover failed: " + e),
                     }
                 } else {
@@ -922,6 +1096,13 @@ def downloadImPendingFiles(
                     curlDownloadToFile(pf.downloadUrl, [("Authorization", "Bearer " + chCfg.botToken)], tmpPath, 60)
                 }
             },
+            ImPlatformDiscord -> {
+                if (pf.downloadUrl == "") {
+                    Err("missing discord attachment download url")
+                } else {
+                    curlDownloadToFile(pf.downloadUrl, [("User-Agent", "DiscordBot (https://loomd.dev, 0.1)")], tmpPath, 60)
+                }
+            },
             _ -> if (pf.downloadUrl != "") curlDownloadToFile(pf.downloadUrl, Nil, tmpPath, 60) else Err("no download url"),
         };
         match dlRes {
@@ -966,8 +1147,13 @@ pub def handleImInbound(
     if (text == "" && !hasFiles) {
         ImEmpty
     } else {
-        let recKey = "im:" + chCfg.name + ":" + (if (msg.messageId != "") msg.messageId else msg.chatId + ":" + text);
-        if (!recordImReceiptIfNew(imHub, recKey)) {
+        let recKey = "im:" + chCfg.name + ":" + msg.chatId + ":" + (if (msg.messageId != "") msg.messageId else text);
+        let spaceValid = isImChannelSpaceValid(cfg.dataDir, chCfg);
+        if (!imChannelBindingAllowed(chCfg.enabled, spaceValid, false)) {
+            let errMsg = "IM channel `" + chCfg.name + "` is bound to an unknown Space `" + chCfg.defaultSpace + "`";
+            updateChannelStatus(imHub, chCfg, "error", 0, errMsg);
+            ImDenied(errMsg)
+        } else if (!recordImReceiptIfNew(imHub, recKey)) {
             ImDeduped
         } else if (!isChatAllowed(chCfg, msg.chatId)) {
             let notice = "[im:" + chCfg.name + "] blocked unauthorized chat_id=" + msg.chatId + " (sender=" + msg.sender + "). Add to allowed_chat_ids or set allow_all = true.";
@@ -1001,20 +1187,18 @@ pub def handleImInbound(
                     let downloadedAtts = if (hasFiles) downloadImPendingFiles(cfg.dataDir, chCfg, msg) else Nil;
                     let bodyText = if (text != "") text else "Please inspect the attached file(s).";
 
-                    // Check direct IM chat/thread -> Task or Space binding first.
+                    // Check direct IM chat/thread -> Task binding (strictly scoped to this channel's fixed Space).
                     let imBindingOpt = findImBinding(cfg.dataDir, chCfg.name, msg.chatId, msg.threadId);
                     let boundOpenTask: Option TaskRecord = match imBindingOpt {
                         None -> None,
                         Some(binding) if (binding.taskId != "") -> match loadTask(cfg.dataDir, binding.taskId) {
-                            Ok(t) if (t.status != TaskCancelled) -> Some(t),
+                            Ok(t) if (t.status != TaskCancelled && imTaskBindSpaceMatches(if (normalizeSpaceId(t.spaceId) == channelDefaultSpace) 1 else 0, 1)) -> Some(t),
                             _ -> None,
                         },
                         _ -> None,
                     };
-                    let boundSpaceId = match imBindingOpt {
-                        Some(binding) if (binding.taskId == "" && binding.spaceId != "") -> findSpace(cfg.dataDir, binding.spaceId).id,
-                        _ -> channelDefaultSpace,
-                    };
+                    // N:1 fixed Space binding: inbound messages ALWAYS route to the channel's bound Space.
+                    let boundSpaceId = channelDefaultSpace;
                     // IM numbered quick-reply (e.g. "1" / "2", or "1,3" / "1，3" / "1 3" / "1、3" on multi-select cards)
                     // for a pending options AnswerCard on the active scope.
                     let cardScope = match boundOpenTask { Some(bt) -> bt.id, None -> "" };
@@ -1065,6 +1249,19 @@ pub def handleImInbound(
                             };
                             match boundOpenTask {
                                 Some(bt) -> {
+                                    let taskSrc = SourceIm {
+                                        channelName: chCfg.name,
+                                        platform: msg.platform,
+                                        chatId: msg.chatId,
+                                        threadId: msg.threadId,
+                                        replyToMessageId: msg.messageId,
+                                        replyToken: msg.replyToken,
+                                    };
+                                    let btWithOrigin = withTaskOrigin(bt, taskSrc, ts);
+                                    if (btWithOrigin.origin != bt.origin) {
+                                        let _ = saveTask(cfg.dataDir, btWithOrigin);
+                                        ()
+                                    };
                                     bindTaskImRoute(imHub, bt.id, target);
                                     match humanMessageTaskWithAttachments(cfg, hub, bt.id, resolvedBody, downloadedAtts, ts, asyncCh) {
                                         Ok(updatedTask) -> {
@@ -1131,7 +1328,8 @@ pub def handleImInbound(
     }
 }
 
-/// Push runtime Task completion notices (`[bg] Task t3 -> ...`) back to the originating IM chat.
+/// Push runtime Task completion notices (`[bg] Task t3 -> ...`) back to the originating IM chat
+/// using durable `TaskRecord.origin` (survives daemon restarts and hot-reloads).
 pub def notifyImTaskLine(dataDir: String, hub: RuntimeHub, imHub: ImHub, eventLine: String): Void = {
     if (strStartsWith(eventLine, "[bg] Task ")) {
         let rest = strSlice(eventLine, 10, strLen(eventLine));
@@ -1140,7 +1338,7 @@ pub def notifyImTaskLine(dataDir: String, hub: RuntimeHub, imHub: ImHub, eventLi
             None -> "",
         };
         if (tid != "") {
-            match lookupTaskImRoute(imHub, tid) {
+            match resolveTaskImReplyTarget(dataDir, imHub, tid) {
                 None -> (),
                 Some(target) -> {
                     let cfg = loadConfig(dataDir);
@@ -1277,12 +1475,15 @@ def dispatchImInboundLive(
     asyncCh: Chan String
 ): Void = {
     let liveCfg = loadConfig(dataDir);
-    let liveCh = match findImChannel(liveCfg.imChannels, fallbackCh.name) {
+    let allChs = mergeSavedWeChatChannels(dataDir, liveCfg.imChannels);
+    let liveCh = match findImChannel(allChs, fallbackCh.name) {
         Some(c) -> c,
         None -> fallbackCh,
     };
-    let _ = handleImInbound(liveCfg, hub, imHub, liveCh, msg, Some(asyncCh), true);
-    ()
+    if (liveCh.enabled) {
+        let _ = handleImInbound(liveCfg, hub, imHub, liveCh, msg, Some(asyncCh), true);
+        ()
+    }
 }
 
 def sleepImBackoff(imHub: ImHub, chCfg: ImChannelConfig, status: String, errMsg: String, backoffMs: Cell Int, doubleDelay: Bool): Void = {
@@ -1293,15 +1494,20 @@ def sleepImBackoff(imHub: ImHub, chCfg: ImChannelConfig, status: String, errMsg:
     }
 }
 
-def runImManagedLoop(imHub: ImHub, chCfg: ImChannelConfig, initStatus: String, step: (Cell Int) -> Void): Void = {
+def isImWorkerAlive(imHub: ImHub, chStop: AtomicInt): Bool =
+    atomicLoad(imHub.stopFlag) == 0 && atomicLoad(chStop) == 0
+
+def runImManagedLoop(imHub: ImHub, chCfg: ImChannelConfig, chStop: AtomicInt, initStatus: String, step: (Cell Int) -> Void): Void = {
     let backoffMs = cell 2000;
     if (initStatus != "") {
         updateChannelStatus(imHub, chCfg, initStatus, 0, "")
     };
-    while (atomicLoad(imHub.stopFlag) == 0) {
+    while (isImWorkerAlive(imHub, chStop)) {
         step(backoffMs)
     };
-    updateChannelStatus(imHub, chCfg, "stopped", 0, "")
+    if (atomicLoad(chStop) == 0) {
+        updateChannelStatus(imHub, chCfg, "stopped", 0, "")
+    }
 }
 
 def runTelegramPollLoop(
@@ -1309,13 +1515,14 @@ def runTelegramPollLoop(
     hub: RuntimeHub,
     imHub: ImHub,
     chCfg: ImChannelConfig,
+    chStop: AtomicInt,
     asyncCh: Chan String
 ): Void = {
     if (chCfg.botToken == "") {
         updateChannelStatus(imHub, chCfg, "error", 0, "missing bot_token")
     } else {
         let url = telegramApiBase(chCfg) + "/bot" + chCfg.botToken + "/getUpdates";
-        runImManagedLoop(imHub, chCfg, "polling", (backoffMs: Cell Int) -> {
+        runImManagedLoop(imHub, chCfg, chStop, "polling", (backoffMs: Cell Int) -> {
             let offset = getTgOffset(imHub, chCfg.name);
             let reqBody = jsonStringify(VObj([
                 ("offset", VInt(offset)),
@@ -1337,15 +1544,19 @@ def runTelegramPollLoop(
                                     let maxId = cell (offset - 1);
                                     forEach(updates, (u: Value) -> {
                                         let uid = valInt(u, "update_id", -1);
-                                        if (uid > @maxId) { maxId <- uid };
-                                        match parseTelegramUpdate(chCfg.name, u) {
-                                            Some((_, msg)) -> dispatchImInboundLive(dataDir, hub, imHub, chCfg, msg, asyncCh),
-                                            None -> (),
-                                        }
+                                        if (uid > @maxId) { maxId <- uid }
                                     });
                                     if (@maxId >= offset) {
                                         setTgOffset(imHub, chCfg.name, @maxId + 1)
-                                    }
+                                    };
+                                    forEach(updates, (u: Value) -> {
+                                        if (isImWorkerAlive(imHub, chStop)) {
+                                            match parseTelegramUpdate(chCfg.name, u) {
+                                                Some((_, msg)) -> dispatchImInboundLive(dataDir, hub, imHub, chCfg, msg, asyncCh),
+                                                None -> (),
+                                            }
+                                        }
+                                    })
                                 },
                                 _ -> (),
                             }
@@ -1361,12 +1572,13 @@ def runSlackSocketLoop(
     hub: RuntimeHub,
     imHub: ImHub,
     chCfg: ImChannelConfig,
+    chStop: AtomicInt,
     asyncCh: Chan String
 ): Void = {
     if (chCfg.appToken == "" || chCfg.botToken == "") {
         updateChannelStatus(imHub, chCfg, "error", 0, "missing app_token or bot_token")
     } else {
-        runImManagedLoop(imHub, chCfg, "", (backoffMs: Cell Int) -> {
+        runImManagedLoop(imHub, chCfg, chStop, "", (backoffMs: Cell Int) -> {
             updateChannelStatus(imHub, chCfg, "connecting", 0, "");
             match curlPostJson("https://slack.com/api/apps.connections.open", [("Authorization", "Bearer " + chCfg.appToken)], "{}", 15) {
                 Err(e) -> sleepImBackoff(imHub, chCfg, "retrying", e, backoffMs, true),
@@ -1389,7 +1601,7 @@ def runSlackSocketLoop(
                                         backoffMs <- 2000;
                                         updateChannelStatus(imHub, chCfg, "connected", 0, "");
                                         let connected = cell true;
-                                        while (@connected && atomicLoad(imHub.stopFlag) == 0) {
+                                        while (@connected && isImWorkerAlive(imHub, chStop)) {
                                             match wsRecv(ws) {
                                                 Ok(WsPing(p)) -> { let _ = wsSendPong(ws, p); () },
                                                 Ok(WsPong(_)) -> (),
@@ -1402,7 +1614,11 @@ def runSlackSocketLoop(
                                                             let _ = wsSendTextMasked(ws, jsonStringify(VObj([("envelope_id", VStr(envId))])));
                                                             ()
                                                         };
-                                                        if (valStr(fv, "type", "") == "disconnect") {
+                                                        let fType = valStr(fv, "type", "");
+                                                        if (fType == "hello") {
+                                                            updateChannelStatus(imHub, chCfg, "connected", 0, "")
+                                                        } else if (fType == "disconnect") {
+                                                            backoffMs <- 500;
                                                             connected <- false
                                                         } else match msgOpt {
                                                             Some(msg) -> dispatchImInboundLive(dataDir, hub, imHub, chCfg, msg, asyncCh),
@@ -1428,18 +1644,246 @@ def runSlackSocketLoop(
     }
 }
 
+def discordGatewayUrlFor(resumeUrl: String, chCfg: ImChannelConfig): String = {
+    let base0 = if (strTrim(resumeUrl) != "") strTrim(resumeUrl)
+        else if (strStartsWith(strTrim(chCfg.domain), "wss://")) strTrim(chCfg.domain)
+        else "wss://gateway.discord.gg";
+    let base = if (strContains(base0, "?")) base0 else base0 + "/?v=10&encoding=json";
+    base
+}
+
+def runDiscordGatewayLoop(
+    dataDir: String,
+    hub: RuntimeHub,
+    imHub: ImHub,
+    chCfg: ImChannelConfig,
+    chStop: AtomicInt,
+    asyncCh: Chan String
+): Void = {
+    if (chCfg.botToken == "") {
+        updateChannelStatus(imHub, chCfg, "error", 0, "missing bot_token")
+    } else {
+        let sessionIdCell = cell "";
+        let resumeUrlCell = cell "";
+        let lastSeqAtom = atomicNew(-1);
+        let botUserIdCell = cell "";
+        runImManagedLoop(imHub, chCfg, chStop, "", (backoffMs: Cell Int) -> {
+            updateChannelStatus(imHub, chCfg, "connecting", 0, "");
+            let gwUrl = discordGatewayUrlFor(@resumeUrlCell, chCfg);
+            match parseWssUrl(gwUrl) {
+                Err(e) -> sleepImBackoff(imHub, chCfg, "error", e, backoffMs, false),
+                Ok((host, port, path)) -> match tlsConnectWithTimeout(host, port, 15000) {
+                    Err(e) -> sleepImBackoff(imHub, chCfg, "retrying", "tls: " + e, backoffMs, true),
+                    Ok(tls) -> match wsUpgradeClient(tls, host, path, "") {
+                        Err(e) -> {
+                            tlsClose(tls);
+                            sleepImBackoff(imHub, chCfg, "retrying", "ws upgrade: " + e, backoffMs, true)
+                        },
+                        Ok(ws) -> {
+                            let wsMu = mvarNew(ws);
+                            let aliveFlag = atomicNew(1);
+                            let hbAcked = atomicNew(1);
+                            let hbStarted = cell false;
+                            let sendWsJson = (payload: Value) -> {
+                                let w = mvarTake(wsMu);
+                                let r = wsSendTextMasked(w, jsonStringify(payload));
+                                mvarPut(wsMu, w);
+                                r
+                            };
+                            let sendHeartbeat = () -> {
+                                let sq = atomicLoad(lastSeqAtom);
+                                let dVal = if (sq >= 0) VInt(sq) else VNull;
+                                sendWsJson(VObj([("op", VInt(1)), ("d", dVal)]))
+                            };
+                            while (atomicLoad(aliveFlag) == 1 && isImWorkerAlive(imHub, chStop)) {
+                                match wsRecv(ws) {
+                                    Ok(WsPing(p)) -> { let w = mvarTake(wsMu); let _ = wsSendPong(w, p); mvarPut(wsMu, w) },
+                                    Ok(WsPong(_)) -> (),
+                                    Ok(WsClose(code, reason)) -> {
+                                        if (code == 4004 || (code >= 4010 && code <= 4014)) {
+                                            sessionIdCell <- "";
+                                            resumeUrlCell <- "";
+                                            atomicStore(lastSeqAtom, -1);
+                                            let hint = if (code == 4004) "Discord authentication failed (4004): check bot_token"
+                                                else if (code == 4014) "Discord disallowed intent (4014): enable Message Content Intent in Discord Developer Portal"
+                                                else "Discord gateway closed (" + intToStr(code) + "): " + reason;
+                                            updateChannelStatus(imHub, chCfg, "error", 0, hint);
+                                            backoffMs <- 15000
+                                        } else if (code == 4007 || code == 4009) {
+                                            sessionIdCell <- "";
+                                            resumeUrlCell <- "";
+                                            atomicStore(lastSeqAtom, -1)
+                                        };
+                                        atomicStore(aliveFlag, 0)
+                                    },
+                                    Ok(WsText(txt)) -> match jsonParse(txt) {
+                                        Err(_) -> (),
+                                        Ok(fv) -> {
+                                            let op = valInt(fv, "op", -1);
+                                            match valField(fv, "s") {
+                                                Some(VInt(sq)) if (sq >= 0) -> atomicStore(lastSeqAtom, sq),
+                                                _ -> (),
+                                            };
+                                            if (op == 10) {
+                                                let hbMs0 = match valField(fv, "d") {
+                                                    Some(dv) -> valInt(dv, "heartbeat_interval", 41250),
+                                                    None -> 41250,
+                                                };
+                                                let hbMs = if (hbMs0 < 5000) 5000 else hbMs0;
+                                                if (!@hbStarted) {
+                                                    hbStarted <- true;
+                                                    let _ = spawn(() -> {
+                                                        while (atomicLoad(aliveFlag) == 1 && isImWorkerAlive(imHub, chStop)) {
+                                                            sleepMs(hbMs);
+                                                            if (atomicLoad(aliveFlag) == 1 && isImWorkerAlive(imHub, chStop)) {
+                                                                if (atomicLoad(hbAcked) == 0) {
+                                                                    atomicStore(aliveFlag, 0)
+                                                                } else {
+                                                                    atomicStore(hbAcked, 0);
+                                                                    match sendHeartbeat() {
+                                                                        Ok(_) -> (),
+                                                                        Err(_) -> atomicStore(aliveFlag, 0),
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                    ()
+                                                };
+                                                let curSid = @sessionIdCell;
+                                                let curSeq = atomicLoad(lastSeqAtom);
+                                                let authPayload = if (curSid != "" && curSeq >= 0) {
+                                                    VObj([
+                                                        ("op", VInt(6)),
+                                                        ("d", VObj([
+                                                            ("token", VStr(chCfg.botToken)),
+                                                            ("session_id", VStr(curSid)),
+                                                            ("seq", VInt(curSeq)),
+                                                        ])),
+                                                    ])
+                                                } else {
+                                                    // Intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15) = 37377
+                                                    VObj([
+                                                        ("op", VInt(2)),
+                                                        ("d", VObj([
+                                                            ("token", VStr(chCfg.botToken)),
+                                                            ("intents", VInt(37377)),
+                                                            ("properties", VObj([
+                                                                ("os", VStr("macos")),
+                                                                ("browser", VStr("loom")),
+                                                                ("device", VStr("loom")),
+                                                            ])),
+                                                        ])),
+                                                    ])
+                                                };
+                                                match sendWsJson(authPayload) {
+                                                    Ok(_) -> (),
+                                                    Err(e) -> {
+                                                        updateChannelStatus(imHub, chCfg, "retrying", 0, "identify/resume send: " + e);
+                                                        atomicStore(aliveFlag, 0)
+                                                    },
+                                                }
+                                            } else if (op == 1) {
+                                                let _ = sendHeartbeat();
+                                                ()
+                                            } else if (op == 11) {
+                                                atomicStore(hbAcked, 1)
+                                            } else if (op == 7) {
+                                                backoffMs <- 1000;
+                                                atomicStore(aliveFlag, 0)
+                                            } else if (op == 9) {
+                                                let resumable = match valField(fv, "d") { Some(VBool(b)) -> b, _ -> false };
+                                                if (!resumable) {
+                                                    sessionIdCell <- "";
+                                                    resumeUrlCell <- "";
+                                                    atomicStore(lastSeqAtom, -1)
+                                                };
+                                                sleepMs(2000);
+                                                atomicStore(aliveFlag, 0)
+                                            } else if (op == 0) {
+                                                let evName = strTrim(valStr(fv, "t", ""));
+                                                match valField(fv, "d") {
+                                                    None -> (),
+                                                    Some(dv) -> if (evName == "READY") {
+                                                        backoffMs <- 2000;
+                                                        let sid = strTrim(valStr(dv, "session_id", ""));
+                                                        let rurl = strTrim(valStr(dv, "resume_gateway_url", ""));
+                                                        if (sid != "") { sessionIdCell <- sid };
+                                                        if (rurl != "") { resumeUrlCell <- rurl };
+                                                        match valField(dv, "user") {
+                                                            Some(uv) -> {
+                                                                let uid = strTrim(valStr(uv, "id", ""));
+                                                                if (uid != "") { botUserIdCell <- uid }
+                                                            },
+                                                            None -> (),
+                                                        };
+                                                        updateChannelStatus(imHub, chCfg, "connected", 0, "")
+                                                    } else if (evName == "RESUMED") {
+                                                        backoffMs <- 2000;
+                                                        updateChannelStatus(imHub, chCfg, "connected", 0, "")
+                                                    } else if (evName == "MESSAGE_CREATE") {
+                                                        match parseDiscordMessageCreate(chCfg.name, @botUserIdCell, dv) {
+                                                            Some((msg, guildId)) -> {
+                                                                let liveCfg = loadConfig(dataDir);
+                                                                let liveCh = match findImChannel(liveCfg.imChannels, chCfg.name) {
+                                                                    Some(c) -> c,
+                                                                    None -> chCfg,
+                                                                };
+                                                                if (liveCh.enabled) {
+                                                                    if (!isDiscordChatAllowed(liveCh, msg.chatId, guildId)) {
+                                                                        let notice = "[im:" + liveCh.name + "] blocked unauthorized discord chat_id=" + msg.chatId + (if (guildId != "") " (guild=" + guildId + ")" else "") + " (sender=" + msg.sender + ").";
+                                                                        let _ = appendNotification(dataDir, nowMs(), "im", notice);
+                                                                        updateChannelStatus(imHub, liveCh, "", 0, "blocked chat_id=" + msg.chatId)
+                                                                    } else {
+                                                                        let effCh = if (liveCh.allowAll || contains(liveCh.allowedChatIds, msg.chatId)) liveCh
+                                                                            else ImChannelConfig { ..liveCh, allowedChatIds: Cons(msg.chatId, liveCh.allowedChatIds) };
+                                                                        let _ = handleImInbound(liveCfg, hub, imHub, effCh, msg, Some(asyncCh), true);
+                                                                        ()
+                                                                    }
+                                                                }
+                                                            },
+                                                            None -> (),
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        },
+                                    },
+                                    Err(e) -> {
+                                        updateChannelStatus(imHub, chCfg, "retrying", 0, e);
+                                        atomicStore(aliveFlag, 0)
+                                    },
+                                }
+                            };
+                            atomicStore(aliveFlag, 0);
+                            let w = mvarTake(wsMu);
+                            wsClose(w);
+                            mvarPut(wsMu, w);
+                            if (isImWorkerAlive(imHub, chStop)) {
+                                sleepMs(@backoffMs);
+                                backoffMs <- if (@backoffMs < 30000) @backoffMs * 2 else 30000
+                            }
+                        },
+                    },
+                },
+            }
+        })
+    }
+}
+
 def runWeComSocketLoop(
     dataDir: String,
     hub: RuntimeHub,
     imHub: ImHub,
     chCfg: ImChannelConfig,
+    chStop: AtomicInt,
     asyncCh: Chan String
 ): Void = {
     if (chCfg.appId == "" || chCfg.appSecret == "") {
         updateChannelStatus(imHub, chCfg, "error", 0, "missing bot_id (app_id) or secret (app_secret)")
     } else {
         let wsUrl = if (chCfg.domain != "") chCfg.domain else "wss://openws.work.weixin.qq.com/";
-        runImManagedLoop(imHub, chCfg, "", (backoffMs: Cell Int) -> {
+        runImManagedLoop(imHub, chCfg, chStop, "", (backoffMs: Cell Int) -> {
             updateChannelStatus(imHub, chCfg, "connecting", 0, "");
             match parseWssUrl(wsUrl) {
                 Err(e) -> sleepImBackoff(imHub, chCfg, "error", e, backoffMs, false),
@@ -1470,7 +1914,7 @@ def runWeComSocketLoop(
                                     registerImSink(hub, chCfg.name, sinkCh);
                                     let _ = spawn(() -> {
                                         let sDone = cell false;
-                                        while (!@sDone && atomicLoad(aliveFlag) == 1 && atomicLoad(imHub.stopFlag) == 0) {
+                                        while (!@sDone && atomicLoad(aliveFlag) == 1 && isImWorkerAlive(imHub, chStop)) {
                                             match chanRecv(sinkCh) {
                                                 None -> sDone <- true,
                                                 Some(ImSinkReq { replyToken, text, replyCh }) -> {
@@ -1491,9 +1935,9 @@ def runWeComSocketLoop(
                                     });
                                     let _ = spawn(() -> {
                                         let seq = cell 1;
-                                        while (atomicLoad(aliveFlag) == 1 && atomicLoad(imHub.stopFlag) == 0) {
+                                        while (atomicLoad(aliveFlag) == 1 && isImWorkerAlive(imHub, chStop)) {
                                             sleepMs(30000);
-                                            if (atomicLoad(aliveFlag) == 1 && atomicLoad(imHub.stopFlag) == 0) {
+                                            if (atomicLoad(aliveFlag) == 1 && isImWorkerAlive(imHub, chStop)) {
                                                 let pingJson = jsonStringify(VObj([
                                                     ("cmd", VStr("ping")),
                                                     ("headers", VObj([("req_id", VStr("ping_" + intToStr(@seq)))])),
@@ -1508,7 +1952,7 @@ def runWeComSocketLoop(
                                             }
                                         }
                                     });
-                                    while (atomicLoad(aliveFlag) == 1 && atomicLoad(imHub.stopFlag) == 0) {
+                                    while (atomicLoad(aliveFlag) == 1 && isImWorkerAlive(imHub, chStop)) {
                                         match wsRecv(ws) {
                                             Ok(WsPing(p)) -> { let w = mvarTake(wsMu); let _ = wsSendPong(w, p); mvarPut(wsMu, w) },
                                             Ok(WsPong(_)) -> (),
@@ -1554,9 +1998,10 @@ def runWeChatPollLoop(
     hub: RuntimeHub,
     imHub: ImHub,
     chCfg: ImChannelConfig,
+    chStop: AtomicInt,
     asyncCh: Chan String
 ): Void =
-    runImManagedLoop(imHub, chCfg, "", (backoffMs: Cell Int) -> {
+    runImManagedLoop(imHub, chCfg, chStop, "", (backoffMs: Cell Int) -> {
         match loadWeChatCreds(dataDir, chCfg.name) {
             None -> {
                 updateChannelStatus(imHub, chCfg, "needs_login", 0, "run `loom wechat-login` or click Connect WeChat");
@@ -1635,21 +2080,43 @@ def runWeChatPollLoop(
     })
 
 // ---------------------------------------------------------------------------
-// Lifecycle: Start / Hot-Start / Shutdown
+// Lifecycle: Start / Hot-Reload / Stop / Shutdown
 // ---------------------------------------------------------------------------
 
-def markChannelStartedIfNew(imHub: ImHub, name: String): Bool = {
-    let xs = mvarTake(imHub.startedChannelsMu);
-    if (contains(xs, name)) {
-        mvarPut(imHub.startedChannelsMu, xs);
-        false
+def registerChannelWorkerIfNew(imHub: ImHub, name: String): Option AtomicInt = {
+    let xs = mvarTake(imHub.channelWorkersMu);
+    let already = match findMap(xs, (kv: (String, AtomicInt)) -> match kv {
+        (k, _) -> if (k == name) Some(true) else None,
+    }) {
+        Some(_) -> true,
+        None -> false,
+    };
+    if (already) {
+        mvarPut(imHub.channelWorkersMu, xs);
+        None
     } else {
-        mvarPut(imHub.startedChannelsMu, Cons(name, xs));
-        true
+        let stopTok = atomicNew(0);
+        mvarPut(imHub.channelWorkersMu, Cons((name, stopTok), xs));
+        Some(stopTok)
     }
 }
 
-/// Start one channel worker thread if not already running (startup + live WeChat QR login).
+/// Stop a single IM channel's live worker thread (used on disable, edit-restart, or delete).
+pub def stopChannelWorker(imHub: ImHub, name: String, removeStats: Bool): Void = {
+    let xs = mvarTake(imHub.channelWorkersMu);
+    forEach(xs, (kv: (String, AtomicInt)) -> match kv {
+        (k, stopTok) -> if (k == name) { atomicStore(stopTok, 1) },
+    });
+    let kept = listFilter(xs, (kv: (String, AtomicInt)) -> match kv { (k, _) -> k != name });
+    mvarPut(imHub.channelWorkersMu, kept);
+    if (removeStats) {
+        let st = mvarTake(imHub.statsMu);
+        let keptSt = listFilter(st, (s: ImChannelStatus) -> s.name != name);
+        mvarPut(imHub.statsMu, keptSt)
+    }
+}
+
+/// Start one channel worker thread if not already running (startup + live QR login + UI create/update).
 pub def startChannelWorkerIfNeeded(
     dataDir: String,
     hub: RuntimeHub,
@@ -1659,28 +2126,53 @@ pub def startChannelWorkerIfNeeded(
 ): Void = {
     if (!ch.enabled) {
         updateChannelStatus(imHub, ch, "disabled", 0, "")
-    } else if (markChannelStartedIfNew(imHub, ch.name)) {
-        match ch.platform {
+    } else if (!imChannelBindingAllowed(ch.enabled, isImChannelSpaceValid(dataDir, ch), false)) {
+        updateChannelStatus(imHub, ch, "error", 0, "bound Space `" + ch.defaultSpace + "` not found")
+    } else match registerChannelWorkerIfNew(imHub, ch.name) {
+        None -> (),
+        Some(chStop) -> match ch.platform {
             ImPlatformTelegram -> {
-                let _ = spawn(() -> runTelegramPollLoop(dataDir, hub, imHub, ch, asyncCh));
+                let _ = spawn(() -> runTelegramPollLoop(dataDir, hub, imHub, ch, chStop, asyncCh));
                 ()
             },
             ImPlatformSlack -> {
-                let _ = spawn(() -> runSlackSocketLoop(dataDir, hub, imHub, ch, asyncCh));
+                let _ = spawn(() -> runSlackSocketLoop(dataDir, hub, imHub, ch, chStop, asyncCh));
+                ()
+            },
+            ImPlatformDiscord -> {
+                let _ = spawn(() -> runDiscordGatewayLoop(dataDir, hub, imHub, ch, chStop, asyncCh));
                 ()
             },
             ImPlatformWeCom -> {
-                let _ = spawn(() -> runWeComSocketLoop(dataDir, hub, imHub, ch, asyncCh));
+                let _ = spawn(() -> runWeComSocketLoop(dataDir, hub, imHub, ch, chStop, asyncCh));
                 ()
             },
             ImPlatformWeChat -> {
-                let _ = spawn(() -> runWeChatPollLoop(dataDir, hub, imHub, ch, asyncCh));
+                let _ = spawn(() -> runWeChatPollLoop(dataDir, hub, imHub, ch, chStop, asyncCh));
                 ()
             },
-            ImPlatformFeishu -> updateChannelStatus(imHub, ch, "webhook_ready", 0, ""),
-            ImPlatformWebhook -> updateChannelStatus(imHub, ch, "webhook_ready", 0, ""),
-        }
+            ImPlatformFeishu -> {
+                stopChannelWorker(imHub, ch.name, false);
+                updateChannelStatus(imHub, ch, "webhook_ready", 0, "")
+            },
+            ImPlatformWebhook -> {
+                stopChannelWorker(imHub, ch.name, false);
+                updateChannelStatus(imHub, ch, "webhook_ready", 0, "")
+            },
+        },
     }
+}
+
+/// Live-reload a single IM channel worker after create/edit/toggle.
+pub def reloadChannelWorker(
+    dataDir: String,
+    hub: RuntimeHub,
+    imHub: ImHub,
+    ch: ImChannelConfig,
+    asyncCh: Chan String
+): Void = {
+    stopChannelWorker(imHub, ch.name, false);
+    startChannelWorkerIfNeeded(dataDir, hub, imHub, ch, asyncCh)
 }
 
 /// Start background workers for all enabled pull/WebSocket IM channels configured in `cfg.imChannels`
@@ -1702,5 +2194,10 @@ pub def startImHub(
 
 /// Signal all background IM pollers and WebSocket loops to stop cleanly.
 pub def shutdownImHub(imHub: ImHub): Void = {
-    atomicStore(imHub.stopFlag, 1)
+    atomicStore(imHub.stopFlag, 1);
+    let xs = mvarTake(imHub.channelWorkersMu);
+    forEach(xs, (kv: (String, AtomicInt)) -> match kv {
+        (_, stopTok) -> atomicStore(stopTok, 1),
+    });
+    mvarPut(imHub.channelWorkersMu, Nil)
 }

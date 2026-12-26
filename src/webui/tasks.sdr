@@ -25,7 +25,9 @@ use provider.{collectImagePaths}
 use accounts.{effectiveAccounts, getStickyAccountId, isAccountAllowedForSpace, resolveRouterTarget}
 use models.{previewBestRouteForModelForSpace}
 use dev_tools.{inspectGitDiff}
-use router.{answerCardWithHub, answerCardWithHubLabels, appendRouterErrorEntryInSpace, appendRouterUserMessageInSpace, appendRouterUserMessageInSpaceWithTopics, dismissCardWithHub, formatInFlightSteerPayload, humanBatchSetTasksArchived, humanCancelTaskWithHub, humanCreateTaskInSpaceWithSlugEx, humanCreateTriggerTaskInSpaceWithSlugEx, humanDeleteTask, humanMessageTaskWithAttachments, humanSetTaskArchived, humanUpdateTaskMetaWithOptions, routerChatTurnInSpaceFromSourceEx, routerChatTurnInSpaceFromSourceWithTopics, routerSystemWakeTurnInSpaceWithSource, routerSystemWakeTurnInSpaceWithTasks, runRouterPendingTurnManagedForSpace, switchTaskModelWithHub, withdrawCardWithHub}
+use im_gateway_kernel.{imCombineSurfaceCodes, imResolveWakeSurface}
+use im_send.{findImChannel, mergeSavedWeChatChannels}
+use router.{answerCardWithHub, answerCardWithHubLabels, appendRouterErrorEntryInSpace, appendRouterUserMessageInSpace, appendRouterUserMessageInSpaceWithTopics, dismissCardWithHub, formatInFlightSteerPayloadWithSource, humanBatchSetTasksArchived, humanCancelTaskWithHub, humanCreateTaskInSpaceWithSlugEx, humanCreateTriggerTaskInSpaceWithSlugEx, humanDeleteTask, humanMessageTaskWithAttachments, humanSetTaskArchived, humanUpdateTaskMetaWithOptions, recoverTurnSourceFromSession, routerChatTurnInSpaceFromSourceEx, routerChatTurnInSpaceFromSourceWithTopics, routerSystemWakeTurnInSpaceWithSource, routerSystemWakeTurnInSpaceWithTasks, runRouterPendingTurnManagedForSpace, switchTaskModelWithHub, withdrawCardWithHub}
 use cli_worker.{loadNativeCliExecutionTrace}
 use jobs.{queryBgJobs, readBgJobLog, stopBgJob}
 use daemon.{formatDaemonEvent, runDaemonTickExWithAsync}
@@ -199,7 +201,8 @@ pub def runManagedRouterLoopForSpace(
             let liveCfg = loadConfig(dataDir);
             let hint = @nextHint;
             nextHint <- "";
-            match runRouterPendingTurnManagedForSpace(liveCfg, hub, sid, SourceInternal, hint, nowMs(), asyncCh) {
+            let recoveredSource = recoverTurnSourceFromSession(loadSession(dataDir, routerSessionIdForSpace(sid)).entries);
+            match runRouterPendingTurnManagedForSpace(liveCfg, hub, sid, recoveredSource, hint, nowMs(), asyncCh) {
                 Ok(_) -> (),
                 Err(errMsg) -> if (!isHubDraining(hub)) {
                     printLn("[router:" + sid + "] turn failed: " + errMsg);
@@ -246,7 +249,7 @@ pub def triggerAsyncRouterActorForSpaceWithTopics(
         } else {
             latestUserSeqAndTopics(loadSession(st.dataDir, routerSessionIdForSpace(sid)).entries)
         };
-        let steerPayload = formatInFlightSteerPayload(effSeq, triggerHint);
+        let steerPayload = formatInFlightSteerPayloadWithSource(effSeq, SourceInternal, triggerHint);
         if (trySteerWithImages(st.hub, routerSessionIdForSpace(sid), steerPayload, effSeq, collectImagePaths(st.dataDir, [attachments], 6))) {
             // Record this independent steered user message in the active turn's tracking set
             // without discarding earlier turn messages or erasing an active `system_wake` trigger.
@@ -265,32 +268,84 @@ pub def triggerAsyncRouterActorForSpace(st: WebState, spaceId: String, triggerHi
     triggerAsyncRouterActorForSpaceWithTopics(st, spaceId, triggerHint, 0, Nil, Nil, useAsync)
 
 
-def resolveWakeOriginSource(notices: List WakeNotice): TurnSource = {
-    let firstIm: Cell (Option WakeNotice) = cell None;
-    let mixed = cell false;
+def wakeNoticeOriginKey(n: WakeNotice): String =
+    if (strTrim(n.originChannel) != "" && strTrim(n.originChatId) != "") {
+        "im:" + strTrim(n.originChannel) + ":" + strTrim(n.originChatId) + ":" + strTrim(n.originThreadId)
+    } else {
+        "internal"
+    }
+
+/// Partition coalesced wakes by exact originating surface so concurrent completions from different
+/// channels (e.g. WebUI + Telegram, or Slack + Discord) in the same Space never mix `Current surface`.
+def partitionWakeNoticesBySurface(notices: List WakeNotice): List (List WakeNotice) = {
+    let groupsRev: Cell (List (String, List WakeNotice)) = cell Nil;
     forEach(notices, (n: WakeNotice) -> {
-        if (n.originChannel != "" && n.originChatId != "") {
-            match @firstIm {
-                None -> firstIm <- Some(n),
-                Some(prev) ->
-                    if (prev.originChannel != n.originChannel || prev.originChatId != n.originChatId || prev.originThreadId != n.originThreadId) {
-                        mixed <- true
-                    },
-            }
+        let k = wakeNoticeOriginKey(n);
+        let found = cell false;
+        let updated = listMap(@groupsRev, (g: (String, List WakeNotice)) -> match g {
+            (gk, items) ->
+                if (gk == k) {
+                    found <- true;
+                    (gk, listAppend(items, [n]))
+                } else {
+                    (gk, items)
+                },
+        });
+        if (@found) {
+            groupsRev <- updated
+        } else {
+            groupsRev <- Cons((k, [n]), updated)
         }
     });
-    if (@mixed) {
+    listMap(listRev(@groupsRev), (g: (String, List WakeNotice)) -> match g { (_, items) -> items })
+}
+
+def resolveWakeOriginSource(dataDir: String, notices: List WakeNotice): TurnSource = {
+    let keyToCode: Cell (List (String, Int)) = cell [("internal", 0)];
+    let codeToNotice: Cell (List (Int, WakeNotice)) = cell Nil;
+    let nextCode = cell 1;
+    let accCode = cell (-1);
+    forEach(notices, (n: WakeNotice) -> {
+        let k = wakeNoticeOriginKey(n);
+        let code = match findMap(@keyToCode, (kv: (String, Int)) -> match kv {
+            (ek, ec) -> if (ek == k) Some(ec) else None,
+        }) {
+            Some(c) -> c,
+            None -> {
+                let c = @nextCode;
+                nextCode <- c + 1;
+                keyToCode <- Cons((k, c), @keyToCode);
+                codeToNotice <- Cons((c, n), @codeToNotice);
+                c
+            },
+        };
+        accCode <- imCombineSurfaceCodes(@accCode, code)
+    });
+    let resolvedCode = imResolveWakeSurface(@accCode);
+    if (resolvedCode == 0) {
         SourceInternal
-    } else match @firstIm {
+    } else match findMap(@codeToNotice, (cn: (Int, WakeNotice)) -> match cn {
+        (c, n) -> if (c == resolvedCode) Some(n) else None,
+    }) {
         None -> SourceInternal,
         Some(n) -> match parseImPlatform(n.originPlatform) {
-            Some(plat) -> SourceIm {
-                channelName: n.originChannel,
-                platform: plat,
-                chatId: n.originChatId,
-                threadId: n.originThreadId,
-                replyToMessageId: n.originReplyTo,
-                replyToken: "",
+            Some(plat) -> {
+                let persistedTok = if (strTrim(n.taskId) != "") {
+                    match loadTask(dataDir, n.taskId) {
+                        Ok(t) -> strTrim(t.origin.replyToken),
+                        Err(_) -> "",
+                    }
+                } else {
+                    ""
+                };
+                SourceIm {
+                    channelName: n.originChannel,
+                    platform: plat,
+                    chatId: n.originChatId,
+                    threadId: n.originThreadId,
+                    replyToMessageId: n.originReplyTo,
+                    replyToken: persistedTok,
+                }
             },
             None -> SourceInternal,
         },
@@ -309,7 +364,8 @@ def formatCoalescedWakePrompt(notices: List WakeNotice): String = match notices 
 
 
 /// Coalescing background wake dispatcher: batches rapid concurrent Task/Trigger completions per Space
-/// into a single wake turn on that Space's Router and restores the originating IM `TurnSource`.
+/// grouped by exact originating surface (WebUI vs each IM chat/thread) and restores the originating
+/// `TurnSource` from durable `TaskRecord.origin` with zero cross-channel bleed.
 pub def enqueueCoalescedWake(st: WebState, item: WakeNotice): Void = {
     let sid = normalizeSpaceId(item.spaceId);
     let shouldSpawn = enqueueWakeNotice(st.hub, item);
@@ -324,22 +380,24 @@ pub def enqueueCoalescedWake(st: WebState, item: WakeNotice): Void = {
                 sleepMs(800);
                 withSpaceChatLock(hub, sid, () -> {
                     let batch = drainWakeNoticesForSpace(hub, sid);
-                    match batch {
-                        Nil -> (),
-                        Cons(_, _) -> {
-                            let liveCfg = loadConfig(dataDir);
-                            let src = resolveWakeOriginSource(batch);
-                            let prompt = formatCoalescedWakePrompt(batch);
-                            let wakeTaskIds = listFilter(listMap(batch, (n: WakeNotice) -> strTrim(n.taskId)), (tid: String) -> tid != "");
-                            match routerSystemWakeTurnInSpaceWithTasks(liveCfg, hub, sid, src, wakeTaskIds, prompt, nowMs(), asyncCh) {
-                                Ok(_) -> (),
-                                Err(errMsg) -> if (!isHubDraining(hub)) {
-                                    printLn("[router:" + sid + "] wake turn failed: " + errMsg);
-                                    appendRouterErrorEntryInSpace(liveCfg, hub, sid, errMsg, nowMs())
-                                },
-                            }
-                        },
-                    }
+                    forEach(partitionWakeNoticesBySurface(batch), (group: List WakeNotice) -> {
+                        match group {
+                            Nil -> (),
+                            Cons(_, _) -> {
+                                let liveCfg = loadConfig(dataDir);
+                                let src = resolveWakeOriginSource(dataDir, group);
+                                let prompt = formatCoalescedWakePrompt(group);
+                                let wakeTaskIds = listFilter(listMap(group, (n: WakeNotice) -> strTrim(n.taskId)), (tid: String) -> tid != "");
+                                match routerSystemWakeTurnInSpaceWithTasks(liveCfg, hub, sid, src, wakeTaskIds, prompt, nowMs(), asyncCh) {
+                                    Ok(_) -> (),
+                                    Err(errMsg) -> if (!isHubDraining(hub)) {
+                                        printLn("[router:" + sid + "] wake turn failed: " + errMsg);
+                                        appendRouterErrorEntryInSpace(liveCfg, hub, sid, errMsg, nowMs())
+                                    },
+                                }
+                            },
+                        }
+                    })
                 });
                 let _ = bumpHubVersion(hub);
                 if (!finishWakeRunnerForSpace(hub, sid)) {
@@ -418,7 +476,7 @@ pub def buildWakeNoticeForEvent(dataDir: String, prefix: String, line: String): 
             Ok(t) if (t.origin.channel != "" && t.origin.chatId != "") -> WakeNotice {
                 spaceId: normalizeSpaceId(t.spaceId),
                 taskId: tid,
-                notice: baseText + " [origin=im:" + t.origin.channel + " chat_id=" + t.origin.chatId
+                notice: baseText + " [origin=im:" + t.origin.channel + " (" + t.origin.platform + ") chat_id=" + t.origin.chatId
                     + (if (t.origin.threadId != "") " thread_id=" + t.origin.threadId else "") + "]",
                 originChannel: t.origin.channel,
                 originPlatform: t.origin.platform,
@@ -426,7 +484,29 @@ pub def buildWakeNoticeForEvent(dataDir: String, prefix: String, line: String): 
                 originThreadId: t.origin.threadId,
                 originReplyTo: t.origin.replyTo,
             },
-            Ok(t) -> plainWakeNotice(normalizeSpaceId(t.spaceId), tid, baseText),
+            Ok(t) -> match t.kind {
+                TriggerTask(tr) if (strTrim(tr.channel) != "" && strTrim(tr.channel) != "internal") -> {
+                    let cfg = loadConfig(dataDir);
+                    let allChs = mergeSavedWeChatChannels(dataDir, cfg.imChannels);
+                    match findImChannel(allChs, strTrim(tr.channel)) {
+                        Some(chCfg) -> match chCfg.allowedChatIds {
+                            Cons(defaultChat, _) -> WakeNotice {
+                                spaceId: normalizeSpaceId(t.spaceId),
+                                taskId: tid,
+                                notice: baseText + " [origin=im:" + chCfg.name + " (" + imPlatformLabel(chCfg.platform) + ") chat_id=" + defaultChat + "]",
+                                originChannel: chCfg.name,
+                                originPlatform: imPlatformLabel(chCfg.platform),
+                                originChatId: defaultChat,
+                                originThreadId: "",
+                                originReplyTo: "",
+                            },
+                            Nil -> plainWakeNotice(normalizeSpaceId(t.spaceId), tid, baseText + " [origin=internal]"),
+                        },
+                        None -> plainWakeNotice(normalizeSpaceId(t.spaceId), tid, baseText + " [origin=internal]"),
+                    }
+                },
+                _ -> plainWakeNotice(normalizeSpaceId(t.spaceId), tid, baseText + " [origin=internal]"),
+            },
             Err(_) -> plainWakeNotice("main", tid, baseText),
         }
     }
@@ -456,7 +536,7 @@ pub def buildWorkerMessageWakeNotice(
         WakeNotice {
             spaceId: spId,
             taskId: task.id,
-            notice: baseText + " [origin=im:" + task.origin.channel + " chat_id=" + task.origin.chatId
+            notice: baseText + " [origin=im:" + task.origin.channel + " (" + task.origin.platform + ") chat_id=" + task.origin.chatId
                 + (if (task.origin.threadId != "") " thread_id=" + task.origin.threadId else "") + "]",
             originChannel: task.origin.channel,
             originPlatform: task.origin.platform,
@@ -465,7 +545,7 @@ pub def buildWorkerMessageWakeNotice(
             originReplyTo: task.origin.replyTo,
         }
     } else {
-        plainWakeNotice(spId, task.id, baseText)
+        plainWakeNotice(spId, task.id, baseText + " [origin=internal]")
     }
 }
 
