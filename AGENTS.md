@@ -44,7 +44,7 @@
    - Keep `~/code/loom` clean on `main`. Do not edit directly in the main checkout when concurrent tasks may be running; work in an isolated `git worktree` (e.g. `git -C ~/code/loom worktree add -b <branch> <dir> origin/main`).
 2. **Rebase before landing**:
    - Always run `git fetch origin main && git rebase origin/main` before merging/pushing.
-   - Do not clobber concurrent `src/ui_assets.sdr` updates: if your change did not touch `ui/`, leave `src/ui_assets.sdr` untouched; if you touched `ui/`, rebuild `loom_ui.wasm` and re-run `python3 scripts/embed_ui.py` after rebasing.
+   - `src/ui_assets.sdr` is **gitignored** and generated at build/release time (never commit it). For backend-only checks in a fresh checkout, run `python3 scripts/embed_ui.py --stub`; before building a shippable binary or after touching `ui/`, run `python3 scripts/embed_ui.py --build` (`loom dev` also auto-generates it if missing).
 3. **Direct push for small verified changes**:
    - For small fixes and routine improvements (UI polish, bug fixes, prompt/doc updates), commit and push directly to `main` once all checks and tests pass.
 
@@ -62,8 +62,8 @@
    - `sidra.toml` (`tests/all_tests.sdr`), `ui/sidra.toml` (`tests/all_specs.sdr`), and `ios/sidra.toml` (`tests/all_ios_specs.sdr`) each compile the package graph **once** and execute matching suites in isolated parallel subprocesses (`--suite <name>`).
    - Filter suites with `LOOM_TEST_FILTER=<substr[,substr...]>` (case-insensitive substring match; e.g. `LOOM_TEST_FILTER=router` or `LOOM_TEST_FILTER=store,webui`), cap parallelism with `LOOM_TEST_JOBS=<n>`, or list suites with `--list`.
    - When adding a new `*_test.sdr` or `*_spec.sdr` suite, export `pub def main()` and register it in `all_tests.sdr` / `all_specs.sdr` / `all_ios_specs.sdr` — never append extra targets to `tests = [...]` in `sidra.toml` (which reintroduces N× redundant serial compilation).
-4. **Re-embed WebUI after `ui/` or `carafe.js` changes**:
-   - Whenever you modify `ui/` or sync `~/code/carafe/host/web/carafe.js` into `ui/build/web/host.js` (along with `ui/web/*`), rebuild `ui/build/web/loom_ui.wasm` and run `python3 scripts/embed_ui.py` so `src/ui_assets.sdr` stays in sync.
+4. **Generate/embed WebUI on build (never commit `src/ui_assets.sdr`)**:
+   - `src/ui_assets.sdr` is listed in `.gitignore` and generated at build time by `python3 scripts/embed_ui.py` (`--stub` for fast backend-only `sidra check` / `sidra test`, `--build` to compile `ui/` and embed full assets including `carafe.js` from `CARAFE_JS`, sibling `../carafe`, or the pinned Sidra package cache).
 5. **SSOT boundary & `skills/loom/SKILL.md` hygiene**:
    - Internal architecture details stay in `AGENTS.md` (single source of truth); `skills/loom/SKILL.md` stays a concise usage/ops cheat sheet (~2–3 KB) containing only stable operational entry points, config/layout pointers, and troubleshooting steps — never architecture wikis, changelogs, UI feature lists, or duplicates of `AGENTS.md` / MCP tool schemas.
    - Whenever CLI commands, top-level `loom.toml` sections, `~/.loom` layout, IM slash commands, or core runtime behavior (e.g. reload, recovery, runner semantics) change, update `skills/loom/SKILL.md` in the **same PR/commit** and run `python3 scripts/embed_skills.py` to regenerate `src/builtin_skill_assets.sdr` (byte-for-byte parity is enforced by `sidra test`).

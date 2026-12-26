@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "ui" / "build" / "web"
 WEB_DIR = ROOT / "ui" / "web"
+LOCK_FILE = ROOT / "ui" / "sidra.lock"
 OUT_FILE = ROOT / "src" / "ui_assets.sdr"
 
 
@@ -38,6 +40,8 @@ def escape_sidra_str(s: str) -> str:
 
 
 def emit_str_fn(name: str, text: str, chunk_size: int = 2048) -> str:
+    if not text:
+        return f'pub def {name}(): String = ""'
     lines = [f"pub def {name}(): String = {{", "    let b = bytesNew();"]
     for i in range(0, len(text), chunk_size):
         chunk = escape_sidra_str(text[i : i + chunk_size])
@@ -45,6 +49,132 @@ def emit_str_fn(name: str, text: str, chunk_size: int = 2048) -> str:
     lines.append("    bytesToString(b)")
     lines.append("}")
     return "\n".join(lines)
+
+
+def write_atomic(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".ui_assets.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def write_stub() -> None:
+    """Emit a fast `src/ui_assets.sdr` using checked-in `ui/web/*` shell assets for backend-only checks/tests."""
+    stub_manifest = '{"version":"stub","shell":"stub"}'
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    html = html.replace('name="loom-mode" content="standalone"', 'name="loom-mode" content="embedded"')
+    marker = """<meta name="loom-ui" content='{}' />"""
+    if marker in html:
+        html = html.replace(marker, marker.replace("{}", stub_manifest))
+    js_bridge = (WEB_DIR / "js_bridge.mjs").read_text(encoding="utf-8")
+    pair_mjs = (WEB_DIR / "pair.mjs").read_text(encoding="utf-8")
+    nodes_mjs = (WEB_DIR / "nodes.mjs").read_text(encoding="utf-8")
+    p2p_js = (WEB_DIR / "p2p.js").read_text(encoding="utf-8")
+    manifest_json = (WEB_DIR / "manifest.json").read_text(encoding="utf-8")
+    apple_icon_b64 = base64.b64encode((WEB_DIR / "apple-touch-icon.png").read_bytes()).decode("ascii")
+    icon_192_b64 = base64.b64encode((WEB_DIR / "icon-192.png").read_bytes()).decode("ascii")
+    icon_512_b64 = base64.b64encode((WEB_DIR / "icon-512.png").read_bytes()).decode("ascii")
+    parts = [
+        "// AUTO-GENERATED STUB by scripts/embed_ui.py --stub.",
+        "// Run `python3 scripts/embed_ui.py --build` before building a shippable binary.",
+        "",
+        "use std.bytes.{bytesNew, bytesPushStr, bytesToString}",
+        "",
+        'pub def uiAssetsEtag(): String = "\\"stub\\""',
+        "",
+        emit_str_fn("uiVersionJson", stub_manifest),
+        "",
+        emit_str_fn("uiIndexHtml", html, chunk_size=1024),
+        "",
+        emit_str_fn("uiIndexHtmlGzipBase64", ""),
+        "",
+        emit_str_fn("uiIndexHtmlBrotliBase64", ""),
+        "",
+        emit_str_fn("uiHostJs", ""),
+        "",
+        emit_str_fn("uiHostJsGzipBase64", ""),
+        "",
+        emit_str_fn("uiHostJsBrotliBase64", ""),
+        "",
+        emit_str_fn("uiJsBridgeMjs", js_bridge),
+        emit_str_fn("uiPairMjs", pair_mjs),
+        emit_str_fn("uiNodesMjs", nodes_mjs),
+        "",
+        emit_str_fn("uiP2pJs", p2p_js, chunk_size=2048),
+        "",
+        emit_str_fn("uiP2pJsGzipBase64", ""),
+        "",
+        emit_str_fn("uiP2pJsBrotliBase64", ""),
+        "",
+        emit_str_fn("uiGlueMjs", ""),
+        "",
+        emit_str_fn("uiGlueMjsGzipBase64", ""),
+        "",
+        emit_str_fn("uiGlueMjsBrotliBase64", ""),
+        "",
+        emit_str_fn("uiManifestJson", manifest_json, chunk_size=1024),
+        "",
+        emit_str_fn("uiAppleTouchIconBase64", apple_icon_b64, chunk_size=2048),
+        "",
+        emit_str_fn("uiIcon192Base64", icon_192_b64, chunk_size=2048),
+        "",
+        emit_str_fn("uiIcon512Base64", icon_512_b64, chunk_size=2048),
+        "",
+        emit_str_fn("uiWasmBase64", ""),
+        "",
+        emit_str_fn("uiWasmGzipBase64", ""),
+        "",
+        emit_str_fn("uiWasmBrotliBase64", ""),
+        "",
+    ]
+    out_text = "\n".join(parts)
+    write_atomic(OUT_FILE, out_text)
+    print(f"Generated stub {OUT_FILE} ({len(out_text)} bytes)")
+
+
+def resolve_carafe_js() -> Path:
+    env_override = os.environ.get("CARAFE_JS")
+    if env_override:
+        p = Path(env_override)
+        if not p.is_file():
+            raise SystemExit(f"CARAFE_JS does not exist: {p}")
+        return p
+
+    sibling = ROOT.parent / "carafe" / "host" / "web" / "carafe.js"
+    if sibling.is_file():
+        return sibling
+
+    sidra_home = Path(os.environ.get("SIDRA_HOME") or (Path.home() / ".sidra"))
+    pkg_cache = sidra_home / "cache" / "p"
+    if LOCK_FILE.is_file() and pkg_cache.is_dir():
+        lock_text = LOCK_FILE.read_text(encoding="utf-8")
+        m = re.search(
+            r'\[\[pkg\]\][\s\S]*?name\s*=\s*"carafe"[\s\S]*?sha256\s*=\s*"([0-9a-f]{12,64})"',
+            lock_text,
+        )
+        if m:
+            sha12 = m.group(1)[:12]
+            for cand in sorted(pkg_cache.glob(f"carafe-*-{sha12}/host/web/carafe.js")):
+                if cand.is_file():
+                    return cand
+
+    if pkg_cache.is_dir():
+        cands = sorted(pkg_cache.glob("carafe-*/host/web/carafe.js"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for cand in cands:
+            if cand.is_file():
+                return cand
+
+    raise SystemExit(
+        "Could not locate carafe.js. Run `(cd ui && sidra fetch)` first or set CARAFE_JS=/path/to/carafe.js."
+    )
 
 
 def publish_shell(build: bool) -> tuple[str, str]:
@@ -64,11 +194,9 @@ def publish_shell(build: bool) -> tuple[str, str]:
             if wasm.read(4) != b"\x00asm":
                 raise SystemExit("Invalid WebAssembly magic header in loom_ui.wasm")
 
-        host = Path(os.environ.get("CARAFE_JS") or ROOT.parent / "carafe/host/web/carafe.js")
-        if not build:
-            host = BUILD_DIR / "host.js"
+        host = resolve_carafe_js() if build else (BUILD_DIR / "host.js")
         if "opts?.fetchImpl" not in host.read_text(encoding="utf-8"):
-            raise SystemExit("Update Carafe first: mount IO hooks required")
+            raise SystemExit(f"Update Carafe first ({host}): mount IO hooks required")
         shutil.copyfile(host, stage / "host.js")
         files = ["index.html", "js_bridge.mjs", "nodes.mjs", "pair.mjs", "p2p.js", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
         for name in files:
@@ -143,7 +271,7 @@ def compress_brotli_map(items: dict[str, bytes]) -> tuple[dict[str, bytes], str]
         )
         res = subprocess.run([node_bin, "-e", js], input=payload.encode("utf-8"), capture_output=True, check=True)
         decoded = json.loads(res.stdout.decode("utf-8"))
-        return ({k: base64.b64decode(decoded[k]) for k in items}, f"node-zlib")
+        return ({k: base64.b64decode(decoded[k]) for k in items}, "node-zlib")
     return ({k: b"" for k in items}, "none")
 
 
@@ -151,7 +279,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--build", action="store_true", help="compile WasmGC and sync Carafe host")
     parser.add_argument("--shell-only", action="store_true", help="skip Sidra embedding for dev/CF")
+    parser.add_argument("--stub", action="store_true", help="generate minimal stub src/ui_assets.sdr for backend-only checks/tests")
     args = parser.parse_args()
+    if args.stub:
+        if args.build or args.shell_only:
+            raise SystemExit("--stub cannot be combined with --build or --shell-only")
+        write_stub()
+        return
     version, manifest = publish_shell(args.build)
     print(f"Published WebUI {version} in {BUILD_DIR}")
     if args.shell_only:
@@ -248,7 +382,7 @@ def main() -> None:
         "",
     ]
     out_text = "\n".join(parts)
-    OUT_FILE.write_text(out_text, encoding="utf-8")
+    write_atomic(OUT_FILE, out_text)
     print(
         f"Generated {OUT_FILE} ({len(out_text)} bytes; "
         f"wasm={len(wasm_bytes)} -> gz={len(wasm_gz)}, br={len(br_map['wasm'])} [{br_backend}]; "

@@ -54,11 +54,13 @@ Requires the [Sidra compiler](https://github.com/sidra-lang/sidra.sdr) (`~/.sidr
 git clone https://github.com/nameoverflow/loom.git
 cd loom
 sidra fetch
+(cd ui && sidra fetch)
+MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build
 MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
 ./build/loom init && ./build/loom serve
 ```
 
-> Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` on macOS so Mach-O `minos` stays compatible with macOS 14+.
+> Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` on macOS so Mach-O `minos` stays compatible with macOS 14+. `src/ui_assets.sdr` is generated at build time (gitignored); for backend-only `sidra check` / `sidra test`, you can generate a fast placeholder with `python3 scripts/embed_ui.py --stub`.
 
 ### Linux (`x86_64` / `arm64`)
 
@@ -66,6 +68,8 @@ MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
 git clone https://github.com/nameoverflow/loom.git
 cd loom
 sidra fetch
+(cd ui && sidra fetch)
+python3 scripts/embed_ui.py --build
 sidra build --release -o build/loom
 ./build/loom init && ./build/loom serve
 ```

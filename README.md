@@ -1,110 +1,86 @@
 # Loom
 
-**Stop babysitting coding agents.** Run your local CLI agent fleet in parallel from **one native binary** — zero Docker, zero Electron, zero Node.js runtime, zero telemetry. Isolated account profiles, a blind-fill secret vault agents can never read in plaintext, and end-to-end encrypted mobile & chat approval cards.
-
-[INSTALL.md](INSTALL.md) · [llms.txt](llms.txt) · [Architecture](AGENTS.md) · [loomd.dev](https://loomd.dev) · [Web App](https://app.loomd.dev)
+Loom is a local task runner and web UI for Claude Code, Codex, Gemini, and other coding CLIs. It ships as a single ~15 MB binary, stores everything as plain files under `~/.loom`, and lets you run workers in parallel from your laptop, phone, or chat apps.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nameoverflow/loom/main/install.sh | sh
 loom init && loom serve
 ```
 
-<sub>macOS Apple Silicon &amp; Linux x86_64 / arm64 (SHA-256 verified). Preview without changes via <code>sh -s -- --dry-run</code>. Windows desktop builds ship as <code>Loom-windows-x86_64.exe</code>. If no tagged release is live yet, see <a href="INSTALL.md#build-from-source">Build from source</a>.</sub>
+Prebuilt binaries target macOS (Apple Silicon) and Linux (`x86_64`, `arm64`), plus a Windows desktop executable. Pass `sh -s -- --dry-run` to inspect what the script would download first. Full setup and source build steps are in [INSTALL.md](INSTALL.md). There is also a short summary for agents in [llms.txt](llms.txt).
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="Loom live workspace demo: parallel CLI workers, Topics, Tasks, and Vault blind-fill approval cards" width="100%">
+  <img src="docs/assets/demo.gif" alt="Loom running parallel tasks with inline approval and vault cards" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/desktop-dark.png" alt="Loom desktop WebUI (dark theme)" width="49%">
-  <img src="docs/assets/desktop-light.png" alt="Loom desktop WebUI (light theme)" width="49%">
+  <img src="docs/assets/desktop-dark.png" alt="Loom web UI in dark mode" width="49%">
+  <img src="docs/assets/desktop-light.png" alt="Loom web UI in light mode" width="49%">
 </p>
 
----
+## How it works
 
-## Why Loom
+You talk to one running thread instead of opening a new chat or terminal tab for each task. Loom starts isolated background workers using the CLIs you already have installed, groups related runs into Topics and Tasks, and asks for input with an inline card when a decision is needed.
 
-Most multi-agent setups force you to either stare at five terminal tabs or run an Electron/Node stack that reads your host credentials and phones home by default. Loom takes a smaller, stricter path:
+There is no database or container stack. Memory, transcripts, tasks, topics, cards, and skills all sit as Markdown, JSON, or JSONL files under `~/.loom` (override with `loom --data <dir>`).
 
-- **One continuous thread, parallel isolated workers.** Drop a bug fix, refactor, or review request anytime. Loom dispatches isolated background workers across your local CLIs, tracks them under **Topics** and **Tasks**, and only surfaces a decision card when your judgment is actually required.
-- **One native binary, plain local files.** Built in pure Sidra with an embedded 120Hz Carafe WasmGC WebUI (`~15 MB` macOS arm64 release binary, including UI assets and starter skills). Memory, transcripts, tasks, and skills live as plain Markdown/JSON/JSONL under `~/.loom` — grep, back up, or edit them with any editor.
-- **Approve from your pocket, zero cloud relay.** Keep Loom bound to `127.0.0.1` and pair [app.loomd.dev](https://app.loomd.dev) or the native iOS/macOS app over end-to-end encrypted WebRTC/QUIC (`loom pair`). Or steer tasks from personal WeChat, Telegram, Slack, Feishu/Lark, and WeCom using zero-token slash commands (`/status`, `/tasks`, `/cancel`, `/bind`).
+## Accounts and secrets
 
-## Security & Privacy Commitments
+Loom does not include any telemetry or analytics SDKs. Outgoing network traffic only goes to the model backends, chat integrations, or signaling server you configure.
 
-Every claim below is verifiable directly in `src/` and `ui/src/`:
+By default, each configured account gets its own isolated `HOME` directory under `~/.loom/homes/`. Loom does not read your host `~/.claude.json`, `~/.codex/auth.json`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` unless you explicitly opt in with `machine = true`.
 
-1. **Zero telemetry.** Loom contains zero analytics SDKs, crash-reporting beacons, or tracking endpoints (no PostHog, Sentry, Mixpanel, Amplitude, or gtag). Nothing leaves your machine unless you explicitly configure a model backend, chat channel, or remote signaling URL.
-2. **Strict `HOME` & credential isolation.** Non-`machine` accounts run under isolated directories inside `~/.loom/homes/` and never implicitly read your host credentials (`~/.claude.json`, `~/.codex/auth.json`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`):
-   - **Claude Code:** injects a `no-keychain` `security` stub on macOS (returns exit `44` on `"Claude Code"` lookups), sets `CLAUDE_CODE_CERT_STORE=bundled`, and reclaims `.credentials.json` into the isolated profile.
-   - **Codex:** sets `SSL_CERT_FILE=/etc/ssl/cert.pem` inside its isolated profile.
-   - **OpenCode:** isolates `HOME` and `XDG_DATA_HOME=<home>/opencode/.local/share` with `--standalone`.
-   - **DeepSeek Harness (`dsh`):** isolates `HOME`, `DSH_HOME`, and `DSH_AGENTS_HOME`.
-   - **Antigravity (`agy`):** forces `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so OAuth tokens stay inside `<isolatedHome>/.gemini`.
-   - **API accounts (`openai` / `anthropic`):** non-`machine` profiles never inherit host env keys; host credentials are only borrowed when you explicitly set `machine = true`.
-3. **Blind-fill Vault (zero plaintext to agents).** Pluggable `SecretProvider` backends support an encrypted `local` vault (`AES-256-GCM` with 256-bit key in macOS Keychain or `0600` keyfile fallback and CSPRNG 96-bit nonces), `bitwarden`, and `command`. Agents only see `SecretMeta` (`id`, `provider`, `label`, `fields`, `allowed_hosts`, `has_totp`). Secret values live in an opaque `SecretValue` wrapper that intentionally omits `Show`, `Encode`, and `ToVal`, and are unwrapped host-side only after enforcing `allowed_hosts`. Cross-host HTTP redirects strip injected credentials automatically.
+- **Claude Code:** uses a `no-keychain` `security` stub on macOS so isolated profiles cannot read host Keychain entries, and pins `CLAUDE_CODE_CERT_STORE=bundled`.
+- **Codex:** pins `SSL_CERT_FILE=/etc/ssl/cert.pem` inside its isolated profile.
+- **OpenCode:** isolates `XDG_DATA_HOME` and runs with `--standalone`.
+- **DeepSeek Harness (`dsh`):** isolates `DSH_HOME` and `DSH_AGENTS_HOME`.
+- **Antigravity (`agy`):** sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so OAuth tokens stay inside the isolated directory.
 
-## Objective Comparison
+For API tokens and passwords that workers need at runtime, Loom has a built-in vault supporting an encrypted local store (`AES-256-GCM`, key in macOS Keychain or a `0600` keyfile), `bitwarden`, and `command` providers. Agents only receive metadata (`id`, `label`, `fields`, `allowed_hosts`, `has_totp`). Values stay inside an opaque host-side type and are injected only when the destination matches `allowed_hosts`.
 
-| Capability | Loom | t3code | Orca | Alma | agent-autoloop |
-| --- | --- | --- | --- | --- | --- |
-| **Runtime footprint** | Single native binary (~15 MB, embedded WasmGC UI) | Electron / Node app | Multi-agent IDE / desktop app | Go + Node sidecar + native apps | TypeScript / Node daemon |
-| **Docker required** | No | No | No | No | No |
-| **Default telemetry** | None (0 analytics SDKs) | Had opt-out PostHog (removed host-ID read in v0.1.12) | — | — | None |
-| **Host credential isolation** | Isolated `HOME` + `no-keychain` stub; opt-in `machine = true` | Reads local CLI state | — | — | Delegates to local CLI |
-| **Blind-fill secret Vault** | Built-in (`AES-256-GCM`, `bitwarden`, `command`) | No | No | No | No |
-| **E2EE remote / mobile + IM cards** | WebRTC/QUIC E2EE + iOS/macOS + WeChat/TG/Slack/Feishu/WeCom | Desktop-focused | Desktop-focused | Native apps + relay server | Feishu/DingTalk/WeCom/Slack/Discord cards |
-| **Formal verification** | Z3 `sidra verify` (139 obligations) + 11 protocol proofs | None | None | None | None |
+## Remote access
 
-<sub>Comparison reflects publicly documented defaults and architectures as of December 2026. Blank cells (`—`) indicate details not independently verified.</sub>
+You can leave `loom serve` bound to `127.0.0.1` without opening ports. Running `loom pair` prints a single-use invite valid for 5 minutes that connects [app.loomd.dev](https://app.loomd.dev) or the native iOS/macOS app over end-to-end encrypted WebRTC/QUIC. Revoke a device anytime with `loom devices revoke <id>`.
 
-## Supported Agent Backends
+Loom also connects to personal WeChat (`loom wechat-login`, QR scan, no public IP needed), Telegram, Slack, Feishu/Lark, WeCom, and plain webhooks. Slash commands (`/status`, `/tasks`, `/cancel`, `/bind`, `/handover`) run directly without calling a model.
 
-Run any combination side by side — for example, implement with `cli:claude` and cross-review with `cli:codex`.
+## Supported CLIs
 
-| Backend ID | Agent / CLI | Notes |
-| --- | --- | --- |
-| `cli:claude` | Claude Code | Isolated `HOME`, macOS `no-keychain` stub, bundled certs |
-| `cli:codex` | OpenAI Codex CLI | Isolated `HOME`, `SSL_CERT_FILE` pinned |
-| `cli:agy` | Antigravity (Gemini) | Isolated `HOME`, file-backed token storage |
-| `cli:pi` | Pi | Isolated profile under `<home>/pi/` |
-| `cli:grok` | Grok CLI | Local CLI worker integration |
-| `cli:opencode` | OpenCode 2.x / Go | `--standalone`, device-code OAuth or API key |
-| `cli:dsh` | DeepSeek Harness | Native ACP v1 JSON-RPC stdio (`dsh --profile acp`) |
-| `anthropic` / `openai` | Direct API providers | Optional primary backend or pay-per-use fallback |
+| Backend | Tool |
+| --- | --- |
+| `cli:claude` | Claude Code |
+| `cli:codex` | OpenAI Codex CLI |
+| `cli:agy` | Antigravity (Gemini) |
+| `cli:pi` | Pi |
+| `cli:grok` | Grok CLI |
+| `cli:opencode` | OpenCode 2.x / Go |
+| `cli:dsh` | DeepSeek Harness (ACP v1) |
+| `anthropic`, `openai` | Direct API providers (primary or fallback) |
 
-*Loom invokes your locally installed agent CLIs directly. Check each provider's terms of service for your usage.*
+You invoke your own local CLIs, so each provider's terms of service still apply.
 
-## 30-Second Quickstart
+## Quickstart
 
 ```sh
-# 1. Install (or inspect first with --dry-run)
-curl -fsSL https://raw.githubusercontent.com/nameoverflow/loom/main/install.sh | sh
-
-# 2. Detect installed CLIs and start http://127.0.0.1:7420
-loom init && loom serve
-
-# 3. Optional: keep running as a macOS LaunchAgent
-loom service install
-
-# 4. Optional: pair a trusted browser or iPhone over E2EE WebRTC/QUIC
-loom pair
+loom init && loom serve      # detect installed CLIs and open http://127.0.0.1:7420
+loom service install         # optional on macOS: run under launchd
+loom pair                    # optional: pair a browser or phone
 ```
 
-Minimal `~/.loom/loom.toml`:
+A minimal `~/.loom/loom.toml` looks like this:
 
 ```toml
-provider = "claude"                   # claude | codex | agy | pi | grok | opencode | dsh | anthropic | openai
-default_worker_backend = "cli:claude" # or cli:codex, cli:agy, cli:pi, cli:grok, cli:opencode, cli:dsh
+provider = "claude"
+default_worker_backend = "cli:claude"
 
 [remote]
 enabled = true
-signal_url = "wss://signal.loomd.dev/v1/ws" # or self-host via cf-signal/
+signal_url = "wss://signal.loomd.dev/v1/ws"
 
 [[accounts]]
 id = "claude_work"
 provider = "claude"
-home = "homes/claude-work"            # isolated profile under ~/.loom/homes/
+home = "homes/claude-work"
 
 [[accounts]]
 id = "codex_review"
@@ -112,56 +88,54 @@ provider = "codex"
 home = "homes/codex-review"
 ```
 
-### Common commands
+Common commands:
 
-| Command | Description |
-| --- | --- |
-| `loom init [--provider <p>] [--no-remote]` | Auto-detect local CLIs / API keys and write minimal `loom.toml` |
-| `loom serve [--host 127.0.0.1] [--port 7420]` | Start the embedded WebUI, API, IM adapters, and trigger daemon |
-| `loom pair [cancel]` / `loom devices [list \| revoke <id>]` | Manage single-use 5-minute E2EE device invites and paired nodes |
-| `loom chat [message]` | Talk to the continuous Router from the terminal |
-| `loom tasks` / `loom show <id>` / `loom send <id> <msg>` | Inspect tasks, read transcripts, or send follow-ups |
-| `loom accounts [--refresh]` / `loom account-login <id>` | Check quotas or sign into an isolated profile |
-| `loom vault list \| test \| local <list\|set\|delete>` | Inspect secret metadata or manage the AES-256-GCM local vault |
-| `loom wechat-login [name]` | Bind personal WeChat via QR scan (no public IP required) |
-| `loom service install \| status \| uninstall` | Manage the macOS `launchd` background service |
+- `loom chat [message]` talks to the router from your terminal.
+- `loom tasks`, `loom show <id>`, and `loom send <id> <msg>` inspect or follow up on tasks.
+- `loom accounts [--refresh]` and `loom account-login <id>` manage isolated profiles.
+- `loom vault list` and `loom vault local <list|set|delete>` manage vault entries.
+- `loom wechat-login [name]` pairs personal WeChat by QR code.
+- `loom devices list` and `loom devices revoke <id>` manage paired devices.
 
-## Verification & Plain-File Layout
-
-Everything in Loom is auditable as flat files under `~/.loom` (override with `loom --data <dir>`):
+## Data layout
 
 ```text
 ~/.loom/
-├── loom.toml              # Configuration
-├── WORKSPACE_MEMORY.md    # Shared persistent memory (plain Markdown)
-├── spaces.json            # Optional Spaces registry (+ spaces/<id>/MEMORY.md)
-├── sessions/*.jsonl       # Append-only conversation and task transcripts
-├── tasks/*.json           # Task records, triggers, and schedules
-├── topics/*.json          # Topic threads, anchored summaries, and open items
-├── cards.json             # Decision & Vault blind-fill cards
-├── skills/<id>/SKILL.md   # Local Markdown skills (hot-reloaded every turn)
-├── homes/                 # Isolated per-account CLI profiles
-├── workspaces/            # Per-task working directories
-├── artifacts/             # Attachments and oversized tool outputs
-└── jobs/                  # Persistent background shell job logs
+├── loom.toml              # config
+├── WORKSPACE_MEMORY.md    # shared notes (Markdown)
+├── spaces.json            # optional spaces registry
+├── sessions/*.jsonl       # conversation and task logs
+├── tasks/*.json           # task records and schedules
+├── topics/*.json          # topic threads and open items
+├── cards.json             # pending decision and vault cards
+├── skills/<id>/SKILL.md   # local Markdown skills
+├── homes/                 # isolated per-account CLI profiles
+├── workspaces/            # per-task working directories
+├── artifacts/             # attachments and large tool outputs
+└── jobs/                  # background shell job logs
 ```
 
-Critical invariants are checked with Z3 via `sidra verify` (all reproducible from a clean checkout):
+## Build from source
 
-- **Backend (`src/main.sdr`):** 64 functions, 100 obligations proved
-- **WebUI (`ui/src/web_entry.sdr`):** 40 functions, 39 obligations proved
-- **Protocol harnesses (`tests/verify_*_protocol.sdr`):** 11 / 11 bounded model-checking specs proved (including ACP handshake, steer queue, orphan reaper, router binding, task lifecycle, handover window/digest, topic open items/read seq, account auth, and vault access)
+Requires the [Sidra compiler](https://github.com/sidra-lang/sidra.sdr) and OpenSSL 3.6+. The embedded WebUI file (`src/ui_assets.sdr`) is generated at build time and ignored by git.
 
-## Architecture & Links
+```sh
+git clone https://github.com/nameoverflow/loom.git
+cd loom
+sidra fetch
+(cd ui && sidra fetch)
+MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
+```
 
-Loom is built in pure [Sidra](https://github.com/sidra-lang/sidra.sdr) with an embedded 120Hz [Carafe](https://github.com/sidra-lang/carafe) WasmGC WebUI (`ui/`) and native Apple/Windows clients (`ios/`, `windows/`).
+On Linux, omit `MACOSX_DEPLOYMENT_TARGET=14.0`. For backend-only checks without building the WebUI, run `python3 scripts/embed_ui.py --stub` instead of `--build`.
 
-- [INSTALL.md](INSTALL.md) — One-line install, source builds, LaunchAgent / systemd, and E2EE pairing
-- [llms.txt](llms.txt) — Concise agent-readable overview and setup checklist
-- [AGENTS.md](AGENTS.md) — Internal architecture, invariants, and verification commands
-- [cf-signal/README.md](cf-signal/README.md) — Self-hosting the optional WebRTC signaling worker
-- [deploy/loom-relay/](deploy/loom-relay/) — Self-hosting the optional encrypted dumb relay
+## Notes
+
+Loom is written in [Sidra](https://github.com/sidra-lang/sidra.sdr) with a [Carafe](https://github.com/sidra-lang/carafe) WasmGC web UI, and several core state machines are checked with Z3 via `sidra verify` (64 backend functions / 100 obligations, 40 UI functions / 39 obligations, and 11 protocol specs under `tests/verify_*_protocol.sdr`).
+
+More docs: [INSTALL.md](INSTALL.md), [AGENTS.md](AGENTS.md), [cf-signal/README.md](cf-signal/README.md), [deploy/loom-relay/](deploy/loom-relay/).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
