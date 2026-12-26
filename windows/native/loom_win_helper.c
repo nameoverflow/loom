@@ -592,6 +592,7 @@ int32_t loom_apple_tz_offset_min(void) {
 void loom_ios_install_lifecycle_observers(void) {}
 void loom_ios_begin_background_flush(int32_t maxMs) { (void)maxMs; }
 void loom_ios_end_background_flush(void) {}
+int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) { (void)url_c; (void)scheme_c; return -1; }
 
 int32_t loom_ios_touch_file(const char *path) {
     if (!path || !*path) return -1;
