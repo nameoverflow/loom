@@ -1,6 +1,6 @@
 # Loom
 
-**One continuous mind for your agent fleet.**
+**Be the admiral of your agent fleet.**
 
 Stop juggling ten terminal tabs for Claude Code, Codex, and Gemini. Loom runs them in parallel from a single binary, keeps secrets out of model context, and lets you steer everything from your browser, iPhone, or chat apps over end-to-end encrypted connections.
 
