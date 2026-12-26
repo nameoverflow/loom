@@ -5100,7 +5100,7 @@ static CGFloat loom_qc_run_doc_pass(
     CGFloat codeScale,
     BOOL paint
 ) {
-    CGFloat blockGap = 12.0;
+    CGFloat blockGap = 13.0;
     BOOL lead = [docDict[@"lead"] respondsToSelector:@selector(boolValue)] && [docDict[@"lead"] boolValue];
     BOOL trail = [docDict[@"trail"] respondsToSelector:@selector(boolValue)] && [docDict[@"trail"] boolValue];
     NSArray *blocks = [docDict[@"blocks"] isKindOfClass:[NSArray class]] ? docDict[@"blocks"] : @[];
@@ -5431,7 +5431,9 @@ static CGFloat loom_qc_run_doc_pass(
 int32_t loom_ios_render_quote_card_png(
     const char *doc_json_c,
     const char *brand_label_c,
-    const char *meta_label_c,
+    const char *slogan_label_c,
+    const char *domain_label_c,
+    const char *date_label_c,
     int32_t card_width,
     int32_t pad_x,
     int32_t pad_top,
@@ -5468,6 +5470,7 @@ int32_t loom_ios_render_quote_card_png(
     uint32_t brand_fg_rgba,
     uint32_t shuttle_accent_rgba,
     uint32_t meta_fg_rgba,
+    uint32_t date_fg_rgba,
     int32_t hl_pad_x,
     int32_t hl_radius,
     int32_t hl_inset_y,
@@ -5495,7 +5498,9 @@ int32_t loom_ios_render_quote_card_png(
         id parsed = jsonData ? [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil] : nil;
         NSDictionary *docDict = [parsed isKindOfClass:[NSDictionary class]] ? (NSDictionary *)parsed : @{};
         NSString *brandStr = brand_label_c ? [NSString stringWithUTF8String:brand_label_c] : @"Loom";
-        NSString *metaStr = meta_label_c ? [NSString stringWithUTF8String:meta_label_c] : @"";
+        NSString *sloganStr = slogan_label_c ? [NSString stringWithUTF8String:slogan_label_c] : @"Be the admiral of your agent fleet.";
+        NSString *domainStr = domain_label_c ? [NSString stringWithUTF8String:domain_label_c] : @"loomd.dev";
+        NSString *dateStr = date_label_c ? [NSString stringWithUTF8String:date_label_c] : @"";
 
         CGFloat W = (CGFloat)(card_width > 0 ? card_width : 440);
         CGFloat pX = (CGFloat)(pad_x >= 0 ? pad_x : 32);
@@ -5532,6 +5537,8 @@ int32_t loom_ios_render_quote_card_png(
         UIColor *brandFg = loom_uicolor_from_rgba(brand_fg_rgba);
         UIColor *shuttleAccent = loom_uicolor_from_rgba(shuttle_accent_rgba);
         UIColor *metaFg = loom_uicolor_from_rgba(meta_fg_rgba);
+        UIColor *dateFg = loom_uicolor_from_rgba(date_fg_rgba);
+        (void)dividerCol;
         (void)hl_pad_x; (void)hl_radius; (void)hl_inset_y;
         int32_t selWt = sel_weight >= 400 ? sel_weight : 500;
         NSString *proseStack = (prose_font_stack_c && prose_font_stack_c[0] != '\0')
@@ -5549,7 +5556,7 @@ int32_t loom_ios_render_quote_card_png(
             proseStack, proseScale, codeStack, codeScale, NO
         );
         CGFloat bodyH = MAX(20.0, ceil(bodyH0));
-        CGFloat H = pT + bodyH + fGap + 1.0 + fH + pB;
+        CGFloat H = pT + bodyH + fGap + fH + pB;
 
         UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
         fmt.scale = sc;
@@ -5575,15 +5582,14 @@ int32_t loom_ios_render_quote_card_png(
                 proseStack, proseScale, codeStack, codeScale, YES
             );
 
-            // Hairline footer divider
-            CGFloat divY = pT + bodyH + fGap;
-            [dividerCol setFill];
-            CGContextFillRect(ctx, CGRectMake(pX, divY, contentW, 1.0));
+            // Borderless two-row editorial brand footer (zero divider line)
+            CGFloat fTopY = pT + bodyH + fGap;
+            CGFloat fRow1Y = fTopY + 10.0;
+            CGFloat fRow2Y = fTopY + 28.0;
 
-            // Footer left: flat Loom Shuttle vector mark + "Loom"
-            CGFloat fMidY = divY + 1.0 + fH * 0.5 + 2.0;
+            // Left: flat Loom Shuttle vector mark + "Loom" + official slogan
             CGFloat ox = pX;
-            CGFloat oy = fMidY - 8.0;
+            CGFloat oy = fRow1Y - 8.0;
             [borderCol setFill];
             CGContextFillRect(ctx, CGRectMake(ox + 6.4, oy + 2.0, 1.0, 12.4));
             CGContextFillRect(ctx, CGRectMake(ox + 14.6, oy + 2.0, 1.0, 12.4));
@@ -5601,17 +5607,36 @@ int32_t loom_ios_render_quote_card_png(
                 NSForegroundColorAttributeName: brandFg,
             };
             CGSize brandSize = [brandStr sizeWithAttributes:brandAttrs];
-            [brandStr drawAtPoint:CGPointMake(pX + 29.0, fMidY - brandSize.height * 0.5) withAttributes:brandAttrs];
+            [brandStr drawAtPoint:CGPointMake(pX + 29.0, fRow1Y - brandSize.height * 0.5) withAttributes:brandAttrs];
 
-            // Footer right: faint date / optional topic metadata
-            if (metaStr.length > 0) {
-                UIFont *metaFont = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
-                NSDictionary *metaAttrs = @{
-                    NSFontAttributeName: metaFont,
+            if (sloganStr.length > 0) {
+                UIFont *sloganFont = [UIFont systemFontOfSize:10.5 weight:UIFontWeightRegular];
+                NSDictionary *sloganAttrs = @{
+                    NSFontAttributeName: sloganFont,
                     NSForegroundColorAttributeName: metaFg,
                 };
-                CGSize metaSize = [metaStr sizeWithAttributes:metaAttrs];
-                [metaStr drawAtPoint:CGPointMake(W - pX - metaSize.width, fMidY - metaSize.height * 0.5) withAttributes:metaAttrs];
+                CGSize sloganSize = [sloganStr sizeWithAttributes:sloganAttrs];
+                [sloganStr drawAtPoint:CGPointMake(pX, fRow2Y - sloganSize.height * 0.5) withAttributes:sloganAttrs];
+            }
+
+            // Right: loomd.dev + fainter date
+            if (domainStr.length > 0) {
+                UIFont *domainFont = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
+                NSDictionary *domainAttrs = @{
+                    NSFontAttributeName: domainFont,
+                    NSForegroundColorAttributeName: metaFg,
+                };
+                CGSize domainSize = [domainStr sizeWithAttributes:domainAttrs];
+                [domainStr drawAtPoint:CGPointMake(W - pX - domainSize.width, fRow1Y - domainSize.height * 0.5) withAttributes:domainAttrs];
+            }
+            if (dateStr.length > 0) {
+                UIFont *dateFont = [UIFont systemFontOfSize:10.5 weight:UIFontWeightRegular];
+                NSDictionary *dateAttrs = @{
+                    NSFontAttributeName: dateFont,
+                    NSForegroundColorAttributeName: dateFg,
+                };
+                CGSize dateSize = [dateStr sizeWithAttributes:dateAttrs];
+                [dateStr drawAtPoint:CGPointMake(W - pX - dateSize.width, fRow2Y - dateSize.height * 0.5) withAttributes:dateAttrs];
             }
         }];
 
@@ -5626,7 +5651,7 @@ int32_t loom_ios_render_quote_card_png(
     }
 #else
     (void)doc_json_c;
-    (void)brand_label_c; (void)meta_label_c;
+    (void)brand_label_c; (void)slogan_label_c; (void)domain_label_c; (void)date_label_c;
     (void)card_width; (void)pad_x; (void)pad_top; (void)pad_bot;
     (void)footer_gap; (void)footer_h; (void)radius;
     (void)font_size; (void)line_height; (void)table_font_size; (void)table_line_height; (void)scale;
@@ -5635,7 +5660,7 @@ int32_t loom_ios_render_quote_card_png(
     (void)code_bg_rgba; (void)code_fg_rgba; (void)muted_code_bg_rgba; (void)muted_code_fg_rgba;
     (void)table_header_bg_rgba; (void)table_border_rgba; (void)quote_bar_rgba;
     (void)brand_bg_rgba; (void)brand_inner_rgba; (void)brand_fg_rgba; (void)shuttle_accent_rgba;
-    (void)meta_fg_rgba;
+    (void)meta_fg_rgba; (void)date_fg_rgba;
     (void)hl_pad_x; (void)hl_radius; (void)hl_inset_y; (void)sel_weight;
     (void)prose_font_stack_c; (void)prose_scale_pct; (void)code_font_stack_c; (void)code_scale_pct;
     (void)out_path_c;
