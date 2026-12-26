@@ -4176,6 +4176,260 @@ int32_t loom_ios_share_file(
 #endif
 }
 
+static UIColor *loom_uicolor_from_rgba(uint32_t rgba) {
+    CGFloat r = ((rgba >> 24) & 0xFF) / 255.0;
+    CGFloat g = ((rgba >> 16) & 0xFF) / 255.0;
+    CGFloat b = ((rgba >> 8) & 0xFF) / 255.0;
+    CGFloat a = (rgba & 0xFF) / 255.0;
+    return [UIColor colorWithRed:r green:g blue:b alpha:a];
+}
+
+int32_t loom_ios_copy_image_to_pasteboard(
+    const char *file_path_c,
+    uint8_t **out_err,
+    int32_t *out_err_len
+) {
+    if (out_err) *out_err = NULL;
+    if (out_err_len) *out_err_len = 0;
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        if (!file_path_c || file_path_c[0] == '\0') {
+            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+            return -1;
+        }
+        NSString *path = [NSString stringWithUTF8String:file_path_c];
+        NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
+        UIImage *img = data ? [UIImage imageWithData:data] : nil;
+        if (!img) {
+            loom_copy_nsstring_out(@"invalid_image", out_err, out_err_len);
+            return -1;
+        }
+        dispatch_block_t writeBlock = ^{
+            [UIPasteboard generalPasteboard].image = img;
+        };
+        if (NSThread.isMainThread) {
+            writeBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), writeBlock);
+        }
+        return 0;
+    }
+#else
+    (void)file_path_c;
+    loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+    return -1;
+#endif
+}
+
+// Thin stateless Apple CoreText/UIGraphicsImageRenderer rasterizer for Quote Share Cards.
+// All text slicing, UTF-8 safety, palette tokens, and layout metrics are computed in pure Sidra.
+int32_t loom_ios_render_quote_card_png(
+    const char *before_c,
+    const char *selected_c,
+    const char *after_c,
+    int32_t lead_ellipsis,
+    int32_t trail_ellipsis,
+    const char *brand_label_c,
+    const char *meta_label_c,
+    int32_t card_width,
+    int32_t pad_x,
+    int32_t pad_top,
+    int32_t pad_bot,
+    int32_t footer_gap,
+    int32_t footer_h,
+    int32_t radius,
+    int32_t font_size,
+    int32_t line_height,
+    int32_t scale,
+    uint32_t card_bg_rgba,
+    uint32_t border_rgba,
+    uint32_t sel_fg_rgba,
+    uint32_t sel_bg_rgba,
+    uint32_t muted_fg_rgba,
+    uint32_t divider_rgba,
+    uint32_t brand_bg_rgba,
+    uint32_t brand_inner_rgba,
+    uint32_t brand_fg_rgba,
+    uint32_t meta_fg_rgba,
+    const char *out_path_c,
+    uint8_t **out_err,
+    int32_t *out_err_len
+) {
+    if (out_err) *out_err = NULL;
+    if (out_err_len) *out_err_len = 0;
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        if (!out_path_c || out_path_c[0] == '\0') {
+            loom_copy_nsstring_out(@"invalid_path", out_err, out_err_len);
+            return -1;
+        }
+        NSString *outPath = [NSString stringWithUTF8String:out_path_c];
+        NSString *beforeStr = before_c ? [NSString stringWithUTF8String:before_c] : @"";
+        NSString *selStr = selected_c ? [NSString stringWithUTF8String:selected_c] : @"";
+        NSString *afterStr = after_c ? [NSString stringWithUTF8String:after_c] : @"";
+        NSString *brandStr = brand_label_c ? [NSString stringWithUTF8String:brand_label_c] : @"Loom";
+        NSString *metaStr = meta_label_c ? [NSString stringWithUTF8String:meta_label_c] : @"";
+
+        CGFloat W = (CGFloat)(card_width > 0 ? card_width : 440);
+        CGFloat pX = (CGFloat)(pad_x >= 0 ? pad_x : 36);
+        CGFloat pT = (CGFloat)(pad_top >= 0 ? pad_top : 38);
+        CGFloat pB = (CGFloat)(pad_bot >= 0 ? pad_bot : 28);
+        CGFloat fGap = (CGFloat)(footer_gap >= 0 ? footer_gap : 28);
+        CGFloat fH = (CGFloat)(footer_h > 0 ? footer_h : 34);
+        CGFloat rad = (CGFloat)(radius >= 0 ? radius : 16);
+        CGFloat fSize = (CGFloat)(font_size > 0 ? font_size : 16);
+        CGFloat lHeight = (CGFloat)(line_height > 0 ? line_height : 28);
+        CGFloat sc = (CGFloat)(scale >= 3 ? 3 : 2);
+        CGFloat contentW = MAX(1.0, W - pX * 2.0);
+
+        UIFont *mutedFont = [UIFont systemFontOfSize:fSize weight:UIFontWeightRegular];
+        UIFont *selFont = [UIFont systemFontOfSize:fSize weight:UIFontWeightMedium];
+        NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+        para.minimumLineHeight = lHeight;
+        para.maximumLineHeight = lHeight;
+        para.lineBreakMode = NSLineBreakByWordWrapping;
+
+        NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] init];
+        NSDictionary *mutedAttrs = @{
+            NSFontAttributeName: mutedFont,
+            NSForegroundColorAttributeName: loom_uicolor_from_rgba(muted_fg_rgba),
+            NSParagraphStyleAttributeName: para,
+        };
+        NSDictionary *selAttrs = @{
+            NSFontAttributeName: selFont,
+            NSForegroundColorAttributeName: loom_uicolor_from_rgba(sel_fg_rgba),
+            NSParagraphStyleAttributeName: para,
+        };
+        if (lead_ellipsis) {
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@"… " attributes:mutedAttrs]];
+        }
+        if (beforeStr.length > 0) {
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:beforeStr attributes:mutedAttrs]];
+        }
+        NSRange selRange = NSMakeRange(attr.length, 0);
+        if (selStr.length > 0) {
+            NSAttributedString *sPart = [[NSAttributedString alloc] initWithString:selStr attributes:selAttrs];
+            [attr appendAttributedString:sPart];
+            selRange.length = sPart.length;
+        }
+        if (afterStr.length > 0) {
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:afterStr attributes:mutedAttrs]];
+        }
+        if (trail_ellipsis) {
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:@" …" attributes:mutedAttrs]];
+        }
+
+        NSTextStorage *storage = [[NSTextStorage alloc] initWithAttributedString:attr];
+        NSLayoutManager *lm = [[NSLayoutManager alloc] init];
+        NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:CGSizeMake(contentW, CGFLOAT_MAX)];
+        tc.lineFragmentPadding = 0.0;
+        [lm addTextContainer:tc];
+        [storage addLayoutManager:lm];
+        [lm ensureLayoutForTextContainer:tc];
+        CGRect used = [lm usedRectForTextContainer:tc];
+        CGFloat bodyH = MAX(lHeight, ceil(used.size.height));
+        CGFloat H = pT + bodyH + fGap + 1.0 + fH + pB;
+
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
+        fmt.scale = sc;
+        fmt.opaque = NO;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(W, H) format:fmt];
+        UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *rCtx) {
+            CGContextRef ctx = rCtx.CGContext;
+            CGRect cardRect = CGRectMake(0.0, 0.0, W, H);
+            UIBezierPath *cardPath = [UIBezierPath bezierPathWithRoundedRect:cardRect cornerRadius:rad];
+            [loom_uicolor_from_rgba(card_bg_rgba) setFill];
+            [cardPath fill];
+
+            CGRect borderRect = CGRectMake(0.5, 0.5, W - 1.0, H - 1.0);
+            UIBezierPath *borderPath = [UIBezierPath bezierPathWithRoundedRect:borderRect cornerRadius:MAX(0.0, rad - 0.5)];
+            borderPath.lineWidth = 1.0;
+            [loom_uicolor_from_rgba(border_rgba) setStroke];
+            [borderPath stroke];
+
+            // Subtle highlight backdrop per wrapped line behind selected glyphs
+            if (selRange.length > 0 && ((sel_bg_rgba & 0xFF) > 0)) {
+                UIColor *hl = loom_uicolor_from_rgba(sel_bg_rgba);
+                [hl setFill];
+                NSRange glyphRange = [lm glyphRangeForCharacterRange:selRange actualCharacterRange:NULL];
+                [lm enumerateEnclosingRectsForGlyphRange:glyphRange
+                                withinSelectedGlyphRange:NSMakeRange(NSNotFound, 0)
+                                         inTextContainer:tc
+                                              usingBlock:^(CGRect rect, BOOL *stop) {
+                    (void)stop;
+                    CGRect pill = CGRectMake(pX + rect.origin.x - 2.0, pT + rect.origin.y + 2.0, rect.size.width + 4.0, MAX(4.0, rect.size.height - 4.0));
+                    [[UIBezierPath bezierPathWithRoundedRect:pill cornerRadius:4.0] fill];
+                }];
+            }
+
+            // Text foreground pass
+            NSRange fullGlyphs = [lm glyphRangeForTextContainer:tc];
+            [lm drawGlyphsForGlyphRange:fullGlyphs atPoint:CGPointMake(pX, pT)];
+
+            // Hairline footer divider
+            CGFloat divY = pT + bodyH + fGap;
+            [loom_uicolor_from_rgba(divider_rgba) setFill];
+            CGContextFillRect(ctx, CGRectMake(pX, divY, contentW, 1.0));
+
+            // Footer left: rounded-square brand mark + label
+            CGFloat fMidY = divY + 1.0 + fH * 0.5 + 3.0;
+            CGFloat markSz = 18.0;
+            CGRect markRect = CGRectMake(pX, fMidY - markSz * 0.5, markSz, markSz);
+            [loom_uicolor_from_rgba(brand_bg_rgba) setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:markRect cornerRadius:markSz * 0.28] fill];
+            CGFloat innerSz = markSz * 0.34;
+            CGRect innerRect = CGRectMake(
+                pX + (markSz - innerSz) * 0.5,
+                fMidY - innerSz * 0.5,
+                innerSz,
+                innerSz
+            );
+            [loom_uicolor_from_rgba(brand_inner_rgba) setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:innerRect cornerRadius:markSz * 0.09] fill];
+
+            UIFont *brandFont = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+            NSDictionary *brandAttrs = @{
+                NSFontAttributeName: brandFont,
+                NSForegroundColorAttributeName: loom_uicolor_from_rgba(brand_fg_rgba),
+            };
+            CGSize brandSize = [brandStr sizeWithAttributes:brandAttrs];
+            [brandStr drawAtPoint:CGPointMake(pX + markSz + 8.0, fMidY - brandSize.height * 0.5) withAttributes:brandAttrs];
+
+            // Footer right: faint date / optional topic metadata
+            if (metaStr.length > 0) {
+                UIFont *metaFont = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+                NSDictionary *metaAttrs = @{
+                    NSFontAttributeName: metaFont,
+                    NSForegroundColorAttributeName: loom_uicolor_from_rgba(meta_fg_rgba),
+                };
+                CGSize metaSize = [metaStr sizeWithAttributes:metaAttrs];
+                [metaStr drawAtPoint:CGPointMake(W - pX - metaSize.width, fMidY - metaSize.height * 0.5) withAttributes:metaAttrs];
+            }
+        }];
+
+        NSData *png = img ? UIImagePNGRepresentation(img) : nil;
+        NSError *writeErr = nil;
+        if (!png || ![png writeToFile:outPath options:NSDataWritingAtomic error:&writeErr]) {
+            NSString *msg = writeErr.localizedDescription;
+            loom_copy_nsstring_out(msg.length > 0 ? msg : @"png_write_failed", out_err, out_err_len);
+            return -1;
+        }
+        return 0;
+    }
+#else
+    (void)before_c; (void)selected_c; (void)after_c;
+    (void)lead_ellipsis; (void)trail_ellipsis;
+    (void)brand_label_c; (void)meta_label_c;
+    (void)card_width; (void)pad_x; (void)pad_top; (void)pad_bot;
+    (void)footer_gap; (void)footer_h; (void)radius; (void)font_size; (void)line_height; (void)scale;
+    (void)card_bg_rgba; (void)border_rgba; (void)sel_fg_rgba; (void)sel_bg_rgba;
+    (void)muted_fg_rgba; (void)divider_rgba; (void)brand_bg_rgba; (void)brand_inner_rgba;
+    (void)brand_fg_rgba; (void)meta_fg_rgba; (void)out_path_c;
+    loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
+    return -1;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // 7. iOS Background Flush Task (`beginBackgroundTask`) & Immediate Foreground Wake
 // ---------------------------------------------------------------------------
