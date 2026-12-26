@@ -23,8 +23,9 @@ use codec.{JsonSchema, JsonStrMap, LenientFromVal, findUnknownKeys, fromVal, jso
 use types.*
 use util.{compactText, sortBy, strCompare, toLowerAscii}
 use schedule.{parseTzOffsetMin, validateCronExpr}
-use handover.{checkHandoverTrigger, checkHandoverTriggerWithWindow, liveWindow, nextSeq, performHandover, performHandoverWithTopics, performHandoverWithTopicsBefore}
+use handover.{checkHandoverTrigger, checkHandoverTriggerWithWindow, computeToolClosedBoundaryBefore, liveWindow, nextSeq, performHandover, performHandoverWithTopics, performHandoverWithTopicsBefore}
 use handover_digest.{schedulePostHandoverDigest}
+use handover_digest_kernel.{shouldHandoverOnCliSessionReset}
 use store.{
     addSessionUsage, addTopicOpenItem, addTopicOpenItemWithCard, addTopicTask, addTopicTurns, addTopicUserTurn, allocateSemanticTaskId, allocateTopicId,
     appendSessionEntry, appendTopicSummary, batchUpdateSessionEntryTopicIds, classifyWakeOrigin,
@@ -83,8 +84,8 @@ use models.{
     validateThinkingLevel, validateWorkerLaunch, workerBackendForProvider,
 }
 use cli_worker.{
-    cliEngineForProvider, cliWebSearchWithHub, finishPersistentShimAfterSave, formatRouterLiveToolStatus,
-    runCliRouterTurnForSpaceWithHub,
+    CliResetHandover, cliEngineForProvider, cliWebSearchWithHub, finishPersistentShimAfterSave, formatRouterLiveToolStatus,
+    runCliRouterTurnForSpaceWithHub, runCliRouterTurnForSpaceWithHubWithHook,
 }
 use usage.{recordUsageWithHubWithCacheWrite}
 use worker.{TriggerTickOutcome, readFileTool, runTaskWorkerWithSeq, runTriggerTickWithDispatch}
@@ -1523,6 +1524,79 @@ def maybeAutoHandoverRouterUnlockedForSpace(
                 Ok((handed, true))
             },
         }
+    }
+}
+
+/// Advance Loom's generation, freeze the prompt snapshot, and schedule an asynchronous
+/// post-handover digest right before `runFresh()` discards an existing Router CLI session.
+/// Returns `Some((handedSession, frozenSnapshot))` when a handover actually ran, or `None`
+/// when there was no discarded CLI session or no uncompacted history strictly before the
+/// triggering turn (preventing empty cold-start or duplicate generations).
+pub def maybeHandoverOnCliSessionResetForSpace(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    openTasks: List TaskRecord,
+    reasonNote: String,
+    syncedSeq: Int,
+    beforeUserSeq: Int,
+    nowMs: Int
+): Option (SessionState, String) = {
+    let sid = normalizeSpaceId(spaceId);
+    let sessId = routerSessionIdForSpace(sid);
+    let outcome = withSpaceSessionLock(hub, sid, () -> {
+        let sess0 = loadSession(cfg.dataDir, sessId);
+        let routerCli = loadRouterCliSession(cfg.dataDir, sessId);
+        let firstUnanswered0 = findFirstUnansweredAfterSeq(sess0.entries, syncedSeq);
+        let beforeSeq = if (beforeUserSeq > 0 && (firstUnanswered0 == 0 || beforeUserSeq < firstUnanswered0)) {
+            beforeUserSeq
+        } else {
+            firstUnanswered0
+        };
+        let boundary = computeToolClosedBoundaryBefore(sess0.entries, beforeSeq);
+        let hasLive = listAny(sess0.entries, (e: TranscriptEntry) ->
+            e.seq > sess0.compactedThrough && e.seq <= boundary && e.role != RoleHandover
+        );
+        if (!shouldHandoverOnCliSessionReset(
+            routerCli.cliSessionId != "",
+            routerCli.generation,
+            sess0.generation,
+            hasLive,
+            sess0.compactedThrough,
+            boundary
+        )) {
+            None
+        } else {
+            let sp = findSpace(cfg.dataDir, sid);
+            let effCfg = resolveRouterTarget(cfg, sp);
+            let activeTopics = listTopicsForSpace(cfg.dataDir, sid, false);
+            let (handed, hEntry) = performHandoverWithTopicsBefore(
+                sess0, ReasonCliSessionReset, openTasks, activeTopics, reasonNote, beforeSeq, nowMs
+            );
+            if (handed.compactedThrough <= sess0.compactedThrough) {
+                None
+            } else match appendSessionEntry(cfg.dataDir, sess0, hEntry) {
+                Err(_) -> None,
+                Ok(_) -> match bindRouterTarget(cfg.dataDir, sessId, handed.generation, effCfg.model, true) {
+                    Err(_) -> None,
+                    Ok(()) -> {
+                        let frozen = match freezeHandoverSnapshotForGen(cfg.dataDir, sid, handed.generation) {
+                            Ok(body) -> body,
+                            Err(_) -> "",
+                        };
+                        Some((handed, frozen))
+                    },
+                },
+            }
+        }
+    });
+    match outcome {
+        None -> None,
+        Some((handed, frozen)) -> {
+            let _ = bumpHubVersion(hub);
+            let _ = schedulePostHandoverDigest(cfg, hub, sid, handed.generation, handed.compactedThrough);
+            Some((handed, frozen))
+        },
     }
 }
 
@@ -4852,8 +4926,27 @@ def runRouterPendingTurnForSpaceCoreWithTrigger(
             let sentMaxSeq = highestEntrySeq(win);
             turnDeliveredSeq <- sentMaxSeq;
             let srcJson = encodeTurnSourceJson(source);
-            match runCliRouterTurnForSpaceWithHub(
-                routedCfg, hub, sid, staticCliSysPrompt, sessionContextPrompt, turnStatePrompt, (@sess).entries, sentMaxSeq, (@sess).generation, srcJson, @seenUserSeq
+            let onCliReset = (resetReason: String, prevSyncedSeq: Int) ->
+                match maybeHandoverOnCliSessionResetForSpace(
+                    routedCfg, hub, sid, openTasks, resetReason, prevSyncedSeq, @seenUserSeq, nowMs
+                ) {
+                    None -> None,
+                    Some((handed, newSnap)) -> {
+                        sess <- handed;
+                        let newWin = liveWindow(handed);
+                        let newSentMax = highestEntrySeq(newWin);
+                        turnDeliveredSeq <- newSentMax;
+                        let newCtx = buildRouterSessionContextWithHandoverForSpace(routedCfg, sp, allSpaces, globalMem, spaceMem, skills, newSnap);
+                        Some(CliResetHandover {
+                            generation: handed.generation,
+                            messages: newWin,
+                            sentMaxSeq: newSentMax,
+                            sessionContext: newCtx,
+                        })
+                    },
+                };
+            match runCliRouterTurnForSpaceWithHubWithHook(
+                routedCfg, hub, sid, staticCliSysPrompt, sessionContextPrompt, turnStatePrompt, (@sess).entries, sentMaxSeq, (@sess).generation, srcJson, @seenUserSeq, onCliReset
             ) {
                 Err(e) -> {
                     if (isSpaceRouterAborted(hub, sid)) {
