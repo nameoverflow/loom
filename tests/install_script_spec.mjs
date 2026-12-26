@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INSTALL_SH = path.join(ROOT, "site", "install.sh");
+const ROOT_INSTALL_SH = path.join(ROOT, "install.sh");
 
 function hostAssetName() {
   const osMap = { darwin: "darwin", linux: "linux" };
@@ -57,8 +58,26 @@ function startMockReleaseServer(files) {
   });
 }
 
-test("site/install.sh passes POSIX sh syntax check", () => {
+test("site/install.sh passes POSIX sh syntax check and matches root install.sh", () => {
   execFileSync("/bin/sh", ["-n", INSTALL_SH], { stdio: "pipe" });
+  execFileSync("/bin/sh", ["-n", ROOT_INSTALL_SH], { stdio: "pipe" });
+  assert.equal(readFileSync(ROOT_INSTALL_SH, "utf8"), readFileSync(INSTALL_SH, "utf8"));
+});
+
+test("install.sh --dry-run prints resolved target without touching disk", async (t) => {
+  const work = mkdtempSync(path.join(tmpdir(), "loom-install-dry-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const binDir = path.join(work, "custom-bin");
+  const res = await runSh([ROOT_INSTALL_SH, "--dry-run", "--dir", binDir, "--version", "v0.1.0"], {
+    PATH: "/usr/bin:/bin",
+    HOME: work,
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /Dry run/);
+  assert.match(res.stdout, new RegExp(hostAssetName()));
+  assert.match(res.stdout, /SHA256SUMS/);
+  assert.match(res.stdout, /v0\.1\.0/);
+  assert.equal(existsSync(binDir), false);
 });
 
 test("site/install.sh downloads, verifies SHA256SUMS, installs binary, and prints PATH / next steps", async (t) => {

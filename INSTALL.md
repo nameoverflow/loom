@@ -1,0 +1,171 @@
+# Installing Loom
+
+Loom ships as a **single native binary** with zero Docker, zero Node.js runtime, and zero Electron. The WebUI is embedded directly inside the binary.
+
+> **Release status**: The release workflow (`.github/workflows/release.yml`) publishes static binaries for `darwin-arm64`, `linux-x86_64`, `linux-arm64`, and `Loom-windows-x86_64.exe` with `SHA256SUMS`. If no tagged release has been published yet at [github.com/nameoverflow/loom/releases](https://github.com/nameoverflow/loom/releases), use [Build from source](#build-from-source) below.
+
+---
+
+## 1. One-line install (macOS Apple Silicon, Linux x86_64 / arm64)
+
+Preview what will be downloaded without modifying your system:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nameoverflow/loom/main/install.sh | sh -s -- --dry-run
+```
+
+Install the latest release (verifies `SHA256SUMS` before moving atomically to `~/.local/bin/loom`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nameoverflow/loom/main/install.sh | sh
+```
+
+You can also use the mirrored URL: `curl -fsSL https://loomd.dev/install.sh | sh`.
+
+### Installer options
+
+| Flag / Env var | Default | Description |
+| --- | --- | --- |
+| `--dry-run` / `-n` | off | Print detected OS/arch, asset URL, checksum URL, and target path without downloading |
+| `--dir <path>` / `LOOM_INSTALL_DIR` | `~/.local/bin` | Installation directory |
+| `--version <tag>` / `LOOM_VERSION` | `latest` | Pin a release tag (e.g. `v0.1.0`) |
+| `LOOM_REPO` | `nameoverflow/loom` | Override GitHub repository slug |
+| `LOOM_RELEASE_BASE_URL` | GitHub Releases | Mirror or local HTTP base URL for air-gapped / CI testing |
+
+### First run
+
+```sh
+loom init && loom serve
+```
+
+- `loom init` auto-detects installed agent CLIs (`claude`, `codex`, `agy`, `pi`, `grok`, `opencode`, `dsh`) or API keys and writes a minimal `~/.loom/loom.toml`.
+- `loom serve` starts the embedded WebUI, API, IM adapters, and background trigger daemon on `http://127.0.0.1:7420`.
+- Pass `--data <dir>` before any subcommand to use an isolated directory instead of `~/.loom`.
+
+---
+
+## 2. Build from source
+
+Requires the [Sidra compiler](https://github.com/sidra-lang/sidra.sdr) (`~/.sidra/bin/sidra`) and OpenSSL 3.6+ (release CI links OpenSSL statically so the resulting binary has zero non-system dynamic dependencies).
+
+### macOS (Apple Silicon)
+
+```sh
+git clone https://github.com/nameoverflow/loom.git
+cd loom
+sidra fetch
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --release -o build/loom
+./build/loom init && ./build/loom serve
+```
+
+> Always pass `MACOSX_DEPLOYMENT_TARGET=14.0` on macOS so Mach-O `minos` stays compatible with macOS 14+.
+
+### Linux (`x86_64` / `arm64`)
+
+```sh
+git clone https://github.com/nameoverflow/loom.git
+cd loom
+sidra fetch
+sidra build --release -o build/loom
+./build/loom init && ./build/loom serve
+```
+
+### Windows (`x86_64` desktop)
+
+The Windows native desktop client builds with MSVC + LLVM/Clang + static OpenSSL 3.6.2 via `scripts/build_windows.sh` (see `.github/workflows/release.yml` for the exact CI environment):
+
+```sh
+bash scripts/build_windows.sh dist/Loom-windows-x86_64.exe
+```
+
+---
+
+## 3. Always-on background service
+
+### macOS (`launchd`)
+
+Loom includes built-in LaunchAgent management:
+
+```sh
+loom service install     # install & start ~/Library/LaunchAgents/com.loom.agent.plist
+loom service status      # check running status and health endpoint
+loom service uninstall   # stop and remove the LaunchAgent
+```
+
+Logs are written to `~/.loom/logs/loom.stderr.log`.
+
+### Linux (`systemd --user`)
+
+Create `~/.config/systemd/user/loom.service`:
+
+```ini
+[Unit]
+Description=Loom personal agent runtime
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/loom serve --host 127.0.0.1 --port 7420
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+Then enable and start it:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now loom.service
+```
+
+---
+
+## 4. Remote E2EE pairing (browser & phone)
+
+Keep Loom bound to `127.0.0.1` — you do **not** need to expose ports to the internet.
+
+1. Ensure `[remote]` is enabled in `~/.loom/loom.toml` (`loom init` enables it by default unless `--no-remote` is passed):
+
+   ```toml
+   [remote]
+   enabled = true
+   signal_url = "wss://signal.loomd.dev/v1/ws" # or self-host cf-signal/
+   ```
+
+2. With `loom serve` running, generate a single-use 5-minute invite in another terminal:
+
+   ```sh
+   loom pair
+   ```
+
+3. Scan the QR code or paste the invite code in [app.loomd.dev](https://app.loomd.dev) or the native iOS/macOS app. Traffic flows end-to-end encrypted over WebRTC/QUIC directly between your device and your machine.
+
+4. Manage paired devices at any time:
+
+   ```sh
+   loom devices list
+   loom devices revoke <device-id>
+   ```
+
+> Every paired device has full control over your Loom node (can start workers, change settings, and manage devices). Only pair devices you trust. Back up `~/.loom/identity/` and `~/.loom/devices.json` together, and never copy the node private key to a second online machine.
+
+### Self-hosting signaling and encrypted relay
+
+- Signaling worker (Cloudflare Worker, optional): see [`cf-signal/README.md`](cf-signal/README.md).
+- Encrypted dumb relay (`loom relay serve`, optional): see [`deploy/loom-relay/`](deploy/loom-relay/).
+
+---
+
+## 5. Verification & troubleshooting
+
+```sh
+curl -s http://127.0.0.1:7420/api/health   # daemon health check
+loom accounts                              # inspect configured CLI/API accounts and isolation
+loom vault list                            # list Vault metadata only (zero secret plaintext)
+loom tasks                                 # list running/archived tasks and triggers
+```
+
+- **Local auth token**: set `auth_token` in `~/.loom/loom.toml` or export `LOOM_AUTH_TOKEN`.
+- **Chat apps**: configure `[[im_channels]]` for Telegram, Slack, Feishu/Lark, WeCom, or webhook — or run `loom wechat-login` to pair personal WeChat via QR code (no public IP required).
+- **Zero telemetry**: Loom includes zero analytics SDKs and never reads external `~/.claude.json`, `~/.codex/auth.json`, or host API keys for isolated accounts.

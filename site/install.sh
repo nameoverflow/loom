@@ -1,6 +1,16 @@
 #!/bin/sh
 # Loom installer — https://loomd.dev/install.sh
-# Usage: curl -fsSL https://loomd.dev/install.sh | sh
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/nameoverflow/loom/main/install.sh | sh
+#   curl -fsSL https://loomd.dev/install.sh | sh
+#   curl -fsSL https://loomd.dev/install.sh | sh -s -- --dry-run
+#
+# Flags:
+#   --dry-run, -n          Print resolved platform, URLs, and target path without downloading
+#   --dir <path>           Override install directory (same as LOOM_INSTALL_DIR)
+#   --version <tag>        Override release tag or "latest" (same as LOOM_VERSION)
+#   --help, -h             Show this help message
+#
 # Environment overrides:
 #   LOOM_INSTALL_DIR       Target bin directory (default: $HOME/.local/bin)
 #   LOOM_VERSION           Release tag or "latest" (default: latest)
@@ -11,10 +21,7 @@ set -eu
 LOOM_REPO="${LOOM_REPO:-nameoverflow/loom}"
 LOOM_VERSION="${LOOM_VERSION:-latest}"
 LOOM_INSTALL_DIR="${LOOM_INSTALL_DIR:-${HOME}/.local/bin}"
-case "$LOOM_INSTALL_DIR" in
-    /) ;;
-    */) LOOM_INSTALL_DIR="${LOOM_INSTALL_DIR%/}" ;;
-esac
+DRY_RUN=0
 
 say() {
     printf '%s\n' "$*"
@@ -23,6 +30,68 @@ say() {
 err() {
     printf 'error: %s\n' "$*" >&2
     exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Loom installer (macOS arm64, Linux x86_64 / arm64)
+
+Usage:
+  install.sh [--dry-run] [--dir <path>] [--version <tag>] [--help]
+
+Environment variables:
+  LOOM_INSTALL_DIR       Target bin directory (default: $HOME/.local/bin)
+  LOOM_VERSION           Release tag or "latest" (default: latest)
+  LOOM_REPO              GitHub repo slug (default: nameoverflow/loom)
+  LOOM_RELEASE_BASE_URL  Override download base URL (mirrors / local testing)
+
+Examples:
+  curl -fsSL https://loomd.dev/install.sh | sh
+  curl -fsSL https://loomd.dev/install.sh | sh -s -- --dry-run
+  LOOM_VERSION=v0.1.0 curl -fsSL https://loomd.dev/install.sh | sh
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --dry-run|-n)
+                DRY_RUN=1
+                shift
+                ;;
+            --dir)
+                [ "$#" -ge 2 ] || err "missing value for --dir"
+                LOOM_INSTALL_DIR="$2"
+                shift 2
+                ;;
+            --dir=*)
+                LOOM_INSTALL_DIR="${1#--dir=}"
+                shift
+                ;;
+            --version)
+                [ "$#" -ge 2 ] || err "missing value for --version"
+                LOOM_VERSION="$2"
+                shift 2
+                ;;
+            --version=*)
+                LOOM_VERSION="${1#--version=}"
+                shift
+                ;;
+            --help|-h)
+                usage
+                exit 0
+                ;;
+            *)
+                err "unknown argument: $1 (try --help)"
+                ;;
+        esac
+    done
+
+    case "$LOOM_INSTALL_DIR" in
+        "") err "LOOM_INSTALL_DIR must not be empty" ;;
+        /) ;;
+        */) LOOM_INSTALL_DIR="${LOOM_INSTALL_DIR%/}" ;;
+    esac
 }
 
 need_cmd() {
@@ -35,7 +104,7 @@ detect_os() {
         Darwin) printf 'darwin' ;;
         Linux)  printf 'linux' ;;
         *)
-            err "unsupported operating system: ${os_raw}. Prebuilt binaries support macOS (arm64) and Linux (x86_64, arm64). Build from source: https://github.com/${LOOM_REPO}#build-from-source"
+            err "unsupported operating system: ${os_raw}. Prebuilt binaries support macOS (arm64) and Linux (x86_64, arm64). Windows desktop builds are published as Loom-windows-x86_64.exe. Build from source: https://github.com/${LOOM_REPO}/blob/main/INSTALL.md#build-from-source"
             ;;
     esac
 }
@@ -54,7 +123,7 @@ detect_arch() {
                     printf 'arm64'
                     return
                 fi
-                err "prebuilt macOS binaries target Apple Silicon (darwin-arm64). For Intel Macs, build from source: https://github.com/${LOOM_REPO}#build-from-source"
+                err "prebuilt macOS binaries target Apple Silicon (darwin-arm64). For Intel Macs, build from source: https://github.com/${LOOM_REPO}/blob/main/INSTALL.md#build-from-source"
             fi
             printf 'x86_64'
             ;;
@@ -136,6 +205,8 @@ print_path_hint() {
 }
 
 main() {
+    parse_args "$@"
+
     os_name="$(detect_os)"
     arch_name="$(detect_arch "$os_name")"
     asset="loom-${os_name}-${arch_name}"
@@ -155,15 +226,28 @@ main() {
         version_label="$tag"
     fi
 
+    bin_url="${base_url}/${asset}"
+    sums_url="${base_url}/SHA256SUMS"
+    dest_bin="${LOOM_INSTALL_DIR}/loom"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "Dry run — no files will be downloaded or modified."
+        say "  repo:     ${LOOM_REPO}"
+        say "  version:  ${version_label}"
+        say "  platform: ${os_name}-${arch_name}"
+        say "  asset:    ${asset}"
+        say "  binary:   ${bin_url}"
+        say "  checksum: ${sums_url}"
+        say "  target:   ${dest_bin}"
+        exit 0
+    fi
+
     tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/loom-install.XXXXXX")"
     trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 
-    bin_url="${base_url}/${asset}"
-    sums_url="${base_url}/SHA256SUMS"
-
     say "Downloading ${asset} (${version_label})..."
     if ! download_file "$bin_url" "${tmp_dir}/${asset}"; then
-        err "failed to download ${bin_url}. Check that release '${version_label}' exists at https://github.com/${LOOM_REPO}/releases"
+        err "failed to download ${bin_url}. Check that release '${version_label}' exists at https://github.com/${LOOM_REPO}/releases (or build from source: https://github.com/${LOOM_REPO}/blob/main/INSTALL.md#build-from-source)"
     fi
 
     if ! download_file "$sums_url" "${tmp_dir}/SHA256SUMS"; then
@@ -193,9 +277,9 @@ main() {
     stage_bin="${LOOM_INSTALL_DIR}/.loom.tmp.$$"
     cp "${tmp_dir}/${asset}" "$stage_bin"
     chmod 755 "$stage_bin"
-    mv -f "$stage_bin" "${LOOM_INSTALL_DIR}/loom"
+    mv -f "$stage_bin" "$dest_bin"
 
-    say "Installed Loom to ${LOOM_INSTALL_DIR}/loom"
+    say "Installed Loom to ${dest_bin}"
 
     if ! is_in_path "$LOOM_INSTALL_DIR"; then
         print_path_hint "$LOOM_INSTALL_DIR"
@@ -203,8 +287,9 @@ main() {
 
     say ""
     say "Next steps:"
-    say "  loom serve    # start Loom locally at http://127.0.0.1:7420"
-    say "  loom pair     # generate a 5-minute invite for https://app.loomd.dev or iPhone"
+    say "  loom init && loom serve    # detect local CLIs and start at http://127.0.0.1:7420"
+    say "  loom pair                  # optional: 5-min E2EE invite for https://app.loomd.dev or iPhone"
+    say "  loom service install       # optional (macOS): keep Loom running via launchd"
 }
 
 main "$@"
