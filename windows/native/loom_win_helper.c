@@ -593,6 +593,19 @@ void loom_ios_install_lifecycle_observers(void) {}
 void loom_ios_begin_background_flush(int32_t maxMs) { (void)maxMs; }
 void loom_ios_end_background_flush(void) {}
 int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) { (void)url_c; (void)scheme_c; return -1; }
+static BOOL CALLBACK loom_win_activate_cb(HWND hwnd, LPARAM lparam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == (DWORD)lparam && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == NULL) {
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        return FALSE;
+    }
+    return TRUE;
+}
+void loom_desktop_activate_app(void) {
+    EnumWindows(loom_win_activate_cb, (LPARAM)GetCurrentProcessId());
+}
 
 int32_t loom_ios_touch_file(const char *path) {
     if (!path || !*path) return -1;

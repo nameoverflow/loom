@@ -1,0 +1,199 @@
+/// Pure-Sidra RFC 8252 desktop loopback OAuth HTTP listener (`127.0.0.1:0`).
+///
+/// Safety invariants:
+/// - Strictly binds IPv4 loopback `127.0.0.1` port `0` (never `localhost`, avoiding IPv6 mismatch).
+/// - Validates `port in 1024..=65535` via `loom_ui.control_plane.isDesktopLoopbackPortValid`.
+/// - Strictly verifies single-use `state` equality via `decideDesktopCallbackOutcome` before
+///   accepting any `session_token` or closing the listener (spoofed requests & `/favicon.ico`
+///   cannot abort or hijack an in-flight sign-in).
+/// - Always closes the listening socket on success, error, cancel, supersede, or timeout.
+
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, mvarNew, mvarRead, mvarTake, mvarPut, spawn}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strIndexOfByte, strStartsWith, strTrim}
+use sys.io.{Ready, WouldBlock, IoErr}
+use sys.net.{
+    TcpListener, TcpStream,
+    tcpListen, tcpLocalPort, tcpListenerSetNonBlocking, tcpTryAccept, tcpCloseListener,
+    tcpSetNonBlocking, tcpSetReadTimeout, tcpSetWriteTimeout, tcpRead, tcpWrite, tcpClose,
+}
+use sys.time.{monotonicMs, sleepMs}
+use loom_ui.platform.{DesktopOAuthLoopback}
+use loom_ui.control_plane.{
+    isDesktopLoopbackPortValid,
+    decideDesktopCallbackOutcome,
+    extractDesktopCallbackState,
+    extractCloudCallbackToken,
+    extractCloudCallbackError,
+}
+
+def activeLoopbackGen: AtomicInt = atomicNew(0)
+
+/// Default wall-clock timeout for a desktop browser OAuth round-trip (3 minutes).
+pub def defaultDesktopOAuthTimeoutMs(): Int = 180000
+
+/// Cancel any active desktop loopback OAuth listener so its port closes promptly.
+pub def cancelDesktopOAuthLoopback(): Void = {
+    let _ = atomicAdd(activeLoopbackGen, 1);
+    ()
+}
+
+/// Extract the request target from an HTTP/1.x request head (`"GET /auth/callback?... HTTP/1.1\r\n..."`).
+/// Returns `None` for non-GET methods or malformed request lines.
+pub def parseLoopbackGetTarget(rawReq: String): Option String = {
+    let lineEnd = match strIndexOfByte(rawReq, 10, 0) {
+        Some(idx) -> if (idx > 0 && strByteAt(rawReq, idx - 1) == 13) idx - 1 else idx,
+        None -> strLen(rawReq),
+    };
+    let line = strSlice(rawReq, 0, lineEnd);
+    if (!strStartsWith(line, "GET ")) None
+    else match strIndexOfByte(line, 32, 4) {
+        Some(sp2) if (sp2 > 4) -> {
+            let target = strSlice(line, 4, sp2);
+            if (strStartsWith(target, "/")) Some(target) else None
+        },
+        _ -> None,
+    }
+}
+
+/// True when the HTTP request target hits `/auth/callback` (exact or with `?query`).
+pub def isLoopbackCallbackPath(target: String): Bool =
+    target == "/auth/callback" || strStartsWith(target, "/auth/callback?")
+
+def htmlPageResponse(statusLine: String, title: String, message: String): String = {
+    let body = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>"
+        + title
+        + "</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#fafafa;color:#111}main{text-align:center;padding:24px}h1{font-size:18px;font-weight:600;margin:0 0 8px}p{font-size:14px;color:#555;margin:0}</style></head><body><main><h1>"
+        + title
+        + "</h1><p>"
+        + message
+        + "</p></main></body></html>";
+    "HTTP/1.1 " + statusLine + "\r\n"
+        + "Content-Type: text/html; charset=utf-8\r\n"
+        + "Content-Length: " + intToStr(strLen(body)) + "\r\n"
+        + "Cache-Control: no-store\r\n"
+        + "Referrer-Policy: no-referrer\r\n"
+        + "Connection: close\r\n\r\n"
+        + body
+}
+
+def replyAndClose(conn: TcpStream, resp: String): Void = {
+    let _ = tcpWrite(conn, resp);
+    tcpClose(conn)
+}
+
+/// Handle a single accepted loopback TCP connection.
+/// Returns `Some(fullCallbackUrl)` when a valid state-matched callback arrived and
+/// the listener should close; returns `None` when the request was ignored (e.g. favicon
+/// or spoofed/mismatched `state`).
+def handleLoopbackConn(conn: TcpStream, port: Int, expectedState: String): Option String = {
+    let _ = tcpSetNonBlocking(conn, false);
+    let _ = tcpSetReadTimeout(conn, 2000);
+    let _ = tcpSetWriteTimeout(conn, 2000);
+    match tcpRead(conn, 8192) {
+        Err(_) -> { tcpClose(conn); None },
+        Ok(raw) -> match parseLoopbackGetTarget(raw) {
+            None -> {
+                replyAndClose(conn, htmlPageResponse("400 Bad Request", "Invalid request", "Please return to Loom and try again."));
+                None
+            },
+            Some(target) ->
+                if (!isLoopbackCallbackPath(target)) {
+                    replyAndClose(conn, htmlPageResponse("404 Not Found", "Not found", "Return to Loom to finish signing in."));
+                    None
+                } else {
+                    let fullUrl = "http://127.0.0.1:" + intToStr(port) + target;
+                    let gotState = match extractDesktopCallbackState(fullUrl) { Some(s) -> s, None -> "" };
+                    let exp = strTrim(expectedState);
+                    let stateMatches = strLen(exp) > 0 && gotState == exp;
+                    let hasToken = match extractCloudCallbackToken(fullUrl) { Some(_) -> true, None -> false };
+                    let hasError = match extractCloudCallbackError(fullUrl) { Some(_) -> true, None -> false };
+                    let outcome = decideDesktopCallbackOutcome(stateMatches, hasToken, hasError);
+                    if (outcome == 0) {
+                        replyAndClose(
+                            conn,
+                            htmlPageResponse("200 OK", "登录成功", "已完成授权，你可以关闭此页面并返回 Loom。")
+                        );
+                        Some(fullUrl)
+                    } else if (outcome == 1) {
+                        replyAndClose(
+                            conn,
+                            htmlPageResponse("200 OK", "授权未完成", "请返回 Loom 查看详情或重试。")
+                        );
+                        Some(fullUrl)
+                    } else {
+                        replyAndClose(
+                            conn,
+                            htmlPageResponse("400 Bad Request", "校验失败", "OAuth state 不匹配，请返回 Loom 重试。")
+                        );
+                        None
+                    }
+                },
+        },
+    }
+}
+
+/// Start an ephemeral one-shot HTTP loopback listener on `127.0.0.1:0`.
+/// Invokes `onAccepted(fullCallbackUrl)` and `onDone()` exactly once when a valid
+/// state-matched callback completes; never invokes callbacks after cancellation/timeout.
+pub def startDesktopOAuthLoopbackWithTimeout(
+    timeoutMs: Int,
+    onAccepted: String -> Void,
+    onActivateApp: () -> Void
+): Option DesktopOAuthLoopback =
+    match tcpListen("127.0.0.1", 0) {
+        Err(_) -> None,
+        Ok(listener) -> {
+            let port = tcpLocalPort(listener);
+            if (!isDesktopLoopbackPortValid(port)) {
+                tcpCloseListener(listener);
+                None
+            } else {
+                let _ = tcpListenerSetNonBlocking(listener, true);
+                let gen = atomicAdd(activeLoopbackGen, 1) + 1;
+                let expectedRef: MVar String = mvarNew("");
+                let t0 = monotonicMs();
+                let effTimeout = if (timeoutMs > 0) timeoutMs else defaultDesktopOAuthTimeoutMs();
+                let _ = spawn(() -> {
+                    let running = cell true;
+                    let closed = cell false;
+                    while (@running && atomicLoad(activeLoopbackGen) == gen && (monotonicMs() - t0) < effTimeout) {
+                        match tcpTryAccept(listener) {
+                            Ready(conn) ->
+                                match handleLoopbackConn(conn, port, mvarRead(expectedRef)) {
+                                    Some(cbUrl) -> {
+                                        tcpCloseListener(listener);
+                                        closed <- true;
+                                        running <- false;
+                                        if (atomicLoad(activeLoopbackGen) == gen) {
+                                            onAccepted(cbUrl);
+                                            onActivateApp()
+                                        }
+                                    },
+                                    None -> (),
+                                },
+                            WouldBlock -> sleepMs(25),
+                            IoErr(_) -> running <- false,
+                        }
+                    };
+                    if (!@closed) {
+                        tcpCloseListener(listener)
+                    }
+                });
+                Some(DesktopOAuthLoopback {
+                    port: port,
+                    bindExpectedState: st -> {
+                        let _ = mvarTake(expectedRef);
+                        mvarPut(expectedRef, strTrim(st))
+                    },
+                    cancel: () -> {
+                        if (atomicLoad(activeLoopbackGen) == gen) {
+                            let _ = atomicAdd(activeLoopbackGen, 1);
+                            ()
+                        }
+                    },
+                })
+            }
+        },
+    }
