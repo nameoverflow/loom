@@ -4837,9 +4837,11 @@ static NSAttributedString *loom_qc_build_attr(
             } else {
                 openSel.length += partRange.length;
             }
-        } else if (openSel.location != NSNotFound) {
-            if (outSelRanges) [outSelRanges addObject:[NSValue valueWithRange:openSel]];
-            openSel = NSMakeRange(NSNotFound, 0);
+        } else {
+            if (openSel.location != NSNotFound) {
+                if (outSelRanges) [outSelRanges addObject:[NSValue valueWithRange:openSel]];
+                openSel = NSMakeRange(NSNotFound, 0);
+            }
         }
 
         if ([st isEqualToString:@"c"] && outCodeRanges) {
@@ -4852,8 +4854,111 @@ static NSAttributedString *loom_qc_build_attr(
     return attr;
 }
 
-static CGFloat loom_qc_measure_attr_h(NSAttributedString *attr, CGFloat maxW, CGFloat minH) {
-    if (!attr || attr.length == 0) return minH;
+static int32_t loom_qc_fade_permille(NSInteger dist, const int32_t fadeP[5]) {
+    if (dist <= 0) return fadeP[0];
+    if (dist == 1) return fadeP[1];
+    if (dist == 2) return fadeP[2];
+    if (dist == 3) return fadeP[3];
+    return fadeP[4];
+}
+
+static NSInteger loom_qc_line_dist(NSInteger lineIdx, NSInteger firstSel, NSInteger lastSel) {
+    if (firstSel < 0 || lastSel < firstSel) return 0;
+    if (lineIdx < firstSel) return firstSel - lineIdx;
+    if (lineIdx > lastSel) return lineIdx - lastSel;
+    return 0;
+}
+
+static UIColor *loom_qc_lerp_color(UIColor *farCol, UIColor *nearCol, int32_t permille) {
+    int32_t p = permille < 0 ? 0 : (permille > 1000 ? 1000 : permille);
+    CGFloat fr = 0, fg = 0, fb = 0, fa = 1;
+    CGFloat nr = 0, ng = 0, nb = 0, na = 1;
+    [farCol getRed:&fr green:&fg blue:&fb alpha:&fa];
+    [nearCol getRed:&nr green:&ng blue:&nb alpha:&na];
+    CGFloat t = (CGFloat)p / 1000.0;
+    return [UIColor colorWithRed:(fr * (1.0 - t) + nr * t)
+                           green:(fg * (1.0 - t) + ng * t)
+                            blue:(fb * (1.0 - t) + nb * t)
+                           alpha:(fa * (1.0 - t) + na * t)];
+}
+
+static UIColor *loom_qc_muted_code_bg_at_pm(UIColor *nearBg, int32_t permille) {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    [nearBg getRed:&r green:&g blue:&b alpha:&a];
+    CGFloat minA = (a * 255.0 >= 3.0) ? (2.0 / 255.0) : 0.0;
+    CGFloat t = (CGFloat)(permille < 0 ? 0 : (permille > 1000 ? 1000 : permille)) / 1000.0;
+    return [UIColor colorWithRed:r green:g blue:b alpha:(minA * (1.0 - t) + a * t)];
+}
+
+static UIColor *loom_qc_border_at_pm(UIColor *cardBg, UIColor *borderCol, int32_t permille) {
+    return loom_qc_lerp_color(cardBg, borderCol, 450 + permille / 2);
+}
+
+static BOOL loom_qc_range_has_selected_non_ws(NSString *str, NSRange cr, NSArray<NSValue *> *selRanges) {
+    if (cr.length == 0 || !selRanges || selRanges.count == 0) return NO;
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (NSValue *v in selRanges) {
+        NSRange inter = NSIntersectionRange(cr, v.rangeValue);
+        if (inter.length > 0 && NSMaxRange(inter) <= str.length) {
+            NSString *sub = [[str substringWithRange:inter] stringByTrimmingCharactersInSet:ws];
+            if (sub.length > 0) return YES;
+        }
+    }
+    return NO;
+}
+
+static NSMutableArray<NSValue *> *loom_qc_unselected_ranges(NSUInteger totalLen, NSArray<NSValue *> *selRanges) {
+    NSMutableArray<NSValue *> *out = [NSMutableArray array];
+    NSUInteger cursor = 0;
+    for (NSValue *v in selRanges) {
+        NSRange sr = v.rangeValue;
+        if (sr.location > cursor) {
+            [out addObject:[NSValue valueWithRange:NSMakeRange(cursor, sr.location - cursor)]];
+        }
+        NSUInteger end = NSMaxRange(sr);
+        if (end > cursor) cursor = end;
+    }
+    if (cursor < totalLen) {
+        [out addObject:[NSValue valueWithRange:NSMakeRange(cursor, totalLen - cursor)]];
+    }
+    return out;
+}
+
+@interface LoomQcPreparedText : NSObject
+@property (nonatomic, strong) NSTextStorage *storage;
+@property (nonatomic, strong) NSLayoutManager *lm;
+@property (nonatomic, strong) NSTextContainer *tc;
+@property (nonatomic, strong) NSArray<NSValue *> *selRanges;
+@property (nonatomic, strong) NSArray<NSValue *> *unselRanges;
+@property (nonatomic, strong) NSArray<NSDictionary *> *codeRanges;
+@property (nonatomic, assign) CGFloat height;
+@property (nonatomic, assign) NSInteger lineCount;
+@property (nonatomic, assign) NSInteger startLine;
+@end
+
+@implementation LoomQcPreparedText
+@end
+
+static LoomQcPreparedText *loom_qc_prepare_text(
+    NSAttributedString *attr,
+    CGFloat maxW,
+    CGFloat minH,
+    NSArray<NSValue *> *selRanges,
+    NSArray<NSDictionary *> *codeRanges,
+    NSInteger startLine,
+    NSInteger *ioFirstSel,
+    NSInteger *ioLastSel
+) {
+    LoomQcPreparedText *pt = [[LoomQcPreparedText alloc] init];
+    pt.selRanges = selRanges ?: @[];
+    pt.codeRanges = codeRanges ?: @[];
+    pt.unselRanges = loom_qc_unselected_ranges(attr ? attr.length : 0, pt.selRanges);
+    pt.startLine = startLine;
+    if (!attr || attr.length == 0) {
+        pt.height = minH;
+        pt.lineCount = 1;
+        return pt;
+    }
     NSTextStorage *storage = [[NSTextStorage alloc] initWithAttributedString:attr];
     NSLayoutManager *lm = [[NSLayoutManager alloc] init];
     NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:CGSizeMake(MAX(10.0, maxW), CGFLOAT_MAX)];
@@ -4861,78 +4966,92 @@ static CGFloat loom_qc_measure_attr_h(NSAttributedString *attr, CGFloat maxW, CG
     [lm addTextContainer:tc];
     [storage addLayoutManager:lm];
     [lm ensureLayoutForTextContainer:tc];
+    pt.storage = storage;
+    pt.lm = lm;
+    pt.tc = tc;
     CGRect used = [lm usedRectForTextContainer:tc];
-    return MAX(minH, ceil(used.size.height));
+    pt.height = MAX(minH, ceil(used.size.height));
+
+    NSString *fullStr = attr.string;
+    NSRange fullGlyphs = [lm glyphRangeForTextContainer:tc];
+    __block NSInteger lineIdx = 0;
+    if (fullGlyphs.length > 0) {
+        [lm enumerateLineFragmentsForGlyphRange:fullGlyphs usingBlock:^(CGRect rect, CGRect usedRect, NSTextContainer *container, NSRange glyphRange, BOOL *stop) {
+            (void)rect; (void)usedRect; (void)container; (void)stop;
+            NSRange cr = [lm characterRangeForGlyphRange:glyphRange actualGlyphRange:NULL];
+            if (loom_qc_range_has_selected_non_ws(fullStr, cr, pt.selRanges)) {
+                NSInteger gIdx = startLine + lineIdx;
+                if (*ioFirstSel < 0 || gIdx < *ioFirstSel) *ioFirstSel = gIdx;
+                if (gIdx > *ioLastSel) *ioLastSel = gIdx;
+            }
+            lineIdx++;
+        }];
+    }
+    pt.lineCount = MAX(1, lineIdx);
+    return pt;
 }
 
-static void loom_qc_draw_attr_styled(
-    NSAttributedString *attr,
-    CGRect rect,
+static void loom_qc_draw_prepared_text(
+    LoomQcPreparedText *pt,
+    CGPoint origin,
     CGFloat lineH,
-    NSArray<NSValue *> *selRanges,
-    NSArray<NSDictionary *> *codeRanges,
-    UIColor *selBg,
+    NSInteger firstSel,
+    NSInteger lastSel,
+    const int32_t fadeP[5],
+    UIColor *mutedFg,
+    UIColor *farMutedFg,
     UIColor *codeBg,
-    UIColor *mutedCodeBg,
-    CGFloat hlPadX,
-    CGFloat hlRad,
-    CGFloat hlInsetY,
-    BOOL drawHighlight
+    UIColor *mutedCodeBg
 ) {
-    if (!attr || attr.length == 0) return;
-    NSTextStorage *storage = [[NSTextStorage alloc] initWithAttributedString:attr];
-    NSLayoutManager *lm = [[NSLayoutManager alloc] init];
-    NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:CGSizeMake(MAX(10.0, rect.size.width), CGFLOAT_MAX)];
-    tc.lineFragmentPadding = 0.0;
-    [lm addTextContainer:tc];
-    [storage addLayoutManager:lm];
-    [lm ensureLayoutForTextContainer:tc];
+    if (!pt || !pt.lm || !pt.storage || pt.storage.length == 0) return;
+    NSLayoutManager *lm = pt.lm;
+    NSTextStorage *storage = pt.storage;
+    NSTextContainer *tc = pt.tc;
+    NSRange fullGlyphs = [lm glyphRangeForTextContainer:tc];
+    if (fullGlyphs.length == 0) return;
 
-    // Pass 1: smooth continuous rounded highlight pills behind consecutive selected runs
-    if (drawHighlight && selRanges.count > 0) {
-        [selBg setFill];
-        for (NSValue *v in selRanges) {
-            NSRange cr = v.rangeValue;
-            if (cr.length == 0 || NSMaxRange(cr) > attr.length) continue;
-            NSRange gr = [lm glyphRangeForCharacterRange:cr actualCharacterRange:NULL];
+    __block NSInteger lineIdx = 0;
+    [lm enumerateLineFragmentsForGlyphRange:fullGlyphs usingBlock:^(CGRect fragRect, CGRect usedRect, NSTextContainer *container, NSRange glyphRange, BOOL *stop) {
+        (void)fragRect; (void)usedRect; (void)container; (void)stop;
+        NSInteger dist = loom_qc_line_dist(pt.startLine + lineIdx, firstSel, lastSel);
+        int32_t pm = loom_qc_fade_permille(dist, fadeP);
+        UIColor *lineMutedFg = loom_qc_lerp_color(farMutedFg, mutedFg, pm);
+        UIColor *lineMutedCodeBg = loom_qc_muted_code_bg_at_pm(mutedCodeBg, pm);
+        NSRange cr = [lm characterRangeForGlyphRange:glyphRange actualGlyphRange:NULL];
+
+        // Smooth distance-attenuated color for every unselected char on this visual line
+        for (NSValue *uv in pt.unselRanges) {
+            NSRange inter = NSIntersectionRange(cr, uv.rangeValue);
+            if (inter.length > 0 && NSMaxRange(inter) <= storage.length) {
+                [storage addAttribute:NSForegroundColorAttributeName value:lineMutedFg range:inter];
+                [storage addAttribute:NSStrikethroughColorAttributeName value:lineMutedFg range:inter];
+            }
+        }
+
+        // Subtle inline code pills (zero highlight box behind selected prose!)
+        for (NSDictionary *entry in pt.codeRanges) {
+            NSValue *v = entry[@"range"];
+            BOOL sel = [entry[@"sel"] boolValue];
+            NSRange inter = NSIntersectionRange(cr, v.rangeValue);
+            if (inter.length == 0 || NSMaxRange(inter) > storage.length) continue;
+            [(sel ? codeBg : lineMutedCodeBg) setFill];
+            NSRange gr = [lm glyphRangeForCharacterRange:inter actualCharacterRange:NULL];
             [lm enumerateEnclosingRectsForGlyphRange:gr
                             withinSelectedGlyphRange:NSMakeRange(NSNotFound, 0)
                                      inTextContainer:tc
-                                          usingBlock:^(CGRect r, BOOL *stop) {
-                (void)stop;
+                                          usingBlock:^(CGRect r, BOOL *stop2) {
+                (void)stop2;
                 if (r.size.width <= 0.5) return;
-                CGFloat ph = MAX(8.0, MIN(r.size.height, lineH) - hlInsetY * 2.0);
-                CGFloat py = rect.origin.y + r.origin.y + (r.size.height - ph) * 0.5;
-                CGRect pill = CGRectMake(rect.origin.x + r.origin.x - hlPadX, py, r.size.width + hlPadX * 2.0, ph);
-                [[UIBezierPath bezierPathWithRoundedRect:pill cornerRadius:hlRad] fill];
+                CGFloat ph = MAX(8.0, MIN(r.size.height - 4.0, lineH - 4.0));
+                CGFloat py = origin.y + r.origin.y + (r.size.height - ph) * 0.5;
+                CGRect pill = CGRectMake(origin.x + r.origin.x - 2.0, py, r.size.width + 4.0, ph);
+                [[UIBezierPath bezierPathWithRoundedRect:pill cornerRadius:4.0] fill];
             }];
         }
-    }
+        lineIdx++;
+    }];
 
-    // Pass 2: per-run inline code pills (distinct whisper-faint muted vs crisp selected)
-    for (NSDictionary *entry in codeRanges) {
-        NSValue *v = entry[@"range"];
-        BOOL sel = [entry[@"sel"] boolValue];
-        NSRange cr = v.rangeValue;
-        if (cr.length == 0 || NSMaxRange(cr) > attr.length) continue;
-        [(sel ? codeBg : mutedCodeBg) setFill];
-        NSRange gr = [lm glyphRangeForCharacterRange:cr actualCharacterRange:NULL];
-        [lm enumerateEnclosingRectsForGlyphRange:gr
-                        withinSelectedGlyphRange:NSMakeRange(NSNotFound, 0)
-                                 inTextContainer:tc
-                                      usingBlock:^(CGRect r, BOOL *stop) {
-            (void)stop;
-            if (r.size.width <= 0.5) return;
-            CGFloat ph = MAX(8.0, MIN(r.size.height - 4.0, lineH - 4.0));
-            CGFloat py = rect.origin.y + r.origin.y + (r.size.height - ph) * 0.5;
-            CGRect pill = CGRectMake(rect.origin.x + r.origin.x - 2.0, py, r.size.width + 4.0, ph);
-            [[UIBezierPath bezierPathWithRoundedRect:pill cornerRadius:4.0] fill];
-        }];
-    }
-
-    // Pass 3: crisp foreground glyphs
-    NSRange fullGlyphs = [lm glyphRangeForTextContainer:tc];
-    [lm drawGlyphsForGlyphRange:fullGlyphs atPoint:rect.origin];
+    [lm drawGlyphsForGlyphRange:fullGlyphs atPoint:origin];
 }
 
 static NSTextAlignment loom_qc_align_from_str(NSString *a) {
@@ -4962,10 +5081,11 @@ static CGFloat loom_qc_run_doc_pass(
     CGFloat bodyLh,
     CGFloat tblFs,
     CGFloat tblLh,
+    UIColor *cardBg,
     UIColor *selFg,
-    UIColor *selBg,
     UIColor *mutedFg,
-    UIColor *dividerCol,
+    UIColor *farMutedFg,
+    const int32_t fadeP[5],
     UIColor *codeBg,
     UIColor *codeFg,
     UIColor *mutedCodeBg,
@@ -4973,9 +5093,6 @@ static CGFloat loom_qc_run_doc_pass(
     UIColor *tblHdrBg,
     UIColor *tblBorder,
     UIColor *quoteBarCol,
-    CGFloat hlPadX,
-    CGFloat hlRad,
-    CGFloat hlInsetY,
     int32_t selWt,
     NSString *proseStack,
     CGFloat proseScale,
@@ -4983,36 +5100,34 @@ static CGFloat loom_qc_run_doc_pass(
     CGFloat codeScale,
     BOOL paint
 ) {
-    BOOL hasSelBg = (CGColorGetAlpha(selBg.CGColor) > 0.01);
     CGFloat blockGap = 12.0;
-    __block CGFloat curY = originY;
-    __block BOOL first = YES;
-    void (^addGap)(void) = ^{
-        if (!first) curY += blockGap;
-        first = NO;
-    };
-
     BOOL lead = [docDict[@"lead"] respondsToSelector:@selector(boolValue)] && [docDict[@"lead"] boolValue];
     BOOL trail = [docDict[@"trail"] respondsToSelector:@selector(boolValue)] && [docDict[@"trail"] boolValue];
     NSArray *blocks = [docDict[@"blocks"] isKindOfClass:[NSArray class]] ? docDict[@"blocks"] : @[];
 
+    // Phase 1: prepare all blocks sequentially to compute exact global [firstSel, lastSel]
+    NSInteger lineCursor = 0;
+    __block NSInteger firstSel = -1;
+    __block NSInteger lastSel = -1;
+    CGFloat totalY = originY;
+    BOOL first = YES;
+    void (^addGap)(void) = ^{};
+    (void)addGap;
+
+    NSInteger leadLineIdx = lineCursor;
     if (lead) {
-        addGap();
-        if (paint) {
-            NSDictionary *ea = @{
-                NSFontAttributeName: [UIFont systemFontOfSize:bodyFs weight:UIFontWeightRegular],
-                NSForegroundColorAttributeName: mutedFg,
-            };
-            [@"…" drawAtPoint:CGPointMake(originX, curY) withAttributes:ea];
-        }
-        curY += 18.0;
+        first = NO;
+        lineCursor += 1;
+        totalY += 18.0;
     }
 
+    NSMutableArray<NSDictionary *> *prepared = [NSMutableArray array];
     for (id bObj in blocks) {
         if (![bObj isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *b = (NSDictionary *)bObj;
         NSString *k = [b[@"k"] isKindOfClass:[NSString class]] ? b[@"k"] : @"p";
-        addGap();
+        if (!first) totalY += blockGap;
+        first = NO;
 
         if ([k isEqualToString:@"h"]) {
             NSInteger lvl = [b[@"l"] respondsToSelector:@selector(integerValue)] ? [b[@"l"] integerValue] : 3;
@@ -5021,16 +5136,18 @@ static CGFloat loom_qc_run_doc_pass(
             NSMutableArray<NSValue *> *sr = [NSMutableArray array];
             NSMutableArray<NSDictionary *> *cr = [NSMutableArray array];
             NSAttributedString *at = loom_qc_build_attr(b[@"r"], hFs, hLh, 600, selWt, proseStack, proseScale, codeStack, codeScale, NSTextAlignmentLeft, selFg, mutedFg, codeFg, mutedCodeFg, sr, cr);
-            CGFloat h = loom_qc_measure_attr_h(at, contentW, hLh);
-            if (paint) loom_qc_draw_attr_styled(at, CGRectMake(originX, curY, contentW, h), hLh, sr, cr, selBg, codeBg, mutedCodeBg, hlPadX, hlRad, hlInsetY, hasSelBg);
-            curY += h;
+            LoomQcPreparedText *pt = loom_qc_prepare_text(at, contentW, hLh, sr, cr, lineCursor, &firstSel, &lastSel);
+            lineCursor += pt.lineCount;
+            [prepared addObject:@{ @"k": @"h", @"pt": pt, @"lh": @(hLh) }];
+            totalY += pt.height;
         } else if ([k isEqualToString:@"p"]) {
             NSMutableArray<NSValue *> *sr = [NSMutableArray array];
             NSMutableArray<NSDictionary *> *cr = [NSMutableArray array];
             NSAttributedString *at = loom_qc_build_attr(b[@"r"], bodyFs, bodyLh, 400, selWt, proseStack, proseScale, codeStack, codeScale, NSTextAlignmentLeft, selFg, mutedFg, codeFg, mutedCodeFg, sr, cr);
-            CGFloat h = loom_qc_measure_attr_h(at, contentW, bodyLh);
-            if (paint) loom_qc_draw_attr_styled(at, CGRectMake(originX, curY, contentW, h), bodyLh, sr, cr, selBg, codeBg, mutedCodeBg, hlPadX, hlRad, hlInsetY, hasSelBg);
-            curY += h;
+            LoomQcPreparedText *pt = loom_qc_prepare_text(at, contentW, bodyLh, sr, cr, lineCursor, &firstSel, &lastSel);
+            lineCursor += pt.lineCount;
+            [prepared addObject:@{ @"k": @"p", @"pt": pt, @"lh": @(bodyLh) }];
+            totalY += pt.height;
         } else if ([k isEqualToString:@"li"]) {
             NSString *marker = [b[@"m"] isKindOfClass:[NSString class]] ? b[@"m"] : @"•";
             NSInteger depth = [b[@"d"] respondsToSelector:@selector(integerValue)] ? [b[@"d"] integerValue] : 0;
@@ -5041,30 +5158,28 @@ static CGFloat loom_qc_run_doc_pass(
             NSMutableArray<NSDictionary *> *cr = [NSMutableArray array];
             NSAttributedString *at = loom_qc_build_attr(runs, bodyFs, bodyLh, 400, selWt, proseStack, proseScale, codeStack, codeScale, NSTextAlignmentLeft, selFg, mutedFg, codeFg, mutedCodeFg, sr, cr);
             CGFloat innerW = MAX(10.0, contentW - indent - markerW);
-            CGFloat h = loom_qc_measure_attr_h(at, innerW, bodyLh);
-            if (paint) {
-                UIColor *mCol = loom_qc_runs_any_sel(runs) ? selFg : mutedFg;
-                NSDictionary *ma = @{
-                    NSFontAttributeName: [UIFont systemFontOfSize:bodyFs weight:UIFontWeightRegular],
-                    NSForegroundColorAttributeName: mCol,
-                };
-                [marker drawAtPoint:CGPointMake(originX + indent, curY + 2.0) withAttributes:ma];
-                loom_qc_draw_attr_styled(at, CGRectMake(originX + indent + markerW, curY, innerW, h), bodyLh, sr, cr, selBg, codeBg, mutedCodeBg, hlPadX, hlRad, hlInsetY, hasSelBg);
-            }
-            curY += h;
+            LoomQcPreparedText *pt = loom_qc_prepare_text(at, innerW, bodyLh, sr, cr, lineCursor, &firstSel, &lastSel);
+            lineCursor += pt.lineCount;
+            [prepared addObject:@{
+                @"k": @"li", @"pt": pt, @"lh": @(bodyLh),
+                @"m": marker, @"indent": @(indent), @"mw": @(markerW),
+                @"sel": @(loom_qc_runs_any_sel(runs)),
+            }];
+            totalY += pt.height;
         } else if ([k isEqualToString:@"q"]) {
             CGFloat qFs = bodyFs - 0.5;
+            NSArray *runs = [b[@"r"] isKindOfClass:[NSArray class]] ? b[@"r"] : @[];
             NSMutableArray<NSValue *> *sr = [NSMutableArray array];
             NSMutableArray<NSDictionary *> *cr = [NSMutableArray array];
-            NSAttributedString *at = loom_qc_build_attr(b[@"r"], qFs, bodyLh, 400, selWt, proseStack, proseScale, codeStack, codeScale, NSTextAlignmentLeft, selFg, mutedFg, codeFg, mutedCodeFg, sr, cr);
+            NSAttributedString *at = loom_qc_build_attr(runs, qFs, bodyLh, 400, selWt, proseStack, proseScale, codeStack, codeScale, NSTextAlignmentLeft, selFg, mutedFg, codeFg, mutedCodeFg, sr, cr);
             CGFloat innerW = MAX(10.0, contentW - 12.0);
-            CGFloat h = loom_qc_measure_attr_h(at, innerW, bodyLh);
-            if (paint) {
-                [quoteBarCol setFill];
-                [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(originX, curY + 3.0, 2.5, MAX(4.0, h - 6.0)) cornerRadius:1.25] fill];
-                loom_qc_draw_attr_styled(at, CGRectMake(originX + 12.0, curY, innerW, h), bodyLh, sr, cr, selBg, codeBg, mutedCodeBg, hlPadX, hlRad, hlInsetY, hasSelBg);
-            }
-            curY += h;
+            LoomQcPreparedText *pt = loom_qc_prepare_text(at, innerW, bodyLh, sr, cr, lineCursor, &firstSel, &lastSel);
+            lineCursor += pt.lineCount;
+            [prepared addObject:@{
+                @"k": @"q", @"pt": pt, @"lh": @(bodyLh),
+                @"sel": @(loom_qc_runs_any_sel(runs)),
+            }];
+            totalY += pt.height;
         } else if ([k isEqualToString:@"tbl"]) {
             NSArray *aligns = [b[@"a"] isKindOfClass:[NSArray class]] ? b[@"a"] : @[];
             NSArray *weights = [b[@"w"] isKindOfClass:[NSArray class]] ? b[@"w"] : @[];
@@ -5080,7 +5195,6 @@ static CGFloat loom_qc_run_doc_pass(
                 if (wSum <= 0.0) wSum = (CGFloat)colCount;
                 CGFloat cellPadX = 8.0;
                 CGFloat cellPadY = 7.0;
-
                 CGFloat (^colWidthAt)(NSInteger) = ^CGFloat(NSInteger c) {
                     CGFloat wt = (c < (NSInteger)weights.count && [weights[c] respondsToSelector:@selector(doubleValue)]) ? MAX(1.0, [weights[c] doubleValue]) : 10.0;
                     return contentW * (wt / wSum);
@@ -5091,20 +5205,10 @@ static CGFloat loom_qc_run_doc_pass(
                     }
                     return NSTextAlignmentLeft;
                 };
-                CGFloat (^measureRowH)(NSArray *, int32_t) = ^CGFloat(NSArray *cells, int32_t wtFont) {
+                NSDictionary *(^prepRow)(NSArray *, int32_t, NSInteger *) = ^NSDictionary *(NSArray *cells, int32_t wtFont, NSInteger *ioLine) {
                     CGFloat maxH = tblLh + cellPadY * 2.0;
-                    for (NSInteger c = 0; c < colCount; c++) {
-                        NSArray *runs = (c < (NSInteger)cells.count && [cells[c] isKindOfClass:[NSArray class]]) ? cells[c] : @[];
-                        CGFloat cw = colWidthAt(c);
-                        CGFloat innerW = MAX(10.0, cw - cellPadX * 2.0);
-                        NSAttributedString *at = loom_qc_build_attr(runs, tblFs, tblLh, wtFont, selWt, proseStack, proseScale, codeStack, codeScale, colAlignAt(c), selFg, mutedFg, codeFg, mutedCodeFg, nil, nil);
-                        CGFloat ch = loom_qc_measure_attr_h(at, innerW, tblLh) + cellPadY * 2.0;
-                        if (ch > maxH) maxH = ch;
-                    }
-                    return maxH;
-                };
-                void (^drawRow)(NSArray *, CGFloat, CGFloat, int32_t) = ^(NSArray *cells, CGFloat rowY, CGFloat rowH, int32_t wtFont) {
-                    CGFloat cx = originX;
+                    NSInteger maxLines = 1;
+                    NSMutableArray<LoomQcPreparedText *> *pts = [NSMutableArray arrayWithCapacity:(NSUInteger)colCount];
                     for (NSInteger c = 0; c < colCount; c++) {
                         NSArray *runs = (c < (NSInteger)cells.count && [cells[c] isKindOfClass:[NSArray class]]) ? cells[c] : @[];
                         CGFloat cw = colWidthAt(c);
@@ -5112,49 +5216,35 @@ static CGFloat loom_qc_run_doc_pass(
                         NSMutableArray<NSValue *> *sr = [NSMutableArray array];
                         NSMutableArray<NSDictionary *> *cr = [NSMutableArray array];
                         NSAttributedString *at = loom_qc_build_attr(runs, tblFs, tblLh, wtFont, selWt, proseStack, proseScale, codeStack, codeScale, colAlignAt(c), selFg, mutedFg, codeFg, mutedCodeFg, sr, cr);
-                        CGFloat th = loom_qc_measure_attr_h(at, innerW, tblLh);
-                        CGFloat offY = (rowH > th) ? (rowH - th) * 0.5 : cellPadY;
-                        loom_qc_draw_attr_styled(at, CGRectMake(cx + cellPadX, rowY + offY, innerW, th), tblLh, sr, cr, selBg, codeBg, mutedCodeBg, 2.0, hlRad, 1.5, hasSelBg);
-                        cx += cw;
+                        LoomQcPreparedText *pt = loom_qc_prepare_text(at, innerW, tblLh, sr, cr, *ioLine, &firstSel, &lastSel);
+                        CGFloat ch = pt.height + cellPadY * 2.0;
+                        if (ch > maxH) maxH = ch;
+                        if (pt.lineCount > maxLines) maxLines = pt.lineCount;
+                        [pts addObject:pt];
                     }
+                    *ioLine += maxLines;
+                    return @{ @"pts": pts, @"h": @(maxH) };
                 };
-
-                CGFloat hdrH = measureRowH(headers, 600);
-                CGFloat totalH = hdrH;
+                NSInteger sL = lineCursor;
+                NSDictionary *hdrPrep = prepRow(headers, 600, &lineCursor);
+                CGFloat tblH = [hdrPrep[@"h"] doubleValue];
+                NSMutableArray<NSDictionary *> *rowPreps = [NSMutableArray arrayWithCapacity:rows.count];
                 for (id rObj in rows) {
-                    if ([rObj isKindOfClass:[NSArray class]]) totalH += measureRowH((NSArray *)rObj, 400);
-                }
-
-                if (paint) {
-                    CGContextSaveGState(ctx);
-                    CGRect tblRect = CGRectMake(originX, curY, contentW, totalH);
-                    [[UIBezierPath bezierPathWithRoundedRect:tblRect cornerRadius:8.0] addClip];
-                    [tblHdrBg setFill];
-                    CGContextFillRect(ctx, CGRectMake(originX, curY, contentW, hdrH));
-                    drawRow(headers, curY, hdrH, 600);
-                    [tblBorder setFill];
-                    CGContextFillRect(ctx, CGRectMake(originX, curY + hdrH - 0.5, contentW, 1.0));
-                    CGFloat ry = curY + hdrH;
-                    NSInteger rIdx = 0;
-                    for (id rObj in rows) {
-                        if ([rObj isKindOfClass:[NSArray class]]) {
-                            CGFloat rh = measureRowH((NSArray *)rObj, 400);
-                            drawRow((NSArray *)rObj, ry, rh, 400);
-                            if (rIdx + 1 < (NSInteger)rows.count) {
-                                [tblBorder setFill];
-                                CGContextFillRect(ctx, CGRectMake(originX, ry + rh - 0.5, contentW, 1.0));
-                            }
-                            ry += rh;
-                        }
-                        rIdx++;
+                    if ([rObj isKindOfClass:[NSArray class]]) {
+                        NSDictionary *rp = prepRow((NSArray *)rObj, 400, &lineCursor);
+                        tblH += [rp[@"h"] doubleValue];
+                        [rowPreps addObject:rp];
                     }
-                    CGContextRestoreGState(ctx);
-                    UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(originX + 0.5, curY + 0.5, contentW - 1.0, totalH - 1.0) cornerRadius:7.5];
-                    bp.lineWidth = 1.0;
-                    [tblBorder setStroke];
-                    [bp stroke];
                 }
-                curY += totalH;
+                NSInteger eL = MAX(sL, lineCursor - 1);
+                BOOL tblSel = (firstSel >= 0 && lastSel >= sL && firstSel <= eL);
+                [prepared addObject:@{
+                    @"k": @"tbl", @"sL": @(sL), @"eL": @(eL), @"sel": @(tblSel),
+                    @"hdr": hdrPrep, @"rows": rowPreps, @"h": @(tblH),
+                    @"w": weights, @"wSum": @(wSum), @"colCount": @(colCount),
+                    @"padX": @(cellPadX), @"padY": @(cellPadY),
+                }];
+                totalY += tblH;
             }
         } else if ([k isEqualToString:@"cb"]) {
             NSString *code = [b[@"c"] isKindOfClass:[NSString class]] ? b[@"c"] : @"";
@@ -5168,32 +5258,169 @@ static CGFloat loom_qc_run_doc_pass(
                 NSForegroundColorAttributeName: sel ? codeFg : mutedCodeFg,
                 NSParagraphStyleAttributeName: cp,
             }];
+            NSArray<NSValue *> *sr = sel ? @[[NSValue valueWithRange:NSMakeRange(0, at.length)]] : @[];
             CGFloat innerW = MAX(10.0, contentW - 20.0);
-            CGFloat ch = loom_qc_measure_attr_h(at, innerW, 18.0) + 16.0;
-            if (paint) {
-                [(sel ? codeBg : mutedCodeBg) setFill];
-                [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(originX, curY, contentW, ch) cornerRadius:8.0] fill];
-                loom_qc_draw_attr_styled(at, CGRectMake(originX + 10.0, curY + 8.0, innerW, ch - 16.0), 18.0, @[], @[], selBg, codeBg, mutedCodeBg, 0.0, 0.0, 0.0, NO);
+            NSInteger sL = lineCursor;
+            LoomQcPreparedText *pt = loom_qc_prepare_text(at, innerW, 18.0, sr, @[], sL, &firstSel, &lastSel);
+            lineCursor += pt.lineCount;
+            CGFloat ch = pt.height + 16.0;
+            [prepared addObject:@{ @"k": @"cb", @"pt": pt, @"sL": @(sL), @"eL": @(sL + pt.lineCount - 1), @"sel": @(sel), @"h": @(ch) }];
+            totalY += ch;
+        } else if ([k isEqualToString:@"hr"]) {
+            [prepared addObject:@{ @"k": @"hr", @"sL": @(lineCursor), @"h": @(9.0) }];
+            lineCursor += 1;
+            totalY += 9.0;
+        }
+    }
+
+    NSInteger trailLineIdx = lineCursor;
+    if (trail) {
+        if (!first) totalY += blockGap;
+        totalY += 18.0;
+    }
+
+    if (!paint) {
+        return totalY - originY;
+    }
+
+    // Phase 2: paint every block with smooth distance-attenuated receding context (ZERO highlight box)
+    CGFloat curY = originY;
+    BOOL firstP = YES;
+    if (lead) {
+        firstP = NO;
+        NSInteger d = loom_qc_line_dist(leadLineIdx, firstSel, lastSel);
+        UIColor *col = loom_qc_lerp_color(farMutedFg, mutedFg, loom_qc_fade_permille(d, fadeP));
+        NSDictionary *ea = @{
+            NSFontAttributeName: loom_qc_resolve_font_stack(proseStack, bodyFs * proseScale, 400, NO, NO),
+            NSForegroundColorAttributeName: col,
+        };
+        [@"…" drawAtPoint:CGPointMake(originX, curY) withAttributes:ea];
+        curY += 18.0;
+    }
+
+    for (NSDictionary *pb in prepared) {
+        if (!firstP) curY += blockGap;
+        firstP = NO;
+        NSString *k = pb[@"k"];
+        if ([k isEqualToString:@"h"] || [k isEqualToString:@"p"]) {
+            LoomQcPreparedText *pt = pb[@"pt"];
+            CGFloat lh = [pb[@"lh"] doubleValue];
+            loom_qc_draw_prepared_text(pt, CGPointMake(originX, curY), lh, firstSel, lastSel, fadeP, mutedFg, farMutedFg, codeBg, mutedCodeBg);
+            curY += pt.height;
+        } else if ([k isEqualToString:@"li"]) {
+            LoomQcPreparedText *pt = pb[@"pt"];
+            CGFloat lh = [pb[@"lh"] doubleValue];
+            CGFloat indent = [pb[@"indent"] doubleValue];
+            CGFloat mw = [pb[@"mw"] doubleValue];
+            NSString *marker = pb[@"m"];
+            BOOL sel = [pb[@"sel"] boolValue];
+            NSInteger d = loom_qc_line_dist(pt.startLine, firstSel, lastSel);
+            UIColor *mCol = sel ? selFg : loom_qc_lerp_color(farMutedFg, mutedFg, loom_qc_fade_permille(d, fadeP));
+            NSDictionary *ma = @{
+                NSFontAttributeName: loom_qc_resolve_font_stack(proseStack, bodyFs * proseScale, 400, NO, NO),
+                NSForegroundColorAttributeName: mCol,
+            };
+            [marker drawAtPoint:CGPointMake(originX + indent, curY + 2.0) withAttributes:ma];
+            loom_qc_draw_prepared_text(pt, CGPointMake(originX + indent + mw, curY), lh, firstSel, lastSel, fadeP, mutedFg, farMutedFg, codeBg, mutedCodeBg);
+            curY += pt.height;
+        } else if ([k isEqualToString:@"q"]) {
+            LoomQcPreparedText *pt = pb[@"pt"];
+            CGFloat lh = [pb[@"lh"] doubleValue];
+            BOOL sel = [pb[@"sel"] boolValue];
+            NSInteger d = loom_qc_line_dist(pt.startLine, firstSel, lastSel);
+            UIColor *bCol = sel ? quoteBarCol : loom_qc_border_at_pm(cardBg, tblBorder, loom_qc_fade_permille(d, fadeP));
+            [bCol setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(originX, curY + 3.0, 2.5, MAX(4.0, pt.height - 6.0)) cornerRadius:1.25] fill];
+            loom_qc_draw_prepared_text(pt, CGPointMake(originX + 12.0, curY), lh, firstSel, lastSel, fadeP, mutedFg, farMutedFg, codeBg, mutedCodeBg);
+            curY += pt.height;
+        } else if ([k isEqualToString:@"tbl"]) {
+            NSInteger sL = [pb[@"sL"] integerValue];
+            NSInteger eL = [pb[@"eL"] integerValue];
+            BOOL tblSel = [pb[@"sel"] boolValue];
+            NSInteger dS = loom_qc_line_dist(sL, firstSel, lastSel);
+            NSInteger dE = loom_qc_line_dist(eL, firstSel, lastSel);
+            NSInteger tblDist = tblSel ? 0 : MIN(dS, dE);
+            int32_t tblPm = loom_qc_fade_permille(tblDist, fadeP);
+            UIColor *rowBorder = loom_qc_border_at_pm(cardBg, tblBorder, tblPm);
+            UIColor *hdrBg = tblSel ? tblHdrBg : loom_qc_lerp_color(cardBg, tblHdrBg, tblPm);
+
+            CGFloat tblH = [pb[@"h"] doubleValue];
+            CGFloat wSum = [pb[@"wSum"] doubleValue];
+            NSArray *weights = pb[@"w"];
+            NSInteger colCount = [pb[@"colCount"] integerValue];
+            CGFloat cellPadX = [pb[@"padX"] doubleValue];
+            CGFloat cellPadY = [pb[@"padY"] doubleValue];
+            NSDictionary *hdrPrep = pb[@"hdr"];
+            NSArray *rowPreps = pb[@"rows"];
+
+            void (^drawRowPrep)(NSDictionary *, CGFloat) = ^(NSDictionary *rp, CGFloat rowY) {
+                NSArray<LoomQcPreparedText *> *pts = rp[@"pts"];
+                CGFloat rh = [rp[@"h"] doubleValue];
+                CGFloat cx = originX;
+                for (NSInteger c = 0; c < colCount; c++) {
+                    CGFloat wt = (c < (NSInteger)weights.count && [weights[c] respondsToSelector:@selector(doubleValue)]) ? MAX(1.0, [weights[c] doubleValue]) : 10.0;
+                    CGFloat cw = contentW * (wt / wSum);
+                    LoomQcPreparedText *pt = pts[(NSUInteger)c];
+                    CGFloat offY = (rh > pt.height) ? (rh - pt.height) * 0.5 : cellPadY;
+                    loom_qc_draw_prepared_text(pt, CGPointMake(cx + cellPadX, rowY + offY), tblLh, firstSel, lastSel, fadeP, mutedFg, farMutedFg, codeBg, mutedCodeBg);
+                    cx += cw;
+                }
+            };
+
+            CGContextSaveGState(ctx);
+            CGRect tblRect = CGRectMake(originX, curY, contentW, tblH);
+            [[UIBezierPath bezierPathWithRoundedRect:tblRect cornerRadius:8.0] addClip];
+            CGFloat hdrH = [hdrPrep[@"h"] doubleValue];
+            [hdrBg setFill];
+            CGContextFillRect(ctx, CGRectMake(originX, curY, contentW, hdrH));
+            drawRowPrep(hdrPrep, curY);
+            [rowBorder setFill];
+            CGContextFillRect(ctx, CGRectMake(originX, curY + hdrH - 0.5, contentW, 1.0));
+            CGFloat ry = curY + hdrH;
+            for (NSUInteger i = 0; i < rowPreps.count; i++) {
+                NSDictionary *rp = rowPreps[i];
+                CGFloat rh = [rp[@"h"] doubleValue];
+                drawRowPrep(rp, ry);
+                if (i + 1 < rowPreps.count) {
+                    [rowBorder setFill];
+                    CGContextFillRect(ctx, CGRectMake(originX, ry + rh - 0.5, contentW, 1.0));
+                }
+                ry += rh;
             }
+            CGContextRestoreGState(ctx);
+            UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(originX + 0.5, curY + 0.5, contentW - 1.0, tblH - 1.0) cornerRadius:7.5];
+            bp.lineWidth = 1.0;
+            [rowBorder setStroke];
+            [bp stroke];
+            curY += tblH;
+        } else if ([k isEqualToString:@"cb"]) {
+            LoomQcPreparedText *pt = pb[@"pt"];
+            BOOL sel = [pb[@"sel"] boolValue];
+            NSInteger dS = loom_qc_line_dist([pb[@"sL"] integerValue], firstSel, lastSel);
+            NSInteger dE = loom_qc_line_dist([pb[@"eL"] integerValue], firstSel, lastSel);
+            int32_t cbPm = loom_qc_fade_permille(sel ? 0 : MIN(dS, dE), fadeP);
+            CGFloat ch = [pb[@"h"] doubleValue];
+            [(sel ? codeBg : loom_qc_muted_code_bg_at_pm(mutedCodeBg, cbPm)) setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(originX, curY, contentW, ch) cornerRadius:8.0] fill];
+            loom_qc_draw_prepared_text(pt, CGPointMake(originX + 10.0, curY + 8.0), 18.0, firstSel, lastSel, fadeP, mutedFg, farMutedFg, codeBg, mutedCodeBg);
             curY += ch;
         } else if ([k isEqualToString:@"hr"]) {
-            if (paint) {
-                [dividerCol setFill];
-                CGContextFillRect(ctx, CGRectMake(originX, curY + 4.0, contentW, 1.0));
-            }
+            NSInteger d = loom_qc_line_dist([pb[@"sL"] integerValue], firstSel, lastSel);
+            [loom_qc_border_at_pm(cardBg, tblBorder, loom_qc_fade_permille(d, fadeP)) setFill];
+            CGContextFillRect(ctx, CGRectMake(originX, curY + 4.0, contentW, 1.0));
             curY += 9.0;
         }
     }
 
     if (trail) {
-        addGap();
-        if (paint) {
-            NSDictionary *ea = @{
-                NSFontAttributeName: [UIFont systemFontOfSize:bodyFs weight:UIFontWeightRegular],
-                NSForegroundColorAttributeName: mutedFg,
-            };
-            [@"…" drawAtPoint:CGPointMake(originX, curY) withAttributes:ea];
-        }
+        if (!firstP) curY += blockGap;
+        NSInteger d = loom_qc_line_dist(trailLineIdx, firstSel, lastSel);
+        UIColor *col = loom_qc_lerp_color(farMutedFg, mutedFg, loom_qc_fade_permille(d, fadeP));
+        NSDictionary *ea = @{
+            NSFontAttributeName: loom_qc_resolve_font_stack(proseStack, bodyFs * proseScale, 400, NO, NO),
+            NSForegroundColorAttributeName: col,
+        };
+        [@"…" drawAtPoint:CGPointMake(originX, curY) withAttributes:ea];
         curY += 18.0;
     }
 
@@ -5222,6 +5449,12 @@ int32_t loom_ios_render_quote_card_png(
     uint32_t sel_fg_rgba,
     uint32_t sel_bg_rgba,
     uint32_t muted_fg_rgba,
+    uint32_t far_muted_fg_rgba,
+    int32_t fade0,
+    int32_t fade1,
+    int32_t fade2,
+    int32_t fade3,
+    int32_t fade4,
     uint32_t divider_rgba,
     uint32_t code_bg_rgba,
     uint32_t code_fg_rgba,
@@ -5281,8 +5514,11 @@ int32_t loom_ios_render_quote_card_png(
         UIColor *cardBg = loom_uicolor_from_rgba(card_bg_rgba);
         UIColor *borderCol = loom_uicolor_from_rgba(border_rgba);
         UIColor *selFg = loom_uicolor_from_rgba(sel_fg_rgba);
-        UIColor *selBg = loom_uicolor_from_rgba(sel_bg_rgba);
+        (void)sel_bg_rgba;
         UIColor *mutedFg = loom_uicolor_from_rgba(muted_fg_rgba);
+        UIColor *farMutedFg = loom_uicolor_from_rgba(far_muted_fg_rgba);
+        const int32_t fadePArr[5] = { fade0, fade1, fade2, fade3, fade4 };
+        const int32_t *fadeP = fadePArr;
         UIColor *dividerCol = loom_uicolor_from_rgba(divider_rgba);
         UIColor *codeBg = loom_uicolor_from_rgba(code_bg_rgba);
         UIColor *codeFg = loom_uicolor_from_rgba(code_fg_rgba);
@@ -5296,9 +5532,7 @@ int32_t loom_ios_render_quote_card_png(
         UIColor *brandFg = loom_uicolor_from_rgba(brand_fg_rgba);
         UIColor *shuttleAccent = loom_uicolor_from_rgba(shuttle_accent_rgba);
         UIColor *metaFg = loom_uicolor_from_rgba(meta_fg_rgba);
-        CGFloat hlPadX = (CGFloat)(hl_pad_x >= 0 ? hl_pad_x : 3);
-        CGFloat hlRad = (CGFloat)(hl_radius >= 0 ? hl_radius : 4);
-        CGFloat hlInsetY = (CGFloat)(hl_inset_y >= 0 ? hl_inset_y : 2);
+        (void)hl_pad_x; (void)hl_radius; (void)hl_inset_y;
         int32_t selWt = sel_weight >= 400 ? sel_weight : 500;
         NSString *proseStack = (prose_font_stack_c && prose_font_stack_c[0] != '\0')
             ? [NSString stringWithUTF8String:prose_font_stack_c] : @"";
@@ -5310,8 +5544,8 @@ int32_t loom_ios_render_quote_card_png(
         // Pass 1: measure exact total height
         CGFloat bodyH0 = loom_qc_run_doc_pass(
             docDict, NULL, pX, pT, contentW, bodyFs, bodyLh, tblFs, tblLh,
-            selFg, selBg, mutedFg, dividerCol, codeBg, codeFg, mutedCodeBg, mutedCodeFg,
-            tblHdrBg, tblBorder, quoteBarCol, hlPadX, hlRad, hlInsetY, selWt,
+            cardBg, selFg, mutedFg, farMutedFg, fadeP, codeBg, codeFg, mutedCodeBg, mutedCodeFg,
+            tblHdrBg, tblBorder, quoteBarCol, selWt,
             proseStack, proseScale, codeStack, codeScale, NO
         );
         CGFloat bodyH = MAX(20.0, ceil(bodyH0));
@@ -5333,11 +5567,11 @@ int32_t loom_ios_render_quote_card_png(
             [borderCol setStroke];
             [borderPath stroke];
 
-            // Pass 2: render structured editorial blocks & flat hairline tables
+            // Pass 2: render structured editorial blocks & flat hairline tables with spotlight distance fade
             (void)loom_qc_run_doc_pass(
                 docDict, ctx, pX, pT, contentW, bodyFs, bodyLh, tblFs, tblLh,
-                selFg, selBg, mutedFg, dividerCol, codeBg, codeFg, mutedCodeBg, mutedCodeFg,
-                tblHdrBg, tblBorder, quoteBarCol, hlPadX, hlRad, hlInsetY, selWt,
+                cardBg, selFg, mutedFg, farMutedFg, fadeP, codeBg, codeFg, mutedCodeBg, mutedCodeFg,
+                tblHdrBg, tblBorder, quoteBarCol, selWt,
                 proseStack, proseScale, codeStack, codeScale, YES
             );
 
@@ -5396,7 +5630,8 @@ int32_t loom_ios_render_quote_card_png(
     (void)card_width; (void)pad_x; (void)pad_top; (void)pad_bot;
     (void)footer_gap; (void)footer_h; (void)radius;
     (void)font_size; (void)line_height; (void)table_font_size; (void)table_line_height; (void)scale;
-    (void)card_bg_rgba; (void)border_rgba; (void)sel_fg_rgba; (void)sel_bg_rgba; (void)muted_fg_rgba; (void)divider_rgba;
+    (void)card_bg_rgba; (void)border_rgba; (void)sel_fg_rgba; (void)sel_bg_rgba; (void)muted_fg_rgba; (void)far_muted_fg_rgba;
+    (void)fade0; (void)fade1; (void)fade2; (void)fade3; (void)fade4; (void)divider_rgba;
     (void)code_bg_rgba; (void)code_fg_rgba; (void)muted_code_bg_rgba; (void)muted_code_fg_rgba;
     (void)table_header_bg_rgba; (void)table_border_rgba; (void)quote_bar_rgba;
     (void)brand_bg_rgba; (void)brand_inner_rgba; (void)brand_fg_rgba; (void)shuttle_accent_rgba;
