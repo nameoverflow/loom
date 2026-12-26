@@ -55,6 +55,12 @@ if [[ -f "$IOS_DIR/PrivacyInfo.xcprivacy" ]]; then
   cp "$IOS_DIR/PrivacyInfo.xcprivacy" "$OUT_APP/PrivacyInfo.xcprivacy"
 fi
 
+for lproj in "$IOS_DIR"/*.lproj; do
+  if [[ -d "$lproj" ]]; then
+    cp -R "$lproj" "$OUT_APP/$(basename "$lproj")"
+  fi
+done
+
 # Large CJK fonts (Noto Serif SC Medium/Bold, LXGW WenKai Lite Regular/Medium) are downloaded on demand
 # into Library/Application Support/Loom/Fonts with SHA-256 verification and runtime CoreText hot-registration.
 # Only compact Latin Source Serif 4 (~818 KB total) stays bundled in-app for instant zero-flash serif rendering.
@@ -214,6 +220,28 @@ PY
     echo "    Team: $PROF_TEAM | Expires: $PROF_EXP | LocalProvision: $PROF_LOCAL"
     cp "$PROFILE_PATH" "$OUT_APP/embedded.mobileprovision"
 
+    PROF_HAS_APPLE_SIGNIN="$(
+      python3 - "$PROFILE_PATH" <<'PY'
+import plistlib, subprocess, sys
+raw = subprocess.check_output(["security", "cms", "-D", "-i", sys.argv[1]], stderr=subprocess.DEVNULL)
+pl = plistlib.loads(raw)
+vals = (pl.get("Entitlements") or {}).get("com.apple.developer.applesignin")
+print("1" if isinstance(vals, list) and "Default" in vals else "0")
+PY
+    )"
+    APPLE_SIGNIN_XML=""
+    if [[ "$PROF_HAS_APPLE_SIGNIN" == "1" ]]; then
+      APPLE_SIGNIN_XML=$'  <key>com.apple.developer.applesignin</key>\n  <array>\n    <string>Default</string>\n  </array>\n'
+      echo "    Sign in with Apple entitlement: enabled"
+    elif [[ "${ENABLE_APPLE_SIGNIN:-0}" == "1" ]]; then
+      echo "ERROR: ENABLE_APPLE_SIGNIN=1, but provisioning profile '$PROF_NAME' lacks com.apple.developer.applesignin." >&2
+      echo "       Enable 'Sign in with Apple' on App ID ${BUNDLE_ID} in Apple Developer Portal and regenerate profiles." >&2
+      exit 1
+    else
+      echo "WARN: Provisioning profile '$PROF_NAME' does not yet include com.apple.developer.applesignin; signing without it." >&2
+      echo "      To activate native Sign in with Apple on device, enable the capability on App ID ${BUNDLE_ID} in Developer Portal." >&2
+    fi
+
     ENT_PLIST="$IOS_DIR/build/entitlements.plist"
     cat > "$ENT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -222,7 +250,7 @@ PY
 <dict>
   <key>application-identifier</key>
   <string>${PROF_TEAM}.${BUNDLE_ID}</string>
-  <key>com.apple.developer.team-identifier</key>
+${APPLE_SIGNIN_XML}  <key>com.apple.developer.team-identifier</key>
   <string>${PROF_TEAM}</string>
   <key>get-task-allow</key>
   <true/>

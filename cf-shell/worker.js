@@ -14,6 +14,12 @@ const STATIC_CONTENT_TYPES = {
   "/apple-touch-icon.png": "image/png",
   "/icon-192.png": "image/png",
   "/icon-512.png": "image/png",
+  "/privacy": "text/html; charset=utf-8",
+  "/privacy/": "text/html; charset=utf-8",
+  "/privacy/index.html": "text/html; charset=utf-8",
+  "/support": "text/html; charset=utf-8",
+  "/support/": "text/html; charset=utf-8",
+  "/support/index.html": "text/html; charset=utf-8",
 };
 
 export default {
@@ -40,6 +46,8 @@ export default {
       if (url.pathname === "/" || url.pathname === "/index.html") {
         // Keep the stamped shell byte-identical and prevent analytics script injection.
         headers.set("Cache-Control", "no-store, no-transform");
+      } else if (url.pathname.startsWith("/privacy") || url.pathname.startsWith("/support")) {
+        headers.set("Cache-Control", "public, max-age=300");
       } else if (url.pathname === "/ui-version.json") {
         headers.set("Cache-Control", "no-store");
       } else if (

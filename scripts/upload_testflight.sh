@@ -318,6 +318,12 @@ if [[ -f "$IOS_DIR/PrivacyInfo.xcprivacy" ]]; then
   cp "$IOS_DIR/PrivacyInfo.xcprivacy" "$SIGNED_APP/PrivacyInfo.xcprivacy"
 fi
 
+for lproj in "$IOS_DIR"/*.lproj; do
+  if [[ -d "$lproj" ]]; then
+    cp -R "$lproj" "$SIGNED_APP/$(basename "$lproj")"
+  fi
+done
+
 # Re-run actool into staged app to get clean partial-info.plist for CFBundleIcons
 AC_PLIST="$TMP_DIR/assetcatalog_generated_info.plist"
 echo "==> Compiling ios/Assets.xcassets via actool..."
@@ -384,6 +390,27 @@ PY
 cp "$PROFILE_PATH" "$SIGNED_APP/embedded.mobileprovision"
 
 # 7. Write Distribution entitlements & sign with Apple Distribution + timestamp
+PROF_HAS_APPLE_SIGNIN="$(
+  python3 - "$PROFILE_PATH" <<'PY'
+import plistlib, subprocess, sys
+raw = subprocess.check_output(["security", "cms", "-D", "-i", sys.argv[1]], stderr=subprocess.DEVNULL)
+pl = plistlib.loads(raw)
+vals = (pl.get("Entitlements") or {}).get("com.apple.developer.applesignin")
+print("1" if isinstance(vals, list) and "Default" in vals else "0")
+PY
+)"
+APPLE_SIGNIN_XML=""
+if [[ "$PROF_HAS_APPLE_SIGNIN" == "1" ]]; then
+  APPLE_SIGNIN_XML=$'\t<key>com.apple.developer.applesignin</key>\n\t<array>\n\t\t<string>Default</string>\n\t</array>\n'
+  echo "    Sign in with Apple entitlement: enabled"
+elif [[ "${ENABLE_APPLE_SIGNIN:-0}" == "1" ]]; then
+  echo "ERROR: ENABLE_APPLE_SIGNIN=1, but distribution profile lacks com.apple.developer.applesignin." >&2
+  echo "       Enable 'Sign in with Apple' on App ID ${BUNDLE_ID} in Apple Developer Portal and regenerate profiles." >&2
+  exit 1
+else
+  echo "WARN: Distribution profile does not yet include com.apple.developer.applesignin; signing without it." >&2
+fi
+
 APP_ENT="$TMP_DIR/Loom.appstore.entitlements"
 BETA_XML=""
 if [[ "$BETA_REPORTS" == "true" ]]; then
@@ -396,7 +423,7 @@ cat > "$APP_ENT" <<EOF
 <dict>
 	<key>application-identifier</key>
 	<string>${TEAM_ID}.${BUNDLE_ID}</string>
-${BETA_XML}	<key>com.apple.developer.team-identifier</key>
+${APPLE_SIGNIN_XML}${BETA_XML}	<key>com.apple.developer.team-identifier</key>
 	<string>${TEAM_ID}</string>
 	<key>get-task-allow</key>
 	<false/>
@@ -452,6 +479,9 @@ assert "arm64" in (info.get("UIRequiredDeviceCapabilities") or []), "UIRequiredD
 
 priv_path = os.path.join(app_path, "PrivacyInfo.xcprivacy")
 assert os.path.isfile(priv_path), "Missing PrivacyInfo.xcprivacy"
+for lang in ("en", "zh-Hans"):
+    lp = os.path.join(app_path, f"{lang}.lproj", "InfoPlist.strings")
+    assert os.path.isfile(lp), f"Missing {lang}.lproj/InfoPlist.strings"
 
 ent_xml = subprocess.check_output(["codesign", "-d", "--entitlements", ":-", app_path], stderr=subprocess.DEVNULL)
 ent = plistlib.loads(ent_xml)

@@ -4461,6 +4461,91 @@ int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) {
     });
     return 0;
 }
+
+// ---------------------------------------------------------------------------
+// 9. Minimal iOS Sign in with Apple Glue (`ASAuthorizationAppleIDProvider`)
+//    Zero business logic: forwards identityToken / fullName straight to Sidra.
+// ---------------------------------------------------------------------------
+
+extern void carafe_on_apple_auth(int32_t status, const char *id_token, const char *full_name, const char *err_code, void *fv) __attribute__((weak));
+
+@interface LoomAppleAuthDelegate : NSObject <ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding>
+@end
+
+static LoomAppleAuthDelegate *g_loom_apple_delegate = nil;
+
+@implementation LoomAppleAuthDelegate
+- (ASPresentationAnchor)presentationAnchorForAuthorizationController:(ASAuthorizationController *)controller {
+    (void)controller;
+    UIViewController *top = loom_top_presenting_vc();
+    if (top.view.window) return top.view.window;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if ([sc isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+                if (w.isKeyWindow) return w;
+            }
+        }
+    }
+    return [[UIWindow alloc] init];
+}
+
+- (void)authorizationController:(ASAuthorizationController *)controller
+   didCompleteWithAuthorization:(ASAuthorization *)authorization {
+    (void)controller;
+    g_loom_apple_delegate = nil;
+    if (!carafe_on_apple_auth) return;
+    ASAuthorizationAppleIDCredential *cred = (ASAuthorizationAppleIDCredential *)authorization.credential;
+    NSString *tokStr = nil;
+    if ([cred isKindOfClass:[ASAuthorizationAppleIDCredential class]] && cred.identityToken) {
+        tokStr = [[NSString alloc] initWithData:cred.identityToken encoding:NSUTF8StringEncoding];
+    }
+    NSMutableString *fullName = [NSMutableString string];
+    if ([cred isKindOfClass:[ASAuthorizationAppleIDCredential class]] && cred.fullName) {
+        if (cred.fullName.givenName.length > 0) [fullName appendString:cred.fullName.givenName];
+        if (cred.fullName.familyName.length > 0) {
+            if (fullName.length > 0) [fullName appendString:@" "];
+            [fullName appendString:cred.fullName.familyName];
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (tokStr.length > 0) {
+            carafe_on_apple_auth(0, tokStr.UTF8String, fullName.UTF8String ?: "", "", NULL);
+        } else {
+            carafe_on_apple_auth(-1, "", "", "apple_missing_token", NULL);
+        }
+    });
+}
+
+- (void)authorizationController:(ASAuthorizationController *)controller
+           didCompleteWithError:(NSError *)error {
+    (void)controller;
+    g_loom_apple_delegate = nil;
+    if (!carafe_on_apple_auth) return;
+    const char *code = "apple_signin_failed";
+    if (error && [error.domain isEqualToString:ASAuthorizationErrorDomain]
+        && error.code == ASAuthorizationErrorCanceled) {
+        code = "cancelled";
+    }
+    NSString *codeStr = [NSString stringWithUTF8String:code];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        carafe_on_apple_auth(-1, "", "", codeStr.UTF8String, NULL);
+    });
+}
+@end
+
+int32_t loom_ios_apple_signin_start(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ASAuthorizationAppleIDProvider *provider = [[ASAuthorizationAppleIDProvider alloc] init];
+        ASAuthorizationAppleIDRequest *request = [provider createRequest];
+        request.requestedScopes = @[ASAuthorizationScopeFullName, ASAuthorizationScopeEmail];
+        ASAuthorizationController *controller = [[ASAuthorizationController alloc] initWithAuthorizationRequests:@[request]];
+        g_loom_apple_delegate = [[LoomAppleAuthDelegate alloc] init];
+        controller.delegate = g_loom_apple_delegate;
+        controller.presentationContextProvider = g_loom_apple_delegate;
+        [controller performRequests];
+    });
+    return 0;
+}
 #else
 void loom_ios_begin_background_flush(int32_t max_ms) { (void)max_ms; }
 void loom_ios_end_background_flush(void) {}
@@ -4469,4 +4554,5 @@ static void loom_ios_forward_open_url(NSString *urlStr);
 
 void loom_ios_install_lifecycle_observers(void) {}
 int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) { (void)url_c; (void)scheme_c; return -1; }
+int32_t loom_ios_apple_signin_start(void) { return -1; }
 #endif
