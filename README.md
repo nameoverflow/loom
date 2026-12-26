@@ -1,6 +1,6 @@
 # Loom
 
-**One control plane for every coding CLI on your machine.**
+**One continuous mind for your agent fleet.**
 
 Stop juggling ten terminal tabs for Claude Code, Codex, and Gemini. Loom runs them in parallel from a single binary, keeps secrets out of model context, and lets you steer everything from your browser, iPhone, or chat apps over end-to-end encrypted connections.
 
