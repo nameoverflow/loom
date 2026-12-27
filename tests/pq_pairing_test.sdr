@@ -3,14 +3,14 @@
 
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.codec.{VArr, VBool, VInt, VObj, VStr}
-use std.conc.{atomicLoad, atomicNew, mvarPut, mvarTake}
+use std.conc.{atomicLoad, atomicNew, mvarNew, mvarPut, mvarTake}
 use std.option.{Some, None}
 use std.result.{Ok, Err}
 use std.str.{intToStr, strContains}
 use sys.fs.{mkdirAll, removeDirAll}
 use sys.time.{monotonicNanos}
 use json_sdr.{parse as jsonParse}
-use crypto_sdr.{Bytes as CBytes, MkBytes, bytesGet, bytesLen, hexEncodeBytes}
+use crypto_sdr.{Bytes as CBytes, MkBytes, bytesGet, bytesLen, hexEncodeBytes, base64UrlDecodeBytes, base64UrlEncodeBytesNoPad}
 use crypto_box.{
     mlkem768Decapsulate, mlkem768Encapsulate, mlkem768Keypair,
     randomBytes, x25519Dh as osslX25519Dh, xPublic as osslXPublic,
@@ -18,10 +18,24 @@ use crypto_box.{
 use pq_kem.{
     mlkem768DecapsInternal, mlkem768EncapsInternal, mlkem768KeygenInternal,
     x25519Base as pqX25519Base, x25519Dh as pqX25519Dh,
+    signalV2OfferDomain, signalV2AnswerDomain, signalV2EncB64UrlLen, signalV2PqEkB64UrlLen,
+    signalV2SealRaw, signalV2OpenRaw,
+}
+use net_sdr.quic.{
+    quicServerBind, quicServerLocalPort, quicServerFingerprint, quicServerAcceptConn,
+    quicServerClose, quicConnect, quicConnNegotiatedGroup, quicConnClose,
 }
 use loom_wire.{valBool, valInt, valStr}
+use loom_wire.node_protocol.{canonical}
+use loom_relay.crypto.{
+    deriveRelayKeysV2, newRelayCipher, relayNodeHybridKeyExchange,
+    relayOpenFrame, relaySealFrame, relaySigAlgEd25519, relaySuiteV2Hybrid,
+}
+use loom_apple.pair.{Intro, Profile as AppleProfile, keychainRecord, restore}
+use loom_apple.signal.{prepareOfferMessage, answerMessageFor}
 use remote.devices.{Device, listDevices, loadAccess, register, revoke}
-use remote.identity.{b64, identity}
+use remote.identity.{Identity, b64, decode, digest, field, identity, keyId, nonce, number, openIdentity, plus, seconds, sign, without}
+use remote.session.{Attempt, Context, authenticate, encryptedAnswer}
 
 def assertEq(label: String, got: String, want: String): Void =
     if (got != want) panic("FAIL [" + label + "]: got=" + got + " want=" + want)
@@ -136,8 +150,197 @@ def testDeviceOnlineStatusAndInstantRevokeDisconnect(): Void = {
     ()
 }
 
+def testQuicTls13NegotiatesX25519Mlkem768(): Void = {
+    let srv = match quicServerBind("127.0.0.1", 0, "loom-quic/2") { Ok(s) -> s, Err(e) -> panic(e) };
+    let port = quicServerLocalPort(srv);
+    let fp = quicServerFingerprint(srv);
+    let client = match quicConnect("127.0.0.1", port, "loom-quic/2", fp, 4000) { Ok(c) -> c, Err(e) -> { quicServerClose(srv); panic(e) } };
+    let peer = match quicServerAcceptConn(srv, 3000) {
+        Ok(Some(c)) -> c,
+        Ok(None) -> { quicConnClose(client); quicServerClose(srv); panic("QUIC server accept timeout") },
+        Err(e) -> { quicConnClose(client); quicServerClose(srv); panic(e) },
+    };
+    let cliGrp = quicConnNegotiatedGroup(client);
+    let srvGrp = quicConnNegotiatedGroup(peer);
+    assertTrue("QUIC client negotiated X25519MLKEM768", cliGrp == Some("X25519MLKEM768"));
+    assertTrue("QUIC server negotiated X25519MLKEM768", srvGrp == Some("X25519MLKEM768"));
+    quicConnClose(client);
+    quicConnClose(peer);
+    quicServerClose(srv)
+}
+
+def testSignalV2HybridPqAndWebRelayV2Interop(): Void = {
+    let dir = "/tmp/loom_pq_sig_v2_" + intToStr(monotonicNanos());
+    let _ = mkdirAll(dir);
+    let root = match openIdentity(dir, true) { Ok(r) -> r, Err(e) -> panic(e) };
+    assertTrue("node identity persisted ML-KEM-768 pqEk (1579 chars)", strLen(root.pqEk) == signalV2PqEkB64UrlLen());
+    assertTrue("node identity loaded ML-KEM-768 pqDk (2400B)", strLen(root.pqDk) == 2400);
+
+    // Reload identity from disk and confirm deterministic pqEk stability
+    let root2 = match openIdentity(dir, false) { Ok(r) -> r, Err(e) -> panic(e) };
+    assertEq("reloaded node pqEk matches", root2.pqEk, root.pqEk);
+
+    let access = match loadAccess(dir) { Ok(a) -> a, Err(e) -> panic(e) };
+    let devSeed = match randomBytes(64) { Ok(s) -> s, Err(e) -> panic(e) };
+    let dev0 = match identity(devSeed) { Ok(d) -> d, Err(e) -> panic(e) };
+    let devId = keyId("ld1_", match decode(dev0.ed, 32) { Ok(x) -> x, Err(e) -> panic(e) });
+    let dev = Identity { ..dev0, id: devId };
+    let devRow = Device {
+        id: devId, ed: dev.ed, box: dev.box, epoch: 1, label: "Web PQ Client",
+        created: seconds(), lastSeen: seconds(), revoked: 0,
+    };
+    match register(access, devRow) { Ok(()) -> (), Err(e) -> panic(e) };
+
+    let ctx = Context {
+        root: root, access: access, boot: "boot_pq_v2_test", stopped: atomicNew(0),
+        url: "wss://signal.loomd.dev/v1/ws", directUrl: "", fallbackUrl: "",
+        relayUrls: mvarNew(Nil), tickets: mvarNew(Nil),
+    };
+
+    // 1. Keychain roundtrip preserves pqEk
+    let prof = AppleProfile {
+        url: "wss://signal.loomd.dev/v1/ws", node: root.id, ed: root.ed, box: root.box, pqEk: root.pqEk,
+        device: dev, epoch: 1, stuns: Nil,
+    };
+    let kcRaw = match keychainRecord(prof) { Ok(s) -> s, Err(e) -> panic(e) };
+    let restoredProf = match restore(kcRaw, root.id, devId) { Ok(p) -> p, Err(e) -> panic(e) };
+    assertEq("keychain restores pqEk", restoredProf.pqEk, root.pqEk);
+
+    // 2. QUIC Signal v2 Hybrid PQ E2E + anti-downgrade check
+    let intro = Intro { profile: restoredProf, prev: "", challenge: "" };
+    let sidQ = match nonce() { Ok(x) -> x, Err(e) -> panic(e) };
+    let cQ = match nonce() { Ok(x) -> x, Err(e) -> panic(e) };
+    let prep = match prepareOfferMessage(intro, sidQ, cQ, VArr(Nil)) { Ok(p) -> p, Err(e) -> panic(e) };
+    assertTrue("signal v2 offer sets v=2", prep.sigVer == 2 && number(prep.envelope, "v") == 2);
+    assertTrue("signal v2 offer enc len 1494", strLen(field(prep.envelope, "enc")) == signalV2EncB64UrlLen());
+
+    let attQ = match authenticate(ctx, None, prep.envelope) { Ok(a) -> a, Err(e) -> panic(e) };
+    assertTrue("daemon parsed signalVersion == 2", attQ.signalVersion == 2);
+    assertTrue("daemon extracted ephemeral sig_pq_ek", strLen(attQ.signalPeerPqEk) == signalV2PqEkB64UrlLen());
+
+    let fakeFp = "sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+    let ansInnerQ = VObj([
+        ("path", VStr("quic")), ("version", VInt(1)), ("alpn", VStr("loom-quic/2")), ("end", VBool(true)),
+        ("c", VStr(attQ.c)), ("s", VStr(attQ.s)), ("fp", VStr(fakeFp)),
+        ("candidates", VArr([VObj([("ip", VStr("192.168.1.50")), ("port", VInt(4433)), ("kind", VStr("host"))])])),
+    ]);
+    let ansEnvQ = match encryptedAnswer(ctx, attQ, ansInnerQ) { Ok(v) -> v, Err(e) -> panic(e) };
+    assertTrue("signal v2 answer sets v=2", number(ansEnvQ, "v") == 2);
+    assertTrue("signal v2 answer enc len 1494", strLen(field(ansEnvQ, "enc")) == signalV2EncB64UrlLen());
+
+    let neg = match answerMessageFor(intro, prep, cQ, ansEnvQ) { Ok(n) -> n, Err(e) -> panic(e) };
+    assertEq("signal v2 negotiated challenge matches", neg.s, attQ.s);
+
+    // Anti-downgrade: forged v=1 answer to a v=2 offer MUST be rejected even with valid node signature!
+    let attDowngraded = Attempt { ..attQ, signalVersion: 1, signalPeerPqEk: "" };
+    let v1AnsToV2Offer = match encryptedAnswer(ctx, attDowngraded, ansInnerQ) { Ok(v) -> v, Err(e) -> panic(e) };
+    assertTrue("forged v1 answer has v=1", number(v1AnsToV2Offer, "v") == 1);
+    match answerMessageFor(intro, prep, cQ, v1AnsToV2Offer) {
+        Err(_) -> (),
+        Ok(_) -> panic("client MUST reject v1 answer to a v2 PQ offer (no silent downgrade)"),
+    };
+
+    // 3. Pure-Sidra WebUI Relay v2 (`versions: [2]`, `x25519-mlkem768`, `loom/signal/2`) <-> loomd OpenSSL 3.5+ interop!
+    let sidR = match nonce() { Ok(x) -> x, Err(e) -> panic(e) };
+    let cR = match nonce() { Ok(x) -> x, Err(e) -> panic(e) };
+    let webXSkRaw = match randomBytes(32) { Ok(s) -> s, Err(e) -> panic(e) };
+    let webXPkC = match pqX25519Base(rawStrToCBytes(webXSkRaw)) { Ok(b) -> b, Err(e) -> panic(e) };
+    let webXPkRaw = cBytesToRawStr(webXPkC);
+    let dRelay = match randomBytes(32) { Ok(s) -> s, Err(e) -> panic(e) };
+    let zRelay = match randomBytes(32) { Ok(s) -> s, Err(e) -> panic(e) };
+    let (webRelayDkC, webRelayEkC) = match mlkem768KeygenInternal(rawStrToCBytes(dRelay), rawStrToCBytes(zRelay)) {
+        Ok(p) -> p, Err(e) -> panic(e),
+    };
+    let dAns = match randomBytes(32) { Ok(s) -> s, Err(e) -> panic(e) };
+    let zAns = match randomBytes(32) { Ok(s) -> s, Err(e) -> panic(e) };
+    let (webAnsDkC, webAnsEkC) = match mlkem768KeygenInternal(rawStrToCBytes(dAns), rawStrToCBytes(zAns)) {
+        Ok(p) -> p, Err(e) -> panic(e),
+    };
+    let offerOuterR = VObj([
+        ("t", VStr("offer")), ("v", VInt(2)), ("sid", VStr(sidR)), ("from", VStr(devId)),
+        ("to", VStr(root.id)), ("exp", VInt(seconds() + 60)), ("prev", VStr("")),
+    ]);
+    let offerInnerR = VObj([
+        ("path", VStr("relay")), ("c", VStr(cR)), ("versions", VArr([VInt(2)])),
+        ("relay_suite", VStr(relaySuiteV2Hybrid())), ("relay_sig_alg", VStr(relaySigAlgEd25519())),
+        ("relay_x", VStr(b64(webXPkRaw))), ("relay_pq_ek", VStr(base64UrlEncodeBytesNoPad(webRelayEkC))),
+        ("sig_pq_ek", VStr(base64UrlEncodeBytesNoPad(webAnsEkC))),
+        ("end", VBool(true)), ("grant_epoch", VInt(1)),
+    ]);
+    let (encR, ctR) = match signalV2SealRaw(
+        match decode(root.pqEk, 1184) { Ok(x) -> x, Err(e) -> panic(e) },
+        match decode(root.box, 32) { Ok(x) -> x, Err(e) -> panic(e) },
+        signalV2OfferDomain(),
+        match canonical(offerOuterR) { Ok(s) -> s, Err(e) -> panic(e) },
+        match canonical(offerInnerR) { Ok(s) -> s, Err(e) -> panic(e) },
+        match randomBytes(64) { Ok(s) -> s, Err(e) -> panic(e) }
+    ) { Ok(p) -> p, Err(e) -> panic(e) };
+    let offerSignedR = match sign(dev, signalV2OfferDomain(), plus(offerOuterR, [("enc", VStr(b64(encR))), ("ct", VStr(b64(ctR)))])) {
+        Ok(v) -> v, Err(e) -> panic(e),
+    };
+
+    // Daemon authenticates WebUI's v2-only PQ relay offer & runs OpenSSL 3.5+ ML-KEM-768 encapsulation
+    let attR = match authenticate(ctx, None, offerSignedR) { Ok(a) -> a, Err(e) -> panic(e) };
+    assertTrue("daemon accepted WebUI v2-only relay offer", attR.relayVersion == 2 && attR.signalVersion == 2);
+    let (nodeEphPk, nodePqCt, nodeSsX, nodeSsPq) = match relayNodeHybridKeyExchange(
+        match decode(attR.relayX, 32) { Ok(x) -> x, Err(e) -> panic(e) },
+        match decode(attR.relayPqEk, 1184) { Ok(x) -> x, Err(e) -> panic(e) }
+    ) { Ok(t) -> t, Err(e) -> panic(e) };
+    let ansInnerR = VObj([
+        ("c", VStr(attR.c)), ("end", VBool(true)), ("max_transfer_bytes", VInt(5242880)),
+        ("path", VStr("relay")), ("public_relay", VBool(false)),
+        ("relay_pq_ct", VStr(b64(nodePqCt))), ("relay_sig_alg", VStr(relaySigAlgEd25519())),
+        ("relay_suite", VStr(relaySuiteV2Hybrid())), ("relay_url", VStr("wss://relay.loomd.dev/v1/relay")),
+        ("relay_x", VStr(b64(nodeEphPk))), ("s", VStr(attR.s)), ("ticket", VStr("lrt1.tok.sig")), ("version", VInt(2)),
+    ]);
+    let ansSignedR = match encryptedAnswer(ctx, attR, ansInnerR) { Ok(v) -> v, Err(e) -> panic(e) };
+    let ansDigestR = match digest(ansSignedR) { Ok(d) -> d, Err(e) -> panic(e) };
+    let nodeKeys = match deriveRelayKeysV2(
+        nodeSsX, nodeSsPq, webXPkRaw, nodeEphPk, cBytesToRawStr(webRelayEkC), nodePqCt,
+        relaySuiteV2Hybrid(), relaySigAlgEd25519(), sidR, root.id, devId, cR, attR.s, attR.prev, ansDigestR
+    ) { Ok(k) -> k, Err(e) -> panic(e) };
+
+    // Pure-Sidra WebUI opens v2 answer & decapsulates ML-KEM-768 + X25519 -> MUST derive identical AES-256-GCM keys!
+    let ansAadR = match canonical(without(without(without(ansSignedR, "sig"), "ct"), "enc")) {
+        Ok(s) -> s, Err(e) -> panic(e),
+    };
+    let openedAnsR = match signalV2OpenRaw(
+        cBytesToRawStr(webAnsDkC), cBytesToRawStr(webAnsEkC), dev.decrypt,
+        signalV2AnswerDomain(), ansAadR,
+        match decode(field(ansSignedR, "enc"), 1120) { Ok(x) -> x, Err(e) -> panic(e) },
+        match decode(field(ansSignedR, "ct"), -1) { Ok(x) -> x, Err(e) -> panic(e) }
+    ) { Ok(s) -> s, Err(e) -> panic(e) };
+    assertTrue("WebUI opened v2 answer JSON cleanly", strContains(openedAnsR, "\"version\":2"));
+
+    let webSsPqC = match mlkem768DecapsInternal(webRelayDkC, rawStrToCBytes(nodePqCt)) { Ok(s) -> s, Err(e) -> panic(e) };
+    let webSsXC = match pqX25519Dh(rawStrToCBytes(webXSkRaw), rawStrToCBytes(nodeEphPk)) { Ok(s) -> s, Err(e) -> panic(e) };
+    let webKeys = match deriveRelayKeysV2(
+        cBytesToRawStr(webSsXC), cBytesToRawStr(webSsPqC), webXPkRaw, nodeEphPk, cBytesToRawStr(webRelayEkC), nodePqCt,
+        relaySuiteV2Hybrid(), relaySigAlgEd25519(), sidR, root.id, devId, cR, attR.s, attR.prev, ansDigestR
+    ) { Ok(k) -> k, Err(e) -> panic(e) };
+    assertEq("WebUI <-> loomd Relay v2 c2nKey bit-exact", b64(webKeys.c2nKey), b64(nodeKeys.c2nKey));
+    assertEq("WebUI <-> loomd Relay v2 n2cKey bit-exact", b64(webKeys.n2cKey), b64(nodeKeys.n2cKey));
+    assertTrue("Relay v2 keys are 256-bit (32B AES-256-GCM)", strLen(webKeys.c2nKey) == 32 && strLen(webKeys.n2cKey) == 32);
+
+    // Bidirectional AES-256-GCM v2 wire frame roundtrip
+    let nodeCiph = newRelayCipher(nodeKeys, true);
+    let webCiph = newRelayCipher(webKeys, false);
+    let wireC2N = match relaySealFrame(webCiph, "hello-pq-v2-from-web") { Ok(w) -> w, Err(e) -> panic(e) };
+    assertTrue("Relay v2 wire header version byte == 2", (strByteAt(wireC2N, 0) & 255) == 2);
+    let openAtNode = match relayOpenFrame(nodeCiph, wireC2N) { Ok(p) -> p, Err(e) -> panic(e) };
+    assertEq("node decrypted WebUI v2 frame", openAtNode, "hello-pq-v2-from-web");
+    let wireN2C = match relaySealFrame(nodeCiph, "hello-pq-v2-from-loomd") { Ok(w) -> w, Err(e) -> panic(e) };
+    let openAtWeb = match relayOpenFrame(webCiph, wireN2C) { Ok(p) -> p, Err(e) -> panic(e) };
+    assertEq("WebUI decrypted node v2 frame", openAtWeb, "hello-pq-v2-from-loomd");
+
+    let _ = removeDirAll(dir);
+    ()
+}
+
 pub def main(): Void = {
     testPureSidraVsOpenSslMlkem768AndX25519();
     testDeviceOnlineStatusAndInstantRevokeDisconnect();
-    printLn("PASS [pq_pairing_test]: OpenSSL 3.5 ML-KEM-768/X25519 cross-interop & live device revoke-disconnect passed")
+    testQuicTls13NegotiatesX25519Mlkem768();
+    testSignalV2HybridPqAndWebRelayV2Interop();
+    printLn("PASS [pq_pairing_test]: OpenSSL 3.5 ML-KEM-768/X25519, QUIC X25519MLKEM768, Signal v2 PQ & WebUI Relay v2 interop passed")
 }

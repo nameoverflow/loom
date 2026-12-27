@@ -1,0 +1,286 @@
+/// Loom Post-Quantum Hybrid Signaling Envelope (`loom/signal/2/offer` & `loom/signal/2/answer`).
+///
+/// Combines **FIPS 203 ML-KEM-768** + **RFC 7748 X25519** + **HKDF-SHA256** + **RFC 8439 ChaCha20-Poly1305**
+/// (256-bit AEAD) in pure Sidra so `loomd`, Apple Native (iOS/macOS), and WebUI (WasmGC) share one exact
+/// single-source-of-truth cryptographic implementation with zero platform drift.
+///
+/// Wire format (fits inside the exact 10-key canonical signaling envelope with `v = 2`):
+/// - `enc`: Base64URL(unpadded) of `mlkem768_ct (1088B) || sender_eph_x25519_pk (32B)` = 1120B (1494 chars)
+/// - `ct`:  Base64URL(unpadded) of `ChaCha20-Poly1305(plaintext || 16B tag)`
+/// - Hybrid combiner (IETF Hybrid KEM / X-Wing transcript-bound):
+///   `kem_ctx = SHA-256("loom/signal/2/kem\0" || ct_mlkem768 || pk_x25519_eph || pk_x25519_peer || ek_mlkem768_peer)`
+///   `salt    = SHA-256("loom/signal/2/salt\0" || domain || "\0" || kem_ctx)`
+///   `prk     = HMAC-SHA256(salt, ss_mlkem768 || ss_x25519)`
+///   `key     = HMAC-SHA256(prk, "loom/signal/2/key\0" || kem_ctx || 0x01)` (32B)
+///   `nonce   = HMAC-SHA256(prk, "loom/signal/2/nonce\0" || kem_ctx || 0x01)[0..12]` (12B)
+///   `aeadAad = domain || "\0" || outerAadCanonicalJson`
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.result.{Result, Ok, Err}
+use crypto_sdr.{
+    Bytes, MkBytes, bytesLen, bytesGet, bytesFromString,
+    hexDecodeBytes, sha256HexBytes, hmacSha256HexBytes,
+}
+use pq_kem.mlkem768.{mlkem768KeygenInternal, mlkem768EncapsInternal, mlkem768DecapsInternal, mlkem768ValidateEk}
+use pq_kem.x25519.{x25519Base, x25519Dh}
+use pq_kem.chacha20poly1305.{aeadSeal, aeadOpen}
+
+pub def signalV2OfferDomain(): String = "loom/signal/2/offer"
+pub def signalV2AnswerDomain(): String = "loom/signal/2/answer"
+pub def signalV2EncRawBytes(): Int = 1120
+pub def signalV2EncB64UrlLen(): Int = 1494
+pub def signalV2PqEkRawBytes(): Int = 1184
+pub def signalV2PqEkB64UrlLen(): Int = 1579
+
+/// Formally verified signaling outer envelope version check (`1` = legacy HPKE, `2` = Hybrid PQ).
+pub verified def isSignalEnvelopeVersionValid(v: Int): Bool
+    ensures ok -> ok <==> (v == 1 || v == 2)
+= v == 1 || v == 2
+
+/// Formally verified `enc` Base64URL length bound by envelope version (`43` for v1 X25519, `1494` for v2 ML-KEM-768+X25519).
+pub verified def isSignalEncLenValid(v: Int, encB64Len: Int): Bool
+    ensures ok -> ok <==> ((v == 1 && encB64Len == 43) || (v == 2 && encB64Len == 1494))
+= (v == 1 && encB64Len == 43) || (v == 2 && encB64Len == 1494)
+
+/// Formally verified anti-downgrade policy for signaling offers:
+/// once a peer's ML-KEM-768 encapsulation key is known (`hasPeerPqEk == true`),
+/// the client MUST send `v == 2` and NEVER silently downgrade to `v == 1`.
+pub verified def isSignalOfferVersionAllowed(hasPeerPqEk: Bool, offerVersion: Int): Bool
+    ensures ok -> (hasPeerPqEk ==> (ok <==> offerVersion == 2))
+        && (!hasPeerPqEk ==> (ok <==> offerVersion == 1))
+= if (hasPeerPqEk) offerVersion == 2 else offerVersion == 1
+
+/// Formally verified lockstep version policy for signaling answers:
+/// an answer MUST match the exact version of its corresponding offer (never downgrade v2 -> v1).
+pub verified def isSignalAnswerVersionAllowed(offerVersion: Int, answerVersion: Int): Bool
+    ensures ok -> ok <==> ((offerVersion == 1 || offerVersion == 2) && answerVersion == offerVersion)
+= (offerVersion == 1 || offerVersion == 2) && answerVersion == offerVersion
+
+def rawStrToCBytes(s: String): Bytes = {
+    let n = strLen(s);
+    let arr = arrayNew(n, 0);
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(arr, @i, strByteAt(s, @i) & 255);
+        i <- @i + 1
+    };
+    MkBytes(arr, n)
+}
+
+def cBytesToRawStr(bs: Bytes): String = {
+    let n = bytesLen(bs);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        bytesPushByte(b, bytesGet(bs, @i) & 255);
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def concatAll(parts: List Bytes): Bytes = {
+    let total = cell 0;
+    for p in parts { total <- @total + bytesLen(p) };
+    let out = arrayNew(@total, 0);
+    let off = cell 0;
+    for p in parts {
+        let n = bytesLen(p);
+        let i = cell 0;
+        while (@i < n) {
+            arraySet(out, @off + @i, bytesGet(p, @i));
+            i <- @i + 1
+        };
+        off <- @off + n
+    };
+    MkBytes(out, @total)
+}
+
+def sliceB(bs: Bytes, start: Int, len: Int): Bytes = {
+    let out = arrayNew(len, 0);
+    let i = cell 0;
+    while (@i < len) {
+        arraySet(out, @i, bytesGet(bs, start + @i));
+        i <- @i + 1
+    };
+    MkBytes(out, len)
+}
+
+def singleByte(b: Int): Bytes = MkBytes(arrayNew(1, b & 255), 1)
+
+def sha256Raw(bs: Bytes): Bytes =
+    match hexDecodeBytes(sha256HexBytes(bs)) {
+        Ok(raw) -> raw,
+        Err(_) -> MkBytes(arrayNew(32, 0), 32),
+    }
+
+def hmacSha256Raw(key: Bytes, msg: Bytes): Bytes =
+    match hexDecodeBytes(hmacSha256HexBytes(key, msg)) {
+        Ok(raw) -> raw,
+        Err(_) -> MkBytes(arrayNew(32, 0), 32),
+    }
+
+def deriveSignalV2Aead(
+    domain: String,
+    aad: String,
+    ssMlkem: Bytes,
+    ssX25519: Bytes,
+    ctMlkem: Bytes,
+    ephXPk: Bytes,
+    peerXPk: Bytes,
+    peerPqEk: Bytes
+): (Bytes, Bytes, Bytes) = {
+    let zero = singleByte(0);
+    let one = singleByte(1);
+    let kemCtx = sha256Raw(concatAll([
+        bytesFromString("loom/signal/2/kem"),
+        zero,
+        ctMlkem,
+        ephXPk,
+        peerXPk,
+        peerPqEk,
+    ]));
+    let salt = sha256Raw(concatAll([
+        bytesFromString("loom/signal/2/salt"),
+        zero,
+        bytesFromString(domain),
+        zero,
+        kemCtx,
+    ]));
+    let prk = hmacSha256Raw(salt, concatAll([ssMlkem, ssX25519]));
+    let key = hmacSha256Raw(prk, concatAll([bytesFromString("loom/signal/2/key"), zero, kemCtx, one]));
+    let nonceFull = hmacSha256Raw(prk, concatAll([bytesFromString("loom/signal/2/nonce"), zero, kemCtx, one]));
+    let nonce = sliceB(nonceFull, 0, 12);
+    let fullAad = concatAll([bytesFromString(domain), zero, bytesFromString(aad)]);
+    (key, nonce, fullAad)
+}
+
+/// Extract the 32-byte sender ephemeral X25519 public key from a 1120-byte v2 `enc` blob.
+/// Used by WebUI so non-extractable WebCrypto `keys.decrypt` can compute `ssX25519`.
+pub def signalV2ExtractEphXPk(enc1120: Bytes): Result Bytes String =
+    if (bytesLen(enc1120) != 1120) Err("invalid signal v2 enc length")
+    else Ok(sliceB(enc1120, 1088, 32))
+
+/// Seal a signaling plaintext using `ML-KEM-768 + X25519 + HKDF-SHA256 + ChaCha20-Poly1305`.
+/// Requires 64 bytes of CSPRNG entropy (`m32 || ephXSk32`). Returns `(enc: 1120B, ctAndTag)`.
+pub def signalV2SealBytes(
+    peerPqEk: Bytes,
+    peerXPk: Bytes,
+    domain: String,
+    aad: String,
+    plaintext: Bytes,
+    entropy64: Bytes
+): Result (Bytes, Bytes) String =
+    if (bytesLen(peerPqEk) != 1184) Err("invalid peer ML-KEM-768 encapsulation key length")
+    else if (bytesLen(peerXPk) != 32) Err("invalid peer X25519 public key length")
+    else if (bytesLen(entropy64) != 64) Err("signal v2 seal requires 64 bytes of entropy")
+    else if (strLen(domain) == 0) Err("empty signal v2 domain")
+    else {
+        mlkem768ValidateEk(peerPqEk)?;
+        let m32 = sliceB(entropy64, 0, 32);
+        let ephXSk = sliceB(entropy64, 32, 32);
+        let (ctMlkem, ssMlkem) = mlkem768EncapsInternal(peerPqEk, m32)?;
+        let ephXPk = x25519Base(ephXSk)?;
+        let ssX25519 = x25519Dh(ephXSk, peerXPk)?;
+        let (key, nonce, fullAad) = deriveSignalV2Aead(
+            domain, aad, ssMlkem, ssX25519, ctMlkem, ephXPk, peerXPk, peerPqEk
+        );
+        let ctAndTag = aeadSeal(key, nonce, fullAad, plaintext)?;
+        let enc = concatAll([ctMlkem, ephXPk]);
+        Ok((enc, ctAndTag))
+    }
+
+/// Open a v2 signaling envelope when `ssX25519` (32B) was computed externally (e.g. WebCrypto non-extractable X25519).
+pub def signalV2OpenWithX25519SsBytes(
+    myPqDk: Bytes,
+    myPqEk: Bytes,
+    ssX25519: Bytes,
+    myXPk: Bytes,
+    domain: String,
+    aad: String,
+    enc1120: Bytes,
+    ctAndTag: Bytes
+): Result Bytes String =
+    if (bytesLen(myPqDk) != 2400 || bytesLen(myPqEk) != 1184) Err("invalid local ML-KEM-768 key length")
+    else if (bytesLen(ssX25519) != 32 || bytesLen(myXPk) != 32) Err("invalid X25519 secret or public key length")
+    else if (bytesLen(enc1120) != 1120) Err("invalid signal v2 enc length")
+    else if (bytesLen(ctAndTag) < 16) Err("signal v2 ciphertext too short")
+    else if (strLen(domain) == 0) Err("empty signal v2 domain")
+    else {
+        let ctMlkem = sliceB(enc1120, 0, 1088);
+        let ephXPk = sliceB(enc1120, 1088, 32);
+        let ssMlkem = mlkem768DecapsInternal(myPqDk, ctMlkem)?;
+        let (key, nonce, fullAad) = deriveSignalV2Aead(
+            domain, aad, ssMlkem, ssX25519, ctMlkem, ephXPk, myXPk, myPqEk
+        );
+        aeadOpen(key, nonce, fullAad, ctAndTag)
+    }
+
+/// Open a v2 signaling envelope using raw local ML-KEM-768 `(dk, ek)` and X25519 `sk`.
+pub def signalV2OpenBytes(
+    myPqDk: Bytes,
+    myPqEk: Bytes,
+    myXSk: Bytes,
+    domain: String,
+    aad: String,
+    enc1120: Bytes,
+    ctAndTag: Bytes
+): Result Bytes String =
+    if (bytesLen(myXSk) != 32) Err("invalid local X25519 secret key length")
+    else {
+        let ephXPk = signalV2ExtractEphXPk(enc1120)?;
+        let myXPk = x25519Base(myXSk)?;
+        let ssX25519 = x25519Dh(myXSk, ephXPk)?;
+        signalV2OpenWithX25519SsBytes(myPqDk, myPqEk, ssX25519, myXPk, domain, aad, enc1120, ctAndTag)
+    }
+
+/// Raw-octet `String` helpers for native `loomd` / `loom_apple` modules (where raw byte strings hold arbitrary octets).
+pub def mlkem768KeygenRaw(seed64Raw: String): Result (String, String) String =
+    if (strLen(seed64Raw) != 64) Err("ML-KEM-768 keygen seed must be 64 bytes")
+    else {
+        let s = rawStrToCBytes(seed64Raw);
+        let (dk, ek) = mlkem768KeygenInternal(sliceB(s, 0, 32), sliceB(s, 32, 32))?;
+        Ok((cBytesToRawStr(dk), cBytesToRawStr(ek)))
+    }
+
+pub def mlkem768ValidateEkRaw(ek1184Raw: String): Result Void String =
+    mlkem768ValidateEk(rawStrToCBytes(ek1184Raw))
+
+pub def signalV2SealRaw(
+    peerPqEkRaw: String,
+    peerXPkRaw: String,
+    domain: String,
+    aad: String,
+    plaintextRaw: String,
+    entropy64Raw: String
+): Result (String, String) String = {
+    let (enc, ct) = signalV2SealBytes(
+        rawStrToCBytes(peerPqEkRaw),
+        rawStrToCBytes(peerXPkRaw),
+        domain,
+        aad,
+        rawStrToCBytes(plaintextRaw),
+        rawStrToCBytes(entropy64Raw)
+    )?;
+    Ok((cBytesToRawStr(enc), cBytesToRawStr(ct)))
+}
+
+pub def signalV2OpenRaw(
+    myPqDkRaw: String,
+    myPqEkRaw: String,
+    myXSkRaw: String,
+    domain: String,
+    aad: String,
+    enc1120Raw: String,
+    ctAndTagRaw: String
+): Result String String = {
+    let pt = signalV2OpenBytes(
+        rawStrToCBytes(myPqDkRaw),
+        rawStrToCBytes(myPqEkRaw),
+        rawStrToCBytes(myXSkRaw),
+        domain,
+        aad,
+        rawStrToCBytes(enc1120Raw),
+        rawStrToCBytes(ctAndTagRaw)
+    )?;
+    Ok(cBytesToRawStr(pt))
+}
