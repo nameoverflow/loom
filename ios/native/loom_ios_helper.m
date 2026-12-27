@@ -4766,6 +4766,145 @@ static UIFont *loom_qc_resolve_font_stack(
     return ct ? CFBridgingRelease(ct) : fallback;
 }
 
+static BOOL loom_qc_is_ascii_digit(unichar ch) {
+    return ch >= '0' && ch <= '9';
+}
+
+static BOOL loom_qc_is_ascii_alnum(unichar ch) {
+    return loom_qc_is_ascii_digit(ch) || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+static BOOL loom_qc_is_num_start(NSString *s, NSUInteger i) {
+    NSUInteger n = s.length;
+    if (i >= n) return NO;
+    unichar c = [s characterAtIndex:i];
+    if (loom_qc_is_ascii_digit(c)) return YES;
+    if ((c == '+' || c == '-' || c == '~' || c == '.' || c == 0x2212) && i + 1 < n) {
+        unichar c1 = [s characterAtIndex:i + 1];
+        if (loom_qc_is_ascii_digit(c1)) return YES;
+        if (c1 == '.' && i + 2 < n && loom_qc_is_ascii_digit([s characterAtIndex:i + 2])) return YES;
+    }
+    return NO;
+}
+
+/// Insert invisible layout-only controls so CoreText mirrors `quote_card_kernel.qcTokenizeAtoms`:
+///   - U+2060 (WORD JOINER) keeps signed/decimal/percent/multiplier numbers (`44.6`, `+70.1%`, `-57.6%`, `8.7×`, `1,703`) unbroken
+///   - U+200B (ZERO-WIDTH SPACE) adds preferred break points after `_`, `/`, `-` inside long non-numeric identifiers
+static NSString *loom_qc_wrap_safe_text(NSString *src) {
+    if (!src || src.length <= 1) return src ?: @"";
+    NSUInteger n = src.length;
+    NSMutableString *out = [NSMutableString stringWithCapacity:n + 16];
+    const unichar WJ = 0x2060;
+    const unichar ZWSP = 0x200B;
+    NSUInteger i = 0;
+    while (i < n) {
+        if (loom_qc_is_num_start(src, i)) {
+            NSUInteger start = i;
+            unichar c0 = [src characterAtIndex:i];
+            if (c0 == '+' || c0 == '-' || c0 == '~' || c0 == 0x2212) i++;
+            while (i < n) {
+                unichar c = [src characterAtIndex:i];
+                if (loom_qc_is_ascii_digit(c)) i++;
+                else if ((c == '.' || c == ',' || c == ':') && i + 1 < n && loom_qc_is_ascii_digit([src characterAtIndex:i + 1])) i++;
+                else break;
+            }
+            while (i < n) {
+                unichar c = [src characterAtIndex:i];
+                if (c == '%' || c == 0x00D7 || c == 0x2030 || loom_qc_is_ascii_alnum(c)) i++;
+                else break;
+            }
+            // If immediately followed by `_` identifier (e.g. `64_bit`), don't lock the identifier together
+            BOOL isIdent = (i < n && [src characterAtIndex:i] == '_');
+            for (NSUInteger k = start; k < i; k++) {
+                [out appendFormat:@"%C", [src characterAtIndex:k]];
+                if (!isIdent && k + 1 < i) {
+                    [out appendFormat:@"%C", WJ];
+                }
+            }
+        } else {
+            unichar c = [src characterAtIndex:i];
+            [out appendFormat:@"%C", c];
+            if ((c == '_' || c == '/' || c == '-') && i + 1 < n) {
+                unichar prev = (i > 0) ? [src characterAtIndex:i - 1] : 0;
+                unichar next = [src characterAtIndex:i + 1];
+                BOOL isNegAfterOpen = (c == '-' && (i == 0 || prev == '(' || prev == '[') && loom_qc_is_ascii_digit(next));
+                if (!isNegAfterOpen && next != ' ' && next != '\t' && next != '\n') {
+                    [out appendFormat:@"%C", ZWSP];
+                }
+            }
+            i++;
+        }
+    }
+    return out;
+}
+
+static void loom_qc_allocate_col_widths(
+    CGFloat contentW,
+    const CGFloat *rawNat,
+    const CGFloat *rawMin,
+    NSInteger colCount,
+    CGFloat *outW
+) {
+    if (colCount <= 0) return;
+    if (colCount == 1) { outW[0] = MAX(0.0, contentW); return; }
+    if (contentW <= 0.0) { for (NSInteger i = 0; i < colCount; i++) outW[i] = 0.0; return; }
+
+    CGFloat effFloor = MIN(40.0, contentW / (CGFloat)colCount);
+    CGFloat maxShare = MIN(contentW, MAX(56.0, contentW / (CGFloat)(colCount + 1)));
+    CGFloat *nat = (CGFloat *)calloc((size_t)colCount, sizeof(CGFloat));
+    CGFloat *mn = (CGFloat *)calloc((size_t)colCount, sizeof(CGFloat));
+    if (!nat || !mn) {
+        free(nat); free(mn);
+        CGFloat even = contentW / (CGFloat)colCount;
+        for (NSInteger i = 0; i < colCount; i++) outW[i] = even;
+        return;
+    }
+    CGFloat sumNat = 0.0;
+    CGFloat sumMin = 0.0;
+    for (NSInteger i = 0; i < colCount; i++) {
+        nat[i] = MAX(effFloor, rawNat[i]);
+        mn[i] = MIN(maxShare, MIN(nat[i], MAX(effFloor, rawMin[i])));
+        sumNat += nat[i];
+        sumMin += mn[i];
+    }
+    if (sumNat <= contentW) {
+        CGFloat slack = contentW - sumNat;
+        CGFloat denom = sumNat > 0.0 ? sumNat : (CGFloat)colCount;
+        CGFloat used = 0.0;
+        for (NSInteger i = 0; i < colCount; i++) {
+            CGFloat w = (i + 1 == colCount) ? MAX(0.0, contentW - used)
+                : (nat[i] + slack * (sumNat > 0.0 ? nat[i] : 1.0) / denom);
+            outW[i] = w;
+            used += w;
+        }
+    } else if (sumMin <= contentW) {
+        CGFloat extra = contentW - sumMin;
+        CGFloat sumDem = 0.0;
+        for (NSInteger i = 0; i < colCount; i++) {
+            CGFloat d = nat[i] - mn[i];
+            if (d > 0.0) sumDem += d;
+        }
+        CGFloat used = 0.0;
+        for (NSInteger i = 0; i < colCount; i++) {
+            CGFloat d = MAX(0.0, nat[i] - mn[i]);
+            CGFloat add = (sumDem > 0.0) ? (extra * d / sumDem) : (extra / (CGFloat)colCount);
+            CGFloat w = (i + 1 == colCount) ? MAX(0.0, contentW - used) : (mn[i] + add);
+            outW[i] = w;
+            used += w;
+        }
+    } else {
+        CGFloat denom = sumMin > 0.0 ? sumMin : (CGFloat)colCount;
+        CGFloat used = 0.0;
+        for (NSInteger i = 0; i < colCount; i++) {
+            CGFloat w = (i + 1 == colCount) ? MAX(0.0, contentW - used) : (contentW * mn[i] / denom);
+            outW[i] = w;
+            used += w;
+        }
+    }
+    free(nat);
+    free(mn);
+}
+
 static NSAttributedString *loom_qc_build_attr(
     NSArray *runs,
     CGFloat baseFs,
@@ -4798,8 +4937,9 @@ static NSAttributedString *loom_qc_build_attr(
     for (id item in runs) {
         if (![item isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *r = (NSDictionary *)item;
-        NSString *txt = [r[@"t"] isKindOfClass:[NSString class]] ? r[@"t"] : @"";
-        if (txt.length == 0) continue;
+        NSString *rawTxt = [r[@"t"] isKindOfClass:[NSString class]] ? r[@"t"] : @"";
+        if (rawTxt.length == 0) continue;
+        NSString *txt = loom_qc_wrap_safe_text(rawTxt);
         NSString *st = [r[@"s"] isKindOfClass:[NSString class]] ? r[@"s"] : @"n";
         BOOL sel = [r[@"h"] respondsToSelector:@selector(boolValue)] ? [r[@"h"] boolValue] : YES;
 
@@ -5187,17 +5327,70 @@ static CGFloat loom_qc_run_doc_pass(
             NSArray *rows = [b[@"rw"] isKindOfClass:[NSArray class]] ? b[@"rw"] : @[];
             NSInteger colCount = MAX((NSInteger)weights.count, (NSInteger)headers.count);
             if (colCount > 0) {
-                CGFloat wSum = 0.0;
-                for (NSInteger c = 0; c < colCount; c++) {
-                    CGFloat wt = (c < (NSInteger)weights.count && [weights[c] respondsToSelector:@selector(doubleValue)]) ? MAX(1.0, [weights[c] doubleValue]) : 10.0;
-                    wSum += wt;
-                }
-                if (wSum <= 0.0) wSum = (CGFloat)colCount;
                 CGFloat cellPadX = 8.0;
                 CGFloat cellPadY = 7.0;
+                // Measure real CoreText natural & minimum readable atom widths across header + all body rows
+                CGFloat *natW = (CGFloat *)calloc((size_t)colCount, sizeof(CGFloat));
+                CGFloat *minW = (CGFloat *)calloc((size_t)colCount, sizeof(CGFloat));
+                CGFloat *colWs = (CGFloat *)calloc((size_t)colCount, sizeof(CGFloat));
+                NSMutableArray<NSNumber *> *colWidthsArr = [NSMutableArray arrayWithCapacity:(NSUInteger)colCount];
+                if (natW && minW && colWs) {
+                    NSCharacterSet *breakSet = [NSCharacterSet characterSetWithCharactersInString:@" \t\n\r\u200B"];
+                    void (^measureCellInto)(NSArray *, int32_t, NSInteger) = ^(NSArray *runs, int32_t wtFont, NSInteger c) {
+                        if (![runs isKindOfClass:[NSArray class]] || runs.count == 0) return;
+                        NSAttributedString *natAttr = loom_qc_build_attr(runs, tblFs, tblLh, wtFont, selWt, proseStack, proseScale, codeStack, codeScale, NSTextAlignmentLeft, selFg, mutedFg, codeFg, mutedCodeFg, nil, nil);
+                        if (natAttr.length == 0) return;
+                        // Natural unwrapped width across explicit newlines
+                        NSString *full = natAttr.string;
+                        NSArray<NSString *> *nlParts = [full componentsSeparatedByString:@"\n"];
+                        NSUInteger offset = 0;
+                        for (NSString *part in nlParts) {
+                            if (part.length > 0 && offset + part.length <= natAttr.length) {
+                                NSAttributedString *sub = [natAttr attributedSubstringFromRange:NSMakeRange(offset, part.length)];
+                                CGFloat w = ceil([sub boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, tblLh * 2.0)
+                                                                   options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                                                                   context:nil].size.width);
+                                if (w > natW[c]) natW[c] = w;
+                            }
+                            offset += part.length + 1;
+                        }
+                        // Minimum unbreakable atom width (respects U+2060 numeric joiners and U+200B soft breaks)
+                        NSUInteger pos = 0;
+                        while (pos < full.length) {
+                            NSRange sep = [full rangeOfCharacterFromSet:breakSet options:0 range:NSMakeRange(pos, full.length - pos)];
+                            NSUInteger end = (sep.location == NSNotFound) ? full.length : sep.location;
+                            if (end > pos) {
+                                NSAttributedString *atom = [natAttr attributedSubstringFromRange:NSMakeRange(pos, end - pos)];
+                                CGFloat aw = ceil([atom boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, tblLh * 2.0)
+                                                                     options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                                                                     context:nil].size.width);
+                                if (aw > minW[c]) minW[c] = aw;
+                            }
+                            if (sep.location == NSNotFound) break;
+                            pos = sep.location + sep.length;
+                        }
+                    };
+                    for (NSInteger c = 0; c < colCount; c++) {
+                        if (c < (NSInteger)headers.count) measureCellInto(headers[(NSUInteger)c], 600, c);
+                        for (id rObj in rows) {
+                            if ([rObj isKindOfClass:[NSArray class]]) {
+                                NSArray *rc = (NSArray *)rObj;
+                                if (c < (NSInteger)rc.count) measureCellInto(rc[(NSUInteger)c], 400, c);
+                            }
+                        }
+                        natW[c] += cellPadX * 2.0;
+                        minW[c] += cellPadX * 2.0;
+                    }
+                    loom_qc_allocate_col_widths(contentW, natW, minW, colCount, colWs);
+                    for (NSInteger c = 0; c < colCount; c++) [colWidthsArr addObject:@(colWs[c])];
+                } else {
+                    CGFloat even = contentW / (CGFloat)colCount;
+                    for (NSInteger c = 0; c < colCount; c++) [colWidthsArr addObject:@(even)];
+                }
+                free(natW); free(minW); free(colWs);
+
                 CGFloat (^colWidthAt)(NSInteger) = ^CGFloat(NSInteger c) {
-                    CGFloat wt = (c < (NSInteger)weights.count && [weights[c] respondsToSelector:@selector(doubleValue)]) ? MAX(1.0, [weights[c] doubleValue]) : 10.0;
-                    return contentW * (wt / wSum);
+                    return (c >= 0 && c < (NSInteger)colWidthsArr.count) ? [colWidthsArr[(NSUInteger)c] doubleValue] : 60.0;
                 };
                 NSTextAlignment (^colAlignAt)(NSInteger) = ^NSTextAlignment(NSInteger c) {
                     if (c < (NSInteger)aligns.count && [aligns[c] isKindOfClass:[NSString class]]) {
@@ -5212,7 +5405,7 @@ static CGFloat loom_qc_run_doc_pass(
                     for (NSInteger c = 0; c < colCount; c++) {
                         NSArray *runs = (c < (NSInteger)cells.count && [cells[c] isKindOfClass:[NSArray class]]) ? cells[c] : @[];
                         CGFloat cw = colWidthAt(c);
-                        CGFloat innerW = MAX(10.0, cw - cellPadX * 2.0);
+                        CGFloat innerW = MAX(12.0, cw - cellPadX * 2.0);
                         NSMutableArray<NSValue *> *sr = [NSMutableArray array];
                         NSMutableArray<NSDictionary *> *cr = [NSMutableArray array];
                         NSAttributedString *at = loom_qc_build_attr(runs, tblFs, tblLh, wtFont, selWt, proseStack, proseScale, codeStack, codeScale, colAlignAt(c), selFg, mutedFg, codeFg, mutedCodeFg, sr, cr);
@@ -5241,7 +5434,7 @@ static CGFloat loom_qc_run_doc_pass(
                 [prepared addObject:@{
                     @"k": @"tbl", @"sL": @(sL), @"eL": @(eL), @"sel": @(tblSel),
                     @"hdr": hdrPrep, @"rows": rowPreps, @"h": @(tblH),
-                    @"w": weights, @"wSum": @(wSum), @"colCount": @(colCount),
+                    @"cw": colWidthsArr, @"colCount": @(colCount),
                     @"padX": @(cellPadX), @"padY": @(cellPadY),
                 }];
                 totalY += tblH;
@@ -5345,8 +5538,7 @@ static CGFloat loom_qc_run_doc_pass(
             UIColor *hdrBg = tblSel ? tblHdrBg : loom_qc_lerp_color(cardBg, tblHdrBg, tblPm);
 
             CGFloat tblH = [pb[@"h"] doubleValue];
-            CGFloat wSum = [pb[@"wSum"] doubleValue];
-            NSArray *weights = pb[@"w"];
+            NSArray<NSNumber *> *colWidthsArr = pb[@"cw"];
             NSInteger colCount = [pb[@"colCount"] integerValue];
             CGFloat cellPadX = [pb[@"padX"] doubleValue];
             CGFloat cellPadY = [pb[@"padY"] doubleValue];
@@ -5358,11 +5550,13 @@ static CGFloat loom_qc_run_doc_pass(
                 CGFloat rh = [rp[@"h"] doubleValue];
                 CGFloat cx = originX;
                 for (NSInteger c = 0; c < colCount; c++) {
-                    CGFloat wt = (c < (NSInteger)weights.count && [weights[c] respondsToSelector:@selector(doubleValue)]) ? MAX(1.0, [weights[c] doubleValue]) : 10.0;
-                    CGFloat cw = contentW * (wt / wSum);
+                    CGFloat cw = (c < (NSInteger)colWidthsArr.count) ? [colWidthsArr[(NSUInteger)c] doubleValue] : 60.0;
                     LoomQcPreparedText *pt = pts[(NSUInteger)c];
                     CGFloat offY = (rh > pt.height) ? (rh - pt.height) * 0.5 : cellPadY;
+                    CGContextSaveGState(ctx);
+                    CGContextClipToRect(ctx, CGRectMake(cx + 1.0, rowY, MAX(0.0, cw - 2.0), rh));
                     loom_qc_draw_prepared_text(pt, CGPointMake(cx + cellPadX, rowY + offY), tblLh, firstSel, lastSel, fadeP, mutedFg, farMutedFg, codeBg, mutedCodeBg);
+                    CGContextRestoreGState(ctx);
                     cx += cw;
                 }
             };
