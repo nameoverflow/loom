@@ -1,0 +1,992 @@
+/// Pure-Sidra Zero-Knowledge Hybrid Post-Quantum (`ML-KEM-768 + X25519`) Device Approval,
+/// Account Node Directory, Cloud Session Management, and Connected-Node Device Control (`pq_pairing`).
+///
+/// Shared identically across Web (WasmGC), Desktop (macOS/Windows), and iOS:
+/// - Cloud control plane NEVER receives pair secrets, auth tokens, or private keys.
+/// - Ephemeral keypairs live strictly in RAM and are wiped immediately on consume/cancel/reject/expire.
+/// - 4-digit SAS is ALWAYS recomputed locally from `(request_id, node_id, mlkem768_ek || x25519_pk)`.
+/// - All state transitions & HTTP flows expose `WithHttp` variants for deterministic regression specs.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
+use std.list.{listAny, listFilter, listLen, listRev}
+use std.map.{Map, mapClear, mapGet, mapInsert, mapNew}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strStartsWith, strTrim}
+use sys.env.{hostOs}
+use sys.time.{monotonicMs, nowMs}
+use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
+use crypto_sdr.{
+    Bytes as CBytes, MkBytes, bytesFromString as cBytesFromStr, bytesGet as cBytesGet, bytesLen as cBytesLen,
+    hexDecodeBytes, hmacSha256HexBytes,
+}
+use pq_kem.{
+    HybridKeypair,
+    deriveApprovalSas, hybridKeygenFromEntropy, hybridOpenApproval, hybridSealApproval,
+}
+use carafe.{Signal, signal, get, peek, (:=), setTimeout, clearTimer}
+use carafe.async.{httpRequest}
+use loom_wire.{valBool, valInt, valStr}
+use loom_wire.control_plane.{
+    CloudAccountNodeEntry, CloudPairRequestEntry, CloudSessionEntry,
+    buildCloudAccountNodePutValue, buildCloudPairRequestApproveValue, buildCloudPairRequestCreateValue,
+    canLocallyApprovePairReq, cloudUrlValid, decidePairPollAction, isNodeIdFmt, normalizeCloudUrl,
+    parseCloudAccountNodesValue, parseCloudErrorValue, parseCloudPairRequestsListValue,
+    parseCloudPairRequestValue, parseCloudSessionsListValue,
+}
+use state.types.{CloudAccountState, sharedCloudAccountState}
+use control_plane.{CloudHttpFn, cloudHeadersJson, resolveCloudChrome}
+use node_bridge.{NodeDeviceEntry, NodeManagerState, LoomNodesOps, applyNodeDevicesJson}
+
+// ============================================================================
+// Host CSPRNG Injection (WebCrypto `getRandomValues` on WasmGC; OpenSSL `RAND_bytes` on Apple/Native)
+// ============================================================================
+
+def gCsprngHexFn: Cell (Option (Int -> String)) = cell None
+def gFallbackEntropyCounter: Cell Int = cell 1
+
+/// Register the host platform's cryptographic CSPRNG (`nBytes -> lowercase hex string`).
+pub def pqRegisterCsprng(fn: Int -> String): Void = {
+    gCsprngHexFn <- Some(fn)
+}
+
+/// Generate `n` bytes of entropy using the registered OS/WebCrypto CSPRNG
+/// (falls back to stretched HMAC-SHA256 only in headless unit tests where no host CSPRNG is bound).
+pub def pqRandomBytes(n: Int): CBytes = {
+    let fromHost = match @gCsprngHexFn {
+        Some(fn) -> match hexDecodeBytes(fn(n)) {
+            Ok(bs) if (cBytesLen(bs) == n) -> Some(bs),
+            _ -> None,
+        },
+        None -> None,
+    };
+    match fromHost {
+        Some(bs) -> bs,
+        None -> {
+            let out = arrayNew(n, 0);
+            let off = cell 0;
+            while (@off < n) {
+                let c = @gFallbackEntropyCounter;
+                gFallbackEntropyCounter <- c + 1;
+                let seed = "loom/pq/test-rng|" + intToStr(nowMs()) + "|" + intToStr(monotonicMs()) + "|" + intToStr(c);
+                let blk = match hexDecodeBytes(hmacSha256HexBytes(cBytesFromStr("loom/pq/rng-key"), cBytesFromStr(seed))) {
+                    Ok(b) -> b,
+                    Err(_) -> MkBytes(arrayNew(32, 0), 32),
+                };
+                let j = cell 0;
+                while (@j < 32 && @off < n) {
+                    arraySet(out, @off, cBytesGet(blk, @j));
+                    off <- @off + 1;
+                    j <- @j + 1
+                }
+            };
+            MkBytes(out, n)
+        },
+    }
+}
+
+/// Format a 4-digit SAS string as `"4 8 2 9"` for crisp visual verification.
+pub def formatSasSpaced(sas: String): String =
+    if (strLen(sas) != 4) sas
+    else {
+        let b = bytesNew();
+        bytesPushByte(b, strByteAt(sas, 0));
+        bytesPushByte(b, 32);
+        bytesPushByte(b, strByteAt(sas, 1));
+        bytesPushByte(b, 32);
+        bytesPushByte(b, strByteAt(sas, 2));
+        bytesPushByte(b, 32);
+        bytesPushByte(b, strByteAt(sas, 3));
+        bytesToString(b)
+    }
+
+// ============================================================================
+// Incoming Approval Model & Shared Reactive State
+// ============================================================================
+
+pub data IncomingPqRequest {
+    requestId: String,
+    nodeId: String,
+    nodeName: String,
+    requesterDeviceName: String,
+    requesterPk: String,
+    sas: String,
+    expiresAt: Int,
+} : Eq
+
+pub data PqPairingState {
+    // Account Node Directory (non-sensitive metadata)
+    accountNodes: Signal (List CloudAccountNodeEntry),
+    accountNodesLoading: Signal Bool,
+    accountNodesError: Signal String,
+    unbindingNodeId: Signal String,
+
+    // Cloud Account Sessions / Devices
+    cloudSessions: Signal (List CloudSessionEntry),
+    cloudSessionsLoading: Signal Bool,
+    cloudSessionsError: Signal String,
+    cloudSessionsOpen: Signal Bool,
+    kickingSessionId: Signal String,
+
+    // Connected `loomd` Node Identity (non-sensitive metadata from `GET /api/node/info`)
+    connectedNodeId: Signal String,
+    connectedNodeName: Signal String,
+    connectedNodePlatform: Signal String,
+    connectedNodePubKey: Signal String,
+    connectedNodeSignalUrl: Signal String,
+    connectedNodeFallbackUrl: Signal String,
+    connectedNodeMounted: Signal Bool,
+
+    // Outgoing Zero-Knowledge PQ Pair Request (new device requesting access)
+    outgoingReqId: Signal String,
+    outgoingNodeId: Signal String,
+    outgoingNodeName: Signal String,
+    outgoingSas: Signal String,
+    outgoingStatus: Signal String,   // "" | "creating" | "pending" | "approved" | "connecting" | "rejected" | "expired" | "error"
+    outgoingExpiresAt: Signal Int,
+    outgoingError: Signal String,
+    outgoingKeypair: Cell (Option HybridKeypair),
+    outgoingPollTimerId: Cell Int,
+    outgoingEnrollCb: Cell (Option ((String, String, String, String) -> Void)),
+
+    // Incoming Zero-Knowledge PQ Pair Requests (already-authorized device approving)
+    incomingRequests: Signal (List IncomingPqRequest),
+    approvingId: Signal String,
+    approverError: Signal String,
+    incomingPollTimerId: Cell Int,
+    dismissedReqIds: Map String Bool,
+    lastRegisteredKey: Cell String,
+}
+
+pub def pqPairingStateNew(): PqPairingState = PqPairingState {
+    accountNodes: signal(Nil),
+    accountNodesLoading: signal(false),
+    accountNodesError: signal(""),
+    unbindingNodeId: signal(""),
+    cloudSessions: signal(Nil),
+    cloudSessionsLoading: signal(false),
+    cloudSessionsError: signal(""),
+    cloudSessionsOpen: signal(false),
+    kickingSessionId: signal(""),
+    connectedNodeId: signal(""),
+    connectedNodeName: signal(""),
+    connectedNodePlatform: signal(""),
+    connectedNodePubKey: signal(""),
+    connectedNodeSignalUrl: signal(""),
+    connectedNodeFallbackUrl: signal(""),
+    connectedNodeMounted: signal(false),
+    outgoingReqId: signal(""),
+    outgoingNodeId: signal(""),
+    outgoingNodeName: signal(""),
+    outgoingSas: signal(""),
+    outgoingStatus: signal(""),
+    outgoingExpiresAt: signal(0),
+    outgoingError: signal(""),
+    outgoingKeypair: cell None,
+    outgoingPollTimerId: cell -1,
+    outgoingEnrollCb: cell None,
+    incomingRequests: signal(Nil),
+    approvingId: signal(""),
+    approverError: signal(""),
+    incomingPollTimerId: cell -1,
+    dismissedReqIds: mapNew(),
+    lastRegisteredKey: cell "",
+}
+
+def gSharedPqState: Cell (Option PqPairingState) = cell None
+
+pub def sharedPqPairingState(): PqPairingState = match @gSharedPqState {
+    Some(s) -> s,
+    None -> {
+        let s = pqPairingStateNew();
+        gSharedPqState <- Some(s);
+        s
+    },
+}
+
+pub def resetSharedPqPairingState(): Void = {
+    match @gSharedPqState {
+        Some(s) -> {
+            if (@(s.outgoingPollTimerId) >= 0) { clearTimer(@(s.outgoingPollTimerId)); s.outgoingPollTimerId <- -1 };
+            if (@(s.incomingPollTimerId) >= 0) { clearTimer(@(s.incomingPollTimerId)); s.incomingPollTimerId <- -1 }
+        },
+        None -> (),
+    };
+    gSharedPqState <- Some(pqPairingStateNew())
+}
+
+// ============================================================================
+// HTTP Helpers & Device Metadata
+// ============================================================================
+
+def defaultPqHttp: CloudHttpFn = httpRequest
+
+def detectClientType(c: CloudAccountState): String = {
+    let ch = resolveCloudChrome(c);
+    if (ch.oauthClient == "ios") "ios"
+    else if (ch.oauthClient == "desktop") "desktop"
+    else if (hostOs() == "wasm") "web"
+    else if (hostOs() == "ios") "ios"
+    else "desktop"
+}
+
+def detectDeviceLabel(c: CloudAccountState): String = {
+    let ct = detectClientType(c);
+    if (ct == "ios") "iPhone / iPad"
+    else if (ct == "desktop") {
+        let os = hostOs();
+        if (os == "windows") "Loom Desktop (Windows)"
+        else if (os == "linux") "Loom Desktop (Linux)"
+        else "Loom Desktop (macOS)"
+    } else "Loom Web"
+}
+
+pub def pqCloudHeadersJson(c: CloudAccountState): String = {
+    let tok = strTrim(peek(c.sessionToken));
+    let ct = detectClientType(c);
+    let dev = detectDeviceLabel(c);
+    let base = [
+        ("Content-Type", VStr("application/json")),
+        ("X-Loom-Client", VStr(ct)),
+        ("X-Loom-Device", VStr(dev)),
+    ];
+    let fields = if (strLen(tok) > 0) Cons(("Authorization", VStr("Bearer " + tok)), base) else base;
+    jsonStringify(VObj(fields))
+}
+
+def pqErrorFromResp(status: Int, body: String): String =
+    match parseWithMaxDepth(6, strTrim(body)) {
+        Ok(v) -> {
+            let (code, msg) = parseCloudErrorValue(v);
+            if (strLen(msg) > 0) code + ": " + msg else code
+        },
+        Err(_) -> "HTTP " + intToStr(status),
+    }
+
+def clearOutgoingState(pq: PqPairingState): Void = {
+    if (@(pq.outgoingPollTimerId) >= 0) {
+        clearTimer(@(pq.outgoingPollTimerId));
+        pq.outgoingPollTimerId <- -1
+    };
+    pq.outgoingKeypair <- None;
+    pq.outgoingEnrollCb <- None;
+    pq.outgoingReqId := "";
+    pq.outgoingNodeId := "";
+    pq.outgoingNodeName := "";
+    pq.outgoingSas := "";
+    pq.outgoingStatus := "";
+    pq.outgoingExpiresAt := 0;
+    pq.outgoingError := ""
+}
+
+/// Clear all cloud-account-scoped PQ pairing & session state on sign-out.
+pub def pqClearCloudState(pq: PqPairingState): Void = {
+    clearOutgoingState(pq);
+    if (@(pq.incomingPollTimerId) >= 0) {
+        clearTimer(@(pq.incomingPollTimerId));
+        pq.incomingPollTimerId <- -1
+    };
+    pq.accountNodes := Nil;
+    pq.accountNodesLoading := false;
+    pq.accountNodesError := "";
+    pq.cloudSessions := Nil;
+    pq.cloudSessionsLoading := false;
+    pq.cloudSessionsError := "";
+    pq.incomingRequests := Nil;
+    pq.approvingId := "";
+    pq.approverError := "";
+    pq.lastRegisteredKey <- "";
+    mapClear(pq.dismissedReqIds)
+}
+
+// ============================================================================
+// 1. Account Node Directory (`GET/PUT/DELETE /v1/account-nodes`)
+// ============================================================================
+
+/// Fetch all non-sensitive nodes registered under the signed-in account.
+pub def pqRefreshAccountNodesWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    httpFn: CloudHttpFn
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (!peek(c.loggedIn) || !cloudUrlValid(baseUrl)) {
+        pq.accountNodes := Nil
+    } else {
+        pq.accountNodesLoading := true;
+        pq.accountNodesError := "";
+        let hdrs = pqCloudHeadersJson(c);
+        let _ = httpFn("GET", baseUrl + "/v1/account-nodes", hdrs, "", (status, body) -> {
+            pq.accountNodesLoading := false;
+            if (status == 200) {
+                match parseWithMaxDepth(6, strTrim(body)) {
+                    Ok(v) -> pq.accountNodes := parseCloudAccountNodesValue(v),
+                    Err(e) -> pq.accountNodesError := e,
+                }
+            } else {
+                pq.accountNodesError := pqErrorFromResp(status, body)
+            }
+        });
+        ()
+    }
+}
+
+pub def pqRefreshAccountNodes(c: CloudAccountState): Void =
+    pqRefreshAccountNodesWithHttp(sharedPqPairingState(), c, defaultPqHttp)
+
+/// Register (or heartbeat) the currently connected `loomd` node's non-sensitive metadata
+/// (`node_id`, `name`, `platform`, `node_pub_key`, `signal_url`) into `PUT /v1/account-nodes`.
+/// Strictly zero secrets.
+pub def pqRegisterConnectedNodeWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    httpFn: CloudHttpFn
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    let nid = strTrim(peek(pq.connectedNodeId));
+    let ownerId = strTrim(peek(c.ownerId));
+    if (peek(c.loggedIn) && cloudUrlValid(baseUrl) && isNodeIdFmt(nid)) {
+        let regKey = ownerId + "|" + nid;
+        if (@(pq.lastRegisteredKey) != regKey) {
+            pq.lastRegisteredKey <- regKey;
+            let name = strTrim(peek(pq.connectedNodeName));
+            let effName = if (strLen(name) > 0) name else nid;
+            let body = jsonStringify(buildCloudAccountNodePutValue(
+                nid,
+                effName,
+                peek(pq.connectedNodePlatform),
+                peek(pq.connectedNodePubKey),
+                peek(pq.connectedNodeSignalUrl),
+            ));
+            let hdrs = pqCloudHeadersJson(c);
+            let _ = httpFn("PUT", baseUrl + "/v1/account-nodes", hdrs, body, (status, _) -> {
+                if (status == 200) {
+                    pqRefreshAccountNodesWithHttp(pq, c, httpFn)
+                } else {
+                    // Allow retry on transient error
+                    if (@(pq.lastRegisteredKey) == regKey) pq.lastRegisteredKey <- ""
+                }
+            });
+            ()
+        }
+    }
+}
+
+/// Unbind a node from the signed-in account's directory (`DELETE /v1/account-nodes/:node_id`).
+pub def pqUnbindAccountNodeWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    nodeId: String,
+    httpFn: CloudHttpFn
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (peek(c.loggedIn) && cloudUrlValid(baseUrl) && isNodeIdFmt(nodeId)) {
+        pq.unbindingNodeId := nodeId;
+        pq.accountNodesError := "";
+        let hdrs = pqCloudHeadersJson(c);
+        let _ = httpFn("DELETE", baseUrl + "/v1/account-nodes/" + nodeId, hdrs, "", (status, body) -> {
+            pq.unbindingNodeId := "";
+            if (status == 200) {
+                pq.accountNodes := listFilter(peek(pq.accountNodes), (n: CloudAccountNodeEntry) -> n.nodeId != nodeId);
+                if (peek(pq.connectedNodeId) == nodeId) pq.lastRegisteredKey <- ""
+            } else {
+                pq.accountNodesError := pqErrorFromResp(status, body)
+            }
+        });
+        ()
+    }
+}
+
+pub def pqUnbindAccountNode(c: CloudAccountState, nodeId: String): Void =
+    pqUnbindAccountNodeWithHttp(sharedPqPairingState(), c, nodeId, defaultPqHttp)
+
+// ============================================================================
+// 2. Cloud Account Devices / Sessions Management (`GET /v1/sessions`, `DELETE /v1/sessions/:id`)
+// ============================================================================
+
+pub def pqRefreshCloudSessionsWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    httpFn: CloudHttpFn
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (!peek(c.loggedIn) || !cloudUrlValid(baseUrl)) {
+        pq.cloudSessions := Nil
+    } else {
+        pq.cloudSessionsLoading := true;
+        pq.cloudSessionsError := "";
+        let hdrs = pqCloudHeadersJson(c);
+        let _ = httpFn("GET", baseUrl + "/v1/sessions", hdrs, "", (status, body) -> {
+            pq.cloudSessionsLoading := false;
+            if (status == 200) {
+                match parseWithMaxDepth(6, strTrim(body)) {
+                    Ok(v) -> pq.cloudSessions := parseCloudSessionsListValue(v),
+                    Err(e) -> pq.cloudSessionsError := e,
+                }
+            } else {
+                pq.cloudSessionsError := pqErrorFromResp(status, body)
+            }
+        });
+        ()
+    }
+}
+
+pub def pqRefreshCloudSessions(c: CloudAccountState): Void =
+    pqRefreshCloudSessionsWithHttp(sharedPqPairingState(), c, defaultPqHttp)
+
+/// Kick a specific cloud session (`DELETE /v1/sessions/:id`) or all other sessions (`targetId == "others"`).
+pub def pqKickCloudSessionWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    targetId: String,
+    httpFn: CloudHttpFn
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (peek(c.loggedIn) && cloudUrlValid(baseUrl) && strLen(strTrim(targetId)) > 0) {
+        pq.kickingSessionId := targetId;
+        pq.cloudSessionsError := "";
+        let hdrs = pqCloudHeadersJson(c);
+        let _ = httpFn("DELETE", baseUrl + "/v1/sessions/" + strTrim(targetId), hdrs, "", (status, body) -> {
+            pq.kickingSessionId := "";
+            if (status == 200) {
+                if (targetId == "others") {
+                    pq.cloudSessions := listFilter(peek(pq.cloudSessions), (s: CloudSessionEntry) -> s.isCurrent)
+                } else {
+                    pq.cloudSessions := listFilter(peek(pq.cloudSessions), (s: CloudSessionEntry) -> s.sessionId != targetId)
+                }
+            } else {
+                pq.cloudSessionsError := pqErrorFromResp(status, body)
+            }
+        });
+        ()
+    }
+}
+
+pub def pqKickCloudSession(c: CloudAccountState, targetId: String): Void =
+    pqKickCloudSessionWithHttp(sharedPqPairingState(), c, targetId, defaultPqHttp)
+
+// ============================================================================
+// 3. Requester Flow: Zero-Knowledge Hybrid PQ Pairing (`POST /v1/pair-requests` + Poll + Decrypt)
+// ============================================================================
+
+/// Parse decrypted approval payload JSON (`{"v":1,"code":"...","uri":"...","alias":"...","fallback_url":"..."}`).
+pub def parseDecryptedApprovalPayload(rawJson: String): Result (String, String, String) String =
+    match parseWithMaxDepth(6, strTrim(rawJson)) {
+        Err(e) -> Err(e),
+        Ok(v) -> {
+            let uri = strTrim(valStr(v, "uri", ""));
+            let code = strTrim(valStr(v, "code", ""));
+            let invite = if (strLen(uri) > 0) uri else code;
+            let alias = strTrim(valStr(v, "alias", ""));
+            let fb = strTrim(valStr(v, "fallback_url", ""));
+            if (strLen(invite) == 0) Err("approval payload missing pairing invitation")
+            else Ok((invite, alias, fb))
+        },
+    }
+
+/// Poll the active outgoing pair request ONCE (`GET /v1/pair-requests/:id?consume=1`).
+/// When approved & consumed, decrypts `sealed_payload` locally using the RAM-only Hybrid PQ keypair
+/// (`ML-KEM-768 + X25519 + HKDF-SHA256 + ChaCha20-Poly1305`), wipes the ephemeral secret key,
+/// and invokes `enrollCb(invite, "", alias, fallbackUrl)` to connect immediately!
+pub def pqPollOutgoingOnceWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    httpFn: CloudHttpFn,
+    scheduleNextPoll: Bool
+): Void = {
+    let reqId = peek(pq.outgoingReqId);
+    let nodeId = peek(pq.outgoingNodeId);
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (strLen(reqId) == 0 || !peek(c.loggedIn) || !cloudUrlValid(baseUrl)) {
+        ()
+    } else {
+        let hdrs = pqCloudHeadersJson(c);
+        let url = baseUrl + "/v1/pair-requests/" + reqId + "?consume=1";
+        let _ = httpFn("GET", url, hdrs, "", (status, body) -> {
+            // Ignore stale response if request was cancelled or replaced
+            if (peek(pq.outgoingReqId) == reqId) {
+                if (status == 200) {
+                    match parseWithMaxDepth(6, strTrim(body)) {
+                        Err(e) -> {
+                            pq.outgoingStatus := "error";
+                            pq.outgoingError := e;
+                            pq.outgoingKeypair <- None
+                        },
+                        Ok(v) -> match parseCloudPairRequestValue(v) {
+                            Err(e) -> {
+                                pq.outgoingStatus := "error";
+                                pq.outgoingError := e;
+                                pq.outgoingKeypair <- None
+                            },
+                            Ok(rec) -> {
+                                let nowSec = nowMs() / 1000;
+                                let action = decidePairPollAction(
+                                    rec.status == "pending",
+                                    rec.status == "approved",
+                                    rec.status == "consumed",
+                                    rec.status == "rejected",
+                                    rec.status == "expired",
+                                    strLen(rec.sealedPayload) > 0,
+                                    if (nowSec > 0) nowSec else 0,
+                                    rec.expiresAt,
+                                );
+                                if (action == 1) {
+                                    // Approved & consumed! Decrypt locally and wipe ephemeral private key.
+                                    let kpOpt = @(pq.outgoingKeypair);
+                                    let cbOpt = @(pq.outgoingEnrollCb);
+                                    pq.outgoingKeypair <- None;
+                                    pq.outgoingEnrollCb <- None;
+                                    match kpOpt {
+                                        None -> {
+                                            pq.outgoingStatus := "error";
+                                            pq.outgoingError := "Ephemeral decryption key unavailable"
+                                        },
+                                        Some(kp) -> match hybridOpenApproval(reqId, nodeId, kp, rec.sealedPayload) {
+                                            Err(e) -> {
+                                                pq.outgoingStatus := "error";
+                                                pq.outgoingError := "Decryption failed: " + e
+                                            },
+                                            Ok(plainJson) -> match parseDecryptedApprovalPayload(plainJson) {
+                                                Err(e) -> {
+                                                    pq.outgoingStatus := "error";
+                                                    pq.outgoingError := e
+                                                },
+                                                Ok((invite, alias, fb)) -> {
+                                                    let effAlias = if (strLen(alias) > 0) alias else peek(pq.outgoingNodeName);
+                                                    pq.outgoingStatus := "connecting";
+                                                    pq.outgoingError := "";
+                                                    match cbOpt {
+                                                        Some(enroll) -> enroll(invite, "", effAlias, fb),
+                                                        None -> (),
+                                                    };
+                                                    clearOutgoingState(pq)
+                                                },
+                                            },
+                                        },
+                                    }
+                                } else if (action == 2) {
+                                    pq.outgoingKeypair <- None;
+                                    pq.outgoingStatus := "rejected";
+                                    pq.outgoingError := ""
+                                } else if (action == 3) {
+                                    pq.outgoingKeypair <- None;
+                                    pq.outgoingStatus := "expired";
+                                    pq.outgoingError := ""
+                                } else if (action == 0) {
+                                    pq.outgoingStatus := "pending";
+                                    if (scheduleNextPoll) {
+                                        if (@(pq.outgoingPollTimerId) >= 0) clearTimer(@(pq.outgoingPollTimerId));
+                                        pq.outgoingPollTimerId <- setTimeout(2000, () -> {
+                                            pq.outgoingPollTimerId <- -1;
+                                            pqPollOutgoingOnceWithHttp(pq, c, httpFn, true)
+                                        })
+                                    }
+                                } else {
+                                    pq.outgoingKeypair <- None;
+                                    pq.outgoingStatus := "error";
+                                    pq.outgoingError := "Pairing request closed"
+                                }
+                            },
+                        },
+                    }
+                } else {
+                    pq.outgoingKeypair <- None;
+                    pq.outgoingStatus := "error";
+                    pq.outgoingError := pqErrorFromResp(status, body)
+                }
+            }
+        });
+        ()
+    }
+}
+
+/// Start a zero-knowledge Hybrid PQ (`ML-KEM-768 + X25519`) approval request for `targetNode`.
+pub def pqStartPairRequestWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    targetNode: CloudAccountNodeEntry,
+    enrollCb: (String, String, String, String) -> Void,
+    httpFn: CloudHttpFn,
+    autoPoll: Bool
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (!peek(c.loggedIn) || !cloudUrlValid(baseUrl)) {
+        pq.outgoingStatus := "error";
+        pq.outgoingError := "Sign in to Loom Cloud first"
+    } else {
+        clearOutgoingState(pq);
+        pq.outgoingNodeId := targetNode.nodeId;
+        pq.outgoingNodeName := if (strLen(targetNode.name) > 0) targetNode.name else targetNode.nodeId;
+        pq.outgoingStatus := "creating";
+        pq.outgoingError := "";
+        let ent96 = pqRandomBytes(96);
+        match hybridKeygenFromEntropy(ent96) {
+            Err(e) -> {
+                pq.outgoingStatus := "error";
+                pq.outgoingError := e
+            },
+            Ok(kp) -> {
+                pq.outgoingKeypair <- Some(kp);
+                pq.outgoingEnrollCb <- Some(enrollCb);
+                let devName = detectDeviceLabel(c);
+                let body = jsonStringify(buildCloudPairRequestCreateValue(targetNode.nodeId, devName, kp.pkB64Url));
+                let hdrs = pqCloudHeadersJson(c);
+                let _ = httpFn("POST", baseUrl + "/v1/pair-requests", hdrs, body, (status, respBody) -> {
+                    if (status == 201 || status == 200) {
+                        match parseWithMaxDepth(6, strTrim(respBody)) {
+                            Ok(v) -> match parseCloudPairRequestValue(v) {
+                                Ok(rec) -> match deriveApprovalSas(rec.requestId, targetNode.nodeId, kp.pkB64Url) {
+                                    Ok(sas) -> {
+                                        pq.outgoingReqId := rec.requestId;
+                                        pq.outgoingSas := sas;
+                                        pq.outgoingExpiresAt := rec.expiresAt;
+                                        pq.outgoingStatus := "pending";
+                                        pq.outgoingError := "";
+                                        if (autoPoll) {
+                                            if (@(pq.outgoingPollTimerId) >= 0) clearTimer(@(pq.outgoingPollTimerId));
+                                            pq.outgoingPollTimerId <- setTimeout(2000, () -> {
+                                                pq.outgoingPollTimerId <- -1;
+                                                pqPollOutgoingOnceWithHttp(pq, c, httpFn, true)
+                                            })
+                                        }
+                                    },
+                                    Err(e) -> {
+                                        pq.outgoingKeypair <- None;
+                                        pq.outgoingStatus := "error";
+                                        pq.outgoingError := e
+                                    },
+                                },
+                                Err(e) -> {
+                                    pq.outgoingKeypair <- None;
+                                    pq.outgoingStatus := "error";
+                                    pq.outgoingError := e
+                                },
+                            },
+                            Err(e) -> {
+                                pq.outgoingKeypair <- None;
+                                pq.outgoingStatus := "error";
+                                pq.outgoingError := e
+                            },
+                        }
+                    } else {
+                        pq.outgoingKeypair <- None;
+                        pq.outgoingStatus := "error";
+                        pq.outgoingError := pqErrorFromResp(status, respBody)
+                    }
+                });
+                ()
+            },
+        }
+    }
+}
+
+pub def pqStartPairRequest(c: CloudAccountState, targetNode: CloudAccountNodeEntry, ops: LoomNodesOps): Void =
+    pqStartPairRequestWithHttp(sharedPqPairingState(), c, targetNode, ops.enrollNode, defaultPqHttp, true)
+
+pub def pqCancelPairRequest(): Void = clearOutgoingState(sharedPqPairingState())
+
+// ============================================================================
+// 4. Approver Flow: Poll Incoming Requests + Mint Single-Use Invite + Hybrid PQ Seal
+// ============================================================================
+
+/// Poll `GET /v1/pair-requests?node_id=<connectedNodeId>` ONCE and recompute local 4-digit SAS
+/// for each pending request matching the currently connected `loomd` node.
+pub def pqPollIncomingOnceWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    httpFn: CloudHttpFn
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    let connNid = strTrim(peek(pq.connectedNodeId));
+    if (!peek(c.loggedIn) || !cloudUrlValid(baseUrl) || !isNodeIdFmt(connNid) || !peek(pq.connectedNodeMounted)) {
+        pq.incomingRequests := Nil
+    } else {
+        let hdrs = pqCloudHeadersJson(c);
+        let url = baseUrl + "/v1/pair-requests?node_id=" + connNid;
+        let _ = httpFn("GET", url, hdrs, "", (status, body) -> {
+            if (status == 200) {
+                match parseWithMaxDepth(6, strTrim(body)) {
+                    Ok(v) -> {
+                        let rawReqs = parseCloudPairRequestsListValue(v);
+                        let nowSec = nowMs() / 1000;
+                        let effNow = if (nowSec > 0) nowSec else 0;
+                        let out = cell Nil;
+                        let nodeNm = peek(pq.connectedNodeName);
+                        for r in rawReqs {
+                            let dismissed = match mapGet(pq.dismissedReqIds, r.requestId) { Some(true) -> true, _ -> false };
+                            if (canLocallyApprovePairReq(
+                                r.nodeId == connNid,
+                                r.status == "pending",
+                                !dismissed,
+                                strLen(r.requesterPk),
+                                effNow,
+                                r.expiresAt,
+                            )) {
+                                match deriveApprovalSas(r.requestId, r.nodeId, r.requesterPk) {
+                                    Ok(sas) -> out <- Cons(IncomingPqRequest {
+                                        requestId: r.requestId,
+                                        nodeId: r.nodeId,
+                                        nodeName: if (strLen(nodeNm) > 0) nodeNm else r.nodeId,
+                                        requesterDeviceName: if (strLen(r.requesterDeviceName) > 0) r.requesterDeviceName else "New Loom device",
+                                        requesterPk: r.requesterPk,
+                                        sas: sas,
+                                        expiresAt: r.expiresAt,
+                                    }, @out),
+                                    Err(_) -> (),
+                                }
+                            }
+                        };
+                        pq.incomingRequests := listRev(@out)
+                    },
+                    Err(_) -> (),
+                }
+            }
+        });
+        ()
+    }
+}
+
+def scheduleIncomingPoll(pq: PqPairingState, c: CloudAccountState): Void = {
+    if (@(pq.incomingPollTimerId) >= 0) {
+        clearTimer(@(pq.incomingPollTimerId));
+        pq.incomingPollTimerId <- -1
+    };
+    if (peek(c.loggedIn) && peek(pq.connectedNodeMounted) && isNodeIdFmt(peek(pq.connectedNodeId))) {
+        pq.incomingPollTimerId <- setTimeout(5000, () -> {
+            pq.incomingPollTimerId <- -1;
+            pqPollIncomingOnceWithHttp(pq, c, defaultPqHttp);
+            scheduleIncomingPoll(pq, c)
+        })
+    }
+}
+
+/// Approve an incoming request:
+/// 1. Mint a fresh single-use pairing ticket from the connected `loomd` (`POST /api/pairings`);
+/// 2. Encrypt `{ v: 1, code, uri, alias, signal_url, fallback_url }` with Hybrid PQ (`ML-KEM-768 + X25519 + ChaCha20-Poly1305`);
+/// 3. Upload `sealed_payload` to `POST /v1/pair-requests/:id/approve`.
+pub def pqApproveIncomingWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    req: IncomingPqRequest,
+    nodeHttpFn: CloudHttpFn,
+    cloudHttpFn: CloudHttpFn
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    if (!peek(c.loggedIn) || !cloudUrlValid(baseUrl)) {
+        pq.approverError := "Not signed in to Loom Cloud"
+    } else {
+        pq.approvingId := req.requestId;
+        pq.approverError := "";
+        // Step 1: Mint a single-use pairing invitation directly from the connected `loomd`
+        let _ = nodeHttpFn("POST", "/api/pairings", "{\"Content-Type\":\"application/json\"}", "", (pStatus, pBody) -> {
+            if (pStatus == 200 || pStatus == 201) {
+                match parseWithMaxDepth(6, strTrim(pBody)) {
+                    Err(e) -> {
+                        pq.approvingId := "";
+                        pq.approverError := "Failed to parse pairing ticket: " + e
+                    },
+                    Ok(pv) -> {
+                        let code = strTrim(valStr(pv, "code", ""));
+                        let uri = strTrim(valStr(pv, "uri", ""));
+                        let fb = strTrim(valStr(pv, "fallback_url", peek(pq.connectedNodeFallbackUrl)));
+                        if (strLen(code) == 0 && strLen(uri) == 0) {
+                            pq.approvingId := "";
+                            pq.approverError := "loomd returned empty pairing invitation"
+                        } else {
+                            let plainJson = jsonStringify(VObj([
+                                ("v", VInt(1)),
+                                ("code", VStr(code)),
+                                ("uri", VStr(uri)),
+                                ("alias", VStr(req.nodeName)),
+                                ("signal_url", VStr(peek(pq.connectedNodeSignalUrl))),
+                                ("fallback_url", VStr(fb)),
+                            ]));
+                            // Step 2: E2EE Hybrid PQ seal (ML-KEM-768 + X25519 + HKDF-SHA256 + ChaCha20-Poly1305)
+                            let ent64 = pqRandomBytes(64);
+                            match hybridSealApproval(req.requestId, req.nodeId, req.requesterPk, plainJson, ent64) {
+                                Err(e) -> {
+                                    pq.approvingId := "";
+                                    pq.approverError := "Hybrid PQ encryption failed: " + e
+                                },
+                                Ok(sealed) -> {
+                                    // Step 3: Upload opaque ciphertext to loom-cloud
+                                    let approveBody = jsonStringify(buildCloudPairRequestApproveValue(sealed, detectDeviceLabel(c)));
+                                    let hdrs = pqCloudHeadersJson(c);
+                                    let url = baseUrl + "/v1/pair-requests/" + req.requestId + "/approve";
+                                    let _ = cloudHttpFn("POST", url, hdrs, approveBody, (aStatus, aBody) -> {
+                                        pq.approvingId := "";
+                                        if (aStatus == 200) {
+                                            mapInsert(pq.dismissedReqIds, req.requestId, true);
+                                            pq.incomingRequests := listFilter(peek(pq.incomingRequests), (x: IncomingPqRequest) -> x.requestId != req.requestId);
+                                            pq.approverError := ""
+                                        } else {
+                                            pq.approverError := pqErrorFromResp(aStatus, aBody)
+                                        }
+                                    });
+                                    ()
+                                },
+                            }
+                        }
+                    },
+                }
+            } else {
+                pq.approvingId := "";
+                pq.approverError := "Unable to mint pairing invite from node (HTTP " + intToStr(pStatus) + ")"
+            }
+        });
+        ()
+    }
+}
+
+pub def pqApproveIncoming(c: CloudAccountState, req: IncomingPqRequest): Void =
+    pqApproveIncomingWithHttp(sharedPqPairingState(), c, req, defaultPqHttp, defaultPqHttp)
+
+/// Reject an incoming pair request (`POST /v1/pair-requests/:id/reject`).
+pub def pqRejectIncomingWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    req: IncomingPqRequest,
+    cloudHttpFn: CloudHttpFn
+): Void = {
+    let baseUrl = normalizeCloudUrl(peek(c.cloudUrl));
+    mapInsert(pq.dismissedReqIds, req.requestId, true);
+    pq.incomingRequests := listFilter(peek(pq.incomingRequests), (x: IncomingPqRequest) -> x.requestId != req.requestId);
+    if (peek(c.loggedIn) && cloudUrlValid(baseUrl)) {
+        let hdrs = pqCloudHeadersJson(c);
+        let url = baseUrl + "/v1/pair-requests/" + req.requestId + "/reject";
+        let _ = cloudHttpFn("POST", url, hdrs, "", (_, _) -> ());
+        ()
+    }
+}
+
+pub def pqRejectIncoming(c: CloudAccountState, req: IncomingPqRequest): Void =
+    pqRejectIncomingWithHttp(sharedPqPairingState(), c, req, defaultPqHttp)
+
+// ============================================================================
+// 5. Connected Node Auto-Discovery (`GET /api/node/info`) & Unified Device Management
+// ============================================================================
+
+/// Triggered whenever a node mounts (Local WebUI, Paired Web, Desktop, or iOS).
+/// Fetches `GET /api/node/info` (non-sensitive metadata only), registers the node in the
+/// signed-in account's directory (`PUT /v1/account-nodes`), and starts incoming-approval polling.
+pub def pqOnNodeMountedWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    nodeHttpFn: CloudHttpFn,
+    cloudHttpFn: CloudHttpFn,
+    startPoll: Bool
+): Void = {
+    pq.connectedNodeMounted := true;
+    let _ = nodeHttpFn("GET", "/api/node/info", "{\"Accept\":\"application/json\"}", "", (status, body) -> {
+        if (status == 200) {
+            match parseWithMaxDepth(6, strTrim(body)) {
+                Ok(v) -> {
+                    let nid = strTrim(valStr(v, "node_id", ""));
+                    if (isNodeIdFmt(nid)) {
+                        pq.connectedNodeId := nid;
+                        pq.connectedNodeName := valStr(v, "name", nid);
+                        pq.connectedNodePlatform := valStr(v, "platform", "");
+                        pq.connectedNodePubKey := valStr(v, "node_pub_key", "");
+                        pq.connectedNodeSignalUrl := valStr(v, "signal_url", "");
+                        pq.connectedNodeFallbackUrl := valStr(v, "fallback_url", "");
+                        if (peek(c.loggedIn)) {
+                            pqRegisterConnectedNodeWithHttp(pq, c, cloudHttpFn);
+                            pqPollIncomingOnceWithHttp(pq, c, cloudHttpFn);
+                            if (startPoll) scheduleIncomingPoll(pq, c)
+                        }
+                    }
+                },
+                Err(_) -> (),
+            }
+        }
+    });
+    ()
+}
+
+pub def pqOnNodeMounted(c: CloudAccountState): Void =
+    pqOnNodeMountedWithHttp(sharedPqPairingState(), c, defaultPqHttp, defaultPqHttp, true)
+
+/// Triggered whenever `CloudAccountState.loggedIn` transitions to `true` (or on focus/refresh).
+pub def pqOnCloudSignedInWithHttp(
+    pq: PqPairingState,
+    c: CloudAccountState,
+    cloudHttpFn: CloudHttpFn,
+    startPoll: Bool
+): Void = {
+    if (peek(c.loggedIn)) {
+        pqRefreshAccountNodesWithHttp(pq, c, cloudHttpFn);
+        pqRefreshCloudSessionsWithHttp(pq, c, cloudHttpFn);
+        if (peek(pq.connectedNodeMounted) && isNodeIdFmt(peek(pq.connectedNodeId))) {
+            pqRegisterConnectedNodeWithHttp(pq, c, cloudHttpFn);
+            pqPollIncomingOnceWithHttp(pq, c, cloudHttpFn);
+            if (startPoll) scheduleIncomingPoll(pq, c)
+        }
+    }
+}
+
+pub def pqOnCloudSignedIn(c: CloudAccountState): Void =
+    pqOnCloudSignedInWithHttp(sharedPqPairingState(), c, defaultPqHttp, true)
+
+/// Triggered on window focus / app foreground to promptly pick up waiting pairing approvals.
+pub def pqOnHostActive(c: CloudAccountState): Void = {
+    let pq = sharedPqPairingState();
+    if (peek(c.loggedIn) && peek(pq.connectedNodeMounted) && isNodeIdFmt(peek(pq.connectedNodeId))) {
+        pqPollIncomingOnceWithHttp(pq, c, defaultPqHttp)
+    }
+}
+
+/// Unified cross-platform `loomd` authorized/online devices loader (`GET /api/devices`).
+/// Works identically across Local WebUI, Paired Web, Desktop, and iOS via `carafe.async.httpRequest`.
+pub def pqLoadNodeDevicesWithHttp(st: NodeManagerState, httpFn: CloudHttpFn): Void = {
+    st.devicesLoading := true;
+    st.devicesError := "";
+    let _ = httpFn("GET", "/api/devices", "{\"Accept\":\"application/json\"}", "", (status, body) -> {
+        if (status == 200) {
+            applyNodeDevicesJson(st, body, false, "", "")
+        } else {
+            st.devicesLoading := false;
+            st.devicesError := "HTTP " + intToStr(status)
+        }
+    });
+    ()
+}
+
+pub def pqRevokeNodeDeviceWithHttp(st: NodeManagerState, deviceId: String, httpFn: CloudHttpFn): Void = {
+    st.devicesLoading := true;
+    st.devicesError := "";
+    let _ = httpFn("DELETE", "/api/devices/" + deviceId, "{}", "", (status, body) -> {
+        if (status == 200) {
+            pqLoadNodeDevicesWithHttp(st, httpFn)
+        } else {
+            st.devicesLoading := false;
+            st.devicesError := if (strLen(strTrim(body)) > 0) strTrim(body) else "HTTP " + intToStr(status)
+        }
+    });
+    ()
+}
+
+pub def pqInviteNodeDeviceWithHttp(st: NodeManagerState, httpFn: CloudHttpFn): Void = {
+    st.devicesLoading := true;
+    st.devicesError := "";
+    let _ = httpFn("POST", "/api/pairings", "{}", "", (status, body) -> {
+        st.devicesLoading := false;
+        if (status == 200 || status == 201) {
+            match parseWithMaxDepth(6, strTrim(body)) {
+                Ok(v) -> {
+                    let code = strTrim(valStr(v, "code", ""));
+                    if (strLen(code) > 0) st.invitedPairCode := code
+                    else st.devicesError := "Empty pairing code"
+                },
+                Err(e) -> st.devicesError := e,
+            }
+        } else {
+            st.devicesError := "HTTP " + intToStr(status)
+        }
+    });
+    ()
+}
+
+pub def pqLoadNodeDevices(st: NodeManagerState): Void = pqLoadNodeDevicesWithHttp(st, defaultPqHttp)
+pub def pqRevokeNodeDevice(st: NodeManagerState, deviceId: String): Void = pqRevokeNodeDeviceWithHttp(st, deviceId, defaultPqHttp)
+pub def pqInviteNodeDevice(st: NodeManagerState): Void = pqInviteNodeDeviceWithHttp(st, defaultPqHttp)

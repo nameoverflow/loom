@@ -1,0 +1,490 @@
+/// Pure-Sidra Loom Cloud CLI (`loom cloud ...`):
+///   - `loom cloud login [--provider github|google] [--cloud-url <url>] [--token <tok>] [--name <name>]`
+///   - `loom cloud status`
+///   - `loom cloud register [--name <name>]`
+///   - `loom cloud unbind [node_id]`
+///   - `loom cloud sessions [--json]`
+///   - `loom cloud kick <session_id | others>`
+///   - `loom cloud logout`
+///
+/// Zero-knowledge boundary: CLI only registers non-sensitive node metadata (`node_id`, `name`,
+/// `platform`, `node_pub_key`, `signal_url`) to `cloud.loomd.dev` — NEVER pair secrets or private keys.
+
+use std.codec.{Value, VObj, VStr}
+use std.option.{Option, Some, None}
+use std.path.{pathJoin}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv, hostOs}
+use sys.fs.{chmod, fileExists, readFile, removeFile, writeFileAtomicMode}
+use sys.io.{eprintLn, Ready, WouldBlock, IoErr}
+use sys.net.{
+    TcpStream, tcpListen, tcpLocalPort, tcpListenerSetNonBlocking, tcpTryAccept, tcpCloseListener,
+    tcpSetNonBlocking, tcpSetReadTimeout, tcpSetWriteTimeout, tcpRead, tcpWrite, tcpClose,
+}
+use sys.proc.{command, exit, runTimeout}
+use sys.time.{monotonicMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use net_sdr.http.{HttpHeader, MkHttpResponse, httpRequest, httpsRequest, parseUrl}
+use loom_wire.{valBool, valInt, valStr}
+use loom_wire.control_plane.{
+    CloudAccountNodeEntry, CloudSessionEntry,
+    buildCloudAccountNodePutValue, cloudUrlValid, isNodeIdFmt, normalizeCloudUrl,
+    parseCloudAccountNodesValue, parseCloudAuthMeValue, parseCloudAuthStartValue,
+    parseCloudErrorValue, parseCloudSessionsListValue,
+}
+use remote.control.{requestControlRaw}
+use remote.identity.{openIdentity}
+use store.{loadConfig}
+
+pub def defaultCliCloudUrl(): String = "https://cloud.loomd.dev"
+
+def cloudStatePath(dataDir: String): String = pathJoin(dataDir, "cloud_cli.json")
+
+data CliCloudCreds {
+    cloudUrl: String,
+    sessionToken: String,
+}
+
+def loadCliCloudCreds(dataDir: String): Result CliCloudCreds String = {
+    let p = cloudStatePath(dataDir);
+    if (!fileExists(p)) Err("Not signed in to Loom Cloud. Run `loom cloud login` first.")
+    else match jsonParse(readFile(p)?) {
+        Err(e) -> Err("invalid cloud_cli.json: " + e),
+        Ok(v) -> {
+            let url = normalizeCloudUrl(valStr(v, "cloud_url", defaultCliCloudUrl()));
+            let tok = strTrim(valStr(v, "session_token", ""));
+            if (strLen(tok) == 0) Err("Not signed in to Loom Cloud. Run `loom cloud login` first.")
+            else Ok(CliCloudCreds { cloudUrl: if (strLen(url) > 0) url else defaultCliCloudUrl(), sessionToken: tok })
+        },
+    }
+}
+
+def saveCliCloudCreds(dataDir: String, creds: CliCloudCreds): Result Void String = {
+    let p = cloudStatePath(dataDir);
+    let raw = jsonStringify(VObj([
+        ("cloud_url", VStr(creds.cloudUrl)),
+        ("session_token", VStr(creds.sessionToken)),
+    ]));
+    writeFileAtomicMode(p, raw, 0o600)?;
+    let _ = chmod(p, 0o600);
+    Ok(())
+}
+
+def cliDeviceName(): String = match getEnv("HOSTNAME") {
+    Some(h) if (strLen(strTrim(h)) > 0) -> strTrim(h) + " (CLI)",
+    _ -> "Loom CLI (" + hostOs() + ")",
+}
+
+def cliHostName(): String = match getEnv("HOSTNAME") {
+    Some(h) if (strLen(strTrim(h)) > 0) -> strTrim(h),
+    _ -> {
+        let os = hostOs();
+        if (os == "macos") "Mac Loom Host"
+        else if (os == "windows") "Windows Loom Host"
+        else if (os == "linux") "Linux Loom Host"
+        else "Loom Host"
+    },
+}
+
+def cloudHttpCall(
+    method: String,
+    fullUrl: String,
+    token: String,
+    body: String
+): Result (Int, String) String = {
+    let u = parseUrl(fullUrl)?;
+    let baseHeaders = [
+        HttpHeader("Accept", "application/json"),
+        HttpHeader("User-Agent", "loom-cli/0.1"),
+        HttpHeader("X-Loom-Client", "cli"),
+        HttpHeader("X-Loom-Device", cliDeviceName()),
+    ];
+    let h1 = if (strLen(body) > 0) Cons(HttpHeader("Content-Type", "application/json"), baseHeaders) else baseHeaders;
+    let headers = if (strLen(token) > 0) Cons(HttpHeader("Authorization", "Bearer " + token), h1) else h1;
+    let resp = if (u.scheme == "https") {
+        httpsRequest(method, u.host, u.port, u.path, headers, body, 15000)?
+    } else {
+        httpRequest(method, u.host, u.port, u.path, headers, body)?
+    };
+    let MkHttpResponse(st, _, respBody) = resp;
+    Ok((st, respBody))
+}
+
+def formatCloudErr(status: Int, body: String): String = match jsonParse(strTrim(body)) {
+    Ok(v) -> {
+        let (code, msg) = parseCloudErrorValue(v);
+        if (strLen(msg) > 0) code + ": " + msg else code
+    },
+    Err(_) -> "HTTP " + intToStr(status),
+}
+
+def resolveLocalNodeMeta(dataDir: String, customName: String): Result (String, String, String, String, String) String = {
+    let cfg = loadConfig(dataDir);
+    let nodeId = cell "";
+    let nodePubKey = cell "";
+    match requestControlRaw(dataDir, "info") {
+        Ok(raw) -> match jsonParse(raw) {
+            Ok(v) -> {
+                let nid = valStr(v, "node_id", "");
+                let pk = valStr(v, "node_pub_key", "");
+                if (strLen(nid) > 0) nodeId <- nid;
+                if (strLen(pk) > 0) nodePubKey <- pk
+            },
+            Err(_) -> (),
+        },
+        Err(_) -> (),
+    };
+    if (strLen(@nodeId) == 0) {
+        let pubPath = pathJoin(dataDir, "identity/node.json");
+        if (fileExists(pubPath)) {
+            match readFile(pubPath) {
+                Ok(raw) -> match jsonParse(raw) {
+                    Ok(v) -> {
+                        nodeId <- valStr(v, "node_id", "");
+                        nodePubKey <- valStr(v, "ed", "")
+                    },
+                    Err(_) -> (),
+                },
+                Err(_) -> (),
+            }
+        } else if (cfg.remote.enabled) {
+            match openIdentity(dataDir, true) {
+                Ok(root) -> {
+                    nodeId <- root.id;
+                    nodePubKey <- root.ed
+                },
+                Err(_) -> (),
+            }
+        }
+    };
+    if (!isNodeIdFmt(@nodeId)) {
+        Err("No local Loom node identity found. Start `loom serve` (with [remote] enabled) first.")
+    } else {
+        let name = if (strLen(strTrim(customName)) > 0) strTrim(customName) else cliHostName();
+        Ok((@nodeId, name, hostOs(), @nodePubKey, cfg.remote.signalUrl))
+    }
+}
+
+def registerLocalNode(dataDir: String, creds: CliCloudCreds, customName: String): Result (String, String) String = {
+    let (nodeId, name, platform, pubKey, sigUrl) = resolveLocalNodeMeta(dataDir, customName)?;
+    let body = jsonStringify(buildCloudAccountNodePutValue(nodeId, name, platform, pubKey, sigUrl));
+    let (st, resp) = cloudHttpCall("PUT", creds.cloudUrl + "/v1/account-nodes", creds.sessionToken, body)?;
+    if (st == 200) Ok((nodeId, name))
+    else Err(formatCloudErr(st, resp))
+}
+
+def extractQueryParam(target: String, key: String): Option String =
+    match strIndexOfByte(target, 63, 0) {
+        None -> None,
+        Some(qIdx) -> {
+            let query = strSlice(target, qIdx + 1, strLen(target));
+            let found = cell None;
+            for pair in strSplitChar(query, '&') {
+                if (match @found { None -> true, Some(_) -> false }) {
+                    match strIndexOfByte(pair, 61, 0) {
+                        Some(eq) -> {
+                            let k = strSlice(pair, 0, eq);
+                            if (k == key) {
+                                let v = strTrim(strSlice(pair, eq + 1, strLen(pair)));
+                                if (strLen(v) > 0) found <- Some(v)
+                            }
+                        },
+                        None -> (),
+                    }
+                }
+            };
+            @found
+        },
+    }
+
+def parseGetTarget(rawReq: String): Option String = {
+    let lineEnd = match strIndexOfByte(rawReq, 10, 0) {
+        Some(idx) -> if (idx > 0 && strByteAt(rawReq, idx - 1) == 13) idx - 1 else idx,
+        None -> strLen(rawReq),
+    };
+    let line = strSlice(rawReq, 0, lineEnd);
+    if (!strStartsWith(line, "GET ")) None
+    else match strIndexOfByte(line, 32, 4) {
+        Some(sp2) if (sp2 > 4) -> Some(strSlice(line, 4, sp2)),
+        _ -> None,
+    }
+}
+
+def openBrowserUrl(url: String): Void = {
+    let os = hostOs();
+    let cmd = if (os == "macos") Some(("open", [url]))
+        else if (os == "linux") Some(("xdg-open", [url]))
+        else None;
+    match cmd {
+        Some((bin, argv)) -> { let _ = runTimeout(command(bin, argv), 5000); () },
+        None -> (),
+    }
+}
+
+def runCliOAuthLoopback(cloudUrl: String, provider: String): Result String String = {
+    let listener = tcpListen("127.0.0.1", 0)?;
+    let port = tcpLocalPort(listener);
+    if (port < 1024 || port > 65535) {
+        tcpCloseListener(listener);
+        Err("invalid loopback port")
+    } else {
+        let _ = tcpListenerSetNonBlocking(listener, true);
+        let startUrl = cloudUrl + "/v1/auth/" + provider + "/start?format=json&mode=bearer&client=desktop&port=" + intToStr(port);
+        let startRes = cloudHttpCall("GET", startUrl, "", "");
+        match startRes {
+            Err(e) -> { tcpCloseListener(listener); Err(e) },
+            Ok((st, body)) ->
+                if (st != 200) {
+                    tcpCloseListener(listener);
+                    Err(formatCloudErr(st, body))
+                } else match jsonParse(strTrim(body)) {
+                    Err(e) -> { tcpCloseListener(listener); Err(e) },
+                    Ok(v) -> match parseCloudAuthStartValue(v) {
+                        Err(e) -> { tcpCloseListener(listener); Err(e) },
+                        Ok(info) -> {
+                            printLn("Open this URL in your browser to sign in to Loom Cloud:");
+                            printLn("  " + info.authUrl);
+                            openBrowserUrl(info.authUrl);
+                            let deadline = monotonicMs() + 180000;
+                            let result: Cell (Option (Result String String)) = cell None;
+                            while (match @result { None -> true, Some(_) -> false } && monotonicMs() < deadline) {
+                                match tcpTryAccept(listener) {
+                                    Ready(conn) -> {
+                                        let _ = tcpSetNonBlocking(conn, false);
+                                        let _ = tcpSetReadTimeout(conn, 2000);
+                                        let _ = tcpSetWriteTimeout(conn, 2000);
+                                        match tcpRead(conn, 8192) {
+                                            Ok(raw) -> match parseGetTarget(raw) {
+                                                Some(target) if (strStartsWith(target, "/auth/callback")) -> {
+                                                    let gotState = match extractQueryParam(target, "state") { Some(s) -> s, None -> "" };
+                                                    if (gotState != info.state) {
+                                                        let _ = tcpWrite(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\nConnection: close\r\n\r\nInvalid state");
+                                                        tcpClose(conn)
+                                                    } else match extractQueryParam(target, "session_token") {
+                                                        Some(tok) -> {
+                                                            let html = "<!doctype html><html><body style='font-family:sans-serif;text-align:center;padding:48px'><h2>Loom CLI signed in</h2><p>You may close this tab and return to your terminal.</p></body></html>";
+                                                            let _ = tcpWrite(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + intToStr(strLen(html)) + "\r\nConnection: close\r\n\r\n" + html);
+                                                            tcpClose(conn);
+                                                            result <- Some(Ok(tok))
+                                                        },
+                                                        None -> {
+                                                            let errCode = match extractQueryParam(target, "cloud_error") { Some(c) -> c, None -> "oauth_failed" };
+                                                            let _ = tcpWrite(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 12\r\nConnection: close\r\n\r\nLogin failed");
+                                                            tcpClose(conn);
+                                                            result <- Some(Err("OAuth failed: " + errCode))
+                                                        },
+                                                    }
+                                                },
+                                                _ -> {
+                                                    let _ = tcpWrite(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+                                                    tcpClose(conn)
+                                                },
+                                            },
+                                            Err(_) -> tcpClose(conn),
+                                        }
+                                    },
+                                    WouldBlock -> sleepMs(50),
+                                    IoErr(_) -> sleepMs(50),
+                                }
+                            };
+                            tcpCloseListener(listener);
+                            match @result {
+                                Some(r) -> r,
+                                None -> Err("OAuth sign-in timed out (180s)"),
+                            }
+                        },
+                    },
+                },
+        }
+    }
+}
+
+def printCloudUsage(): Void = {
+    printLn("Usage: loom cloud <command> [options]");
+    printLn("");
+    printLn("Commands:");
+    printLn("  login [--provider github|google] [--cloud-url <url>] [--token <tok>] [--name <name>]");
+    printLn("                                Sign in and register this host's non-sensitive node metadata");
+    printLn("  status                        Show signed-in account, registered nodes, and active sessions");
+    printLn("  register [--name <name>]      Register/update this host node in your account directory");
+    printLn("  unbind [node_id]              Unbind this host (or specified node_id) from your account");
+    printLn("  sessions [--json]             List active signed-in cloud account devices/sessions");
+    printLn("  kick <session_id | others>    Revoke a cloud account session (or all other sessions)");
+    printLn("  logout                        Sign out of Loom Cloud CLI")
+}
+
+pub def cmdCloud(dataDir: String, args: List String): Void = match args {
+    Cons("login", rest) -> {
+        let provider = cell "github";
+        let cloudUrl = cell defaultCliCloudUrl();
+        let tokenOpt = cell "";
+        let customName = cell "";
+        let cur = cell rest;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons("--provider", Cons(p, r)) -> { provider <- strTrim(p); cur <- r },
+                Cons("--cloud-url", Cons(u, r)) -> { cloudUrl <- normalizeCloudUrl(u); cur <- r },
+                Cons("--token", Cons(t, r)) -> { tokenOpt <- strTrim(t); cur <- r },
+                Cons("--name", Cons(nm, r)) -> { customName <- strTrim(nm); cur <- r },
+                Cons(_, r) -> cur <- r,
+            }
+        };
+        if (!cloudUrlValid(@cloudUrl)) {
+            eprintLn("Invalid --cloud-url (must be https://origin)");
+            exit(1)
+        } else {
+            let tokRes = if (strLen(@tokenOpt) > 0) Ok(@tokenOpt) else runCliOAuthLoopback(@cloudUrl, @provider);
+            match tokRes {
+                Err(e) -> { eprintLn("error: " + e); exit(1) },
+                Ok(tok) -> {
+                    let creds = CliCloudCreds { cloudUrl: @cloudUrl, sessionToken: tok };
+                    match cloudHttpCall("GET", creds.cloudUrl + "/v1/auth/me", creds.sessionToken, "") {
+                        Err(e) -> { eprintLn("error: " + e); exit(1) },
+                        Ok((st, body)) if (st != 200) -> { eprintLn("error: " + formatCloudErr(st, body)); exit(1) },
+                        Ok((_, body)) -> match jsonParse(strTrim(body)) {
+                            Err(e) -> { eprintLn("error: " + e); exit(1) },
+                            Ok(v) -> match parseCloudAuthMeValue(v) {
+                                Err(e) -> { eprintLn("error: " + e); exit(1) },
+                                Ok(me) -> match saveCliCloudCreds(dataDir, creds) {
+                                    Err(e) -> { eprintLn("error: " + e); exit(1) },
+                                    Ok(()) -> {
+                                        printLn("Signed in as " + me.email + " (" + me.tier + ") on " + creds.cloudUrl);
+                                        match registerLocalNode(dataDir, creds, @customName) {
+                                            Ok((nid, nm)) -> printLn("Registered host node: " + nm + " (" + nid + ")"),
+                                            Err(e) -> eprintLn("Note: skipped auto-registering local node (" + e + ")"),
+                                        }
+                                    },
+                                },
+                            },
+                        },
+                    }
+                },
+            }
+        }
+    },
+    Cons("register", rest) -> {
+        let customName = match rest {
+            Cons("--name", Cons(nm, _)) -> strTrim(nm),
+            _ -> "",
+        };
+        match loadCliCloudCreds(dataDir) {
+            Err(e) -> { eprintLn("error: " + e); exit(1) },
+            Ok(creds) -> match registerLocalNode(dataDir, creds, customName) {
+                Ok((nid, nm)) -> printLn("Registered host node: " + nm + " (" + nid + ")"),
+                Err(e) -> { eprintLn("error: " + e); exit(1) },
+            },
+        }
+    },
+    Cons("unbind", rest) -> match loadCliCloudCreds(dataDir) {
+        Err(e) -> { eprintLn("error: " + e); exit(1) },
+        Ok(creds) -> {
+            let targetRes = match rest {
+                Cons(nid, _) if (isNodeIdFmt(strTrim(nid))) -> Ok(strTrim(nid)),
+                Cons(bad, _) -> Err("invalid node_id: " + bad),
+                Nil -> match resolveLocalNodeMeta(dataDir, "") {
+                    Ok((nid, _, _, _, _)) -> Ok(nid),
+                    Err(e) -> Err(e),
+                },
+            };
+            match targetRes {
+                Err(e) -> { eprintLn("error: " + e); exit(1) },
+                Ok(nid) -> match cloudHttpCall("DELETE", creds.cloudUrl + "/v1/account-nodes/" + nid, creds.sessionToken, "") {
+                    Err(e) -> { eprintLn("error: " + e); exit(1) },
+                    Ok((st, body)) if (st != 200) -> { eprintLn("error: " + formatCloudErr(st, body)); exit(1) },
+                    Ok(_) -> printLn("Unbound node " + nid + " from account directory."),
+                },
+            }
+        },
+    },
+    Cons("sessions", rest) -> match loadCliCloudCreds(dataDir) {
+        Err(e) -> { eprintLn("error: " + e); exit(1) },
+        Ok(creds) -> match cloudHttpCall("GET", creds.cloudUrl + "/v1/sessions", creds.sessionToken, "") {
+            Err(e) -> { eprintLn("error: " + e); exit(1) },
+            Ok((st, body)) if (st != 200) -> { eprintLn("error: " + formatCloudErr(st, body)); exit(1) },
+            Ok((_, body)) -> {
+                let wantJson = match rest { Cons("--json", _) -> true, _ -> false };
+                if (wantJson) {
+                    printLn(body)
+                } else match jsonParse(strTrim(body)) {
+                    Err(e) -> { eprintLn("error: " + e); exit(1) },
+                    Ok(v) -> {
+                        let items = parseCloudSessionsListValue(v);
+                        printLn("SESSION ID\tCLIENT\tCURRENT\tLAST SEEN\tDEVICE");
+                        for s in items {
+                            printLn(
+                                s.sessionId + "\t"
+                                + s.clientType + "\t"
+                                + (if (s.isCurrent) "yes" else "no") + "\t"
+                                + intToStr(s.lastSeenAt) + "\t"
+                                + s.deviceName
+                            )
+                        }
+                    },
+                }
+            },
+        },
+    },
+    Cons("kick", Cons(target, _)) -> match loadCliCloudCreds(dataDir) {
+        Err(e) -> { eprintLn("error: " + e); exit(1) },
+        Ok(creds) -> {
+            let tid = strTrim(target);
+            match cloudHttpCall("DELETE", creds.cloudUrl + "/v1/sessions/" + tid, creds.sessionToken, "") {
+                Err(e) -> { eprintLn("error: " + e); exit(1) },
+                Ok((st, body)) if (st != 200) -> { eprintLn("error: " + formatCloudErr(st, body)); exit(1) },
+                Ok((_, body)) -> {
+                    if (tid == "others") {
+                        let cnt = match jsonParse(strTrim(body)) { Ok(v) -> valInt(v, "revoked_count", 0), Err(_) -> 0 };
+                        printLn("Signed out " + intToStr(cnt) + " other cloud session(s).")
+                    } else {
+                        printLn("Revoked cloud session " + tid + ".")
+                    }
+                },
+            }
+        },
+    },
+    Cons("status", _) -> match loadCliCloudCreds(dataDir) {
+        Err(e) -> { eprintLn("error: " + e); exit(1) },
+        Ok(creds) -> match cloudHttpCall("GET", creds.cloudUrl + "/v1/auth/me", creds.sessionToken, "") {
+            Err(e) -> { eprintLn("error: " + e); exit(1) },
+            Ok((st, body)) if (st != 200) -> { eprintLn("error: " + formatCloudErr(st, body)); exit(1) },
+            Ok((_, body)) -> match jsonParse(strTrim(body)) {
+                Err(e) -> { eprintLn("error: " + e); exit(1) },
+                Ok(v) -> match parseCloudAuthMeValue(v) {
+                    Err(e) -> { eprintLn("error: " + e); exit(1) },
+                    Ok(me) -> {
+                        printLn("Account:  " + me.email + " (" + me.provider + ", tier=" + me.tier + ")");
+                        printLn("Server:   " + creds.cloudUrl);
+                        match cloudHttpCall("GET", creds.cloudUrl + "/v1/account-nodes", creds.sessionToken, "") {
+                            Ok((200, nb)) -> match jsonParse(strTrim(nb)) {
+                                Ok(nv) -> {
+                                    let ns = parseCloudAccountNodesValue(nv);
+                                    printLn("Nodes:");
+                                    match ns {
+                                        Nil -> printLn("  (none registered)"),
+                                        _ -> for n in ns {
+                                            printLn("  - " + n.name + " [" + n.platform + "] " + n.nodeId)
+                                        },
+                                    }
+                                },
+                                Err(_) -> (),
+                            },
+                            _ -> (),
+                        }
+                    },
+                },
+            },
+        },
+    },
+    Cons("logout", _) -> {
+        match loadCliCloudCreds(dataDir) {
+            Ok(creds) -> { let _ = cloudHttpCall("POST", creds.cloudUrl + "/v1/auth/logout", creds.sessionToken, ""); () },
+            Err(_) -> (),
+        };
+        let _ = removeFile(cloudStatePath(dataDir));
+        printLn("Signed out of Loom Cloud CLI.")
+    },
+    _ -> printCloudUsage(),
+}

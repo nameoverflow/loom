@@ -17,7 +17,8 @@ description: 当用户询问 Loom 的使用、配置（loom.toml）、部署、C
 loom init [--provider <claude|codex|agy|pi|grok|opencode|dsh|anthropic|openai>] [--force] [--yes] [--no-remote]
 loom serve [--host 127.0.0.1] [--port 7420] [--pair] [--no-init] [--auth-token <tok>] [--hmr --ui-dir ui]
 loom pair [cancel]  # 先启动服务。配对设备均可启动 Worker、修改设置和管理设备。仅给可信设备扫码，单次有效 5 分钟
-loom devices [list|revoke <完整设备 ID>]
+loom devices [list [--json]|revoke <完整设备 ID>]  # 查看配对与在线连接状态，吊销并立即断开活跃连接
+loom cloud <login|status|register|unbind|sessions|kick|logout>  # 登录 Loom Cloud、登记/解绑本机节点元数据与踢云端会话下线
 loom relay serve [--listen 127.0.0.1:8443] [--ticket-secret <sec> | --ticket-pubkey <pk>] [--rate-limit-bps 1048576] [--monthly-cap-gb 500]
 loom dev --source ~/code/loom [--host 127.0.0.1] [--port 7420] [--test-gate]
 loom service install [--dev --source ~/code/loom --test-gate] | status | uninstall
