@@ -21,7 +21,6 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UI_DIR="$REPO_ROOT/ui"
-CARAFE_DIR="$(cd "$UI_DIR/../../carafe" && pwd)"
 WIRE_DIR="$REPO_ROOT/wire"
 
 SPECS=()
@@ -62,10 +61,11 @@ fi
     echo ''
     echo '[deps]'
     grep '^carafe ' "$UI_DIR/sidra.toml"
-    grep '^carafe_components ' "$UI_DIR/sidra.toml"
+    grep '^carafe_ui ' "$UI_DIR/sidra.toml"
     printf 'loom_wire = { path = "%s" }\n' "$WIRE_DIR"
     grep '^json_sdr ' "$UI_DIR/sidra.toml"
     grep '^crypto_sdr ' "$UI_DIR/sidra.toml"
+    grep '^js ' "$UI_DIR/sidra.toml" || true
 } > "$TMP_DIR/sidra.toml"
 
 cd "$TMP_DIR"
