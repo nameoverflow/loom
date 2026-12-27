@@ -274,7 +274,7 @@ try:
     der_sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=f"{hdr}.{pld}".encode())
     token = f"{hdr}.{pld}.{b64u(der_to_raw_ecdsa(der_sig))}"
     req = urllib.request.Request(
-        f"https://api.appstoreconnect.apple.com/v1/apps/{app_id}/builds?limit=50",
+        f"https://api.appstoreconnect.apple.com/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=50",
         headers={"Authorization": f"Bearer {token}"},
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
