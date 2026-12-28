@@ -6224,6 +6224,8 @@ static LoomAppleAuthDelegate *g_loom_apple_delegate = nil;
 }
 @end
 
+int32_t loom_ios_apple_signin_available(void) { return 1; }
+
 int32_t loom_ios_apple_signin_start(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         ASAuthorizationAppleIDProvider *provider = [[ASAuthorizationAppleIDProvider alloc] init];
@@ -6245,6 +6247,7 @@ static void loom_ios_forward_open_url(NSString *urlStr);
 
 void loom_ios_install_lifecycle_observers(void) {}
 int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) { (void)url_c; (void)scheme_c; return -1; }
+int32_t loom_ios_apple_signin_available(void) { return 0; }
 int32_t loom_ios_apple_signin_start(void) { return -1; }
 void loom_desktop_activate_app(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
