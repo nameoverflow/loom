@@ -83,6 +83,7 @@ All per-account (`ownerId`) and per-IP (`clientIp`) anti-abuse limits exempt `Ti
 | Per-IP rate limit (non-owner) | `400 KiB/s` | `--ip-rate-kib` / `LOOM_RELAY_IP_RATE_KIB` |
 | Per-IP burst bucket (non-owner) | `4096 KiB` (`4 MiB`) | `--ip-burst-kib` / `LOOM_RELAY_IP_BURST_KIB` |
 | Per-IP concurrent connections (non-owner) | `16` | `--max-ip-conns` / `LOOM_RELAY_MAX_IP_CONNS` |
+| Unlimited owner allowlist (exempt from acct/IP caps) | empty | `--unlimited-owners` / `LOOM_RELAY_UNLIMITED_OWNERS` (comma-separated `ownerId`s) |
 | Trust proxy headers (`X-Real-IP` / `X-Forwarded-For`) | loopback peers only (`false`) | `--trust-proxy-headers` / `LOOM_RELAY_TRUST_PROXY_HEADERS` |
 | Idle eviction (no business frames) | `300s` (5 min) | `--idle-timeout-sec` / `LOOM_RELAY_IDLE_TIMEOUT_SEC` |
 | Single-frame size cap | `65536` (64 KiB) | `--max-frame-bytes` / `LOOM_RELAY_MAX_FRAME_BYTES` |
