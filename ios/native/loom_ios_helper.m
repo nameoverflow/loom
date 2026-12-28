@@ -13,6 +13,7 @@
 #import <CoreText/CoreText.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <Network/Network.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
@@ -24,6 +25,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #endif
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <dns_sd.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -6252,3 +6254,60 @@ void loom_desktop_activate_app(void) {
     });
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// 10. Minimal Apple LocalAuthentication Biometric Glue (iOS Face ID / macOS Touch ID)
+//     Zero business logic: invokes LAContext LAPolicyDeviceOwnerAuthentication and
+//     forwards the boolean verification outcome back to Sidra on the main queue.
+// ---------------------------------------------------------------------------
+
+typedef void (*loom_biometric_cb_fn)(int32_t req_id, int32_t ok, const char *err_code, void *fv);
+
+static void loom_notify_biometric_auth(int32_t req_id, int32_t ok, const char *err_code) {
+    loom_biometric_cb_fn fn = (loom_biometric_cb_fn)dlsym(RTLD_DEFAULT, "carafe_on_biometric_auth");
+    if (fn) {
+        fn(req_id, ok, err_code ? err_code : "", NULL);
+    }
+}
+
+int32_t loom_apple_biometric_available(void) {
+    LAContext *ctx = [[LAContext alloc] init];
+    NSError *err = nil;
+    BOOL can = [ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&err];
+    return can ? 1 : 0;
+}
+
+int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
+    NSString *reason = (reason_c && reason_c[0] != '\0')
+        ? [NSString stringWithUTF8String:reason_c]
+        : (loom_apple_is_zh() ? @"验证身份以批准 Vault 凭据访问" : @"Authenticate to approve Vault credential access");
+    if (!reason || reason.length == 0) {
+        reason = @"Authenticate to approve Vault credential access";
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LAContext *ctx = [[LAContext alloc] init];
+        NSError *canErr = nil;
+        if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&canErr]) {
+            loom_notify_biometric_auth(req_id, 0, "biometric_unavailable");
+            return;
+        }
+        [ctx evaluatePolicy:LAPolicyDeviceOwnerAuthentication
+            localizedReason:reason
+                      reply:^(BOOL success, NSError * _Nullable error) {
+            const char *code = "";
+            if (!success) {
+                if (error && [error.domain isEqualToString:LAErrorDomain] &&
+                    (error.code == LAErrorUserCancel || error.code == LAErrorSystemCancel || error.code == LAErrorAppCancel)) {
+                    code = "cancelled";
+                } else {
+                    code = "auth_failed";
+                }
+            }
+            NSString *codeStr = [NSString stringWithUTF8String:code];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                loom_notify_biometric_auth(req_id, success ? 1 : 0, codeStr.UTF8String ?: "");
+            });
+        }];
+    });
+    return 0;
+}

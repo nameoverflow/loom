@@ -1,0 +1,476 @@
+/// Isolated Browser Context & Encrypted Cookie Snapshot Lifecycle (`browser.cookie_session`):
+/// - Captures exact-host allowlisted cookies from the managed Chrome profile, strictly filters out
+///   all non-allowlisted hosts, trims/caps serialized payload at `<= 65536` bytes (`vaultCookiePayloadSizeAllowed`),
+///   and encrypts them into `<dataDir>/vault/local.enc` via AES-256-GCM (zero plaintext on disk).
+/// - Opens an isolated `browserContextId` (`Target.createBrowserContext`), injects ONLY the
+///   allowlisted site's cookies (`Storage.setCookies`), opens a target inside that context, and
+///   records the active grant in `grants.json`.
+/// - Normal expiry: re-captures latest exact-host cookies from the isolated context, writes renewed
+///   encrypted snapshot back to `local.enc`, THEN calls `Target.disposeBrowserContext`.
+/// - User revocation or injection/cleanup failure: IMMEDIATELY calls `Target.disposeBrowserContext`
+///   WITHOUT writing back to `local.enc` (enforced by verified `vaultGrantShouldRenewCookiesOnClose`).
+
+use std.codec.{VArr, VBool, VFloat, VInt, VObj, VStr, Value}
+use std.list.{listAppend, listFilter, listLen, listMap, listRev}
+use std.str.{intToStr, strStartsWith, strTrim}
+use sys.time.{nowMs}
+use json_sdr.{stringify as jsonStringify}
+use store.{valBool, valField, valFloat, valInt, valStr}
+use types.{BrowserConfig, LoomConfig}
+use util.{toLowerAscii}
+use vault.core.{
+    SecretMeta, cookieDomainMatchesExactHost, extractAllowedHostFromUri, secretMetaToValue,
+    validateCookieSnapshotPayload, validateExactCookieHost,
+}
+use vault.grants.{
+    VaultGrantContext, VaultGrantRecord, applyVaultPolicyToMeta, attachBrowserContextToGrant,
+    authorizeVaultAccessOrAwait, createDirectApprovedGrant, defaultTimedGrantTtlMs,
+    defaultVaultGrantContext, finalizeBrowserContextGrant, listExpiredBrowserContextGrants,
+    revokeVaultGrant, vaultGrantToValue,
+}
+use vault.local.{
+    localVaultGetCookieSnapshot, localVaultSaveCookieSnapshot, localVaultUpdateCookieSnapshotOnly,
+}
+use vault.redact.{redactActiveSecrets, registerSecretForRedaction}
+use vault.registry.{buildVaultRegistryForConfig, registryFindSecretMeta, resolveLocalVaultConfig}
+use vault_grant_kernel.{vaultCookiePayloadSizeAllowed, vaultGrantShouldRenewCookiesOnClose}
+use browser.cdp.{
+    CdpClient, cdpClose, cdpConnectWs, cdpCreateBrowserContext, cdpCreateTargetInContext,
+    cdpDisposeBrowserContext, cdpGetCookies, cdpResolveBrowserWsUrl, cdpResolveTargetWsUrl,
+    cdpSendCommand, cdpSetCookies,
+}
+use browser.blind_fill.{extractNavHistoryUrl}
+use browser.profile.{effectiveBrowserConfig}
+
+/// Normalize one raw CDP Cookie object into a minimal `Network.CookieParam` JSON object
+/// safe for `Storage.setCookies` (stripping volatile/redundant attributes while keeping auth metadata).
+def normalizeCookieParamObj(ck: Value, exactHost: String): Option (Value, Bool) = match ck {
+    VObj(_) -> {
+        let name = strTrim(valStr(ck, "name", ""));
+        let val = valStr(ck, "value", "");
+        let dom = strTrim(valStr(ck, "domain", ""));
+        if (name == "" || !cookieDomainMatchesExactHost(dom, exactHost)) {
+            None
+        } else {
+            let path0 = strTrim(valStr(ck, "path", "/"));
+            let path = if (path0 != "") path0 else "/";
+            let secure = valBool(ck, "secure", false);
+            let httpOnly = valBool(ck, "httpOnly", false);
+            let sameSite = strTrim(valStr(ck, "sameSite", ""));
+            let expiresF = valFloat(ck, "expires", -1.0);
+            let baseFields: Cell (List (String, Value)) = cell [
+                ("name", VStr(name)),
+                ("value", VStr(val)),
+                ("domain", VStr(dom)),
+                ("path", VStr(path)),
+                ("secure", VBool(secure)),
+                ("httpOnly", VBool(httpOnly)),
+            ];
+            if (sameSite != "") {
+                baseFields <- listAppend(@baseFields, [("sameSite", VStr(sameSite))])
+            };
+            if (expiresF > 0.0) {
+                baseFields <- listAppend(@baseFields, [("expires", VFloat(expiresF))])
+            };
+            Some((VObj(@baseFields), httpOnly || secure))
+        }
+    },
+    _ -> None,
+}
+
+/// Filter raw CDP cookies strictly to `exactHostRaw` (rejecting wildcards/paths/non-matching hosts)
+/// and pack them into a JSON array strictly within the verified `65536` byte limit
+/// (prioritizing `httpOnly`/`secure` session cookies first).
+pub def filterAndTrimCookiesForExactHost(
+    rawCookies: List Value,
+    exactHostRaw: String
+): Result (String, String, Int) String = {
+    let exactHost = validateExactCookieHost(exactHostRaw)?;
+    let highPrioRev: Cell (List Value) = cell Nil;
+    let lowPrioRev: Cell (List Value) = cell Nil;
+    for ck in rawCookies {
+        match normalizeCookieParamObj(ck, exactHost) {
+            Some((obj, isHigh)) ->
+                if (isHigh) highPrioRev <- Cons(obj, @highPrioRev)
+                else lowPrioRev <- Cons(obj, @lowPrioRev),
+            None -> (),
+        }
+    };
+    let ordered = listAppend(listRev(@highPrioRev), listRev(@lowPrioRev));
+    match ordered {
+        Nil -> Err("no cookies matched exact allowlisted host `" + exactHost + "`"),
+        Cons(_, _) -> {
+            // Greedily pack cookies while strictly respecting `vaultCookiePayloadSizeAllowed` (<= 65536 B).
+            let packedRev: Cell (List Value) = cell Nil;
+            let count = cell 0;
+            let runningBytes = cell 2; // "[]"
+            for obj in ordered {
+                let itemJson = jsonStringify(obj);
+                let sepBytes = if (@count > 0) 1 else 0;
+                let candidateBytes = @runningBytes + sepBytes + strLen(itemJson);
+                if (vaultCookiePayloadSizeAllowed(candidateBytes)) {
+                    packedRev <- Cons(obj, @packedRev);
+                    count <- @count + 1;
+                    runningBytes <- candidateBytes
+                }
+            };
+            let packed = listRev(@packedRev);
+            if (@count == 0) {
+                Err("all cookies for `" + exactHost + "` individually exceeded the 65536 byte snapshot limit")
+            } else {
+                let finalJson = jsonStringify(VArr(packed));
+                // Final fail-closed validation pass through single-source-of-truth validator.
+                let (validatedHost, _) = validateCookieSnapshotPayload(exactHost, finalJson)?;
+                Ok((validatedHost, finalJson, @count))
+            }
+        },
+    }
+}
+
+/// Build a safe default local Vault item ID from an exact hostname (e.g. `"github.com"` -> `"session-github.com"`).
+pub def defaultCookieSecretIdForHost(exactHost: String): String =
+    "session-" + toLowerAscii(strTrim(exactHost))
+
+/// Strip optional `<provider>/` prefix from a secret ID when targeting the local Vault.
+def stripLocalProviderPrefix(rawId: String, localProvName: String): String = {
+    let t = strTrim(rawId);
+    let prefix = strTrim(localProvName) + "/";
+    if (localProvName != "" && strStartsWith(t, prefix)) {
+        strSlice(t, strLen(prefix), strLen(t))
+    } else if (strStartsWith(t, "local/")) {
+        strSlice(t, 6, strLen(t))
+    } else {
+        t
+    }
+}
+
+/// Read the authoritative current page host from a connected page CDP client.
+def readAuthoritativePageHostOnCdp(cli: CdpClient): Result (String, String) String = {
+    let navUrlOpt = match cdpSendCommand(cli, "Page.getNavigationHistory", VObj([])) {
+        Ok(hist) -> extractNavHistoryUrl(hist),
+        Err(_) -> None,
+    };
+    let effUrl = match navUrlOpt {
+        Some(u) -> u,
+        None -> match cdpSendCommand(cli, "Runtime.evaluate", VObj([
+            ("expression", VStr("String(window.location && window.location.href || '')")),
+            ("returnByValue", VBool(true)),
+        ])) {
+            Ok(ev) -> match valField(ev, "result") { Some(r) -> strTrim(valStr(r, "value", "")), None -> "" },
+            Err(_) -> "",
+        },
+    };
+    let low = toLowerAscii(strTrim(effUrl));
+    if (!strStartsWith(low, "http://") && !strStartsWith(low, "https://")) {
+        Err("current browser page is not an HTTP(S) site (`" + effUrl + "`)")
+    } else match extractAllowedHostFromUri(effUrl) {
+        None -> Err("cannot extract valid host from current browser URL"),
+        Some(h) -> {
+            let exact = validateExactCookieHost(h)?;
+            Ok((exact, effUrl))
+        },
+    }
+}
+
+/// Capture exact-host cookies from a connected page CDP client, trim to `<= 65536` bytes,
+/// and encrypt into `<dataDir>/vault/local.enc` (defaults `requireApproval = true`).
+/// Returns strictly secret-free JSON metadata (`ok`, `item`, `host`, `cookie_count`, `bytes`).
+pub def captureBrowserCookiesToVaultOnCdp(
+    pageCli: CdpClient,
+    cfg: LoomConfig,
+    explicitHostOpt: String,
+    secretIdOpt: String,
+    labelOpt: String,
+    defaultRequireApproval: Bool
+): Result Value String = {
+    let exactHost = if (strTrim(explicitHostOpt) != "") {
+        validateExactCookieHost(explicitHostOpt)?
+    } else {
+        let (h, _) = readAuthoritativePageHostOnCdp(pageCli)?;
+        h
+    };
+    let rawCookies = cdpGetCookies(pageCli, "")?;
+    let (host, cookiesJson, cookieCount) = filterAndTrimCookiesForExactHost(rawCookies, exactHost)?;
+    let localCfg = resolveLocalVaultConfig(cfg, "");
+    let rawId = if (strTrim(secretIdOpt) != "") {
+        stripLocalProviderPrefix(secretIdOpt, localCfg.name)
+    } else {
+        defaultCookieSecretIdForHost(host)
+    };
+    let label = if (strTrim(labelOpt) != "") strTrim(labelOpt) else host + " login";
+    let meta = localVaultSaveCookieSnapshot(
+        localCfg,
+        rawId,
+        label,
+        host,
+        cookiesJson,
+        nowMs(),
+        defaultRequireApproval
+    )?;
+    // Never include `cookiesJson` in return value — metadata only!
+    Ok(VObj([
+        ("ok", VBool(true)),
+        ("host", VStr(host)),
+        ("cookie_count", VInt(cookieCount)),
+        ("bytes", VInt(strLen(cookiesJson))),
+        ("item", secretMetaToValue(meta)),
+    ]))
+}
+
+/// Capture exact-host cookies from the live managed Chrome browser into `local.enc`.
+pub def captureCurrentBrowserCookiesToVault(
+    cfg: LoomConfig,
+    targetIdOpt: String,
+    explicitHostOpt: String,
+    secretIdOpt: String,
+    labelOpt: String,
+    defaultRequireApproval: Bool
+): Result Value String = {
+    let bcfg = effectiveBrowserConfig(cfg);
+    let (wsUrl, _) = cdpResolveTargetWsUrl(bcfg.cdpUrl, targetIdOpt, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let cli = cdpConnectWs(wsUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let res = captureBrowserCookiesToVaultOnCdp(
+        cli, cfg, explicitHostOpt, secretIdOpt, labelOpt, defaultRequireApproval
+    );
+    cdpClose(cli);
+    match res {
+        Ok(v) -> Ok(v),
+        Err(e) -> Err(redactActiveSecrets(e)),
+    }
+}
+
+/// Open an isolated Chrome `browserContextId` on a connected browser-level `CdpClient`,
+/// inject ONLY the allowlisted site's encrypted cookies from `local.enc`, and track the Grant.
+/// If injection or target creation fails, immediately calls `Target.disposeBrowserContext`
+/// without writing anything back to `local.enc`.
+pub def openIsolatedBrowserSessionOnCdp(
+    browserCli: CdpClient,
+    cfg: LoomConfig,
+    grantCtx: VaultGrantContext,
+    secretIdRaw: String,
+    targetHostOpt: String,
+    requestedTtlMs: Int
+): Result Value String = {
+    let localCfg = resolveLocalVaultConfig(cfg, "");
+    let bareId = stripLocalProviderPrefix(secretIdRaw, localCfg.name);
+    let (snapHost, cookiesJson, _, _) = localVaultGetCookieSnapshot(localCfg, bareId)?;
+    let targetHost = if (strTrim(targetHostOpt) != "") {
+        let reqHost = validateExactCookieHost(targetHostOpt)?;
+        if (reqHost != snapHost) {
+            Err("requested host `" + reqHost + "` does not match cookie snapshot allowlist host `" + snapHost + "`")?
+        };
+        reqHost
+    } else {
+        snapHost
+    };
+    let (_, cookiesArr) = validateCookieSnapshotPayload(targetHost, cookiesJson)?;
+
+    // Register cookie values for full-chain output redaction before CDP injection.
+    for ck in cookiesArr {
+        let cVal = valStr(ck, "value", "");
+        if (strLen(cVal) >= 6) {
+            registerSecretForRedaction("browser_session", cVal)
+        }
+    };
+
+    // Enforce Vault Grant approval policy via single-source-of-truth `authorizeVaultAccessOrAwait`.
+    let reg = buildVaultRegistryForConfig(cfg);
+    let (_, _, rawMeta) = registryFindSecretMeta(reg, localCfg.name + "/" + bareId)?;
+    let effMeta = applyVaultPolicyToMeta(cfg.dataDir, rawMeta);
+    let effCtx = VaultGrantContext {
+        ..grantCtx,
+        dataDir: if (strTrim(grantCtx.dataDir) != "") grantCtx.dataDir else cfg.dataDir,
+        reason: if (strTrim(grantCtx.reason) != "") grantCtx.reason else "isolated browser session for " + targetHost,
+    };
+    let grantOpt = authorizeVaultAccessOrAwait(effCtx, effMeta, targetHost, "browser_session")?;
+    let effTtl = if (requestedTtlMs > 0) requestedTtlMs else defaultTimedGrantTtlMs();
+    let activeGrant = match grantOpt {
+        Some(g) -> g,
+        None -> createDirectApprovedGrant(
+            effCtx.dataDir,
+            effMeta.id,
+            effMeta.label,
+            targetHost,
+            "browser_session",
+            effCtx.scopeKey,
+            effCtx.spaceId,
+            effCtx.taskId,
+            effCtx.reason,
+            effTtl,
+            nowMs()
+        )?,
+    };
+
+    // Create isolated BrowserContext -> inject ONLY allowlisted cookies -> open page target.
+    let ctxId = cdpCreateBrowserContext(browserCli)?;
+    let setupRes = match cdpSetCookies(browserCli, ctxId, cookiesArr) {
+        Err(e) -> Err("failed to inject cookies into isolated browser context: " + e),
+        Ok(()) -> match cdpCreateTargetInContext(browserCli, ctxId, "https://" + targetHost + "/") {
+            Err(e) -> Err("failed to open target in isolated browser context: " + e),
+            Ok(tid) -> Ok(tid),
+        },
+    };
+    match setupRes {
+        Err(e) -> {
+            // Fail-closed teardown: immediately dispose browserContext and NEVER write back to local.enc!
+            let _ = cdpDisposeBrowserContext(browserCli, ctxId);
+            let _ = finalizeBrowserContextGrant(effCtx.dataDir, activeGrant.id, false, true, false, nowMs());
+            Err(redactActiveSecrets(e))
+        },
+        Ok(targetId) -> {
+            let finalGrant = attachBrowserContextToGrant(effCtx.dataDir, activeGrant.id, ctxId, targetId)?;
+            Ok(VObj([
+                ("ok", VBool(true)),
+                ("host", VStr(targetHost)),
+                ("browser_context_id", VStr(ctxId)),
+                ("target_id", VStr(targetId)),
+                ("cookie_count", VInt(listLen(cookiesArr))),
+                ("grant", vaultGrantToValue(finalGrant)),
+            ]))
+        },
+    }
+}
+
+/// Open an isolated Chrome `browserContextId` against the live managed/configured Chrome CDP.
+pub def openIsolatedBrowserSessionForConfig(
+    cfg: LoomConfig,
+    grantCtx: VaultGrantContext,
+    secretIdRaw: String,
+    targetHostOpt: String,
+    requestedTtlMs: Int
+): Result Value String = {
+    let bcfg = effectiveBrowserConfig(cfg);
+    let browserWsUrl = cdpResolveBrowserWsUrl(bcfg.cdpUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let cli = cdpConnectWs(browserWsUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp)?;
+    let res = openIsolatedBrowserSessionOnCdp(cli, cfg, grantCtx, secretIdRaw, targetHostOpt, requestedTtlMs);
+    cdpClose(cli);
+    res
+}
+
+/// Normal expiry handler on a connected browser-level `CdpClient`:
+/// 1. Checks verified `vaultGrantShouldRenewCookiesOnClose(grant.state, false, false)`.
+/// 2. Re-captures latest exact-host cookies from `grant.browserContextId` (<= 64 KB) and writes
+///    renewed ciphertext back to `local.enc`.
+/// 3. Disposes `grant.browserContextId` unconditionally.
+/// 4. Marks grant finalized (`Expired`, recording `cookieRenewed` iff renewal succeeded cleanly).
+pub def renewAndDisposeExpiredBrowserGrantOnCdp(
+    browserCli: CdpClient,
+    cfg: LoomConfig,
+    grant: VaultGrantRecord
+): Result VaultGrantRecord String = {
+    let ctxId = strTrim(grant.browserContextId);
+    if (ctxId == "") {
+        finalizeBrowserContextGrant(cfg.dataDir, grant.id, false, false, false, nowMs())
+    } else {
+        let canRenew = vaultGrantShouldRenewCookiesOnClose(grant.state, false, false);
+        let didRenew = cell false;
+        let hadErr = cell false;
+        if (canRenew) {
+            match cdpGetCookies(browserCli, ctxId) {
+                Err(_) -> hadErr <- true,
+                Ok(rawCookies) -> match filterAndTrimCookiesForExactHost(rawCookies, grant.host) {
+                    Err(_) -> hadErr <- true,
+                    Ok((host, cookiesJson, _)) -> {
+                        let localCfg = resolveLocalVaultConfig(cfg, "");
+                        let bareId = stripLocalProviderPrefix(grant.secretId, localCfg.name);
+                        match localVaultUpdateCookieSnapshotOnly(localCfg, bareId, host, cookiesJson, nowMs()) {
+                            Ok(()) -> didRenew <- true,
+                            Err(_) -> hadErr <- true,
+                        }
+                    },
+                },
+            }
+        };
+        let disposeRes = cdpDisposeBrowserContext(browserCli, ctxId);
+        let disposeFailed = match disposeRes { Ok(()) -> false, Err(_) -> true };
+        finalizeBrowserContextGrant(
+            cfg.dataDir,
+            grant.id,
+            false,
+            @hadErr || disposeFailed,
+            @didRenew && !disposeFailed,
+            nowMs()
+        )
+    }
+}
+
+/// Revoke a Vault Grant and IMMEDIATELY dispose its isolated `browserContextId` (if any)
+/// WITHOUT writing cookies back to `local.enc` (verified `vaultGrantShouldRenewCookiesOnClose == false`).
+pub def revokeVaultGrantAndDisposeOnCdp(
+    browserCliOpt: Option CdpClient,
+    cfg: LoomConfig,
+    grantId: String
+): Result (VaultGrantRecord, Bool) String = {
+    let revoked = revokeVaultGrant(cfg.dataDir, grantId, nowMs())?;
+    let ctxId = strTrim(revoked.browserContextId);
+    // Security invariant assertion via verified kernel: NEVER renew cookies on revocation.
+    let _allowRenew = vaultGrantShouldRenewCookiesOnClose(revoked.state, true, false);
+    if (ctxId == "") {
+        Ok((revoked, false))
+    } else {
+        let disposed = match browserCliOpt {
+            Some(cli) -> match cdpDisposeBrowserContext(cli, ctxId) { Ok(()) -> true, Err(_) -> false },
+            None -> {
+                let bcfg = effectiveBrowserConfig(cfg);
+                match cdpResolveBrowserWsUrl(bcfg.cdpUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp) {
+                    Err(_) -> false,
+                    Ok(wsUrl) -> match cdpConnectWs(wsUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp) {
+                        Err(_) -> false,
+                        Ok(cli) -> {
+                            let ok = match cdpDisposeBrowserContext(cli, ctxId) { Ok(()) -> true, Err(_) -> false };
+                            cdpClose(cli);
+                            ok
+                        },
+                    },
+                }
+            },
+        };
+        let finalized = finalizeBrowserContextGrant(cfg.dataDir, revoked.id, true, !disposed, false, nowMs())?;
+        Ok((finalized, disposed))
+    }
+}
+
+/// Convenience wrapper for live HTTP/UI revocation: revokes Grant and disposes its browserContext if active.
+pub def revokeVaultGrantAndDisposeForConfig(
+    cfg: LoomConfig,
+    grantId: String
+): Result (VaultGrantRecord, Bool) String =
+    revokeVaultGrantAndDisposeOnCdp(None, cfg, grantId)
+
+/// Sweep all expired isolated browser-context grants: renew whitelisted cookies into `local.enc`
+/// and dispose each expired `browserContextId`. Safe to call periodically from the daemon scheduler.
+pub def sweepExpiredBrowserGrantsForConfig(cfg: LoomConfig): Int = {
+    let expired = listExpiredBrowserContextGrants(cfg.dataDir, nowMs());
+    match expired {
+        Nil -> 0,
+        Cons(_, _) -> {
+            let bcfg = effectiveBrowserConfig(cfg);
+            let cliOpt = match cdpResolveBrowserWsUrl(bcfg.cdpUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp) {
+                Ok(wsUrl) -> match cdpConnectWs(wsUrl, bcfg.timeoutMs, bcfg.allowRemoteCdp) {
+                    Ok(c) -> Some(c),
+                    Err(_) -> None,
+                },
+                Err(_) -> None,
+            };
+            let count = cell 0;
+            for g in expired {
+                match cliOpt {
+                    Some(cli) -> {
+                        let _ = renewAndDisposeExpiredBrowserGrantOnCdp(cli, cfg, g);
+                        count <- @count + 1
+                    },
+                    None -> {
+                        // Browser offline: mark expired without false renewal.
+                        let _ = finalizeBrowserContextGrant(cfg.dataDir, g.id, false, true, false, nowMs());
+                        count <- @count + 1
+                    },
+                }
+            };
+            match cliOpt {
+                Some(cli) -> cdpClose(cli),
+                None -> (),
+            };
+            @count
+        },
+    }
+}

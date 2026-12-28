@@ -1383,3 +1383,13 @@ int32_t loom_mdns_browser_wait(int64_t lastGen, int32_t timeoutMs) {
     ReleaseSRWLockExclusive(&g_mdns_mu);
     return rc;
 }
+
+int32_t loom_apple_biometric_available(void) {
+    return 0;
+}
+
+int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
+    (void)req_id;
+    (void)reason_c;
+    return -1;
+}

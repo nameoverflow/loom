@@ -1,0 +1,1076 @@
+/// Host-side Vault Grant Ledger & Approval Coordinator (`vault.grants`):
+/// - Directly driven by formally verified production kernel `vault_grant_kernel`
+///   (single source of truth for Pending -> Approved | Denied | Expired | Revoked,
+///   single-use anti-replay consumption, and cookie renewal write-back gating).
+/// - Persists strictly secret-free grant metadata atomically at `<dataDir>/vault/grants.json` (`0o600`).
+/// - Coordinates live interactive approval (iOS Face ID / macOS Touch ID / WebUI) by creating
+///   a pending `"vault_approval"` AnswerCard, bumping SSE listeners, and blocking the caller
+///   until approved, denied, revoked, or timed out (strict fail-closed).
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.codec.{VArr, VBool, VInt, VObj, VStr, Value}
+use std.conc.{MVar, mvarEmpty, mvarNew, mvarPut, mvarTake, mvarTryTake}
+use std.control.{findMap, forEach}
+use std.list.{listAny, listFilter, listLen, listMap, listRev}
+use std.path.{pathDirname, pathJoin}
+use std.str.{intToStr, strTrim}
+use sys.fs.{chmod, fileExists, mkdirAll, readFile, writeFileAtomicMode}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringifyPretty as jsonStringifyPretty}
+use crypto_box.{randomBytes}
+use store.{createVaultApprovalCard, resolveCardById, valBool, valField, valInt, valStr, valStrList}
+use types.{normalizeSpaceId}
+use util.{hexDigitLower, listFilterMap, toLowerAscii}
+use vault.core.{SecretMeta, VaultDirectory, dedupNonEmpty, extractAllowedHostFromUri}
+use vault_grant_kernel.{
+    vaultApprovalRequiredDecision, vaultEffectiveRequireApproval, vaultGrantApproveState,
+    vaultGrantCanRelease, vaultGrantDenyState, vaultGrantExpireState, vaultGrantIsTerminal,
+    vaultGrantNextStateAfterUse, vaultGrantRevokeState, vaultGrantShouldRenewCookiesOnClose,
+    vaultGrantStateIsValid, vaultReadAllowedDecision,
+}
+
+/// Default TTL when approving a single-use grant (2 minutes to complete the single operation).
+pub def defaultSingleUseGrantTtlMs(): Int = 120000
+
+/// Default TTL when approving a temporary multi-use / browser session grant (15 minutes).
+pub def defaultTimedGrantTtlMs(): Int = 900000
+
+/// Maximum allowed TTL for any Vault Grant (1 hour).
+pub def maxVaultGrantTtlMs(): Int = 3600000
+
+/// Default timeout waiting for interactive user approval before failing closed (120 seconds).
+pub def defaultVaultApprovalWaitMs(): Int = 120000
+
+/// Strictly secret-free Vault Grant record persisted in `<dataDir>/vault/grants.json`.
+pub data VaultGrantRecord {
+    id: String,
+    secretId: String,
+    secretLabel: String,
+    host: String,
+    action: String,
+    scopeKey: String,
+    spaceId: String,
+    taskId: String,
+    cardId: String,
+    state: Int,
+    singleUse: Bool,
+    usesCount: Int,
+    ttlMs: Int,
+    createdAtMs: Int,
+    approvedAtMs: Int,
+    expiresAtMs: Int,
+    revokedAtMs: Int,
+    browserContextId: String,
+    browserTargetId: String,
+    cookieRenewed: Bool,
+    biometricVerified: Bool,
+    reason: String,
+} : Eq
+
+/// Optional execution context passed by HTTP broker / browser blind-fill / browser session
+/// callers so Vault Grant approval requests know where to persist, post cards, and wait.
+pub data VaultGrantContext {
+    dataDir: String,
+    spaceId: String,
+    taskId: String,
+    scopeKey: String,
+    reason: String,
+    waitTimeoutMs: Int,
+} : Eq
+
+pub def defaultVaultGrantContext(dataDir: String, scopeKey: String, reason: String): VaultGrantContext = VaultGrantContext {
+    dataDir: strTrim(dataDir),
+    spaceId: "main",
+    taskId: "",
+    scopeKey: strTrim(scopeKey),
+    reason: strTrim(reason),
+    waitTimeoutMs: defaultVaultApprovalWaitMs(),
+}
+
+pub def vaultGrantStateLabel(st: Int): String =
+    if (st == 0) "pending"
+    else if (st == 1) "approved"
+    else if (st == 2) "denied"
+    else if (st == 3) "expired"
+    else if (st == 4) "revoked"
+    else "unknown"
+
+pub def vaultGrantToValue(g: VaultGrantRecord): Value = VObj([
+    ("id", VStr(g.id)),
+    ("secret_id", VStr(g.secretId)),
+    ("secret_label", VStr(g.secretLabel)),
+    ("host", VStr(g.host)),
+    ("action", VStr(g.action)),
+    ("scope_key", VStr(g.scopeKey)),
+    ("space_id", VStr(g.spaceId)),
+    ("task_id", VStr(g.taskId)),
+    ("card_id", VStr(g.cardId)),
+    ("state", VStr(vaultGrantStateLabel(g.state))),
+    ("state_code", VInt(g.state)),
+    ("single_use", VBool(g.singleUse)),
+    ("uses_count", VInt(g.usesCount)),
+    ("ttl_ms", VInt(g.ttlMs)),
+    ("created_at_ms", VInt(g.createdAtMs)),
+    ("approved_at_ms", VInt(g.approvedAtMs)),
+    ("expires_at_ms", VInt(g.expiresAtMs)),
+    ("revoked_at_ms", VInt(g.revokedAtMs)),
+    ("browser_context_id", VStr(g.browserContextId)),
+    ("browser_target_id", VStr(g.browserTargetId)),
+    ("has_browser_context", VBool(strTrim(g.browserContextId) != "")),
+    ("cookie_renewed", VBool(g.cookieRenewed)),
+    ("biometric_verified", VBool(g.biometricVerified)),
+    ("reason", VStr(g.reason)),
+])
+
+def decodeVaultGrant(v: Value): Option VaultGrantRecord = match v {
+    VObj(_) -> {
+        let id = strTrim(valStr(v, "id", ""));
+        if (id == "") {
+            None
+        } else {
+            let stRaw = valInt(v, "state_code", -1);
+            let stFromStr = {
+                let s = toLowerAscii(strTrim(valStr(v, "state", "")));
+                if (s == "pending") 0
+                else if (s == "approved") 1
+                else if (s == "denied") 2
+                else if (s == "expired") 3
+                else if (s == "revoked") 4
+                else 3
+            };
+            let st = if (vaultGrantStateIsValid(stRaw)) stRaw else stFromStr;
+            let uses0 = valInt(v, "uses_count", 0);
+            Some(VaultGrantRecord {
+                id: id,
+                secretId: strTrim(valStr(v, "secret_id", "")),
+                secretLabel: strTrim(valStr(v, "secret_label", "")),
+                host: strTrim(valStr(v, "host", "")),
+                action: strTrim(valStr(v, "action", "")),
+                scopeKey: strTrim(valStr(v, "scope_key", "")),
+                spaceId: normalizeSpaceId(valStr(v, "space_id", "main")),
+                taskId: strTrim(valStr(v, "task_id", "")),
+                cardId: strTrim(valStr(v, "card_id", "")),
+                state: st,
+                singleUse: valBool(v, "single_use", true),
+                usesCount: if (uses0 >= 0) uses0 else 0,
+                ttlMs: valInt(v, "ttl_ms", 0),
+                createdAtMs: valInt(v, "created_at_ms", 0),
+                approvedAtMs: valInt(v, "approved_at_ms", 0),
+                expiresAtMs: valInt(v, "expires_at_ms", 0),
+                revokedAtMs: valInt(v, "revoked_at_ms", 0),
+                browserContextId: strTrim(valStr(v, "browser_context_id", "")),
+                browserTargetId: strTrim(valStr(v, "browser_target_id", "")),
+                cookieRenewed: valBool(v, "cookie_renewed", false),
+                biometricVerified: valBool(v, "biometric_verified", false),
+                reason: strTrim(valStr(v, "reason", "")),
+            })
+        }
+    },
+    _ -> None,
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Vault Whitelist & Per-Item Approval Policy (`<dataDir>/vault/policy.json`)
+// ---------------------------------------------------------------------------
+
+/// Strictly secret-free per-item Vault approval & whitelist policy store.
+/// Enables full-vault providers (e.g. Bitwarden `allow_all = true` + `default_require_approval = true`)
+/// to whitelist individual `provider/item_id` entries via Face ID approval cards and later remove them.
+pub data VaultPolicyRecord {
+    whitelistedIds: List String,
+    requireApprovalIds: List String,
+} : Eq
+
+pub def emptyVaultPolicy(): VaultPolicyRecord = VaultPolicyRecord {
+    whitelistedIds: Nil,
+    requireApprovalIds: Nil,
+}
+
+pub def vaultPolicyToValue(p: VaultPolicyRecord): Value = VObj([
+    ("whitelisted_ids", VArr(listMap(p.whitelistedIds, (id: String) -> VStr(id)))),
+    ("require_approval_ids", VArr(listMap(p.requireApprovalIds, (id: String) -> VStr(id)))),
+])
+
+def vaultPolicyFilePath(dataDir: String): String =
+    pathJoin(pathJoin(dataDir, "vault"), "policy.json")
+
+def vaultPolicyLock: MVar Void = mvarNew(())
+
+def withVaultPolicyLock(f: () -> a): a = {
+    let _ = mvarTake(vaultPolicyLock);
+    let res = f();
+    mvarPut(vaultPolicyLock, ());
+    res
+}
+
+def loadVaultPolicyUnlocked(dataDir: String): VaultPolicyRecord = {
+    let p = vaultPolicyFilePath(dataDir);
+    if (strTrim(dataDir) == "" || !fileExists(p)) {
+        emptyVaultPolicy()
+    } else match readFile(p) {
+        Err(_) -> emptyVaultPolicy(),
+        Ok(raw) -> match jsonParse(raw) {
+            Err(_) -> emptyVaultPolicy(),
+            Ok(v) -> VaultPolicyRecord {
+                whitelistedIds: dedupNonEmpty(valStrList(v, "whitelisted_ids")),
+                requireApprovalIds: dedupNonEmpty(valStrList(v, "require_approval_ids")),
+            },
+        },
+    }
+}
+
+def saveVaultPolicyUnlocked(dataDir: String, pol: VaultPolicyRecord): Result Void String = {
+    if (strTrim(dataDir) == "") {
+        Ok(())
+    } else {
+        let p = vaultPolicyFilePath(dataDir);
+        let dir = pathDirname(p);
+        if (dir != "" && dir != ".") {
+            let _ = mkdirAll(dir)?;
+            let _ = chmod(dir, 0o700);
+            ()
+        };
+        let payload = jsonStringifyPretty(VObj([
+            ("version", VInt(1)),
+            ("whitelisted_ids", VArr(listMap(dedupNonEmpty(pol.whitelistedIds), (id: String) -> VStr(id)))),
+            ("require_approval_ids", VArr(listMap(dedupNonEmpty(pol.requireApprovalIds), (id: String) -> VStr(id)))),
+        ])) + "\n";
+        writeFileAtomicMode(p, payload, 0o600)
+    }
+}
+
+/// Load the persistent Vault whitelist & per-item approval override policy.
+pub def loadVaultPolicy(dataDir: String): VaultPolicyRecord =
+    withVaultPolicyLock(() -> loadVaultPolicyUnlocked(dataDir))
+
+/// Check whether a canonical secret ID (`<provider>/<id>`) is in the persistent whitelist.
+pub def isVaultItemWhitelisted(dataDir: String, canonicalId: String): Bool = {
+    let cid = strTrim(canonicalId);
+    if (cid == "" || strTrim(dataDir) == "") false
+    else listAny(loadVaultPolicy(dataDir).whitelistedIds, (x: String) -> x == cid)
+}
+
+/// Add a canonical secret ID (`<provider>/<id>`) to the persistent whitelist (clears any approval override).
+pub def addVaultItemToWhitelist(dataDir: String, canonicalId: String): Result VaultPolicyRecord String = {
+    let cid = strTrim(canonicalId);
+    if (cid == "") {
+        Err("secret_id is required")
+    } else {
+        let res = withVaultPolicyLock(() -> {
+            let cur = loadVaultPolicyUnlocked(dataDir);
+            let nextW = dedupNonEmpty(Cons(cid, cur.whitelistedIds));
+            let nextR = listFilter(cur.requireApprovalIds, (x: String) -> x != cid);
+            let nextPol = VaultPolicyRecord { whitelistedIds: nextW, requireApprovalIds: nextR };
+            let _ = saveVaultPolicyUnlocked(dataDir, nextPol)?;
+            Ok(nextPol)
+        })?;
+        fireVaultGrantChanged();
+        Ok(res)
+    }
+}
+
+/// Remove a canonical secret ID (`<provider>/<id>`) from the persistent whitelist (restoring provider/item approval policy).
+pub def removeVaultItemFromWhitelist(dataDir: String, canonicalId: String): Result VaultPolicyRecord String = {
+    let cid = strTrim(canonicalId);
+    if (cid == "") {
+        Err("secret_id is required")
+    } else {
+        let res = withVaultPolicyLock(() -> {
+            let cur = loadVaultPolicyUnlocked(dataDir);
+            let nextW = listFilter(cur.whitelistedIds, (x: String) -> x != cid);
+            let nextPol = VaultPolicyRecord { ..cur, whitelistedIds: nextW };
+            let _ = saveVaultPolicyUnlocked(dataDir, nextPol)?;
+            Ok(nextPol)
+        })?;
+        fireVaultGrantChanged();
+        Ok(res)
+    }
+}
+
+/// Set or clear an explicit per-item approval requirement override for any provider item (`local/...`, `bitwarden/...`, etc.).
+/// - `requireApproval == true`: removes from whitelist and adds to `requireApprovalIds`.
+/// - `requireApproval == false`: removes from `requireApprovalIds` (and if `whitelistWhenOff`, adds to `whitelistedIds`).
+pub def setVaultItemApprovalPolicy(
+    dataDir: String,
+    canonicalId: String,
+    requireApproval: Bool,
+    whitelistWhenOff: Bool
+): Result VaultPolicyRecord String = {
+    let cid = strTrim(canonicalId);
+    if (cid == "") {
+        Err("secret_id is required")
+    } else {
+        let res = withVaultPolicyLock(() -> {
+            let cur = loadVaultPolicyUnlocked(dataDir);
+            let nextPol = if (requireApproval) {
+                VaultPolicyRecord {
+                    whitelistedIds: listFilter(cur.whitelistedIds, (x: String) -> x != cid),
+                    requireApprovalIds: dedupNonEmpty(Cons(cid, cur.requireApprovalIds)),
+                }
+            } else {
+                VaultPolicyRecord {
+                    whitelistedIds: if (whitelistWhenOff) dedupNonEmpty(Cons(cid, cur.whitelistedIds)) else cur.whitelistedIds,
+                    requireApprovalIds: listFilter(cur.requireApprovalIds, (x: String) -> x != cid),
+                }
+            };
+            let _ = saveVaultPolicyUnlocked(dataDir, nextPol)?;
+            Ok(nextPol)
+        })?;
+        fireVaultGrantChanged();
+        Ok(res)
+    }
+}
+
+/// Apply persisted whitelist & override policy to a single `SecretMeta` via verified `vaultEffectiveRequireApproval`.
+/// Never touches or reads secret plaintext.
+pub def applyVaultPolicyToMetaWithPolicy(pol: VaultPolicyRecord, m: SecretMeta): SecretMeta = {
+    let isWl = listAny(pol.whitelistedIds, (x: String) -> x == m.id);
+    let hasOverrideReq = listAny(pol.requireApprovalIds, (x: String) -> x == m.id);
+    let itemReq = m.requireApproval || hasOverrideReq;
+    let effReq = vaultEffectiveRequireApproval(m.providerDefaultRequireApproval, itemReq, isWl);
+    SecretMeta {
+        ..m,
+        whitelisted: isWl,
+        requireApproval: effReq,
+    }
+}
+
+/// Apply persisted whitelist & override policy to a single `SecretMeta`.
+pub def applyVaultPolicyToMeta(dataDir: String, m: SecretMeta): SecretMeta =
+    if (strTrim(dataDir) == "") m else applyVaultPolicyToMetaWithPolicy(loadVaultPolicy(dataDir), m)
+
+/// Apply persisted whitelist & override policy to an entire read-only `VaultDirectory` (zero secret access).
+pub def applyVaultPolicyToDirectory(dataDir: String, dir: VaultDirectory): VaultDirectory =
+    if (strTrim(dataDir) == "") {
+        dir
+    } else {
+        let pol = loadVaultPolicy(dataDir);
+        VaultDirectory {
+            ..dir,
+            items: listMap(dir.items, (m: SecretMeta) -> applyVaultPolicyToMetaWithPolicy(pol, m)),
+        }
+    }
+
+def vaultGrantsFilePath(dataDir: String): String =
+    pathJoin(pathJoin(dataDir, "vault"), "grants.json")
+
+def vaultGrantsLock: MVar Void = mvarNew(())
+
+def withVaultGrantsLock(f: () -> a): a = {
+    let _ = mvarTake(vaultGrantsLock);
+    let res = f();
+    mvarPut(vaultGrantsLock, ());
+    res
+}
+
+// Per-grant waiter mailboxes so interactive approvals wake blocked HTTP/CDP calls immediately.
+def vaultGrantWaitersBox: MVar (List (String, MVar Int)) = mvarNew(Nil)
+
+// Optional server-side notification hook (registered by `webui` to bump Hub version for SSE).
+def vaultGrantNotifyBox: MVar (Option (() ->[Send] Void)) = mvarNew(None)
+
+pub def registerVaultGrantChangeNotifier(fn: () ->[Send] Void): Void = {
+    let _ = mvarTake(vaultGrantNotifyBox);
+    mvarPut(vaultGrantNotifyBox, Some(fn))
+}
+
+pub def clearVaultGrantChangeNotifier(): Void = {
+    let _ = mvarTake(vaultGrantNotifyBox);
+    mvarPut(vaultGrantNotifyBox, None)
+}
+
+def fireVaultGrantChanged(): Void = {
+    let fnOpt = mvarTake(vaultGrantNotifyBox);
+    mvarPut(vaultGrantNotifyBox, fnOpt);
+    match fnOpt {
+        Some(f) -> f(),
+        None -> (),
+    }
+}
+
+def registerGrantWaiter(grantId: String): MVar Int = {
+    let box: MVar Int = mvarEmpty();
+    let cur = mvarTake(vaultGrantWaitersBox);
+    let kept = listFilter(cur, (kv: (String, MVar Int)) -> match kv { (k, _) -> k != grantId });
+    mvarPut(vaultGrantWaitersBox, Cons((grantId, box), kept));
+    box
+}
+
+def unregisterGrantWaiter(grantId: String): Void = {
+    let cur = mvarTake(vaultGrantWaitersBox);
+    let kept = listFilter(cur, (kv: (String, MVar Int)) -> match kv { (k, _) -> k != grantId });
+    mvarPut(vaultGrantWaitersBox, kept)
+}
+
+def wakeGrantWaiter(grantId: String, nextState: Int): Void = {
+    let cur = mvarTake(vaultGrantWaitersBox);
+    let boxOpt = findMap(cur, (kv: (String, MVar Int)) -> match kv { (k, b) -> if (k == grantId) Some(b) else None });
+    mvarPut(vaultGrantWaitersBox, cur);
+    match boxOpt {
+        Some(box) -> {
+            let _ = mvarTryTake(box);
+            mvarPut(box, nextState)
+        },
+        None -> (),
+    }
+}
+
+def generateVaultGrantId(): String = match randomBytes(8) {
+    Ok(raw) -> {
+        let b = bytesNew();
+        let i = cell 0;
+        let n = strLen(raw);
+        while (@i < n) {
+            let byte = strByteAt(raw, @i) & 255;
+            bytesPushByte(b, hexDigitLower((byte >>> 4) & 15));
+            bytesPushByte(b, hexDigitLower(byte & 15));
+            i <- @i + 1
+        };
+        "vg_" + bytesToString(b)
+    },
+    Err(_) -> "vg_" + intToStr(nowMs()),
+}
+
+def loadVaultGrantsUnlocked(dataDir: String): List VaultGrantRecord = {
+    let p = vaultGrantsFilePath(dataDir);
+    if (strTrim(dataDir) == "" || !fileExists(p)) {
+        Nil
+    } else match readFile(p) {
+        Err(_) -> Nil,
+        Ok(raw) -> match jsonParse(raw) {
+            Err(_) -> Nil,
+            Ok(v) -> match valField(v, "grants") {
+                Some(VArr(items)) -> listFilterMap(items, decodeVaultGrant),
+                _ -> Nil,
+            },
+        },
+    }
+}
+
+def saveVaultGrantsUnlocked(dataDir: String, grants: List VaultGrantRecord): Result Void String = {
+    if (strTrim(dataDir) == "") {
+        Ok(())
+    } else {
+        let p = vaultGrantsFilePath(dataDir);
+        let dir = pathDirname(p);
+        if (dir != "" && dir != ".") {
+            let _ = mkdirAll(dir)?;
+            let _ = chmod(dir, 0o700);
+            ()
+        };
+        // Cap ledger history to the most recent 200 grants so grants.json stays small.
+        let trimmed = {
+            let acc: Cell (List VaultGrantRecord) = cell Nil;
+            let cnt = cell 0;
+            for g in grants {
+                if (@cnt < 200) {
+                    acc <- Cons(g, @acc);
+                    cnt <- @cnt + 1
+                }
+            };
+            listRev(@acc)
+        };
+        let payload = jsonStringifyPretty(VObj([
+            ("version", VInt(1)),
+            ("grants", VArr(listMap(trimmed, vaultGrantToValue))),
+        ])) + "\n";
+        writeFileAtomicMode(p, payload, 0o600)
+    }
+}
+
+/// Apply time-based expiry to grants that do NOT have a live browser context awaiting cookie renewal.
+/// (Browser-context grants stay `Approved` until their context is renewed/disposed via `finalizeBrowserContextGrant`.)
+def sweepNonBrowserExpiries(grants: List VaultGrantRecord, curMs: Int): (List VaultGrantRecord, Bool) = {
+    let changed = cell false;
+    let out = listMap(grants, (g: VaultGrantRecord) -> {
+        let hasLiveCtx = strTrim(g.browserContextId) != "";
+        if (hasLiveCtx && g.state == 1) {
+            g
+        } else {
+            let nextSt = vaultGrantExpireState(g.state, curMs, g.expiresAtMs);
+            if (nextSt != g.state) {
+                changed <- true;
+                VaultGrantRecord { ..g, state: nextSt }
+            } else {
+                g
+            }
+        }
+    });
+    (out, @changed)
+}
+
+/// List all Vault grants (newest first), sweeping expired non-browser grants automatically.
+pub def listVaultGrants(dataDir: String, curMs: Int): List VaultGrantRecord =
+    withVaultGrantsLock(() -> {
+        let raw = loadVaultGrantsUnlocked(dataDir);
+        let (swept, changed) = sweepNonBrowserExpiries(raw, curMs);
+        if (changed) {
+            let _ = saveVaultGrantsUnlocked(dataDir, swept);
+            ()
+        };
+        swept
+    })
+
+/// Lookup a single Vault grant by ID.
+pub def findVaultGrantById(dataDir: String, grantId: String): Option VaultGrantRecord =
+    withVaultGrantsLock(() -> {
+        let gid = strTrim(grantId);
+        findMap(loadVaultGrantsUnlocked(dataDir), (g: VaultGrantRecord) -> if (g.id == gid) Some(g) else None)
+    })
+
+/// Find all `Approved` browser-session grants whose `browserContextId` is non-empty and `curMs >= expiresAtMs`
+/// so the host can renew their whitelisted cookies into `local.enc` and dispose the isolated context.
+pub def listExpiredBrowserContextGrants(dataDir: String, curMs: Int): List VaultGrantRecord =
+    withVaultGrantsLock(() -> {
+        let grants = loadVaultGrantsUnlocked(dataDir);
+        listFilter(grants, (g: VaultGrantRecord) ->
+            g.state == 1
+                && strTrim(g.browserContextId) != ""
+                && vaultGrantExpireState(g.state, curMs, g.expiresAtMs) == 3
+        )
+    })
+
+def grantMatchesTarget(g: VaultGrantRecord, secretId: String, host: String, action: String): Bool = {
+    let gHost = match extractAllowedHostFromUri(g.host) { Some(h) -> h, None -> toLowerAscii(strTrim(g.host)) };
+    let tHost = match extractAllowedHostFromUri(host) { Some(h) -> h, None -> toLowerAscii(strTrim(host)) };
+    let actionOk = g.action == action || g.action == "any" || g.action == "";
+    g.secretId == secretId && gHost == tHost && actionOk
+}
+
+/// Atomically locate and consume a currently valid `Approved` grant for `(secretId, host, action)`.
+/// Enforces `vaultGrantCanRelease` and `vaultGrantNextStateAfterUse` (single-use grants immediately
+/// transition `Approved -> Expired` to strictly prevent replay).
+pub def tryConsumeActiveVaultGrant(
+    dataDir: String,
+    secretId: String,
+    host: String,
+    action: String,
+    curMs: Int
+): Option VaultGrantRecord =
+    withVaultGrantsLock(() -> {
+        let raw = loadVaultGrantsUnlocked(dataDir);
+        let (swept, sweptChanged) = sweepNonBrowserExpiries(raw, curMs);
+        let consumed: Cell (Option VaultGrantRecord) = cell None;
+        let updated = listMap(swept, (g: VaultGrantRecord) -> {
+            match @consumed {
+                Some(_) -> g,
+                None ->
+                    if (grantMatchesTarget(g, secretId, host, action)
+                        && vaultGrantCanRelease(g.state, curMs, g.expiresAtMs, g.singleUse, g.usesCount)) {
+                        let nextUses = g.usesCount + 1;
+                        let nextSt = vaultGrantNextStateAfterUse(g.state, g.singleUse, g.usesCount);
+                        let nextRec = VaultGrantRecord {
+                            ..g,
+                            state: nextSt,
+                            usesCount: nextUses,
+                        };
+                        consumed <- Some(nextRec);
+                        nextRec
+                    } else {
+                        g
+                    },
+            }
+        });
+        if (sweptChanged || @consumed != None) {
+            let _ = saveVaultGrantsUnlocked(dataDir, updated);
+            ()
+        };
+        @consumed
+    })
+
+/// Create a new `Pending` Vault Grant (plus a linked `"vault_approval"` AnswerCard when `spaceId != ""`).
+pub def createPendingVaultGrant(
+    dataDir: String,
+    secretId: String,
+    secretLabel: String,
+    host: String,
+    action: String,
+    scopeKey: String,
+    spaceId: String,
+    taskId: String,
+    reason: String,
+    waitTimeoutMs: Int,
+    curMs: Int
+): Result VaultGrantRecord String = {
+    let effWait = if (waitTimeoutMs >= 100 && waitTimeoutMs <= maxVaultGrantTtlMs()) waitTimeoutMs else defaultVaultApprovalWaitMs();
+    let gid = generateVaultGrantId();
+    let normHost = match extractAllowedHostFromUri(host) { Some(h) -> h, None -> toLowerAscii(strTrim(host)) };
+    let effLabel = if (strTrim(secretLabel) != "") strTrim(secretLabel) else strTrim(secretId);
+    let effSpace = normalizeSpaceId(spaceId);
+    let promptText = {
+        let actLbl = if (action == "browser_session") "isolated browser session"
+            else if (action == "browser_fill_secret") "browser blind-fill"
+            else "HTTP credential request";
+        let base = "Approve " + actLbl + " using `" + effLabel + "` on `" + normHost + "`";
+        if (strTrim(reason) != "") base + " — " + strTrim(reason) else base
+    };
+    let cardId = if (strTrim(dataDir) != "") {
+        match createVaultApprovalCard(
+            dataDir, effSpace, taskId, gid, secretId, effLabel, action, normHost, promptText, curMs
+        ) {
+            Ok(c) -> c.id,
+            Err(_) -> "",
+        }
+    } else {
+        ""
+    };
+    let rec = VaultGrantRecord {
+        id: gid,
+        secretId: strTrim(secretId),
+        secretLabel: effLabel,
+        host: normHost,
+        action: strTrim(action),
+        scopeKey: strTrim(scopeKey),
+        spaceId: effSpace,
+        taskId: strTrim(taskId),
+        cardId: cardId,
+        state: 0,
+        singleUse: true,
+        usesCount: 0,
+        ttlMs: 0,
+        createdAtMs: curMs,
+        approvedAtMs: 0,
+        expiresAtMs: curMs + effWait,
+        revokedAtMs: 0,
+        browserContextId: "",
+        browserTargetId: "",
+        cookieRenewed: false,
+        biometricVerified: false,
+        reason: strTrim(reason),
+    };
+    let saved = withVaultGrantsLock(() -> {
+        let existing = loadVaultGrantsUnlocked(dataDir);
+        let _ = saveVaultGrantsUnlocked(dataDir, Cons(rec, existing))?;
+        Ok(rec)
+    })?;
+    fireVaultGrantChanged();
+    Ok(saved)
+}
+
+/// Approve a `Pending` Vault Grant (`Pending -> Approved(until)` via verified `vaultGrantApproveState`),
+/// optionally whitelisting `grant.secretId` in `<dataDir>/vault/policy.json` so subsequent reads bypass approval.
+/// Rejects terminal or already-approved grants cleanly (anti-replay).
+pub def approveVaultGrantWithWhitelist(
+    dataDir: String,
+    grantId: String,
+    singleUse: Bool,
+    requestedTtlMs: Int,
+    whitelistItem: Bool,
+    biometricVerified: Bool,
+    curMs: Int
+): Result VaultGrantRecord String = {
+    let gid = strTrim(grantId);
+    let maxTtl = maxVaultGrantTtlMs();
+    let effTtl = if (requestedTtlMs > 0) {
+        if (requestedTtlMs > maxTtl) maxTtl else requestedTtlMs
+    } else if (singleUse) {
+        defaultSingleUseGrantTtlMs()
+    } else {
+        defaultTimedGrantTtlMs()
+    };
+    let res = withVaultGrantsLock(() -> {
+        let raw = loadVaultGrantsUnlocked(dataDir);
+        let (swept, _) = sweepNonBrowserExpiries(raw, curMs);
+        let found: Cell (Option (Result VaultGrantRecord String)) = cell None;
+        let updated = listMap(swept, (g: VaultGrantRecord) -> {
+            if (g.id != gid) {
+                g
+            } else {
+                let nextSt = vaultGrantApproveState(g.state, effTtl, maxTtl);
+                if (g.state != 0 || nextSt != 1) {
+                    found <- Some(Err("vault grant `" + gid + "` cannot be approved from state `" + vaultGrantStateLabel(g.state) + "`"));
+                    g
+                } else {
+                    let nextRec = VaultGrantRecord {
+                        ..g,
+                        state: nextSt,
+                        singleUse: singleUse,
+                        ttlMs: effTtl,
+                        approvedAtMs: curMs,
+                        expiresAtMs: curMs + effTtl,
+                        biometricVerified: biometricVerified,
+                    };
+                    found <- Some(Ok(nextRec));
+                    nextRec
+                }
+            }
+        });
+        match @found {
+            None -> Err("vault grant not found: " + gid),
+            Some(Err(e)) -> Err(e),
+            Some(Ok(nextRec)) -> {
+                let _ = saveVaultGrantsUnlocked(dataDir, updated)?;
+                Ok(nextRec)
+            },
+        }
+    })?;
+    if (whitelistItem && strTrim(dataDir) != "" && strTrim(res.secretId) != "") {
+        let _ = addVaultItemToWhitelist(dataDir, res.secretId);
+        ()
+    };
+    if (res.cardId != "" && strTrim(dataDir) != "") {
+        let lbl = if (whitelistItem) "Approved & whitelisted"
+            else if (singleUse) "Approved once"
+            else "Approved (" + intToStr(effTtl / 60000) + "m)";
+        let _ = resolveCardById(dataDir, res.cardId, "answered", lbl, curMs);
+        ()
+    };
+    wakeGrantWaiter(res.id, res.state);
+    fireVaultGrantChanged();
+    Ok(res)
+}
+
+/// Approve a `Pending` Vault Grant without modifying the whitelist.
+pub def approveVaultGrant(
+    dataDir: String,
+    grantId: String,
+    singleUse: Bool,
+    requestedTtlMs: Int,
+    biometricVerified: Bool,
+    curMs: Int
+): Result VaultGrantRecord String =
+    approveVaultGrantWithWhitelist(dataDir, grantId, singleUse, requestedTtlMs, false, biometricVerified, curMs)
+
+/// Deny a `Pending` Vault Grant (`Pending -> Denied` via verified `vaultGrantDenyState`).
+pub def denyVaultGrant(dataDir: String, grantId: String, curMs: Int): Result VaultGrantRecord String = {
+    let gid = strTrim(grantId);
+    let res = withVaultGrantsLock(() -> {
+        let raw = loadVaultGrantsUnlocked(dataDir);
+        let (swept, _) = sweepNonBrowserExpiries(raw, curMs);
+        let found: Cell (Option (Result VaultGrantRecord String)) = cell None;
+        let updated = listMap(swept, (g: VaultGrantRecord) -> {
+            if (g.id != gid) {
+                g
+            } else {
+                let nextSt = vaultGrantDenyState(g.state);
+                if (g.state != 0 || nextSt != 2) {
+                    found <- Some(Err("vault grant `" + gid + "` cannot be denied from state `" + vaultGrantStateLabel(g.state) + "`"));
+                    g
+                } else {
+                    let nextRec = VaultGrantRecord { ..g, state: nextSt };
+                    found <- Some(Ok(nextRec));
+                    nextRec
+                }
+            }
+        });
+        match @found {
+            None -> Err("vault grant not found: " + gid),
+            Some(Err(e)) -> Err(e),
+            Some(Ok(nextRec)) -> {
+                let _ = saveVaultGrantsUnlocked(dataDir, updated)?;
+                Ok(nextRec)
+            },
+        }
+    })?;
+    if (res.cardId != "" && strTrim(dataDir) != "") {
+        let _ = resolveCardById(dataDir, res.cardId, "dismissed", "Denied", curMs);
+        ()
+    };
+    wakeGrantWaiter(res.id, res.state);
+    fireVaultGrantChanged();
+    Ok(res)
+}
+
+/// Revoke a `Pending` or `Approved` Vault Grant (`Pending|Approved -> Revoked` via verified `vaultGrantRevokeState`).
+/// Returns the updated record (still carrying `browserContextId` so the caller can immediately dispose it).
+pub def revokeVaultGrant(dataDir: String, grantId: String, curMs: Int): Result VaultGrantRecord String = {
+    let gid = strTrim(grantId);
+    let res = withVaultGrantsLock(() -> {
+        let raw = loadVaultGrantsUnlocked(dataDir);
+        let found: Cell (Option (Result VaultGrantRecord String)) = cell None;
+        let updated = listMap(raw, (g: VaultGrantRecord) -> {
+            if (g.id != gid) {
+                g
+            } else {
+                let nextSt = vaultGrantRevokeState(g.state);
+                if (vaultGrantIsTerminal(g.state) || nextSt != 4) {
+                    found <- Some(Err("vault grant `" + gid + "` is already terminal (`" + vaultGrantStateLabel(g.state) + "`)"));
+                    g
+                } else {
+                    let nextRec = VaultGrantRecord {
+                        ..g,
+                        state: nextSt,
+                        revokedAtMs: curMs,
+                        cookieRenewed: false,
+                    };
+                    found <- Some(Ok(nextRec));
+                    nextRec
+                }
+            }
+        });
+        match @found {
+            None -> Err("vault grant not found: " + gid),
+            Some(Err(e)) -> Err(e),
+            Some(Ok(nextRec)) -> {
+                let _ = saveVaultGrantsUnlocked(dataDir, updated)?;
+                Ok(nextRec)
+            },
+        }
+    })?;
+    if (res.cardId != "" && strTrim(dataDir) != "") {
+        let _ = resolveCardById(dataDir, res.cardId, "dismissed", "Revoked", curMs);
+        ()
+    };
+    wakeGrantWaiter(res.id, res.state);
+    fireVaultGrantChanged();
+    Ok(res)
+}
+
+/// Record an isolated Chrome `browserContextId` and `targetId` onto an active grant.
+pub def attachBrowserContextToGrant(
+    dataDir: String,
+    grantId: String,
+    browserContextId: String,
+    browserTargetId: String
+): Result VaultGrantRecord String = {
+    let gid = strTrim(grantId);
+    let res = withVaultGrantsLock(() -> {
+        let raw = loadVaultGrantsUnlocked(dataDir);
+        let found: Cell (Option VaultGrantRecord) = cell None;
+        let updated = listMap(raw, (g: VaultGrantRecord) -> {
+            if (g.id == gid) {
+                let nextRec = VaultGrantRecord {
+                    ..g,
+                    browserContextId: strTrim(browserContextId),
+                    browserTargetId: strTrim(browserTargetId),
+                };
+                found <- Some(nextRec);
+                nextRec
+            } else {
+                g
+            }
+        });
+        match @found {
+            None -> Err("vault grant not found: " + gid),
+            Some(nextRec) -> {
+                let _ = saveVaultGrantsUnlocked(dataDir, updated)?;
+                Ok(nextRec)
+            },
+        }
+    })?;
+    fireVaultGrantChanged();
+    Ok(res)
+}
+
+/// Finalize a browser-context grant after `Target.disposeBrowserContext`, enforcing
+/// `vaultGrantShouldRenewCookiesOnClose` so `cookieRenewed` can NEVER be recorded on revoke/error.
+pub def finalizeBrowserContextGrant(
+    dataDir: String,
+    grantId: String,
+    isRevoked: Bool,
+    hadError: Bool,
+    didRenewCookies: Bool,
+    curMs: Int
+): Result VaultGrantRecord String = {
+    let gid = strTrim(grantId);
+    let res = withVaultGrantsLock(() -> {
+        let raw = loadVaultGrantsUnlocked(dataDir);
+        let found: Cell (Option VaultGrantRecord) = cell None;
+        let updated = listMap(raw, (g: VaultGrantRecord) -> {
+            if (g.id != gid) {
+                g
+            } else {
+                let nextSt = if (isRevoked) {
+                    vaultGrantRevokeState(g.state)
+                } else {
+                    vaultGrantExpireState(g.state, curMs, if (curMs >= g.expiresAtMs) g.expiresAtMs else curMs)
+                };
+                let allowRenew = vaultGrantShouldRenewCookiesOnClose(g.state, isRevoked, hadError);
+                let nextRec = VaultGrantRecord {
+                    ..g,
+                    state: nextSt,
+                    revokedAtMs: if (isRevoked && g.revokedAtMs == 0) curMs else g.revokedAtMs,
+                    browserContextId: "",
+                    browserTargetId: "",
+                    cookieRenewed: allowRenew && didRenewCookies,
+                };
+                found <- Some(nextRec);
+                nextRec
+            }
+        });
+        match @found {
+            None -> Err("vault grant not found: " + gid),
+            Some(nextRec) -> {
+                let _ = saveVaultGrantsUnlocked(dataDir, updated)?;
+                Ok(nextRec)
+            },
+        }
+    })?;
+    fireVaultGrantChanged();
+    Ok(res)
+}
+
+/// Create a pre-approved (non-pending) grant directly for an isolated browser session when
+/// `requireApproval == false` (no interactive approval needed, still tracked in ledger for TTL/revoke).
+pub def createDirectApprovedGrant(
+    dataDir: String,
+    secretId: String,
+    secretLabel: String,
+    host: String,
+    action: String,
+    scopeKey: String,
+    spaceId: String,
+    taskId: String,
+    reason: String,
+    ttlMs: Int,
+    curMs: Int
+): Result VaultGrantRecord String = {
+    let maxTtl = maxVaultGrantTtlMs();
+    let effTtl = if (ttlMs > 0 && ttlMs <= maxTtl) ttlMs else defaultTimedGrantTtlMs();
+    let st = vaultGrantApproveState(0, effTtl, maxTtl);
+    let gid = generateVaultGrantId();
+    let normHost = match extractAllowedHostFromUri(host) { Some(h) -> h, None -> toLowerAscii(strTrim(host)) };
+    let effLabel = if (strTrim(secretLabel) != "") strTrim(secretLabel) else strTrim(secretId);
+    let rec = VaultGrantRecord {
+        id: gid,
+        secretId: strTrim(secretId),
+        secretLabel: effLabel,
+        host: normHost,
+        action: strTrim(action),
+        scopeKey: strTrim(scopeKey),
+        spaceId: normalizeSpaceId(spaceId),
+        taskId: strTrim(taskId),
+        cardId: "",
+        state: st,
+        singleUse: false,
+        usesCount: 1,
+        ttlMs: effTtl,
+        createdAtMs: curMs,
+        approvedAtMs: curMs,
+        expiresAtMs: curMs + effTtl,
+        revokedAtMs: 0,
+        browserContextId: "",
+        browserTargetId: "",
+        cookieRenewed: false,
+        biometricVerified: false,
+        reason: strTrim(reason),
+    };
+    let saved = withVaultGrantsLock(() -> {
+        let existing = loadVaultGrantsUnlocked(dataDir);
+        let _ = saveVaultGrantsUnlocked(dataDir, Cons(rec, existing))?;
+        Ok(rec)
+    })?;
+    fireVaultGrantChanged();
+    Ok(saved)
+}
+
+/// Core fail-closed authorization gate invoked by `vault.broker`, `browser.blind_fill`,
+/// and `browser.cookie_session`.
+/// - When `meta.requireApproval == false`: returns `Ok(None)` immediately (zero disturbance).
+/// - When `meta.requireApproval == true`:
+///   1. Checks for an existing active `Approved` grant and consumes it atomically (preventing replay).
+///   2. Otherwise creates a `Pending` grant + `"vault_approval"` card and waits up to `waitTimeoutMs`
+///      for user approval (Face ID / Touch ID / WebUI).
+///   3. Denials, revocations, and timeouts strictly fail closed (`Err(...)`) and never release secrets.
+pub def authorizeVaultAccessOrAwait(
+    ctx: VaultGrantContext,
+    meta: SecretMeta,
+    targetHost: String,
+    action: String
+): Result (Option VaultGrantRecord) String = {
+    let curMs0 = nowMs();
+    let effMeta = applyVaultPolicyToMeta(ctx.dataDir, meta);
+    let existingOpt = if (ctx.dataDir != "") {
+        tryConsumeActiveVaultGrant(ctx.dataDir, effMeta.id, targetHost, action, curMs0)
+    } else {
+        None
+    };
+    let hasActiveGrant = match existingOpt { Some(_) -> true, None -> false };
+    let allowDirect = vaultReadAllowedDecision(
+        effMeta.providerDefaultRequireApproval,
+        effMeta.requireApproval,
+        effMeta.whitelisted,
+        hasActiveGrant
+    );
+    let needApproval = vaultApprovalRequiredDecision(
+        effMeta.providerDefaultRequireApproval,
+        effMeta.requireApproval,
+        effMeta.whitelisted,
+        hasActiveGrant
+    );
+    if (allowDirect && !needApproval) {
+        Ok(existingOpt)
+    } else if (ctx.dataDir == "") {
+        Err("vault approval required for `" + effMeta.id + "` on `" + targetHost + "`, but no approval store is configured (fail-closed)")
+    } else {
+        let waitMs = if (ctx.waitTimeoutMs >= 100 && ctx.waitTimeoutMs <= maxVaultGrantTtlMs()) {
+            ctx.waitTimeoutMs
+        } else {
+            defaultVaultApprovalWaitMs()
+        };
+        let pending = createPendingVaultGrant(
+            ctx.dataDir,
+            effMeta.id,
+            effMeta.label,
+            targetHost,
+            action,
+            ctx.scopeKey,
+            ctx.spaceId,
+            ctx.taskId,
+            ctx.reason,
+            waitMs,
+            curMs0
+        )?;
+        let waiter = registerGrantWaiter(pending.id);
+        let deadlineMono = monotonicMs() + waitMs;
+        let done = cell false;
+        while (!@done) {
+            match mvarTryTake(waiter) {
+                Some(_) -> done <- true,
+                None -> {
+                    if (monotonicMs() >= deadlineMono) {
+                        done <- true
+                    } else {
+                        sleepMs(25)
+                    }
+                },
+            }
+        };
+        unregisterGrantWaiter(pending.id);
+
+        let curMs1 = nowMs();
+        // Atomically inspect & consume ONLY if the grant is Approved and valid at `curMs1`.
+        let finalOutcome = withVaultGrantsLock(() -> {
+            let raw = loadVaultGrantsUnlocked(ctx.dataDir);
+            let resCell: Cell (Result VaultGrantRecord String) = cell Err("vault grant missing: " + pending.id);
+            let updated = listMap(raw, (g: VaultGrantRecord) -> {
+                if (g.id != pending.id) {
+                    g
+                } else if (vaultGrantCanRelease(g.state, curMs1, g.expiresAtMs, g.singleUse, g.usesCount)) {
+                    let nextSt = vaultGrantNextStateAfterUse(g.state, g.singleUse, g.usesCount);
+                    let nextRec = VaultGrantRecord {
+                        ..g,
+                        state: nextSt,
+                        usesCount: g.usesCount + 1,
+                    };
+                    resCell <- Ok(nextRec);
+                    nextRec
+                } else {
+                    let nextSt = vaultGrantExpireState(g.state, curMs1, curMs1);
+                    let nextRec = VaultGrantRecord { ..g, state: nextSt };
+                    let reasonLbl = if (nextSt == 2) "denied by user"
+                        else if (nextSt == 4) "revoked by user"
+                        else "timed out awaiting approval";
+                    resCell <- Err("vault access to `" + meta.id + "` on `" + targetHost + "` " + reasonLbl + " (grant=" + pending.id + ")");
+                    nextRec
+                }
+            });
+            let _ = saveVaultGrantsUnlocked(ctx.dataDir, updated);
+            @resCell
+        });
+        match finalOutcome {
+            Ok(g) -> {
+                fireVaultGrantChanged();
+                Ok(Some(g))
+            },
+            Err(e) -> {
+                if (pending.cardId != "") {
+                    let _ = resolveCardById(ctx.dataDir, pending.cardId, "dismissed", "Expired", curMs1);
+                    ()
+                };
+                fireVaultGrantChanged();
+                Err(e)
+            },
+        }
+    }
+}
