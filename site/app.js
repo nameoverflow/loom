@@ -231,7 +231,7 @@
     var taskDetails = [
       {
         slug: 'ios-oauth',
-        meta: 'Claude · worktree/ios-oauth',
+        meta: 'Claude · branch ios-oauth',
         cmd: 'Edit ios/Auth/OAuthSession.swift (+14 -3)',
         out: 'Guarding nil refreshToken on cold wake; preparing swift test…'
       },
@@ -245,7 +245,7 @@
         slug: 'game-engine-survey',
         meta: 'Gemini · #game-engine',
         cmd: 'Read benchmarks/webgpu_frame_pacing.md',
-        out: 'Comparing Bevy, Fyrox & pure-Sidra wgpu binary size and 120Hz latency…'
+        out: 'Comparing Bevy, Fyrox & wgpu binary size and 120Hz frame pacing…'
       }
     ];
 
@@ -461,7 +461,7 @@
         cActive: true, cDot: 'lui-dot lui-dot-active is-pulse', cDesc: 'Adding nil-guard + unit test',
         gActive: false, gDot: 'lui-dot lui-dot-done', gDesc: 'Waiting for updated diff',
         handoff: 'ios-oauth patching',
-        av: 'C', from: 'ios-oauth', dir: '↳ editing worktree', time: '14:05',
+        av: 'C', from: 'ios-oauth', dir: '↳ editing branch', time: '14:05',
         msgHtml: 'Guarded nil <code>refreshToken</code> and added <code>testColdWakeNilRefresh</code> regression test.',
         showDiff: true,
         kind: 'Test', cmd: 'swift test --filter OAuthRefreshTests · 12/12 passed', dur: '1.8s'
@@ -754,14 +754,14 @@
         if (replyEl) replyEl.innerHTML = 'Located <span class="lui-msg-chip">#184 · Dec 19</span> in Voice Notes &mdash; loading saved Whisper notes…';
         if (taskDot) taskDot.className = 'lui-dot lui-dot-active';
         if (taskPill) taskPill.textContent = 'Waking…';
-        if (taskStep) taskStep.textContent = 'Restoring Dec 19 PCM chunking context';
+        if (taskStep) taskStep.textContent = 'Restoring Dec 19 voice digest context';
       } else {
         if (badge) badge.textContent = '✓';
         if (topDot) topDot.className = 'lui-dot lui-dot-review';
         if (topLabel) topLabel.textContent = 'Anchored #184 · Live';
         if (oldDot) oldDot.className = 'lui-dot lui-dot-active is-pulse';
         if (oldState) oldState.textContent = '· Resumed';
-        if (replyEl) replyEl.innerHTML = 'Located <span class="lui-msg-chip">#184 · Dec 19</span> and resumed <span class="lui-inline-chip"><i class="lui-dot lui-dot-active is-pulse" aria-hidden="true"></i><span>voice-notes</span></span> with full chunking context.';
+        if (replyEl) replyEl.innerHTML = 'Located <span class="lui-msg-chip">#184 · Dec 19</span> and resumed <span class="lui-inline-chip"><i class="lui-dot lui-dot-active is-pulse" aria-hidden="true"></i><span>voice-notes</span></span> with full Dec 19 context.';
         if (taskDot) taskDot.className = 'lui-dot lui-dot-active is-pulse';
         if (taskPill) taskPill.textContent = 'Running';
         if (taskStep) taskStep.textContent = 'Resuming Whisper digest from Dec 19';
