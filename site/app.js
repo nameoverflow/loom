@@ -1,8 +1,7 @@
 /* ==========================================================================
    Loom — loomd.dev interactive runtime
-   Zero dependencies. Pointer-tracking Shuttle mascots, live cubic-bezier
-   weave threads, 30s film player, autonomous ping-pong loop, clickable
-   Ship-to-TestFlight control plane, and cross-week memory recall.
+   Zero dependencies. OS-aware downloads, pointer-tracking mascot, live
+   connectors, automatic review loop, clickable approval card, and recall.
    ========================================================================== */
 (function () {
   'use strict';
@@ -233,7 +232,7 @@
         slug: 'ios-oauth',
         meta: 'Claude · branch ios-oauth',
         cmd: 'Edit ios/Auth/OAuthSession.swift (+14 -3)',
-        out: 'Guarding nil refreshToken on cold wake; preparing swift test…'
+        out: 'Adding a safety check for missing refresh tokens; running tests…'
       },
       {
         slug: 'pr-review',
@@ -835,6 +834,193 @@
       el.addEventListener('click', function () { selectSync(id); });
       el.addEventListener('mouseenter', function () { selectSync(id); });
     });
+  })();
+
+  /* ---------------------------------------- OS-Aware Downloads & Hero CTA */
+  (function initPlatformDownloads() {
+    var RELEASES_LATEST = 'https://github.com/nameoverflow/loom/releases/latest';
+    var WIN_EXE_URL = 'https://github.com/nameoverflow/loom/releases/latest/download/Loom-windows-x86_64.exe';
+    var TESTFLIGHT_URL = 'mailto:support@loomd.dev?subject=Loom%20iOS%20TestFlight%20Invite';
+    var WEB_APP_URL = 'https://app.loomd.dev/';
+
+    var primaryBtn = $('#hero-primary-cta');
+    var secondaryBtn = $('#hero-secondary-cta');
+    var allBtn = $('#hero-all-downloads');
+    var heroNote = $('#hero-platform-note');
+    var detectedRow = $('#install-detected');
+    var detectedText = $('#install-detected-text');
+    var platformCards = $$('[data-platform]');
+
+    var PLATFORMS = {
+      'macos-arm64': {
+        card: 'macos',
+        label: 'macOS (Apple Silicon)',
+        primaryText: 'Download for macOS',
+        primaryArrow: '↓',
+        primaryHref: RELEASES_LATEST,
+        secondaryText: 'Open Web App',
+        secondaryArrow: '↗',
+        secondaryHref: WEB_APP_URL,
+        showAll: true,
+        note: 'Detected macOS (Apple Silicon) · v0.1.0 CLI in Releases (.dmg in next tag)'
+      },
+      'macos-intel': {
+        card: 'web',
+        label: 'macOS (Intel)',
+        primaryText: 'Open Web App',
+        primaryArrow: '↗',
+        primaryHref: WEB_APP_URL,
+        secondaryText: 'All downloads',
+        secondaryArrow: '↓',
+        secondaryHref: '#install',
+        showAll: false,
+        note: 'Detected macOS (Intel) · Prebuilt Mac builds target Apple Silicon'
+      },
+      windows: {
+        card: 'windows',
+        label: 'Windows (64-bit)',
+        primaryText: 'Download for Windows',
+        primaryArrow: '↓',
+        primaryHref: WIN_EXE_URL,
+        secondaryText: 'Open Web App',
+        secondaryArrow: '↗',
+        secondaryHref: WEB_APP_URL,
+        showAll: true,
+        note: 'Detected Windows (x86_64) · v0.1.0 · 15 MB standalone app'
+      },
+      ios: {
+        card: 'ios',
+        label: 'iPhone / iPad',
+        primaryText: 'Get iOS on TestFlight',
+        primaryArrow: '↗',
+        primaryHref: TESTFLIGHT_URL,
+        secondaryText: 'Open Web App',
+        secondaryArrow: '↗',
+        secondaryHref: WEB_APP_URL,
+        showAll: true,
+        note: 'Detected iOS · TestFlight private beta (request invite by email)'
+      },
+      linux: {
+        card: 'linux',
+        label: 'Linux',
+        primaryText: 'Install CLI',
+        primaryArrow: '↓',
+        primaryHref: '#install-cli',
+        secondaryText: 'Open Web App',
+        secondaryArrow: '↗',
+        secondaryHref: WEB_APP_URL,
+        showAll: true,
+        note: 'Detected Linux · One-line installer for x86_64 & arm64 (v0.1.0)'
+      },
+      web: {
+        card: 'web',
+        label: '',
+        primaryText: 'Open Web App',
+        primaryArrow: '↗',
+        primaryHref: WEB_APP_URL,
+        secondaryText: 'All downloads',
+        secondaryArrow: '↓',
+        secondaryHref: '#install',
+        showAll: false,
+        note: 'macOS · Windows · iPhone (TestFlight) · Web · Linux'
+      }
+    };
+
+    function detectMacArchFromWebGL() {
+      try {
+        var canvas = document.createElement('canvas');
+        var gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+        if (!gl) return null;
+        var ext = gl.getExtension('WEBGL_debug_renderer_info');
+        var renderer = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '') : '';
+        var lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) lose.loseContext();
+        if (/apple/i.test(renderer)) return 'arm';
+        if (/intel/i.test(renderer)) return 'x86';
+      } catch (e) {}
+      return null;
+    }
+
+    function detectBasePlatform() {
+      var ua = navigator.userAgent || '';
+      var uad = navigator.userAgentData;
+      var uadPlat = (uad && uad.platform) ? String(uad.platform).toLowerCase() : '';
+      var isIPadOS = /macintosh/i.test(ua) && navigator.maxTouchPoints > 1 && uadPlat !== 'windows';
+
+      if (/iphone|ipod|ipad/i.test(ua) || isIPadOS || uadPlat === 'ios') return 'ios';
+      if (/windows phone|win32|win64|windows nt|wow64/i.test(ua)) return 'windows';
+      if (/android/i.test(ua)) return 'web';
+      if (/cros/i.test(ua)) return 'web';
+      if (/macintosh|mac os x/i.test(ua)) return 'macos';
+      if (/linux|x11/i.test(ua)) return 'linux';
+
+      if (uadPlat === 'windows') return 'windows';
+      if (uadPlat === 'macos') return 'macos';
+      if (uadPlat === 'linux') return 'linux';
+      return 'web';
+    }
+
+    function setBtn(btn, label, arrow, href) {
+      if (!btn) return;
+      var lbl = $('.btn-label', btn);
+      var arr = $('.arrow', btn);
+      if (lbl) lbl.textContent = label;
+      if (arr) arr.textContent = arrow;
+      btn.setAttribute('href', href);
+    }
+
+    function applyPlatform(key) {
+      var cfg = PLATFORMS[key] || PLATFORMS.web;
+      setBtn(primaryBtn, cfg.primaryText, cfg.primaryArrow, cfg.primaryHref);
+      setBtn(secondaryBtn, cfg.secondaryText, cfg.secondaryArrow, cfg.secondaryHref);
+      if (allBtn) allBtn.hidden = !cfg.showAll;
+      if (heroNote) heroNote.textContent = cfg.note;
+
+      if (detectedRow && detectedText) {
+        if (cfg.label) {
+          detectedText.textContent = 'Detected ' + cfg.label + ' — highlighted below';
+          detectedRow.hidden = false;
+        } else {
+          detectedRow.hidden = true;
+        }
+      }
+
+      root.setAttribute('data-detected-os', key);
+
+      platformCards.forEach(function (card) {
+        var isMatch = (key !== 'web' && card.getAttribute('data-platform') === cfg.card) ||
+          (key === 'web' && card.getAttribute('data-platform') === 'web');
+        card.classList.toggle('is-recommended', isMatch);
+        var tag = $('.dl-rec-tag', card);
+        if (tag) tag.hidden = !isMatch;
+        var dlBtn = $('[data-dl-btn]', card);
+        if (dlBtn) {
+          dlBtn.classList.toggle('btn-solid', isMatch);
+          dlBtn.classList.toggle('btn-outline', !isMatch);
+        }
+      });
+    }
+
+    var base = detectBasePlatform();
+    if (base === 'macos') {
+      var ua = navigator.userAgent || '';
+      var webglArch = detectMacArchFromWebGL();
+      var guess = (webglArch === 'x86' || /intel mac os x/i.test(ua) && webglArch === 'x86')
+        ? 'macos-intel'
+        : 'macos-arm64';
+      applyPlatform(guess);
+
+      var uad = navigator.userAgentData;
+      if (uad && typeof uad.getHighEntropyValues === 'function') {
+        uad.getHighEntropyValues(['architecture']).then(function (info) {
+          var arch = String((info && info.architecture) || '').toLowerCase();
+          if (arch === 'x86') applyPlatform('macos-intel');
+          else if (arch === 'arm') applyPlatform('macos-arm64');
+        }).catch(function () {});
+      }
+    } else {
+      applyPlatform(base);
+    }
   })();
 
   /* --------------------------------------------------- Main Animation Loop */
