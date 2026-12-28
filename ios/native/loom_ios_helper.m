@@ -6311,3 +6311,19 @@ int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
     });
     return 0;
 }
+
+int32_t loom_win_autostart_set(const char *name_c, const char *cmd_c) {
+    (void)name_c;
+    (void)cmd_c;
+    return -1;
+}
+
+int32_t loom_win_spawn_detached(
+    const char *exe_c, const char *args_c, const char *workdir_c, const char *log_c
+) {
+    (void)exe_c;
+    (void)args_c;
+    (void)workdir_c;
+    (void)log_c;
+    return -1;
+}

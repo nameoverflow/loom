@@ -11,6 +11,7 @@ TEAM_ID="${APPLE_TEAM_ID:-LBDWT733YM}"
 MIN_OS="14.0"
 ENT_PLIST="$IOS_DIR/MacEntitlements.plist"
 SIGN_ID="${CODESIGN_IDENTITY:-}"
+LOOM_BIN=""
 ADHOC=0
 INSTALL_DIR=""
 
@@ -19,6 +20,7 @@ while [[ $# -gt 0 ]]; do
     --out) OUT_APP="$2"; shift 2 ;;
     --identity) SIGN_ID="$2"; shift 2 ;;
     --team) TEAM_ID="$2"; shift 2 ;;
+    --loom-bin) LOOM_BIN="$2"; shift 2 ;;
     --adhoc) ADHOC=1; shift ;;
     --install)
       if [[ $# -ge 2 && "$2" != --* ]]; then
@@ -42,6 +44,11 @@ fi
 if [[ -z "${SIDRA_HOME:-}" && ! -f "$HOME/.sidra/lib/libsidra_runtime.a" && -f "$SIGN_HOME/.sidra/lib/libsidra_runtime.a" ]]; then
   export SIDRA_HOME="$SIGN_HOME/.sidra"
 fi
+
+case "$OUT_APP" in
+  /*) ;;
+  *) OUT_APP="$(pwd)/$OUT_APP" ;;
+esac
 
 mkdir -p "$(dirname "$OUT_APP")"
 rm -rf "$OUT_APP"
@@ -135,11 +142,35 @@ ensure_source_serif_font "SourceSerif4-It.otf"      "f8062257f4693e438a8e317c9fe
 ensure_source_serif_font "SourceSerif4-Bold.otf"    "f5fb9a7b1611353fdfebcf8b1e46c7d9108470f25999b841816d8b643b1856ff"
 ensure_source_serif_font "SourceSerif4-BoldIt.otf"  "ebb5394e1e11e09480619c9bb10f020aded9530833edcbdb735a4702ae6fa09e"
 
+# Distinct name (`loomd`) prevents collision with `Loom` on case-insensitive APFS
+# while sharing `@loader_path/../Frameworks/` with both `Contents/MacOS/Loom`
+# and installed `~/.loom/bin/loom` (with `~/.loom/Frameworks/*.dylib` on local dev builds).
+BUNDLED_LOOM="$OUT_APP/Contents/MacOS/loomd"
+if [[ -z "$LOOM_BIN" ]]; then
+  LOOM_BIN="$ROOT/build/loom"
+  echo "==> Building bundled Loom CLI/server binary (release) -> $LOOM_BIN..."
+  MACOSX_DEPLOYMENT_TARGET="$MIN_OS" "$ROOT/scripts/build_cli.sh" --release --out "$LOOM_BIN"
+fi
+if [[ ! -f "$LOOM_BIN" ]]; then
+  echo "ERROR: Bundled loom binary not found at $LOOM_BIN" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$BUNDLED_LOOM")"
+cp -f "$LOOM_BIN" "$BUNDLED_LOOM"
+chmod 0755 "$BUNDLED_LOOM"
+LOOM_MINOS_GOT="$(otool -l "$BUNDLED_LOOM" | awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }')"
+echo "==> Bundled CLI binary: $BUNDLED_LOOM ($(stat -f%z "$BUNDLED_LOOM") bytes, minos=${LOOM_MINOS_GOT:-unknown})"
+if [[ -n "$LOOM_MINOS_GOT" && "$LOOM_MINOS_GOT" != "$MIN_OS" ]]; then
+  echo "ERROR: Expected bundled loom Mach-O minos=$MIN_OS; got '$LOOM_MINOS_GOT'" >&2
+  exit 1
+fi
+
 echo "==> Bundling non-system dylibs into Contents/Frameworks (for Hardened Runtime Library Validation)..."
-python3 - "$BIN_PATH" "$FRAMEWORKS_DIR" <<'PY'
+python3 - "$FRAMEWORKS_DIR" "$BIN_PATH" "$BUNDLED_LOOM" <<'PY'
 import collections, os, shutil, stat, subprocess, sys
 
-bin_path, fw_dir = sys.argv[1], sys.argv[2]
+fw_dir = sys.argv[1]
+executables = [p for p in sys.argv[2:] if p and os.path.exists(p)]
 
 def is_external(dep: str) -> bool:
     return not dep.startswith((
@@ -165,7 +196,7 @@ def list_deps(macho: str, skip_self_id: bool) -> list[str]:
     return deps
 
 bundled = {}  # basename -> dst path
-queue = collections.deque([(bin_path, False)])
+queue = collections.deque([(p, False) for p in executables])
 visited = set()
 
 while queue:
@@ -179,20 +210,22 @@ while queue:
         if not os.path.exists(dep):
             sys.exit(f"ERROR: Referenced non-system dylib not found: {dep} (from {target})")
         base = os.path.basename(dep)
-        new_ref = f"@executable_path/../Frameworks/{base}"
+        # @loader_path/../Frameworks/ is shorter than /opt/homebrew/... (fits without -headerpad)
+        # and resolves identically inside Contents/MacOS/loomd and copied ~/.loom/bin/loom.
+        new_ref = f"@loader_path/{base}" if is_dylib else f"@loader_path/../Frameworks/{base}"
         if base not in bundled:
             os.makedirs(fw_dir, exist_ok=True)
             dst = os.path.join(fw_dir, base)
             shutil.copy2(os.path.realpath(dep), dst)
             os.chmod(dst, os.stat(dst).st_mode | stat.S_IWUSR | stat.S_IXUSR)
-            subprocess.check_call(["install_name_tool", "-id", new_ref, dst])
+            subprocess.check_call(["install_name_tool", "-id", f"@loader_path/{base}", dst])
             bundled[base] = dst
             queue.append((dst, True))
             print(f"    Bundled {base} <- {dep}")
         subprocess.check_call(["install_name_tool", "-change", dep, new_ref, target])
 
 # Sanity check: ensure zero non-system external dylibs remain
-for check_target, is_dylib in [(bin_path, False)] + [(p, True) for p in bundled.values()]:
+for check_target, is_dylib in [(p, False) for p in executables] + [(p, True) for p in bundled.values()]:
     leftovers = [d for d in list_deps(check_target, skip_self_id=is_dylib) if is_external(d)]
     if leftovers:
         sys.exit(f"ERROR: Unbundled external dylibs remain in {check_target}: {leftovers}")
@@ -206,6 +239,7 @@ if [[ "$ADHOC" -eq 1 ]]; then
       codesign --force --sign - "$dylib"
     done
   fi
+  codesign --force --sign - --identifier dev.loomd.cli "$BUNDLED_LOOM"
   codesign --force --sign - --entitlements "$ENT_PLIST" "$OUT_APP"
 else
   if [[ -z "$SIGN_ID" ]]; then
@@ -226,6 +260,13 @@ else
       HOME="$SIGN_HOME" codesign --force --sign "$SIGN_ID" --timestamp "$dylib"
     done
   fi
+  echo "    Signing embedded CLI binary: Contents/MacOS/loomd (dev.loomd.cli)"
+  HOME="$SIGN_HOME" codesign --force \
+    --sign "$SIGN_ID" \
+    --identifier dev.loomd.cli \
+    --options runtime \
+    --timestamp \
+    "$BUNDLED_LOOM"
   HOME="$SIGN_HOME" codesign --force \
     --sign "$SIGN_ID" \
     --options runtime \
@@ -235,6 +276,7 @@ else
 fi
 
 echo "==> Verifying code signature..."
+codesign --verify --strict --verbose=2 "$BUNDLED_LOOM"
 codesign --verify --deep --strict --verbose=2 "$OUT_APP"
 codesign -dvv "$OUT_APP" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|CodeDirectory)' || true
 

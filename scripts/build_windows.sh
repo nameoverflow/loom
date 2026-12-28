@@ -5,11 +5,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist/Loom.exe"
 CONSOLE=0
+LOOM_BIN=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --console) CONSOLE=1; shift ;;
     --out) OUT="$2"; shift 2 ;;
+    --loom-bin) LOOM_BIN="$2"; shift 2 ;;
     -*) echo "Unknown argument: $1" >&2; exit 2 ;;
     *) OUT="$1"; shift ;;
   esac
@@ -87,3 +89,20 @@ EOF
 )
 
 ls -lh "$OUT"
+
+if [[ -n "$LOOM_BIN" ]]; then
+  if [[ ! -f "$LOOM_BIN" ]]; then
+    echo "ERROR: Bundled Windows loom.exe not found at $LOOM_BIN" >&2
+    exit 1
+  fi
+  DST_DIR="$(dirname "$OUT")/bin"
+  DST_LOOM="$DST_DIR/loom.exe"
+  mkdir -p "$DST_DIR"
+  if [[ "$LOOM_BIN" != "$DST_LOOM" ]]; then
+    cp -f "$LOOM_BIN" "$DST_LOOM"
+  fi
+  echo "Bundled local server binary: $DST_LOOM"
+  ls -lh "$DST_LOOM"
+else
+  echo "Note: no --loom-bin provided; Loom.exe built without colocated loom.exe."
+fi

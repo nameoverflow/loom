@@ -1393,3 +1393,86 @@ int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
     (void)reason_c;
     return -1;
 }
+
+// ============================================================================
+// Desktop Local Server Autostart & Detached Launch Glue (Windows)
+// ============================================================================
+
+int32_t loom_win_autostart_set(const char *name_c, const char *cmd_c) {
+    if (!name_c || !*name_c || !cmd_c || !*cmd_c) return -1;
+    HKEY hKey = NULL;
+    LSTATUS st = RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL
+    );
+    if (st != ERROR_SUCCESS) return (int32_t)st;
+    wchar_t *wname = win_u8_to_w(name_c);
+    wchar_t *wcmd = win_u8_to_w(cmd_c);
+    int32_t rc = -1;
+    if (wname && wcmd) {
+        DWORD bytes = (DWORD)((wcslen(wcmd) + 1) * sizeof(wchar_t));
+        st = RegSetValueExW(hKey, wname, 0, REG_SZ, (const BYTE *)wcmd, bytes);
+        rc = (st == ERROR_SUCCESS) ? 0 : (int32_t)st;
+    }
+    free(wname);
+    free(wcmd);
+    RegCloseKey(hKey);
+    return rc;
+}
+
+int32_t loom_win_spawn_detached(
+    const char *exe_c, const char *args_c, const char *workdir_c, const char *log_c
+) {
+    if (!exe_c || !*exe_c) return -1;
+    wchar_t *wexe = win_u8_to_w(exe_c);
+    if (!wexe) return -1;
+    size_t clen = strlen(exe_c) + (args_c ? strlen(args_c) : 0) + 8;
+    char *cmd_u8 = (char *)malloc(clen);
+    if (!cmd_u8) { free(wexe); return -1; }
+    if (args_c && *args_c) snprintf(cmd_u8, clen, "\"%s\" %s", exe_c, args_c);
+    else snprintf(cmd_u8, clen, "\"%s\"", exe_c);
+    wchar_t *wcmd = win_u8_to_w(cmd_u8);
+    free(cmd_u8);
+    wchar_t *wwd = (workdir_c && *workdir_c) ? win_u8_to_w(workdir_c) : NULL;
+    wchar_t *wlog = (log_c && *log_c) ? win_u8_to_w(log_c) : NULL;
+    if (!wcmd) { free(wexe); free(wwd); free(wlog); return -1; }
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = INVALID_HANDLE_VALUE;
+    if (wlog) {
+        hLog = CreateFileW(
+            wlog, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL
+        );
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (hLog != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = hLog;
+        si.hStdError = hLog;
+    }
+
+    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    BOOL ok = CreateProcessW(wexe, wcmd, NULL, NULL, hLog != INVALID_HANDLE_VALUE, flags, NULL, wwd, &si, &pi);
+    int32_t rc = ok ? 0 : (int32_t)GetLastError();
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+    free(wexe);
+    free(wcmd);
+    free(wwd);
+    free(wlog);
+    return rc;
+}
