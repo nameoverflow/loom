@@ -114,13 +114,21 @@ fi
 SIGN_HOME="$(resolve_keychain_home)"
 SIGN_ID="$(resolve_identity)"
 
-TMP_PATH="${DST}.new"
+TMP_PATH="${DST}.$$.new"
 trap 'rm -f "$TMP_PATH"' EXIT
 
 if [[ "$SRC" != "$TMP_PATH" ]]; then
   cp -f "$SRC" "$TMP_PATH"
 fi
 chmod 0755 "$TMP_PATH"
-HOME="$SIGN_HOME" codesign --force --sign "$SIGN_ID" --identifier "$IDENTIFIER" "$TMP_PATH"
+
+# Omit --options runtime because local `loom` builds link non-platform Homebrew
+# OpenSSL dylibs (Hardened Runtime Library Validation aborts launch).
+SIGN_ARGS=(--force --sign "$SIGN_ID" --identifier "$IDENTIFIER")
+if [[ "$SIGN_ID" != "-" ]]; then
+  SIGN_ARGS+=(--timestamp)
+fi
+HOME="$SIGN_HOME" codesign "${SIGN_ARGS[@]}" "$TMP_PATH"
+codesign --verify --strict "$TMP_PATH"
 mv -f "$TMP_PATH" "$DST"
 trap - EXIT
