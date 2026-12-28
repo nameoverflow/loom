@@ -571,7 +571,10 @@ int32_t loom_ios_http_request(
                     outMsg = cfUrl;
                 } else if (err) {
                     outStatus = 0;
-                    outMsg = err.localizedDescription ?: @"network error";
+                    NSString *desc = err.localizedDescription ?: @"network error";
+                    outMsg = err.domain.length > 0
+                        ? [NSString stringWithFormat:@"%@ %ld · %@", err.domain, (long)err.code, desc]
+                        : [NSString stringWithFormat:@"%ld · %@", (long)err.code, desc];
                 } else if (httpResp) {
                     outStatus = (int32_t)httpResp.statusCode;
                     outData = data;
