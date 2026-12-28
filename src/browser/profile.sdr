@@ -10,30 +10,48 @@
 
 use std.codec.{VBool, VInt, VObj, VStr, Value}
 use std.conc.{MVar, mvarNew, mvarPut, mvarTake}
-use std.list.{listAppend}
+use std.list.{listAny, listAppend}
 use std.path.{pathJoin}
-use std.str.{intToStr, strStartsWith, strTrim}
+use std.str.{intToStr, parseInt, strStartsWith, strTrim}
 use sys.env.{getEnv}
-use sys.fs.{fileExists, mkdirAll}
+use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, removeFile, writeFileAtomicMode}
 use sys.net.{tcpCloseListener, tcpListen, tcpLocalPort}
 use sys.proc.{
     Child, Exited, Null, Output, SigKill, SigTerm, childPid, childSignal, childWaitTimeout,
     cmdOwnGroup, cmdStdio, command, runTimeout, spawn as procSpawn,
 }
-use sys.time.{monotonicMs, sleepMs}
+use sys.time.{monotonicMs, nowMs, sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use store.{valBool, valInt, valStr}
 use types.{BrowserConfig, LoomConfig}
 use util.{stripChildEnvVars, stripSidraThreadEnv, toLowerAscii}
 use vault.registry.{sensitiveVaultEnvVars}
-use browser.cdp.{cdpListTargets}
+use browser.cdp.{cdpListTargets, cdpResolveBrowserWsUrl}
+
+extern "kill" def c_browser_kill(pid: Int32, sig: Int32): Int32
+
+/// Persisted managed Chrome state (`<dataDir>/browser/managed_chrome.json`).
+pub data ManagedChromeState {
+    pid: Int,
+    port: Int,
+    cdpUrl: String,
+    profileDir: String,
+    headless: Bool,
+    startedAtMs: Int,
+} : Eq
 
 /// Runtime state of a Loom-managed Chrome process.
+/// `child` is `Some(_)` when spawned by this `loomd` process, or `None` when reattached
+/// from persisted state / `SingletonLock` after a restart or hot-reload.
 data ManagedChromeProc {
-    child: Child,
+    child: Option Child,
     pid: Int,
     cdpPort: Int,
     cdpUrl: String,
     profileDir: String,
     headless: Bool,
+    statePath: String,
+    startedAtMs: Int,
 }
 
 /// Public JSON-friendly status snapshot for `GET /api/browser/status`.
@@ -61,12 +79,478 @@ pub def browserStatusToValue(st: BrowserStatusInfo): Value = VObj([
     ("target_count", VInt(st.targetCount)),
 ])
 
+pub def managedChromeStateToValue(st: ManagedChromeState): Value = VObj([
+    ("pid", VInt(st.pid)),
+    ("port", VInt(st.port)),
+    ("cdp_url", VStr(st.cdpUrl)),
+    ("profile_dir", VStr(st.profileDir)),
+    ("headless", VBool(st.headless)),
+    ("started_at_ms", VInt(st.startedAtMs)),
+])
+
+pub def parseManagedChromeState(raw: String): Option ManagedChromeState =
+    match jsonParse(strTrim(raw)) {
+        Ok(v) -> {
+            let pid = valInt(v, "pid", 0);
+            let port = valInt(v, "port", 0);
+            let profDir = strTrim(valStr(v, "profile_dir", ""));
+            let headless = valBool(v, "headless", false);
+            let startedAtMs = valInt(v, "started_at_ms", 0);
+            if (pid > 1 && port >= 1 && port <= 65535 && profDir != "") {
+                let rawUrl = strTrim(valStr(v, "cdp_url", ""));
+                let cdpUrl = if (rawUrl != "") rawUrl else "http://127.0.0.1:" + intToStr(port);
+                Some(ManagedChromeState {
+                    pid: pid,
+                    port: port,
+                    cdpUrl: cdpUrl,
+                    profileDir: profDir,
+                    headless: headless,
+                    startedAtMs: startedAtMs,
+                })
+            } else {
+                None
+            }
+        },
+        Err(_) -> None,
+    }
+
 def managedChromeBox: MVar (Option ManagedChromeProc) = mvarNew(None)
+
+/// Clear in-memory managed Chrome handle WITHOUT stopping the browser process (test helper
+/// simulating a `loomd` restart/hot-reload).
+pub def detachManagedChromeForTest(): Void = {
+    let _ = mvarTake(managedChromeBox);
+    mvarPut(managedChromeBox, None)
+}
 
 /// Resolve persistent profile directory (`cfg.browser.profileDir` or `<dataDir>/browser/profile`).
 pub def resolveManagedProfileDir(cfg: LoomConfig): String = {
     let explicit = strTrim(cfg.browser.profileDir);
     if (explicit != "") explicit else pathJoin(pathJoin(cfg.dataDir, "browser"), "profile")
+}
+
+/// Resolve persisted managed Chrome state file (`<dataDir>/browser/managed_chrome.json`).
+pub def resolveManagedStatePath(cfg: LoomConfig): String =
+    pathJoin(pathJoin(cfg.dataDir, "browser"), "managed_chrome.json")
+
+/// Normalize a profile path by trimming whitespace and stripping trailing slashes (except root `/`).
+pub def normalizeProfilePath(raw: String): String = {
+    let s = strTrim(raw);
+    let endIdx = cell strLen(s);
+    while (@endIdx > 1 && (strByteAt(s, @endIdx - 1) & 255) == 47) {
+        endIdx <- @endIdx - 1
+    };
+    if (@endIdx == strLen(s)) s else strSlice(s, 0, @endIdx)
+}
+
+def isCmdDelimByte(b: Int): Bool =
+    b == 0 || b == 9 || b == 10 || b == 13 || b == 32 || b == 34 || b == 39
+
+def startsWithAt(hay: String, pos: Int, needle: String): Bool = {
+    let hn = strLen(hay);
+    let nn = strLen(needle);
+    if (pos < 0 || pos + nn > hn) {
+        false
+    } else {
+        let i = cell 0;
+        let ok = cell true;
+        while (@i < nn && @ok) {
+            if (strByteAt(hay, pos + @i) != strByteAt(needle, @i)) {
+                ok <- false
+            } else {
+                i <- @i + 1
+            }
+        };
+        @ok
+    }
+}
+
+def hasFlagToken(cmdline: String, flagPrefix: String): Bool = {
+    let n = strLen(cmdline);
+    let fn = strLen(flagPrefix);
+    if (fn == 0 || fn > n) {
+        false
+    } else {
+        let i = cell 0;
+        let found = cell false;
+        while (@i + fn <= n && !@found) {
+            let atBoundary = @i == 0 || isCmdDelimByte(strByteAt(cmdline, @i - 1) & 255);
+            if (atBoundary && startsWithAt(cmdline, @i, flagPrefix)) {
+                found <- true
+            } else {
+                i <- @i + 1
+            }
+        };
+        @found
+    }
+}
+
+/// Check whether a process command line belongs to the main Chrome/Chromium browser process
+/// using exact `profileDir` (excluding helper subprocesses with `--type=` and prefix collisions).
+pub def isChromeProfileCommand(cmdline: String, profileDir: String): Bool = {
+    let normProf = normalizeProfilePath(profileDir);
+    if (normProf == "" || strTrim(cmdline) == "" || hasFlagToken(cmdline, "--type=")) {
+        false
+    } else {
+        let n = strLen(cmdline);
+        let pn = strLen(normProf);
+        let flagEq = "--user-data-dir=";
+        let flagSp = "--user-data-dir";
+        let i = cell 0;
+        let matched = cell false;
+        while (@i < n && !@matched) {
+            let atBoundary = @i == 0 || isCmdDelimByte(strByteAt(cmdline, @i - 1) & 255);
+            if (atBoundary && startsWithAt(cmdline, @i, flagEq)) {
+                let valStart = @i + strLen(flagEq);
+                if (startsWithAt(cmdline, valStart, normProf)) {
+                    let afterProf = cell (valStart + pn);
+                    while (@afterProf < n && (strByteAt(cmdline, @afterProf) & 255) == 47) {
+                        afterProf <- @afterProf + 1
+                    };
+                    if (@afterProf == n || isCmdDelimByte(strByteAt(cmdline, @afterProf) & 255)) {
+                        matched <- true
+                    }
+                }
+            } else if (atBoundary && startsWithAt(cmdline, @i, flagSp)) {
+                let afterFlag = @i + strLen(flagSp);
+                if (afterFlag < n && isCmdDelimByte(strByteAt(cmdline, afterFlag) & 255)) {
+                    let valStart = cell afterFlag;
+                    while (@valStart < n && isCmdDelimByte(strByteAt(cmdline, @valStart) & 255)) {
+                        valStart <- @valStart + 1
+                    };
+                    if (startsWithAt(cmdline, @valStart, normProf)) {
+                        let afterProf = cell (@valStart + pn);
+                        while (@afterProf < n && (strByteAt(cmdline, @afterProf) & 255) == 47) {
+                            afterProf <- @afterProf + 1
+                        };
+                        if (@afterProf == n || isCmdDelimByte(strByteAt(cmdline, @afterProf) & 255)) {
+                            matched <- true
+                        }
+                    }
+                }
+            };
+            i <- @i + 1
+        };
+        @matched
+    }
+}
+
+/// Extract `--remote-debugging-port=<N>` (or `--remote-debugging-port <N>`) from a command line.
+/// Returns `None` if missing, non-numeric, or outside `1..65535`.
+pub def parseRemoteDebuggingPort(cmdline: String): Option Int = {
+    let n = strLen(cmdline);
+    let flagEq = "--remote-debugging-port=";
+    let flagSp = "--remote-debugging-port";
+    let i = cell 0;
+    let found: Cell (Option Int) = cell None;
+    while (@i < n && @found == None) {
+        let atBoundary = @i == 0 || isCmdDelimByte(strByteAt(cmdline, @i - 1) & 255);
+        let valStartOpt = if (atBoundary && startsWithAt(cmdline, @i, flagEq)) {
+            Some(@i + strLen(flagEq))
+        } else if (atBoundary && startsWithAt(cmdline, @i, flagSp)) {
+            let afterFlag = @i + strLen(flagSp);
+            if (afterFlag < n && isCmdDelimByte(strByteAt(cmdline, afterFlag) & 255)) {
+                let p = cell afterFlag;
+                while (@p < n && isCmdDelimByte(strByteAt(cmdline, @p) & 255)) {
+                    p <- @p + 1
+                };
+                Some(@p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match valStartOpt {
+            Some(vs) if (vs < n) -> {
+                let endP = cell vs;
+                let allDigits = cell true;
+                while (@endP < n && !isCmdDelimByte(strByteAt(cmdline, @endP) & 255)) {
+                    let ch = strByteAt(cmdline, @endP) & 255;
+                    if (ch < 48 || ch > 57) {
+                        allDigits <- false
+                    };
+                    endP <- @endP + 1
+                };
+                if (@allDigits && @endP > vs) {
+                    match parseInt(strSlice(cmdline, vs, @endP)) {
+                        Ok(port) if (port >= 1 && port <= 65535) -> found <- Some(port),
+                        _ -> (),
+                    }
+                }
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    @found
+}
+
+/// Parse PID from Chrome's `SingletonLock` symlink target (`<hostname>-<pid>`).
+pub def parseSingletonLockPid(target: String): Option Int = {
+    let t = strTrim(target);
+    let n = strLen(t);
+    let lastDash = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if ((strByteAt(t, @i) & 255) == 45) {
+            lastDash <- @i
+        };
+        i <- @i + 1
+    };
+    if (@lastDash < 0 || @lastDash + 1 >= n) {
+        None
+    } else {
+        match parseInt(strSlice(t, @lastDash + 1, n)) {
+            Ok(pid) if (pid > 1) -> Some(pid),
+            _ -> None,
+        }
+    }
+}
+
+def isPidAlive(pid: Int): Bool =
+    if (pid <= 1) false
+    else c_browser_kill(intToI32(pid), 0i32) == 0i32
+
+def readProcessCommandLine(pid: Int): Option String = {
+    if (pid <= 1) {
+        None
+    } else {
+        // Linux fast path: `/proc/<pid>/cmdline` (zero subprocess)
+        let procPath = "/proc/" + intToStr(pid) + "/cmdline";
+        match readFile(procPath) {
+            Ok(raw) if (strLen(raw) > 0) -> Some(raw),
+            _ -> match runTimeout(stripSidraThreadEnv(cmdOwnGroup(command("ps", ["-ww", "-o", "command=", "-p", intToStr(pid)]), true)), 2000) {
+                Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+                    let t = strTrim(stdout);
+                    if (t != "") Some(t) else None
+                },
+                _ -> None,
+            },
+        }
+    }
+}
+
+def hasSingletonLockEntry(profileDir: String): Bool =
+    if (!isDir(profileDir)) false
+    else match readDir(profileDir) {
+        Ok(entries) -> listAny(entries, (name: String) -> name == "SingletonLock"),
+        Err(_) -> false,
+    }
+
+def readSingletonLockTarget(profileDir: String): Option String = {
+    if (!hasSingletonLockEntry(profileDir)) {
+        None
+    } else {
+        let lockPath = pathJoin(profileDir, "SingletonLock");
+        let runOne = (bin: String) ->
+            match runTimeout(stripSidraThreadEnv(cmdOwnGroup(command(bin, [lockPath]), true)), 1500) {
+                Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+                    let t = strTrim(stdout);
+                    if (t != "") Some(t) else None
+                },
+                _ -> None,
+            };
+        match runOne("/usr/bin/readlink") {
+            Some(t) -> Some(t),
+            None -> match runOne("/bin/readlink") {
+                Some(t) -> Some(t),
+                None -> runOne("readlink"),
+            },
+        }
+    }
+}
+
+/// Remove stale Chrome profile singleton lock symlinks (`SingletonLock`, `SingletonCookie`,
+/// `SingletonSocket`). `removeFile` unlinks broken symlinks even when `fileExists` is false.
+pub def cleanupStaleSingletonLocks(profileDir: String): Int = {
+    let removed = cell 0;
+    let names = ["SingletonLock", "SingletonCookie", "SingletonSocket"];
+    for name in names {
+        match removeFile(pathJoin(profileDir, name)) {
+            Ok(_) -> removed <- @removed + 1,
+            Err(_) -> (),
+        }
+    };
+    @removed
+}
+
+def removeStateFileBestEffort(statePath: String): Void = {
+    if (strTrim(statePath) != "") {
+        let _ = removeFile(statePath);
+        ()
+    }
+}
+
+def parentDirPath(p: String): String = {
+    let s = normalizeProfilePath(p);
+    let n = strLen(s);
+    let lastSlash = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if ((strByteAt(s, @i) & 255) == 47) {
+            lastSlash <- @i
+        };
+        i <- @i + 1
+    };
+    if (@lastSlash <= 0) "/" else strSlice(s, 0, @lastSlash)
+}
+
+def persistManagedChromeState(proc: ManagedChromeProc): Result Void String = {
+    let dirPath = parentDirPath(proc.statePath);
+    let _ = mkdirAll(dirPath);
+    let st = ManagedChromeState {
+        pid: proc.pid,
+        port: proc.cdpPort,
+        cdpUrl: proc.cdpUrl,
+        profileDir: proc.profileDir,
+        headless: proc.headless,
+        startedAtMs: proc.startedAtMs,
+    };
+    writeFileAtomicMode(proc.statePath, jsonStringify(managedChromeStateToValue(st)), 0o600)
+}
+
+def probeCdpVersion(cdpUrl: String, timeoutMs: Int): Bool =
+    match cdpResolveBrowserWsUrl(cdpUrl, timeoutMs, false) {
+        Ok(_) -> true,
+        Err(_) -> false,
+    }
+
+data ReattachOutcome {
+    Reattached(ManagedChromeProc),
+    NotRunning,
+    ConflictErr(String),
+}
+
+def storeIfEmpty(proc: ManagedChromeProc): ManagedChromeProc = {
+    let cur = mvarTake(managedChromeBox);
+    match cur {
+        Some(existing) if (isManagedProcAlive(existing)) -> {
+            mvarPut(managedChromeBox, Some(existing));
+            existing
+        },
+        _ -> {
+            mvarPut(managedChromeBox, Some(proc));
+            proc
+        },
+    }
+}
+
+/// Inspect persisted `managed_chrome.json` and fallback `SingletonLock` to reattach to a live
+/// managed Chrome instance after `loomd` restart/hot-reload.
+/// When `cleanupStale` is true, removes expired state files and dead singleton lock symlinks.
+def probeAndReattachManagedChrome(cfg: LoomConfig, cleanupStale: Bool): ReattachOutcome = {
+    let profDir = resolveManagedProfileDir(cfg);
+    let normProf = normalizeProfilePath(profDir);
+    let statePath = resolveManagedStatePath(cfg);
+
+    // Step 1: Persisted state file (`<dataDir>/browser/managed_chrome.json`)
+    let stateOutcome: ReattachOutcome = if (!fileExists(statePath)) {
+        NotRunning
+    } else match readFile(statePath) {
+        Err(_) -> NotRunning,
+        Ok(raw) -> match parseManagedChromeState(raw) {
+            None -> {
+                if (cleanupStale) { removeStateFileBestEffort(statePath) };
+                NotRunning
+            },
+            Some(st) -> if (normalizeProfilePath(st.profileDir) != normProf) {
+                // State file belongs to a different profile directory; leave it untouched.
+                NotRunning
+            } else if (!isPidAlive(st.pid)) {
+                if (cleanupStale) { removeStateFileBestEffort(statePath) };
+                NotRunning
+            } else match readProcessCommandLine(st.pid) {
+                Some(cmdline) if (isChromeProfileCommand(cmdline, profDir)) -> {
+                    let cdpUrl = "http://127.0.0.1:" + intToStr(st.port);
+                    if (probeCdpVersion(cdpUrl, 1500)) {
+                        Reattached(ManagedChromeProc {
+                            child: None,
+                            pid: st.pid,
+                            cdpPort: st.port,
+                            cdpUrl: cdpUrl,
+                            profileDir: profDir,
+                            headless: st.headless,
+                            statePath: statePath,
+                            startedAtMs: st.startedAtMs,
+                        })
+                    } else {
+                        ConflictErr(
+                            "managed Chrome (pid " + intToStr(st.pid) + ") is running for profile `"
+                            + profDir + "` but CDP endpoint " + cdpUrl
+                            + " is unreachable; stop it before relaunching"
+                        )
+                    }
+                },
+                _ -> {
+                    // PID was recycled by an unrelated process; drop expired state file.
+                    if (cleanupStale) { removeStateFileBestEffort(statePath) };
+                    NotRunning
+                },
+            },
+        },
+    };
+
+    match stateOutcome {
+        Reattached(p) -> Reattached(p),
+        ConflictErr(e) -> ConflictErr(e),
+        NotRunning -> {
+            // Step 2: Fallback inspection of `<profileDir>/SingletonLock` (missing state / legacy orphan).
+            match readSingletonLockTarget(profDir) {
+                None -> NotRunning,
+                Some(target) -> match parseSingletonLockPid(target) {
+                    None -> NotRunning,
+                    Some(lockPid) -> if (!isPidAlive(lockPid)) {
+                        if (cleanupStale) {
+                            let _ = cleanupStaleSingletonLocks(profDir);
+                            ()
+                        };
+                        NotRunning
+                    } else match readProcessCommandLine(lockPid) {
+                        Some(cmdline) if (isChromeProfileCommand(cmdline, profDir)) ->
+                            match parseRemoteDebuggingPort(cmdline) {
+                                Some(port) -> {
+                                    let cdpUrl = "http://127.0.0.1:" + intToStr(port);
+                                    if (probeCdpVersion(cdpUrl, 1500)) {
+                                        let proc = ManagedChromeProc {
+                                            child: None,
+                                            pid: lockPid,
+                                            cdpPort: port,
+                                            cdpUrl: cdpUrl,
+                                            profileDir: profDir,
+                                            headless: cfg.browser.headless,
+                                            statePath: statePath,
+                                            startedAtMs: nowMs(),
+                                        };
+                                        let _ = persistManagedChromeState(proc);
+                                        Reattached(proc)
+                                    } else {
+                                        ConflictErr(
+                                            "existing managed Chrome (pid " + intToStr(lockPid)
+                                            + ") holds profile lock `" + profDir + "` but CDP endpoint "
+                                            + cdpUrl + " is unreachable; stop it before relaunching"
+                                        )
+                                    }
+                                },
+                                None -> ConflictErr(
+                                    "existing Chrome (pid " + intToStr(lockPid)
+                                    + ") holds profile lock `" + profDir
+                                    + "` without an active `--remote-debugging-port`; close it first"
+                                ),
+                            },
+                        _ -> {
+                            // Recycled PID / unrelated process — safe to unlink stale lock symlinks.
+                            if (cleanupStale) {
+                                let _ = cleanupStaleSingletonLocks(profDir);
+                                ()
+                            };
+                            NotRunning
+                        },
+                    },
+                },
+            }
+        },
+    }
 }
 
 /// Auto-discover an installed Chrome/Chromium/Brave binary (honoring `[browser] chrome_bin` / `LOOM_CHROME_BIN`).
@@ -122,48 +606,71 @@ def allocateLoopbackPort(): Result Int String = {
 }
 
 def isManagedProcAlive(proc: ManagedChromeProc): Bool =
-    match childWaitTimeout(proc.child, 0) {
-        Ok(None) -> true,
-        _ -> false,
+    match proc.child {
+        Some(child) -> match childWaitTimeout(child, 0) {
+            Ok(None) -> true,
+            _ -> false,
+        },
+        None -> isPidAlive(proc.pid),
     }
 
-/// Return the active `BrowserConfig`: if Loom currently owns a live managed Chrome instance,
-/// overrides `cdpUrl` with its loopback CDP endpoint so Phase 3 `browser_fill_secret` and
-/// Phase 4 Screencast share the exact same browser seamlessly.
+/// Return the active `BrowserConfig`: if Loom owns a live managed Chrome instance (or can reattach
+/// to a persisted / `SingletonLock` managed Chrome after a `loomd` restart/hot-reload), overrides
+/// `cdpUrl` with its loopback CDP endpoint so `browser_fill_secret`, Screencast, and cookies share
+/// the exact same browser seamlessly.
 pub def effectiveBrowserConfig(cfg: LoomConfig): BrowserConfig = {
-    let cur = mvarTake(managedChromeBox);
-    match cur {
-        Some(proc) -> if (isManagedProcAlive(proc)) {
-            mvarPut(managedChromeBox, Some(proc));
-            BrowserConfig {
-                ..cfg.browser,
-                cdpUrl: proc.cdpUrl,
-                profileDir: proc.profileDir,
-            }
-        } else {
-            mvarPut(managedChromeBox, None);
-            cfg.browser
-        },
-        None -> {
-            mvarPut(managedChromeBox, None);
-            cfg.browser
-        },
-    }
-}
-
-/// Inspect current browser status (works for both managed Chrome and external user-configured CDP).
-pub def getBrowserStatus(cfg: LoomConfig): BrowserStatusInfo = {
     let profDir = resolveManagedProfileDir(cfg);
-    let chromeAvail = match findChromeBinary(cfg) { Some(_) -> true, None -> false };
+    let normProf = normalizeProfilePath(profDir);
     let cur = mvarTake(managedChromeBox);
-    let liveManaged = match cur {
-        Some(proc) if (isManagedProcAlive(proc)) -> {
+    let liveOpt = match cur {
+        Some(proc) if (isManagedProcAlive(proc) && normalizeProfilePath(proc.profileDir) == normProf) -> {
             mvarPut(managedChromeBox, Some(proc));
             Some(proc)
         },
+        Some(proc) if (isManagedProcAlive(proc)) -> {
+            mvarPut(managedChromeBox, Some(proc));
+            None
+        },
         _ -> {
             mvarPut(managedChromeBox, None);
+            match probeAndReattachManagedChrome(cfg, false) {
+                Reattached(p) -> Some(storeIfEmpty(p)),
+                _ -> None,
+            }
+        },
+    };
+    match liveOpt {
+        Some(proc) -> BrowserConfig {
+            ..cfg.browser,
+            cdpUrl: proc.cdpUrl,
+            profileDir: proc.profileDir,
+        },
+        None -> cfg.browser,
+    }
+}
+
+/// Inspect current browser status (works for managed Chrome, reattached Chrome after restart,
+/// and external user-configured CDP).
+pub def getBrowserStatus(cfg: LoomConfig): BrowserStatusInfo = {
+    let profDir = resolveManagedProfileDir(cfg);
+    let normProf = normalizeProfilePath(profDir);
+    let chromeAvail = match findChromeBinary(cfg) { Some(_) -> true, None -> false };
+    let cur = mvarTake(managedChromeBox);
+    let liveManaged = match cur {
+        Some(proc) if (isManagedProcAlive(proc) && normalizeProfilePath(proc.profileDir) == normProf) -> {
+            mvarPut(managedChromeBox, Some(proc));
+            Some(proc)
+        },
+        Some(proc) if (isManagedProcAlive(proc)) -> {
+            mvarPut(managedChromeBox, Some(proc));
             None
+        },
+        _ -> {
+            mvarPut(managedChromeBox, None);
+            match probeAndReattachManagedChrome(cfg, false) {
+                Reattached(p) -> Some(storeIfEmpty(p)),
+                _ -> None,
+            }
         },
     };
     match liveManaged {
@@ -223,42 +730,50 @@ pub def getBrowserStatus(cfg: LoomConfig): BrowserStatusInfo = {
     }
 }
 
-/// Start the managed persistent Chrome profile on demand (or reuse if already running / external CDP live).
+/// Start the managed persistent Chrome profile on demand, reattaching to an existing live managed
+/// instance from persisted state / `SingletonLock` after a `loomd` restart whenever possible.
 pub def startManagedBrowser(cfg: LoomConfig, initialUrlRaw: String): Result BrowserStatusInfo String = {
+    let profDir = resolveManagedProfileDir(cfg);
+    let normProf = normalizeProfilePath(profDir);
+    let statePath = resolveManagedStatePath(cfg);
+
     let cur = mvarTake(managedChromeBox);
-    match cur {
-        Some(proc) if (isManagedProcAlive(proc)) -> {
+    let memHit = match cur {
+        Some(proc) if (isManagedProcAlive(proc) && normalizeProfilePath(proc.profileDir) == normProf) -> {
             mvarPut(managedChromeBox, Some(proc));
-            Ok(getBrowserStatus(cfg))
+            true
         },
         _ -> {
-            // If an external CDP endpoint is already alive and responding (e.g. user's existing Chrome or test CDP),
-            // do not spawn a duplicate managed browser unless explicitly requested.
-            let extUrl = strTrim(cfg.browser.cdpUrl);
-            let extReachable = extUrl != ""
-                && strStartsWith(toLowerAscii(extUrl), "http://")
-                && match cdpListTargets(extUrl, 800, cfg.browser.allowRemoteCdp) { Ok(_) -> true, Err(_) -> false };
-            if (extReachable) {
-                mvarPut(managedChromeBox, None);
+            mvarPut(managedChromeBox, None);
+            false
+        },
+    };
+    if (memHit) {
+        Ok(getBrowserStatus(cfg))
+    } else {
+        // Attempt to reattach to a surviving managed Chrome (or clean up dead state & singleton locks).
+        match probeAndReattachManagedChrome(cfg, true) {
+            Reattached(proc) -> {
+                let _ = storeIfEmpty(proc);
                 Ok(getBrowserStatus(cfg))
-            } else {
-                match findChromeBinary(cfg) {
-                    None -> {
-                        mvarPut(managedChromeBox, None);
-                        Err("Chrome/Chromium binary not found; install Google Chrome or configure `[browser] chrome_bin` / `cdp_url` in loom.toml")
-                    },
-                    Some(chromeBin) -> {
-                        let profDir = resolveManagedProfileDir(cfg);
-                        match mkdirAll(profDir) {
-                            Err(e) -> {
-                                mvarPut(managedChromeBox, None);
-                                Err("failed to create managed browser profile dir `" + profDir + "`: " + e)
-                            },
+            },
+            ConflictErr(msg) -> Err(msg),
+            NotRunning -> {
+                // If an external CDP endpoint is already alive and responding (e.g. user's existing Chrome or test CDP),
+                // do not spawn a duplicate managed browser unless explicitly requested.
+                let extUrl = strTrim(cfg.browser.cdpUrl);
+                let extReachable = extUrl != ""
+                    && strStartsWith(toLowerAscii(extUrl), "http://")
+                    && match cdpListTargets(extUrl, 800, cfg.browser.allowRemoteCdp) { Ok(_) -> true, Err(_) -> false };
+                if (extReachable) {
+                    Ok(getBrowserStatus(cfg))
+                } else {
+                    match findChromeBinary(cfg) {
+                        None -> Err("Chrome/Chromium binary not found; install Google Chrome or configure `[browser] chrome_bin` / `cdp_url` in loom.toml"),
+                        Some(chromeBin) -> match mkdirAll(profDir) {
+                            Err(e) -> Err("failed to create managed browser profile dir `" + profDir + "`: " + e),
                             Ok(_) -> match allocateLoopbackPort() {
-                                Err(e) -> {
-                                    mvarPut(managedChromeBox, None);
-                                    Err(e)
-                                },
+                                Err(e) -> Err(e),
                                 Ok(port) -> {
                                     let cdpUrl = "http://127.0.0.1:" + intToStr(port);
                                     let initUrl = {
@@ -286,18 +801,17 @@ pub def startManagedBrowser(cfg: LoomConfig, initialUrlRaw: String): Result Brow
                                     // Strip Sidra thread vars AND all host Vault secrets (`BW_SESSION`, key env vars)!
                                     let safeCmd = stripChildEnvVars(stripSidraThreadEnv(rawCmd), sensitiveVaultEnvVars(cfg.vault));
                                     match procSpawn(safeCmd) {
-                                        Err(e) -> {
-                                            mvarPut(managedChromeBox, None);
-                                            Err("failed to spawn managed Chrome: " + e)
-                                        },
+                                        Err(e) -> Err("failed to spawn managed Chrome: " + e),
                                         Ok(child) -> {
                                             let proc = ManagedChromeProc {
-                                                child: child,
+                                                child: Some(child),
                                                 pid: childPid(child),
                                                 cdpPort: port,
                                                 cdpUrl: cdpUrl,
                                                 profileDir: profDir,
                                                 headless: cfg.browser.headless,
+                                                statePath: statePath,
+                                                startedAtMs: nowMs(),
                                             };
                                             // Wait up to 8s for Chrome DevTools HTTP endpoint to come online.
                                             let deadline = monotonicMs() + 8000;
@@ -309,24 +823,70 @@ pub def startManagedBrowser(cfg: LoomConfig, initialUrlRaw: String): Result Brow
                                                 }
                                             };
                                             if (@ready) {
-                                                mvarPut(managedChromeBox, Some(proc));
+                                                let _ = persistManagedChromeState(proc);
+                                                let _ = storeIfEmpty(proc);
                                                 Ok(getBrowserStatus(cfg))
                                             } else {
                                                 let _ = childSignal(child, SigKill);
                                                 let _ = childWaitTimeout(child, 1000);
-                                                mvarPut(managedChromeBox, None);
+                                                removeStateFileBestEffort(statePath);
+                                                let _ = cleanupStaleSingletonLocks(profDir);
                                                 Err("managed Chrome did not expose CDP target on " + cdpUrl + " within 8s")
                                             }
                                         },
                                     }
                                 },
                             },
-                        }
-                    },
+                        },
+                    }
                 }
+            },
+        }
+    }
+}
+
+def terminateManagedProc(proc: ManagedChromeProc): Bool = {
+    let stopped = match proc.child {
+        Some(child) -> {
+            let _ = childSignal(child, SigTerm);
+            match childWaitTimeout(child, 2500) {
+                Ok(Some(_)) -> (),
+                _ -> {
+                    let _ = childSignal(child, SigKill);
+                    let _ = childWaitTimeout(child, 1000);
+                    ()
+                },
+            };
+            true
+        },
+        None -> {
+            // Reattached process: double-check command line matches exact `profileDir` before signalling
+            // so a recycled PID can never be killed accidentally.
+            if (!isPidAlive(proc.pid)) {
+                false
+            } else match readProcessCommandLine(proc.pid) {
+                Some(cmdline) if (isChromeProfileCommand(cmdline, proc.profileDir)) -> {
+                    let _ = c_browser_kill(intToI32(proc.pid), 15i32); // SIGTERM
+                    let deadline = monotonicMs() + 2500;
+                    while (isPidAlive(proc.pid) && monotonicMs() < deadline) {
+                        sleepMs(50)
+                    };
+                    if (isPidAlive(proc.pid)) {
+                        let _ = c_browser_kill(intToI32(proc.pid), 9i32); // SIGKILL
+                        let killDeadline = monotonicMs() + 1000;
+                        while (isPidAlive(proc.pid) && monotonicMs() < killDeadline) {
+                            sleepMs(50)
+                        }
+                    };
+                    true
+                },
+                _ -> false,
             }
         },
-    }
+    };
+    removeStateFileBestEffort(proc.statePath);
+    let _ = cleanupStaleSingletonLocks(proc.profileDir);
+    stopped
 }
 
 /// Gracefully stop the Loom-managed Chrome process (returns `true` if a managed instance was stopped).
@@ -335,17 +895,23 @@ pub def stopManagedBrowser(): Bool = {
     mvarPut(managedChromeBox, None);
     match cur {
         None -> false,
-        Some(proc) -> {
-            let _ = childSignal(proc.child, SigTerm);
-            match childWaitTimeout(proc.child, 2500) {
-                Ok(Some(_)) -> (),
-                _ -> {
-                    let _ = childSignal(proc.child, SigKill);
-                    let _ = childWaitTimeout(proc.child, 1000);
-                    ()
-                },
-            };
-            true
+        Some(proc) -> terminateManagedProc(proc),
+    }
+}
+
+/// Gracefully stop the Loom-managed Chrome process for `cfg` — including instances reattached from
+/// persisted state / `SingletonLock` immediately after a `loomd` restart.
+pub def stopManagedBrowserForConfig(cfg: LoomConfig): Bool = {
+    let cur = mvarTake(managedChromeBox);
+    mvarPut(managedChromeBox, None);
+    match cur {
+        Some(proc) -> terminateManagedProc(proc),
+        None -> match probeAndReattachManagedChrome(cfg, true) {
+            Reattached(proc) -> terminateManagedProc(proc),
+            _ -> {
+                removeStateFileBestEffort(resolveManagedStatePath(cfg));
+                false
+            },
         },
     }
 }
