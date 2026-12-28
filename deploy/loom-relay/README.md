@@ -70,11 +70,22 @@ relay_secret = "<shared-secret-matching-/etc/loom-relay/ticket.secret>"
 relay_max_transfer_bytes = 5242880 # applied on public relay; waived on self-hosted relay
 ```
 
-## 4. Four Hard Cost Gates
+## 4. Hard Cost & Anti-Abuse Gates
+
+All per-account (`ownerId`) and per-IP (`clientIp`) anti-abuse limits exempt `TierOwner` tickets and automatically evict idle token buckets after 10 minutes of inactivity.
 
 | Gate | Default | Flag / Env |
 | --- | --- | --- |
 | Per-node token bucket rate limit | `1 MiB/s` (2 MiB burst) | `--rate-limit-bps` / `LOOM_RELAY_RATE_LIMIT_BPS` |
+| Per-account rate limit (non-owner) | `200 KiB/s` | `--account-rate-kib` / `LOOM_RELAY_ACCOUNT_RATE_KIB` |
+| Per-account burst bucket (non-owner) | `2048 KiB` (`2 MiB`) | `--account-burst-kib` / `LOOM_RELAY_ACCOUNT_BURST_KIB` |
+| Per-account concurrent sessions (non-owner) | `8` | `--max-account-sessions` / `LOOM_RELAY_MAX_ACCOUNT_SESSIONS` |
+| Per-IP rate limit (non-owner) | `400 KiB/s` | `--ip-rate-kib` / `LOOM_RELAY_IP_RATE_KIB` |
+| Per-IP burst bucket (non-owner) | `4096 KiB` (`4 MiB`) | `--ip-burst-kib` / `LOOM_RELAY_IP_BURST_KIB` |
+| Per-IP concurrent connections (non-owner) | `16` | `--max-ip-conns` / `LOOM_RELAY_MAX_IP_CONNS` |
+| Trust proxy headers (`X-Real-IP` / `X-Forwarded-For`) | loopback peers only (`false`) | `--trust-proxy-headers` / `LOOM_RELAY_TRUST_PROXY_HEADERS` |
 | Idle eviction (no business frames) | `300s` (5 min) | `--idle-timeout-sec` / `LOOM_RELAY_IDLE_TIMEOUT_SEC` |
 | Single-frame size cap | `65536` (64 KiB) | `--max-frame-bytes` / `LOOM_RELAY_MAX_FRAME_BYTES` |
 | Monthly global traffic breaker | `500 GiB` (80% warn / 95% cutoff, keeps `owner` tier) | `--monthly-cap-gb`, `--warn-pct`, `--cutoff-pct`, `--state-file` |
+
+> **Proxy header trust:** `X-Real-IP` (preferred) and the rightmost valid IP in `X-Forwarded-For` are trusted only when the listener/peer is loopback (`127.0.0.1` / `::1`) or `--trust-proxy-headers` is explicitly enabled. Direct non-loopback connections ignore client-supplied proxy headers.

@@ -41,9 +41,11 @@ use ticket.{
     verifyPairProof, verifyPairProofValue, verifyStandbyAuth, verifyTicket,
 }
 use limiter.{
-    MonthlyQuotaTracker, NodeRateLimiter, RateAllowed, RatePace, RateRejected, RelayLimits,
-    defaultRelayLimits, monthlyQuotaStatus, monthlyUsagePct, newMonthlyQuotaTracker,
-    newNodeRateLimiter, nodeLimiterTryConsume, quotaStatusStr, shortLogSid, shouldEvictIdle,
+    KeyConnCounter, MonthlyQuotaTracker, NodeRateLimiter, RateAllowed, RatePace, RateRejected,
+    RelayLimits, defaultRelayLimits, isAntiAbuseExemptTier, isLoopbackIp, keyConnRelease,
+    keyConnTryAcquire, monthlyQuotaStatus, monthlyUsagePct, newKeyConnCounter,
+    newMonthlyQuotaTracker, newNodeRateLimiter, nodeLimiterBucketCount, nodeLimiterPrune,
+    nodeLimiterTryConsume, quotaStatusStr, resolveClientIp, shortLogSid, shouldEvictIdle,
     trackerAdmitSession, trackerChargeBytes, trackerSnapshot, utcMonthKeyFromSec, utcTimestampIso,
 }
 use ws_frame.{
@@ -93,6 +95,8 @@ data PendingSlot {
     peerBox: MVar (Option RelayWs),
     paired: AtomicInt,
     cancelled: AtomicInt,
+    sessionDone: AtomicInt,
+    peerClientIp: MVar String,
 }
 
 data StandbyNode {
@@ -124,6 +128,10 @@ data RelayMetrics {
     forwardedBytes: AtomicInt,
     rejectedAuth: AtomicInt,
     rejectedRate: AtomicInt,
+    rejectedAccountRate: AtomicInt,
+    rejectedIpRate: AtomicInt,
+    rejectedAccountConns: AtomicInt,
+    rejectedIpConns: AtomicInt,
     rejectedQuota: AtomicInt,
     rejectedFrame: AtomicInt,
     evictedIdle: AtomicInt,
@@ -137,6 +145,10 @@ data RelayEngine {
     standby: MVar (List StandbyNode),
     directPending: MVar (List DirectDialSlot),
     limiter: NodeRateLimiter,
+    accountLimiter: NodeRateLimiter,
+    ipLimiter: NodeRateLimiter,
+    accountSessions: KeyConnCounter,
+    ipConns: KeyConnCounter,
     quota: MonthlyQuotaTracker,
     metrics: RelayMetrics,
 }
@@ -193,6 +205,12 @@ def buildHealthJson(eng: RelayEngine): String = {
         ("quota_status", VStr(quotaStatusStr(monthlyQuotaStatus(q)))),
         ("rejected_auth", VInt(atomicLoad(eng.metrics.rejectedAuth))),
         ("rejected_rate", VInt(atomicLoad(eng.metrics.rejectedRate))),
+        ("rejected_account_rate", VInt(atomicLoad(eng.metrics.rejectedAccountRate))),
+        ("rejected_ip_rate", VInt(atomicLoad(eng.metrics.rejectedIpRate))),
+        ("rejected_account_conns", VInt(atomicLoad(eng.metrics.rejectedAccountConns))),
+        ("rejected_ip_conns", VInt(atomicLoad(eng.metrics.rejectedIpConns))),
+        ("account_buckets", VInt(nodeLimiterBucketCount(eng.accountLimiter))),
+        ("ip_buckets", VInt(nodeLimiterBucketCount(eng.ipLimiter))),
         ("rejected_quota", VInt(atomicLoad(eng.metrics.rejectedQuota))),
         ("rejected_frame", VInt(atomicLoad(eng.metrics.rejectedFrame))),
         ("evicted_idle", VInt(atomicLoad(eng.metrics.evictedIdle))),
@@ -240,6 +258,7 @@ def reapExpiredPending(eng: RelayEngine): Void = {
     mvarPut(eng.pending, @keep);
     for s in @expired {
         atomicStore(s.cancelled, 1);
+        atomicStore(s.sessionDone, 1);
         let _ = mvarTake(s.peerBox);
         mvarPut(s.peerBox, None)
     };
@@ -259,6 +278,34 @@ def reapExpiredPending(eng: RelayEngine): Void = {
     }
 }
 
+/// Consume `bytes` from a token bucket with smooth pacing up to `maxPaceMs`.
+def consumeBucketWithPacing(
+    lim: NodeRateLimiter,
+    key: String,
+    bytes: Int,
+    sessionClosed: AtomicInt,
+    stopped: AtomicInt
+): Bool = {
+    let rateOk = cell true;
+    let attempts = cell 0;
+    let consumed = cell false;
+    while (@rateOk && !@consumed && atomicLoad(sessionClosed) == 0 && atomicLoad(stopped) == 0) {
+        match nodeLimiterTryConsume(lim, key, monotonicMs(), bytes, 1500) {
+            RateAllowed -> consumed <- true,
+            RatePace(waitMs) -> {
+                if (@attempts >= 3) {
+                    rateOk <- false
+                } else {
+                    attempts <- @attempts + 1;
+                    sleepMs(if (waitMs < 1) 1 else waitMs)
+                }
+            },
+            RateRejected -> rateOk <- false,
+        }
+    };
+    @rateOk && @consumed
+}
+
 /// Forward opaque binary frames from `rxWs` to `txWs` without decrypting or inspecting payload.
 /// Ticket expiry is enforced at admission time; active sessions stay alive until idle eviction,
 /// explicit close, or peer disconnect (eliminating forced 8-minute mid-session teardowns).
@@ -267,11 +314,16 @@ def pumpDirection(
     rxWs: RelayWs,
     txWs: RelayWs,
     nodeId: String,
+    ownerId: String,
+    rxClientIp: String,
+    txClientIp: String,
+    tier: TicketTier,
     lastBusinessMs: AtomicInt,
     sessionClosed: AtomicInt
 ): Void = {
     let maxFrame = eng.cfg.limits.maxFrameBytes;
     let idleMs = eng.cfg.limits.idleTimeoutMs;
+    let exempt = isAntiAbuseExemptTier(tier);
     while (atomicLoad(eng.stopped) == 0 && atomicLoad(sessionClosed) == 0) {
         let nowMono = monotonicMs();
         if (shouldEvictIdle(atomicLoad(lastBusinessMs), nowMono, idleMs)) {
@@ -328,31 +380,49 @@ def pumpDirection(
                         atomicStore(sessionClosed, 1);
                         break
                     };
-                    // Gate 1: Per-node token bucket rate limit
-                    let rateOk = cell true;
-                    let attempts = cell 0;
-                    let consumed = cell false;
-                    while (@rateOk && !@consumed && atomicLoad(sessionClosed) == 0 && atomicLoad(eng.stopped) == 0) {
-                        match nodeLimiterTryConsume(eng.limiter, nodeId, monotonicMs(), n, 1500) {
-                            RateAllowed -> consumed <- true,
-                            RatePace(waitMs) -> {
-                                if (@attempts >= 3) {
-                                    rateOk <- false
-                                } else {
-                                    attempts <- @attempts + 1;
-                                    sleepMs(if (waitMs < 1) 1 else waitMs)
-                                }
-                            },
-                            RateRejected -> rateOk <- false,
-                        }
-                    };
-                    if (!@rateOk) {
-                        let _ = atomicAdd(eng.metrics.rejectedRate, 1);
-                        sendErrorAndClose(rxWs, 4029, "RATE_LIMITED", "per-node relay rate limit exceeded");
-                        atomicStore(sessionClosed, 1);
+                    // Gate 1a: Per-node token bucket rate limit
+                    if (!consumeBucketWithPacing(eng.limiter, nodeId, n, sessionClosed, eng.stopped)) {
+                        if (atomicLoad(sessionClosed) == 0 && atomicLoad(eng.stopped) == 0) {
+                            let _ = atomicAdd(eng.metrics.rejectedRate, 1);
+                            sendErrorAndClose(rxWs, 4029, "RATE_LIMITED", "per-node relay rate limit exceeded");
+                            atomicStore(sessionClosed, 1)
+                        };
                         break
                     };
-                    if (!@consumed) break;
+                    // Gate 1b: Per-account (ownerId) token bucket (TierOwner exempt)
+                    if (!exempt && ownerId != "") {
+                        if (!consumeBucketWithPacing(eng.accountLimiter, ownerId, n, sessionClosed, eng.stopped)) {
+                            if (atomicLoad(sessionClosed) == 0 && atomicLoad(eng.stopped) == 0) {
+                                let _ = atomicAdd(eng.metrics.rejectedAccountRate, 1);
+                                sendErrorAndClose(rxWs, 4029, "RATE_LIMITED", "per-account relay rate limit exceeded");
+                                atomicStore(sessionClosed, 1)
+                            };
+                            break
+                        }
+                    };
+                    // Gate 1c: Per-IP token bucket (TierOwner exempt).
+                    // Charge sender IP once; if receiver IP differs, charge it too so neither upload nor download
+                    // from a single IP using many accounts exceeds the IP rate cap.
+                    if (!exempt && rxClientIp != "") {
+                        if (!consumeBucketWithPacing(eng.ipLimiter, rxClientIp, n, sessionClosed, eng.stopped)) {
+                            if (atomicLoad(sessionClosed) == 0 && atomicLoad(eng.stopped) == 0) {
+                                let _ = atomicAdd(eng.metrics.rejectedIpRate, 1);
+                                sendErrorAndClose(rxWs, 4029, "RATE_LIMITED", "per-ip relay rate limit exceeded");
+                                atomicStore(sessionClosed, 1)
+                            };
+                            break
+                        }
+                    };
+                    if (!exempt && txClientIp != "" && txClientIp != rxClientIp) {
+                        if (!consumeBucketWithPacing(eng.ipLimiter, txClientIp, n, sessionClosed, eng.stopped)) {
+                            if (atomicLoad(sessionClosed) == 0 && atomicLoad(eng.stopped) == 0) {
+                                let _ = atomicAdd(eng.metrics.rejectedIpRate, 1);
+                                sendErrorAndClose(rxWs, 4029, "RATE_LIMITED", "per-ip relay rate limit exceeded");
+                                atomicStore(sessionClosed, 1)
+                            };
+                            break
+                        }
+                    };
                     // Gate 4: Monthly global traffic accounting & 80% warning
                     let (fireWarn, qSnap) = trackerChargeBytes(eng.quota, currentMonthKey(), n);
                     if (fireWarn) {
@@ -677,7 +747,7 @@ def handleAuthDirect(eng: RelayEngine, ws: RelayWs, v: Value): Bool = {
                         exp: (nowMs() / 1000) + 86400,
                         relayUrl: "",
                     };
-                    runPairedSession(eng, slot.clientWs, ws, synthetic);
+                    runPairedSession(eng, slot.clientWs, ws, synthetic, "", "");
                     true
                 }
             },
@@ -685,7 +755,7 @@ def handleAuthDirect(eng: RelayEngine, ws: RelayWs, v: Value): Bool = {
     }
 }
 
-def handleAuthAndPair(eng: RelayEngine, ws: RelayWs): Bool = {
+def handleAuthAndPair(eng: RelayEngine, ws: RelayWs, clientIp: String): Bool = {
     let authDeadline = monotonicMs() + 10000;
     let authFrame: Cell (Option String) = cell None;
     let failed = cell false;
@@ -771,7 +841,27 @@ def handleAuthAndPair(eng: RelayEngine, ws: RelayWs): Bool = {
                                         sendErrorAndClose(ws, 4029, "RELAY_BUSY", "relay at max session capacity");
                                         false
                                     } else {
-                                        pairAndRelay(eng, ws, role, ticket)
+                                        let exempt = isAntiAbuseExemptTier(ticket.tier);
+                                        let acctKey = ticket.ownerId + ":" + role;
+                                        if (!exempt && !keyConnTryAcquire(eng.accountSessions, acctKey, eng.cfg.limits.maxAccountSessions)) {
+                                            let _ = atomicAdd(eng.metrics.rejectedAccountConns, 1);
+                                            logRelay("reject code=RATE_LIMITED", ticket.sid, "reason=account_sessions");
+                                            sendErrorAndClose(ws, 4029, "RATE_LIMITED", "per-account concurrent session limit exceeded");
+                                            false
+                                        } else if (!exempt && !keyConnTryAcquire(eng.ipConns, clientIp, eng.cfg.limits.maxIpConns)) {
+                                            if (!exempt) keyConnRelease(eng.accountSessions, acctKey);
+                                            let _ = atomicAdd(eng.metrics.rejectedIpConns, 1);
+                                            logRelay("reject code=RATE_LIMITED", ticket.sid, "reason=ip_conns");
+                                            sendErrorAndClose(ws, 4029, "RATE_LIMITED", "per-ip concurrent connection limit exceeded");
+                                            false
+                                        } else {
+                                            let res = pairAndRelay(eng, ws, role, ticket, clientIp);
+                                            if (!exempt) {
+                                                keyConnRelease(eng.accountSessions, acctKey);
+                                                keyConnRelease(eng.ipConns, clientIp)
+                                            };
+                                            res
+                                        }
                                     }
                                 },
                             }
@@ -783,7 +873,7 @@ def handleAuthAndPair(eng: RelayEngine, ws: RelayWs): Bool = {
     }
 }
 
-def pairAndRelay(eng: RelayEngine, ws: RelayWs, role: String, ticket: RelayTicket): Bool = {
+def pairAndRelay(eng: RelayEngine, ws: RelayWs, role: String, ticket: RelayTicket, clientIp: String): Bool = {
     let opposite = if (role == "src") "dst" else "src";
     let cur = mvarTake(eng.pending);
     let dupSameRole = findMap(cur, (s: PendingSlot) ->
@@ -809,14 +899,17 @@ def pairAndRelay(eng: RelayEngine, ws: RelayWs, role: String, ticket: RelayTicke
                     logRelay("reject code=PAIR_MISMATCH", ticket.sid, "path=pair");
                     sendErrorAndClose(ws, 4003, "PAIR_MISMATCH", "peer pair does not match ticket");
                     atomicStore(slot.cancelled, 1);
+                    atomicStore(slot.sessionDone, 1);
                     let _ = mvarTake(slot.peerBox);
                     mvarPut(slot.peerBox, None);
                     false
                 } else {
+                    let peerIp = mvarRead(slot.peerClientIp);
                     atomicStore(slot.paired, 1);
                     let _ = mvarTake(slot.peerBox);
                     mvarPut(slot.peerBox, Some(ws));
-                    runPairedSession(eng, slot.ws, ws, ticket);
+                    runPairedSession(eng, slot.ws, ws, ticket, peerIp, clientIp);
+                    atomicStore(slot.sessionDone, 1);
                     true
                 }
             },
@@ -832,6 +925,8 @@ def pairAndRelay(eng: RelayEngine, ws: RelayWs, role: String, ticket: RelayTicke
                     peerBox: mvarNew(None),
                     paired: atomicNew(0),
                     cancelled: atomicNew(0),
+                    sessionDone: atomicNew(0),
+                    peerClientIp: mvarNew(clientIp),
                 };
                 mvarPut(eng.pending, Cons(slot, cur));
                 // Wait for peer to join or timeout without reading `ws` concurrently
@@ -850,10 +945,17 @@ def pairAndRelay(eng: RelayEngine, ws: RelayWs, role: String, ticket: RelayTicke
                         sendErrorAndClose(ws, 4004, "PEER_TIMEOUT", "paired peer did not connect in time");
                         false
                     } else {
+                        while (atomicLoad(slot.sessionDone) == 0 && atomicLoad(eng.stopped) == 0) {
+                            sleepMs(20)
+                        };
                         true
                     }
                 } else {
-                    // Peer fiber took ownership of `runPairedSession` and will close both sockets when done.
+                    // Wait until peer fiber completes `runPairedSession` before releasing our
+                    // per-account / per-IP concurrency slot.
+                    while (atomicLoad(slot.sessionDone) == 0 && atomicLoad(eng.stopped) == 0) {
+                        sleepMs(20)
+                    };
                     true
                 }
             },
@@ -861,7 +963,14 @@ def pairAndRelay(eng: RelayEngine, ws: RelayWs, role: String, ticket: RelayTicke
     }
 }
 
-def runPairedSession(eng: RelayEngine, wsA: RelayWs, wsB: RelayWs, ticket: RelayTicket): Void = {
+def runPairedSession(
+    eng: RelayEngine,
+    wsA: RelayWs,
+    wsB: RelayWs,
+    ticket: RelayTicket,
+    clientIpA: String,
+    clientIpB: String
+): Void = {
     let _ = atomicAdd(eng.metrics.activeSessions, 1);
     let _ = atomicAdd(eng.metrics.totalSessions, 1);
     let readyMsg = jsonStringify(VObj([
@@ -878,10 +987,16 @@ def runPairedSession(eng: RelayEngine, wsA: RelayWs, wsB: RelayWs, ticket: Relay
         let sessionClosed = atomicNew(0);
         let bDone = atomicNew(0);
         let _ = spawn(() -> {
-            pumpDirection(eng, wsB, wsA, ticket.dstNodeId, lastBusinessMs, sessionClosed);
+            pumpDirection(
+                eng, wsB, wsA, ticket.dstNodeId, ticket.ownerId,
+                clientIpB, clientIpA, ticket.tier, lastBusinessMs, sessionClosed
+            );
             atomicStore(bDone, 1)
         });
-        pumpDirection(eng, wsA, wsB, ticket.dstNodeId, lastBusinessMs, sessionClosed);
+        pumpDirection(
+            eng, wsA, wsB, ticket.dstNodeId, ticket.ownerId,
+            clientIpA, clientIpB, ticket.tier, lastBusinessMs, sessionClosed
+        );
         atomicStore(sessionClosed, 1);
         let waitUntil = monotonicMs() + 500;
         while (atomicLoad(bDone) == 0 && monotonicMs() < waitUntil) {
@@ -893,6 +1008,9 @@ def runPairedSession(eng: RelayEngine, wsA: RelayWs, wsB: RelayWs, ticket: Relay
     let _ = atomicAdd(eng.metrics.activeSessions, -1);
     ()
 }
+
+def listenerPeerHint(bindHost: String): String =
+    if (isLoopbackIp(bindHost)) "127.0.0.1" else "direct"
 
 def handleConnection(eng: RelayEngine, ws: RelayWs): Void = {
     let handoffOwned = cell false;
@@ -908,7 +1026,9 @@ def handleConnection(eng: RelayEngine, ws: RelayWs): Void = {
                         Some(u) if (u == "websocket" || u == "WebSocket") ->
                             match relayWsServerCompleteUpgrade(ws, rawHead) {
                                 Ok(()) -> {
-                                    handoffOwned <- handleAuthAndPair(eng, ws)
+                                    let peerHint = listenerPeerHint(eng.cfg.bindHost);
+                                    let clientIp = resolveClientIp(peerHint, rawHead, eng.cfg.limits.trustProxyHeaders);
+                                    handoffOwned <- handleAuthAndPair(eng, ws, clientIp)
                                 },
                                 Err(_) -> writeHttpJson(ws, 400, "Bad Request", "{\"error\":\"upgrade failed\"}"),
                             },
@@ -927,9 +1047,17 @@ def startMetricsAndReaper(eng: RelayEngine): Void = {
     let intervalMs = if (eng.cfg.metricsIntervalSec > 0) eng.cfg.metricsIntervalSec * 1000 else 0;
     let _ = spawn(() -> {
         let lastLog = cell monotonicMs();
+        let lastPrune = cell monotonicMs();
         while (atomicLoad(eng.stopped) == 0) {
             reapExpiredPending(eng);
             let now = monotonicMs();
+            if (now - @lastPrune >= 60000) {
+                lastPrune <- now;
+                let _ = nodeLimiterPrune(eng.limiter, now, 600000);
+                let _ = nodeLimiterPrune(eng.accountLimiter, now, 600000);
+                let _ = nodeLimiterPrune(eng.ipLimiter, now, 600000);
+                ()
+            };
             if (intervalMs > 0 && now - @lastLog >= intervalMs) {
                 lastLog <- now;
                 let q = trackerSnapshot(eng.quota);
@@ -939,6 +1067,10 @@ def startMetricsAndReaper(eng: RelayEngine): Void = {
                     + " monthly_pct=" + intToStr(monthlyUsagePct(q)) + "%"
                     + " evicted_idle=" + intToStr(atomicLoad(eng.metrics.evictedIdle))
                     + " rejected_rate=" + intToStr(atomicLoad(eng.metrics.rejectedRate))
+                    + " rejected_account_rate=" + intToStr(atomicLoad(eng.metrics.rejectedAccountRate))
+                    + " rejected_ip_rate=" + intToStr(atomicLoad(eng.metrics.rejectedIpRate))
+                    + " rejected_account_conns=" + intToStr(atomicLoad(eng.metrics.rejectedAccountConns))
+                    + " rejected_ip_conns=" + intToStr(atomicLoad(eng.metrics.rejectedIpConns))
                     + " rejected_quota=" + intToStr(atomicLoad(eng.metrics.rejectedQuota)))
             };
             sleepMs(250)
@@ -957,6 +1089,10 @@ pub def startRelayServer(cfg: RelayServerConfig): Result RelayServerHandle Strin
         standby: mvarNew(Nil),
         directPending: mvarNew(Nil),
         limiter: newNodeRateLimiter(cfg.limits.rateLimitBps, cfg.limits.burstBytes),
+        accountLimiter: newNodeRateLimiter(cfg.limits.accountRateBps, cfg.limits.accountBurstBytes),
+        ipLimiter: newNodeRateLimiter(cfg.limits.ipRateBps, cfg.limits.ipBurstBytes),
+        accountSessions: newKeyConnCounter(),
+        ipConns: newKeyConnCounter(),
         quota: newMonthlyQuotaTracker(
             cfg.stateFile,
             currentMonthKey(),
@@ -971,6 +1107,10 @@ pub def startRelayServer(cfg: RelayServerConfig): Result RelayServerHandle Strin
             forwardedBytes: atomicNew(0),
             rejectedAuth: atomicNew(0),
             rejectedRate: atomicNew(0),
+            rejectedAccountRate: atomicNew(0),
+            rejectedIpRate: atomicNew(0),
+            rejectedAccountConns: atomicNew(0),
+            rejectedIpConns: atomicNew(0),
             rejectedQuota: atomicNew(0),
             rejectedFrame: atomicNew(0),
             evictedIdle: atomicNew(0),

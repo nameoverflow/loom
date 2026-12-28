@@ -33,10 +33,10 @@ use loom_wire.control_plane.{
     resolveConflictExpectedVersion, ticketFormatValid,
 }
 use loom_relay.ticket.{
-    AlgEd25519, AlgHs256, RelayTicket, TicketVerifier, TierOwner, TierSelfHosted, TierStandard,
-    WhitelistPolicy, defaultTicketVerifier, deriveKeyId, isTicketPubkeyMode, issueWhitelistedTicket,
-    signPairProof, signStandbyAuth, signTicketEd25519, signTicketHs256, ticketAllowsPeer,
-    ticketsMatchPair, verifyPairProof, verifyTicket,
+    AlgEd25519, AlgHs256, RelayTicket, TicketTier, TicketVerifier, TierOwner, TierSelfHosted,
+    TierStandard, WhitelistPolicy, defaultTicketVerifier, deriveKeyId, isTicketPubkeyMode,
+    issueWhitelistedTicket, signPairProof, signStandbyAuth, signTicketEd25519, signTicketHs256,
+    ticketAllowsPeer, ticketsMatchPair, verifyPairProof, verifyTicket,
 }
 use loom_relay.crypto.{
     deriveRelayKeysV2, newRelayCipher, newRelayCipherFromDh, newRelayCipherV2Client,
@@ -44,10 +44,13 @@ use loom_relay.crypto.{
     relaySuiteV1, relaySuiteV2Hybrid,
 }
 use loom_relay.limiter.{
-    MonthlyQuotaState, QuotaCutoff, QuotaOk, QuotaWarning, RateAllowed, RatePace, RateRejected,
-    RelayLimits, defaultRelayLimits, frameExceedsLimit, monthlyQuotaAdmitSession,
-    monthlyQuotaCharge, monthlyQuotaStatus, newMonthlyQuotaState, newNodeRateLimiter,
-    newTokenBucket, nodeLimiterTryConsume, shortLogSid, shouldEvictIdle, tokenBucketConsume, utcMonthKeyFromSec, utcTimestampIso,
+    KeyConnCounter, MonthlyQuotaState, QuotaCutoff, QuotaOk, QuotaWarning, RateAllowed, RatePace,
+    RateRejected, RelayLimits, defaultRelayLimits, frameExceedsLimit, isAntiAbuseExemptTier,
+    isLoopbackIp, isValidIpLiteral, keyConnCount, keyConnRelease, keyConnTryAcquire,
+    monthlyQuotaAdmitSession, monthlyQuotaCharge, monthlyQuotaStatus, newKeyConnCounter,
+    newMonthlyQuotaState, newNodeRateLimiter, newTokenBucket, nodeLimiterBucketCount,
+    nodeLimiterPrune, nodeLimiterTryConsume, resolveClientIp, shortLogSid, shouldEvictIdle,
+    tokenBucketConsume, utcMonthKeyFromSec, utcTimestampIso,
 }
 use loom_relay.routing.{
     ConnPathKind, DialDirectFirst, DialEncryptedRelay, DialFallbackHttps, DialGiveUp,
@@ -62,7 +65,7 @@ use loom_relay.server.{
 }
 use remote.dispatch.{isArtifactThumbPath, isArtifactThumbQuery, isLargeArtifactRequest}
 use loom_relay.ws_frame.{
-    RWsBinary, RWsClose, RWsText, relayWsClose, relayWsConnect, relayWsRecvBounded,
+    RWsBinary, RWsClose, RWsText, RelayWs, relayWsClose, relayWsConnect, relayWsRecvBounded,
     relayWsSendBinary, relayWsSendText,
 }
 use loom_apple.identity.{
@@ -1846,6 +1849,211 @@ def testTicketPubkeyModeBlocksBypassAndAllowsEd25519(): Void = {
     printLn("PASS: ticket-pubkey mode blocks standby/direct_dial/auth_direct/empty-ticket (RELAY_AUTH_REQUIRED) & forwards valid Ed25519 ticket pair")
 }
 
+def testAccountAndIpAntiAbuseRateLimits(): Void = {
+    // 1. Default anti-abuse thresholds match specification
+    let lim = defaultRelayLimits();
+    assert(lim.accountRateBps == 204800);    // 200 KiB/s
+    assert(lim.accountBurstBytes == 2097152); // 2 MiB
+    assert(lim.ipRateBps == 409600);         // 400 KiB/s
+    assert(lim.ipBurstBytes == 4194304);     // 4 MiB
+    assert(lim.maxAccountSessions == 8);
+    assert(lim.maxIpConns == 16);
+    assert(!lim.trustProxyHeaders);
+
+    // 2. Per-account burst passes (<2 MiB), sustained traffic smoothly paces at 200 KiB/s
+    let acctLim = newNodeRateLimiter(lim.accountRateBps, lim.accountBurstBytes);
+    let t0 = 100000;
+    let i = cell 0;
+    while (@i < 32) {
+        assert(nodeLimiterTryConsume(acctLim, "owner_a", t0, 65536, 1500) == RateAllowed);
+        i <- @i + 1
+    };
+    // Next 64 KiB frame after exhausting 2 MiB burst must pace (~320 ms at 200 KiB/s)
+    match nodeLimiterTryConsume(acctLim, "owner_a", t0, 65536, 1500) {
+        RatePace(ms) -> assert(ms >= 300 && ms <= 350),
+        _ -> assert(false),
+    };
+    // After 320 ms refill, 64 KiB passes again (steady state = 200 KiB/s)
+    assert(nodeLimiterTryConsume(acctLim, "owner_a", t0 + 320, 65536, 1500) == RateAllowed);
+
+    // 3. Lazy idle bucket eviction (> 10 minutes) prevents unbounded memory growth
+    assert(nodeLimiterBucketCount(acctLim) == 1);
+    assert(nodeLimiterPrune(acctLim, t0 + 599999, 600000) == 0);
+    assert(nodeLimiterPrune(acctLim, t0 + 601000, 600000) == 1);
+    assert(nodeLimiterBucketCount(acctLim) == 0);
+
+    // 4. Multiple Sybil accounts sharing one IP stack against the 400 KiB/s / 4 MiB IP bucket
+    let ipLim = newNodeRateLimiter(lim.ipRateBps, lim.ipBurstBytes);
+    let sybilLim = newNodeRateLimiter(lim.accountRateBps, lim.accountBurstBytes);
+    let drainAcctFromIp = (acct: String) -> {
+        let j = cell 0;
+        while (@j < 32) {
+            assert(nodeLimiterTryConsume(sybilLim, acct, t0, 65536, 1500) == RateAllowed);
+            assert(nodeLimiterTryConsume(ipLim, "198.51.100.42", t0, 65536, 1500) == RateAllowed);
+            j <- @j + 1
+        }
+    };
+    drainAcctFromIp("sybil_1"); // 2 MiB used from IP
+    drainAcctFromIp("sybil_2"); // 4 MiB used from IP (IP burst exhausted)
+    // A brand-new 3rd account has fresh account tokens, yet MUST be rate-limited by the shared IP bucket!
+    assert(nodeLimiterTryConsume(sybilLim, "sybil_3", t0, 65536, 1500) == RateAllowed);
+    match nodeLimiterTryConsume(ipLim, "198.51.100.42", t0, 65536, 1500) {
+        RatePace(ms) -> assert(ms >= 150 && ms <= 170), // 64 KiB / 400 KiB/s = 160 ms
+        _ -> assert(false),
+    };
+
+    // 5. Anti-spoofing client IP extraction
+    let spoofedHeaders = "GET /v1/relay HTTP/1.1\r\nHost: relay.loomd.dev\r\nX-Forwarded-For: 1.2.3.4, 9.8.7.6\r\nX-Real-IP: 5.6.7.8\r\n\r\n";
+    // Non-loopback direct peer MUST ignore spoofed proxy headers when trustProxyHeaders == false
+    assert(resolveClientIp("203.0.113.9", spoofedHeaders, false) == "203.0.113.9");
+    // Explicit trustProxyHeaders == true trusts X-Real-IP
+    assert(resolveClientIp("203.0.113.9", spoofedHeaders, true) == "5.6.7.8");
+    // Loopback proxy peer trusts X-Real-IP
+    assert(resolveClientIp("127.0.0.1", spoofedHeaders, false) == "5.6.7.8");
+    // IPv4-mapped loopback peer trusts rightmost valid X-Forwarded-For when X-Real-IP absent
+    let xffOnly = "GET /v1/relay HTTP/1.1\r\nX-Forwarded-For: 1.1.1.1, 198.51.100.9\r\n\r\n";
+    assert(resolveClientIp("::ffff:127.0.0.1", xffOnly, false) == "198.51.100.9");
+    assert(isLoopbackIp("::ffff:127.0.0.1"));
+    assert(!isLoopbackIp("203.0.113.9"));
+    assert(!isValidIpLiteral("1.2.3.4\r\nInjected: bad"));
+    // Invalid X-Real-IP falls back safely to X-Forwarded-For then peer IP
+    let badHdr = "GET /v1/relay HTTP/1.1\r\nX-Real-IP: not-an-ip\r\nX-Forwarded-For: garbage\r\n\r\n";
+    assert(resolveClientIp("127.0.0.1", badHdr, false) == "127.0.0.1");
+
+    // 6. TierOwner exemption helper
+    assert(isAntiAbuseExemptTier(TierOwner));
+    assert(!isAntiAbuseExemptTier(TierStandard));
+    assert(!isAntiAbuseExemptTier(TierSelfHosted));
+
+    // 7. KeyConnCounter releases down to zero cleanly (zero leak)
+    let kc = newKeyConnCounter();
+    assert(keyConnTryAcquire(kc, "ip1", 2));
+    assert(keyConnTryAcquire(kc, "ip1", 2));
+    assert(!keyConnTryAcquire(kc, "ip1", 2));
+    assert(keyConnCount(kc, "ip1") == 2);
+    keyConnRelease(kc, "ip1");
+    assert(keyConnTryAcquire(kc, "ip1", 2));
+    keyConnRelease(kc, "ip1");
+    keyConnRelease(kc, "ip1");
+    assert(keyConnCount(kc, "ip1") == 0);
+
+    // 8. Live loopback relay enforces maxIpConns, maxAccountSessions, and exempts TierOwner
+    let nowSec = nowMs() / 1000;
+    let (_, signerPubB64, signerSk) = genTestId("ln1_");
+    let (nodeId, _, _) = genTestId("ln1_");
+    let (devId, _, _) = genTestId("ld1_");
+    let baseLim = defaultRelayLimits();
+    let srvCfg = RelayServerConfig {
+        ..defaultRelayServerConfig(""),
+        bindHost: "127.0.0.1",
+        bindPort: 0,
+        verifier: TicketVerifier {
+            hmacSecret: "",
+            ed25519Pub: signerPubB64,
+            maxTtlSec: 600,
+            allowLoopbackWs: true,
+        },
+        limits: RelayLimits { ..baseLim, maxIpConns: 2, maxAccountSessions: 2 },
+        metricsIntervalSec: 0,
+        pendingTimeoutMs: 4000,
+    };
+    let srv = unwrap(startRelayServer(srvCfg));
+    let port = relayServerPort(srv);
+    let wsUrl = "ws://127.0.0.1:" + intToStr(port) + "/v1/relay";
+    let mintTk = (owner: String, tier: TicketTier, sid: String) ->
+        unwrap(signTicketEd25519(RelayTicket {
+            version: 1, alg: AlgEd25519, srcNodeId: devId, dstNodeId: nodeId,
+            ownerId: owner, sid: sid, jti: genToken22(),
+            tier: tier, exp: nowSec + 300, relayUrl: wsUrl,
+        }, signerSk));
+    let sendAuth = (ws: RelayWs, tk: String) ->
+        unwrap(relayWsSendText(ws, jsonStringify(VObj([
+            ("t", VStr("auth")), ("role", VStr("src")), ("node_id", VStr(devId)), ("ticket", VStr(tk)),
+        ])), true));
+
+    // Open 2 pending standard connections from distinct owners on the same loopback IP (hits maxIpConns=2)
+    let ws1 = unwrap(relayWsConnect(wsUrl, 3000));
+    let ws2 = unwrap(relayWsConnect(wsUrl, 3000));
+    sendAuth(ws1, mintTk("acct_1", TierStandard, genToken22()));
+    sendAuth(ws2, mintTk("acct_2", TierStandard, genToken22()));
+    sleepMs(120);
+
+    // 3rd standard connection from the same IP MUST be rejected with RATE_LIMITED
+    let ws3 = unwrap(relayWsConnect(wsUrl, 3000));
+    sendAuth(ws3, mintTk("acct_3", TierStandard, genToken22()));
+    match unwrap(relayWsRecvBounded(ws3, 4096)) {
+        RWsText(m) -> assert(strContains(m, "RATE_LIMITED")),
+        _ -> assert(false),
+    };
+    relayWsClose(ws3);
+
+    // TierOwner connection from the EXACT same saturated IP MUST be exempted and admitted!
+    let sidOwner = genToken22();
+    let wsOwnerSrc = unwrap(relayWsConnect(wsUrl, 3000));
+    let wsOwnerDst = unwrap(relayWsConnect(wsUrl, 3000));
+    sendAuth(wsOwnerSrc, mintTk("owner_vip", TierOwner, sidOwner));
+    unwrap(relayWsSendText(wsOwnerDst, jsonStringify(VObj([
+        ("t", VStr("auth")), ("role", VStr("dst")), ("node_id", VStr(nodeId)),
+        ("ticket", VStr(unwrap(signTicketEd25519(RelayTicket {
+            version: 1, alg: AlgEd25519, srcNodeId: devId, dstNodeId: nodeId,
+            ownerId: "owner_vip", sid: sidOwner, jti: genToken22(),
+            tier: TierOwner, exp: nowSec + 300, relayUrl: wsUrl,
+        }, signerSk)))),
+    ])), true));
+    match unwrap(relayWsRecvBounded(wsOwnerSrc, 4096)) {
+        RWsText(m) -> assert(strContains(m, "ready")),
+        _ -> assert(false),
+    };
+    match unwrap(relayWsRecvBounded(wsOwnerDst, 4096)) {
+        RWsText(m) -> assert(strContains(m, "ready")),
+        _ -> assert(false),
+    };
+    relayWsClose(wsOwnerSrc);
+    relayWsClose(wsOwnerDst);
+    relayWsClose(ws1);
+    relayWsClose(ws2);
+    stopRelayServer(srv);
+
+    // 9. Live loopback relay enforces maxAccountSessions=1 even across different IPs (via X-Real-IP on loopback)
+    let srvCfg2 = RelayServerConfig {
+        ..defaultRelayServerConfig(""),
+        bindHost: "127.0.0.1",
+        bindPort: 0,
+        verifier: TicketVerifier {
+            hmacSecret: "",
+            ed25519Pub: signerPubB64,
+            maxTtlSec: 600,
+            allowLoopbackWs: true,
+        },
+        limits: RelayLimits { ..baseLim, maxIpConns: 16, maxAccountSessions: 1 },
+        metricsIntervalSec: 0,
+        pendingTimeoutMs: 4000,
+    };
+    let srv2 = unwrap(startRelayServer(srvCfg2));
+    let wsUrl2 = "ws://127.0.0.1:" + intToStr(relayServerPort(srv2)) + "/v1/relay";
+    let a1 = unwrap(relayWsConnect(wsUrl2, 3000));
+    sendAuth(a1, unwrap(signTicketEd25519(RelayTicket {
+        version: 1, alg: AlgEd25519, srcNodeId: devId, dstNodeId: nodeId,
+        ownerId: "acct_same", sid: genToken22(), jti: genToken22(),
+        tier: TierStandard, exp: nowSec + 300, relayUrl: wsUrl2,
+    }, signerSk)));
+    sleepMs(120);
+    let a2 = unwrap(relayWsConnect(wsUrl2, 3000));
+    sendAuth(a2, unwrap(signTicketEd25519(RelayTicket {
+        version: 1, alg: AlgEd25519, srcNodeId: devId, dstNodeId: nodeId,
+        ownerId: "acct_same", sid: genToken22(), jti: genToken22(),
+        tier: TierStandard, exp: nowSec + 300, relayUrl: wsUrl2,
+    }, signerSk)));
+    match unwrap(relayWsRecvBounded(a2, 4096)) {
+        RWsText(m) -> assert(strContains(m, "RATE_LIMITED")),
+        _ -> assert(false),
+    };
+    relayWsClose(a2);
+    relayWsClose(a1);
+    stopRelayServer(srv2);
+    printLn("PASS: account (200 KiB/s, 2 MiB burst, 8 sess) & IP (400 KiB/s, 4 MiB burst, 16 conns) anti-abuse limits, spoofing guard, lazy eviction & TierOwner exemption")
+}
+
 pub def main(): Void = {
     testTicketsAndWhitelist();
     testE2eeCipher();
@@ -1860,5 +2068,6 @@ pub def main(): Void = {
     testPhase2StandbyEvictionZeroSignalingAndMultiRelayRace();
     testFirstTimePairingOverEncryptedRelay();
     testControlPlaneSuppliedTicketAndSsrfE2E();
-    testTicketPubkeyModeBlocksBypassAndAllowsEd25519()
+    testTicketPubkeyModeBlocksBypassAndAllowsEd25519();
+    testAccountAndIpAntiAbuseRateLimits()
 }

@@ -1,14 +1,17 @@
-/// Four Hard Cost Gates for `loom-relay`:
-///   1. Per-node token bucket rate limiter (default 1 MB/s, burst 2 MB)
-///   2. Idle connection eviction (default 5 min without business frames)
-///   3. Single-frame size cap (default 64 KB)
-///   4. Monthly global traffic hard circuit breaker (80% warning / 95% cutoff
+/// Hard Cost & Anti-Abuse Gates for `loom-relay`:
+///   1. Per-node, per-account (`ownerId`), and per-IP (`clientIp`) token bucket rate limiters
+///      with automatic 10-minute lazy idle eviction
+///   2. Per-account concurrent session cap & per-IP concurrent connection cap (`TierOwner` exempt)
+///   3. Idle connection eviction (default 5 min without business frames)
+///   4. Single-frame size cap (default 64 KB)
+///   5. Monthly global traffic hard circuit breaker (80% warning / 95% cutoff
 ///      for standard sessions while preserving whitelisted `owner` sessions)
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.codec.{Value, VBool, VInt, VObj, VStr}
 use std.conc.{MVar, mvarNew, mvarPut, mvarRead, mvarTake}
 use std.control.{findMap}
-use std.list.{listFilter}
-use std.str.{intToStr}
+use std.list.{listFilter, listLen}
+use std.str.{intToStr, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use sys.fs.{fileExists, readFile, writeFileAtomic}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use loom_wire.{valBool, valInt, valStr}
@@ -17,6 +20,13 @@ use ticket.{TicketTier, TierOwner, TierSelfHosted, TierStandard}
 pub data RelayLimits {
     rateLimitBps: Int,
     burstBytes: Int,
+    accountRateBps: Int,
+    accountBurstBytes: Int,
+    ipRateBps: Int,
+    ipBurstBytes: Int,
+    maxAccountSessions: Int,
+    maxIpConns: Int,
+    trustProxyHeaders: Bool,
     idleTimeoutMs: Int,
     maxFrameBytes: Int,
     monthlyCapBytes: Int,
@@ -28,6 +38,13 @@ pub data RelayLimits {
 pub def defaultRelayLimits(): RelayLimits = RelayLimits {
     rateLimitBps: 1048576,          // 1 MiB/s per node
     burstBytes: 2097152,            // 2 MiB burst
+    accountRateBps: 204800,         // 200 KiB/s per account (non-owner)
+    accountBurstBytes: 2097152,     // 2 MiB burst per account
+    ipRateBps: 409600,              // 400 KiB/s per client IP (non-owner)
+    ipBurstBytes: 4194304,          // 4 MiB burst per client IP
+    maxAccountSessions: 8,          // max concurrent sessions per account (non-owner)
+    maxIpConns: 16,                 // max concurrent connections per client IP (non-owner)
+    trustProxyHeaders: false,       // trust X-Real-IP / X-Forwarded-For only on loopback or explicit flag
     idleTimeoutMs: 300000,          // 5 minutes idle without business frames
     maxFrameBytes: 65536,           // 64 KiB single-frame hard cap
     monthlyCapBytes: 536870912000,  // 500 GiB monthly global cap
@@ -129,6 +146,211 @@ pub def nodeLimiterTryConsume(
     });
     mvarPut(lim.buckets, Cons((nodeId, nextSt), pruned));
     decision
+}
+
+/// Lazily evict token-bucket entries idle for at least `maxIdleMs` (default 600000 ms = 10 min).
+/// Returns number of evicted entries.
+pub def nodeLimiterPrune(lim: NodeRateLimiter, nowMs: Int, maxIdleMs: Int): Int = {
+    let ttl = if (maxIdleMs > 0) maxIdleMs else 600000;
+    let cur = mvarTake(lim.buckets);
+    let before = listLen(cur);
+    let kept = listFilter(cur, (item: (String, TokenBucketState)) -> {
+        let (_, st) = item;
+        nowMs - st.lastRefillMs < ttl
+    });
+    let after = listLen(kept);
+    mvarPut(lim.buckets, kept);
+    before - after
+}
+
+pub def nodeLimiterBucketCount(lim: NodeRateLimiter): Int =
+    listLen(mvarRead(lim.buckets))
+
+// ---------------------------------------------------------------------------
+// Per-Key Concurrency Counter (Accounts & Client IPs, Zero Leak on Release)
+// ---------------------------------------------------------------------------
+
+pub data KeyConnCounter {
+    counts: MVar (List (String, Int)),
+}
+
+pub def newKeyConnCounter(): KeyConnCounter = KeyConnCounter {
+    counts: mvarNew(Nil),
+}
+
+pub def keyConnTryAcquire(c: KeyConnCounter, key: String, limit: Int): Bool = {
+    if (limit <= 0) true
+    else {
+        let cur = mvarTake(c.counts);
+        let curN = match findMap(cur, (item: (String, Int)) -> {
+            let (k, n) = item;
+            if (k == key) Some(n) else None
+        }) {
+            Some(n) -> n,
+            None -> 0,
+        };
+        if (curN >= limit) {
+            mvarPut(c.counts, cur);
+            false
+        } else {
+            let rest = listFilter(cur, (item: (String, Int)) -> {
+                let (k, _) = item;
+                k != key
+            });
+            mvarPut(c.counts, Cons((key, curN + 1), rest));
+            true
+        }
+    }
+}
+
+pub def keyConnRelease(c: KeyConnCounter, key: String): Void = {
+    let cur = mvarTake(c.counts);
+    let curN = match findMap(cur, (item: (String, Int)) -> {
+        let (k, n) = item;
+        if (k == key) Some(n) else None
+    }) {
+        Some(n) -> n,
+        None -> 0,
+    };
+    let rest = listFilter(cur, (item: (String, Int)) -> {
+        let (k, _) = item;
+        k != key
+    });
+    if (curN > 1) mvarPut(c.counts, Cons((key, curN - 1), rest))
+    else mvarPut(c.counts, rest)
+}
+
+pub def keyConnCount(c: KeyConnCounter, key: String): Int =
+    match findMap(mvarRead(c.counts), (item: (String, Int)) -> {
+        let (k, n) = item;
+        if (k == key) Some(n) else None
+    }) {
+        Some(n) -> n,
+        None -> 0,
+    }
+
+// ---------------------------------------------------------------------------
+// Safe Client IP Extraction (Anti-Spoofing)
+// ---------------------------------------------------------------------------
+
+def asciiLowerStr(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i);
+        bytesPushByte(b, if (c >= 65 && c <= 90) c + 32 else c);
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+/// Strict syntactic check for IPv4 / IPv6 literals (rejects CRLF, spaces, commas, oversized strings).
+pub def isValidIpLiteral(raw: String): Bool = {
+    let s = strTrim(raw);
+    let n = strLen(s);
+    if (n < 2 || n > 45) false
+    else {
+        let hasDot = cell false;
+        let hasColon = cell false;
+        let ok = cell true;
+        let i = cell 0;
+        while (@ok && @i < n) {
+            let b = strByteAt(s, @i);
+            let isHex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
+            if (b == 46) hasDot <- true
+            else if (b == 58) hasColon <- true
+            else if (!isHex) ok <- false;
+            i <- @i + 1
+        };
+        @ok && (@hasDot || @hasColon)
+    }
+}
+
+/// Normalize IPv4-mapped IPv6 (`::ffff:127.0.0.1` -> `127.0.0.1`) and lowercase hex digits.
+pub def normalizeClientIp(raw: String): String = {
+    let s = asciiLowerStr(strTrim(raw));
+    if (strStartsWith(s, "::ffff:")) {
+        let tail = strSlice(s, 7, strLen(s));
+        if (isValidIpLiteral(tail)) tail else s
+    } else s
+}
+
+/// True when `ip` is a loopback address (`127.x.x.x`, `::1`, or `localhost`).
+pub def isLoopbackIp(raw: String): Bool = {
+    let ip = normalizeClientIp(raw);
+    ip == "::1" || ip == "localhost" || strStartsWith(ip, "127.")
+}
+
+/// Find header value case-insensitively in raw HTTP upgrade header block (excluding request line).
+pub def findHeaderValueCi(rawHeaders: String, targetLower: String): Option String = {
+    let lines = strSplitChar(rawHeaders, '\n');
+    let found = cell None;
+    for rawLine in lines {
+        match @found {
+            Some(_) -> (),
+            None -> {
+                let line = strTrim(rawLine);
+                match strIndexOfByte(line, 58, 0) {
+                    Some(idx) if (idx > 0) -> {
+                        let name = asciiLowerStr(strTrim(strSlice(line, 0, idx)));
+                        if (name == targetLower) {
+                            let val = strTrim(strSlice(line, idx + 1, strLen(line)));
+                            found <- Some(val)
+                        }
+                    },
+                    _ -> (),
+                }
+            },
+        }
+    };
+    @found
+}
+
+def lastValidCsvIp(raw: String): Option String = {
+    let parts = strSplitChar(raw, ',');
+    let picked = cell None;
+    for p in parts {
+        let t = strTrim(p);
+        if (isValidIpLiteral(t)) {
+            picked <- Some(normalizeClientIp(t))
+        }
+    };
+    @picked
+}
+
+/// Safely determine client IP for per-IP rate limiting & connection caps.
+/// - Trusts `X-Real-IP` (or rightmost valid entry in `X-Forwarded-For`) ONLY when
+///   `socketPeerIp` is loopback (`127.0.0.1` / `::1`) OR `trustProxyHeaders == true`.
+/// - On direct non-loopback connections with `trustProxyHeaders == false`, proxy headers
+///   are strictly ignored to defeat client header spoofing.
+pub def resolveClientIp(socketPeerIp: String, rawHeaders: String, trustProxyHeaders: Bool): String = {
+    let peer = if (isValidIpLiteral(socketPeerIp) || strTrim(socketPeerIp) == "localhost") {
+        normalizeClientIp(socketPeerIp)
+    } else {
+        "direct"
+    };
+    let canTrustProxy = trustProxyHeaders || isLoopbackIp(peer);
+    if (!canTrustProxy) {
+        peer
+    } else {
+        match findHeaderValueCi(rawHeaders, "x-real-ip") {
+            Some(v) if (isValidIpLiteral(v)) -> normalizeClientIp(v),
+            _ -> match findHeaderValueCi(rawHeaders, "x-forwarded-for") {
+                Some(xff) -> match lastValidCsvIp(xff) {
+                    Some(ip) -> ip,
+                    None -> peer,
+                },
+                None -> peer,
+            },
+        }
+    }
+}
+
+/// Pure helper: true when a ticket tier is exempt from per-account & per-IP anti-abuse limits.
+pub def isAntiAbuseExemptTier(tier: TicketTier): Bool = match tier {
+    TierOwner -> true,
+    _ -> false,
 }
 
 // ---------------------------------------------------------------------------
