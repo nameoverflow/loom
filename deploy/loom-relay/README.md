@@ -1,6 +1,8 @@
-# `loom-relay` — Pure-Sidra Encrypted Dumb Relay (Phase 1)
+# `loom-relay` — Pure-Sidra Encrypted Dumb Relay
 
-`loom-relay` is a single-binary, zero-external-daemon pure-Sidra WSS relay that forwards end-to-end encrypted (`X25519 + AES-128-GCM`) Loom RPC frames only between short-lived Ticket-authorized node/device pairs.
+`loom-relay` is a single-binary, zero-external-daemon pure-Sidra WSS relay that forwards end-to-end encrypted Loom RPC frames only between short-lived ticket-authorized node/device pairs.
+
+It refuses to start unless configured with either `--ticket-pubkey` (official Ed25519 cloud-ticket mode) or `--ticket-secret` / `--ticket-secret-file` (self-hosted HS256 mode).
 
 ## 1. Build Standalone Single Binary
 
@@ -15,47 +17,48 @@
 Or reuse the built-in subcommand directly from the `loom` binary:
 
 ```sh
-loom relay serve --listen 127.0.0.1:8443 --ticket-secret "$LOOM_RELAY_TICKET_SECRET"
+loom relay serve --listen 127.0.0.1:8443 --ticket-pubkey "$LOOM_RELAY_TICKET_PUBKEY"
 ```
 
-## 2. Configure `signal.loomd.dev` Whitelist (`cf-signal/`)
+## 2. Official `cloud.loomd.dev` Mode (`--ticket-pubkey`, Default)
 
-Set environment variables & secrets in `cf-signal`:
+Official relay discovery and short-lived Ed25519 ticket issuance live in `cloud.loomd.dev` (not in `cf-signal`, which operates as pure free signaling and returns `410 RELAY_TICKETS_MOVED` on legacy ticket endpoints).
 
-```sh
-cd cf-signal
-wrangler secret put RELAY_TICKET_SECRET          # >= 16 bytes shared secret (or RELAY_TICKET_ED25519_KEY)
-```
+When started with `--ticket-pubkey` / `LOOM_RELAY_TICKET_PUBKEY`, `loom-relay` enforces **strict ticket-only forwarding**:
+- Every data connection must present a valid Ed25519 ticket issued by `cloud.loomd.dev` (`t: "auth"` with `lrt1.*`).
+- Ticketless shortcuts (`t: "standby"`, `t: "direct_dial"`, `t: "auth_direct"`) and missing tickets are rejected immediately with WebSocket close `4003` and `code: "RELAY_AUTH_REQUIRED"`.
+- No shared secret is stored on the relay host — only the 32-byte base64url Ed25519 public key.
 
-In `cf-signal/wrangler.toml` (`[vars]`):
-
-```toml
-RELAY_URL = "wss://relay.loomd.dev/v1/relay"
-RELAY_ALLOW_OWNERS = "ln1_your_node_id_here"
-# Optional node -> owner mapping:
-# RELAY_NODE_OWNERS = "ln1_node_a:owner_alice,ln1_node_b:owner_alice"
-```
-
-Non-whitelisted nodes receive `403 RELAY_NOT_WHITELISTED` and stay direct-only (or use their own self-hosted `relay_url`).
-
-## 3. Deploy on Linux VPS (systemd + Caddy / Nginx)
+Deploy on Linux VPS (systemd + Caddy / Nginx):
 
 ```sh
 chmod +x deploy/loom-relay/install.sh
-sudo LOOM_RELAY_TICKET_SECRET="<same-secret-as-cf-signal>" ./deploy/loom-relay/install.sh ./build/loom-relay
+sudo LOOM_RELAY_TICKET_PUBKEY="<base64url-32-byte-ed25519-pubkey-from-cloud.loomd.dev>" \
+  ./deploy/loom-relay/install.sh ./build/loom-relay
 ```
 
-Then place `Caddyfile.example` or `nginx.conf.example` in front for WSS on port 443 (or pass `--listen 0.0.0.0:443 --tls-cert <pem> --tls-key <key>` for native TLS 1.3).
+`install.sh` writes `LOOM_RELAY_TICKET_PUBKEY` and `LOOM_RELAY_AUTH_ARGS=--ticket-pubkey <pubkey>` into `/etc/loom-relay/env`.
 
-Verify `/healthz`:
+Place `Caddyfile.example` or `nginx.conf.example` in front for WSS on port 443 (or pass `--listen 0.0.0.0:443 --tls-cert <pem> --tls-key <key>` for native TLS 1.3), then verify:
 
 ```sh
 curl -s http://127.0.0.1:8443/healthz
 ```
 
-## 4. Self-Hosted Relay in `loom.toml`
+## 3. Self-Hosted Single-Owner Mode (`--ticket-secret`, Accountless)
 
-Users running their own `loom-relay` can bypass the public whitelist and 5 MB public transfer cap in `~/.loom/loom.toml`:
+Users running their own private `loom-relay` do not need a `cloud.loomd.dev` account and bypass the 5 MB public relay transfer cap.
+
+Deploy on Linux VPS:
+
+```sh
+sudo LOOM_RELAY_TICKET_SECRET="<>=16 byte shared secret>" \
+  ./deploy/loom-relay/install.sh ./build/loom-relay
+# Or let install.sh generate a secret at /etc/loom-relay/ticket.secret:
+sudo LOOM_RELAY_SELF_HOSTED=1 ./deploy/loom-relay/install.sh ./build/loom-relay
+```
+
+Configure `~/.loom/loom.toml` on your node:
 
 ```toml
 [remote]
@@ -63,11 +66,11 @@ enabled = true
 signal_url = "wss://signal.loomd.dev/v1/ws"
 relay_enabled = true
 relay_url = "wss://relay.example.org/v1/relay"
-relay_secret = "<shared-secret-matching-your-loom-relay>"
+relay_secret = "<shared-secret-matching-/etc/loom-relay/ticket.secret>"
 relay_max_transfer_bytes = 5242880 # applied on public relay; waived on self-hosted relay
 ```
 
-## 5. Four Hard Cost Gates
+## 4. Four Hard Cost Gates
 
 | Gate | Default | Flag / Env |
 | --- | --- | --- |
