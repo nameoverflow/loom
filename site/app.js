@@ -310,21 +310,47 @@
 
   /* ------------------------------------- ACT 1: Live Bezier Weave Threads */
   var streamCtrl = (function initStreamTheater() {
-    var stage = $('#stream-stage');
+    var split = $('#stream-split');
     var svg = $('#stream-svg');
     var shuttleEl = $('#stream-shuttle');
-    if (!stage || !svg) return null;
+    if (!split || !svg) return null;
 
-    var fromEls = $$('[data-from]', stage);
-    var toEls = $$('[data-to]', stage);
-    var pairs = $$('.chat-pair', stage);
-    var cards = $$('.task-card', stage);
+    var fromEls = $$('[data-from]', split);
+    var toEls = $$('[data-to]', split);
+    var turns = $$('.lui-turn', split);
+    var rows = $$('.lui-live-row', split);
+    var previewSlug = $('#stream-preview-slug');
+    var previewMeta = $('#stream-preview-meta');
+    var previewCmd = $('#stream-preview-cmd');
+    var previewOut = $('#stream-preview-out');
+
+    var taskDetails = [
+      {
+        slug: 'ios-oauth',
+        meta: 'Claude · worktree/ios-oauth',
+        cmd: 'Edit ios/Auth/OAuthSession.swift (+14 -3)',
+        out: 'Guarding nil refreshToken on cold wake; preparing swift test…'
+      },
+      {
+        slug: 'pr-review',
+        meta: 'GPT · reviewing ios-oauth',
+        cmd: 'Inspect diff ios/Auth/OAuthSession.swift:72–96',
+        out: 'Checking cold-wake token expiry and keychain retry backoff…'
+      },
+      {
+        slug: 'game-engine-survey',
+        meta: 'Gemini · #game-engine',
+        cmd: 'Read benchmarks/webgpu_frame_pacing.md',
+        out: 'Comparing Bevy, Fyrox & pure-Sidra wgpu binary size and 120Hz latency…'
+      }
+    ];
+
     var paths = [];
     var activeThread = 0;
     var hoverLocked = false;
-    var patrolT = 0.25;
+    var patrolT = 0.28;
     var patrolDir = 1;
-    var threadColors = ['--blue', '--blue', '--indigo'];
+    var threadColors = ['--lui-dot-active', '--lui-dot-active', '--lui-dot-loop'];
 
     function readColor(varName) {
       return getComputedStyle(root).getPropertyValue(varName).trim() || '#2563EB';
@@ -336,7 +362,7 @@
         paths = [];
         return;
       }
-      var box = stage.getBoundingClientRect();
+      var box = split.getBoundingClientRect();
       if (box.width < 100) return;
 
       svg.setAttribute('viewBox', '0 0 ' + box.width.toFixed(1) + ' ' + box.height.toFixed(1));
@@ -344,34 +370,62 @@
       svg.innerHTML = '';
       paths = [];
 
+      var gutterEl = $('.stream-gutter', split);
+      var gRect = gutterEl ? gutterEl.getBoundingClientRect() : null;
+      var gLeft = gRect ? (gRect.left - box.left) : (box.width * 0.56);
+      var gRight = gRect ? (gRect.right - box.left) : (gLeft + 68);
+
       for (var i = 0; i < Math.min(fromEls.length, toEls.length); i++) {
         var r1 = fromEls[i].getBoundingClientRect();
         var r2 = toEls[i].getBoundingClientRect();
-        var x1 = r1.right - box.left;
+        var x1 = r1.right - box.left + 2;
         var y1 = r1.top + r1.height * 0.5 - box.top;
-        var x2 = r2.left - box.left;
-        var y2 = r2.top + r2.height * 0.5 - box.top;
-        var dx = Math.max(42, (x2 - x1) * 0.48);
+        var x2 = r2.left - box.left + 6;
+        var y2 = r2.top + 16 - box.top;
+        // Lead straight horizontally out of the task pill to the weave gutter, then curve cleanly
+        // inside the gutter so threads NEVER cross over user bubbles or chat text.
+        var leadX = Math.max(x1 + 10, gLeft - 2);
+        var bend = Math.max(24, (gRight - leadX) * 0.52);
         var d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) +
-          ' C ' + (x1 + dx).toFixed(1) + ' ' + y1.toFixed(1) + ', ' +
-          (x2 - dx).toFixed(1) + ' ' + y2.toFixed(1) + ', ' +
+          ' L ' + leadX.toFixed(1) + ' ' + y1.toFixed(1) +
+          ' C ' + (leadX + bend).toFixed(1) + ' ' + y1.toFixed(1) + ', ' +
+          (x2 - bend).toFixed(1) + ' ' + y2.toFixed(1) + ', ' +
           x2.toFixed(1) + ' ' + y2.toFixed(1);
 
-        var col = readColor(threadColors[i] || '--blue');
+        var col = readColor(threadColors[i] || '--lui-dot-active');
         var p = document.createElementNS(ns, 'path');
         p.setAttribute('d', d);
         p.setAttribute('class', 'weave-path');
         p.setAttribute('stroke', col);
-        p.style.opacity = (i === activeThread) ? '1' : '0.68';
-        p.style.strokeWidth = (i === activeThread) ? '3' : '2.3';
+        p.style.opacity = (i === activeThread) ? '0.92' : '0.32';
+        p.style.strokeWidth = (i === activeThread) ? '2.1' : '1.4';
 
         var dash = document.createElementNS(ns, 'path');
         dash.setAttribute('d', d);
         dash.setAttribute('class', 'weave-path-dash');
+        dash.style.opacity = (i === activeThread) ? '0.76' : '0.24';
+
+        var portA = document.createElementNS(ns, 'circle');
+        portA.setAttribute('cx', x1.toFixed(1));
+        portA.setAttribute('cy', y1.toFixed(1));
+        portA.setAttribute('r', '2.5');
+        portA.setAttribute('fill', readColor('--lui-canvas'));
+        portA.setAttribute('stroke', col);
+        portA.setAttribute('stroke-width', '1.6');
+
+        var portB = document.createElementNS(ns, 'circle');
+        portB.setAttribute('cx', x2.toFixed(1));
+        portB.setAttribute('cy', y2.toFixed(1));
+        portB.setAttribute('r', '2.5');
+        portB.setAttribute('fill', readColor('--lui-canvas'));
+        portB.setAttribute('stroke', col);
+        portB.setAttribute('stroke-width', '1.6');
 
         svg.appendChild(p);
         svg.appendChild(dash);
-        paths.push(p);
+        svg.appendChild(portA);
+        svg.appendChild(portB);
+        paths.push({ main: p, dash: dash });
       }
       positionShuttle(patrolT);
     }
@@ -379,39 +433,52 @@
     function setActiveThread(idx, lock) {
       activeThread = clamp(idx, 0, Math.max(0, fromEls.length - 1));
       hoverLocked = !!lock;
-      pairs.forEach(function (el, i) { el.classList.toggle('is-active', i === activeThread); });
-      cards.forEach(function (el, i) { el.classList.toggle('is-active', i === activeThread); });
-      paths.forEach(function (p, i) {
-        p.style.opacity = (i === activeThread) ? '1' : '0.52';
-        p.style.strokeWidth = (i === activeThread) ? '3.2' : '2.2';
+      turns.forEach(function (el, i) { el.classList.toggle('is-active', i === activeThread); });
+      fromEls.forEach(function (el, i) { el.classList.toggle('is-active', i === activeThread); });
+      rows.forEach(function (el, i) { el.classList.toggle('is-active', i === activeThread); });
+      paths.forEach(function (entry, i) {
+        entry.main.style.opacity = (i === activeThread) ? '0.92' : '0.3';
+        entry.main.style.strokeWidth = (i === activeThread) ? '2.1' : '1.4';
+        entry.dash.style.opacity = (i === activeThread) ? '0.76' : '0.22';
       });
+      var info = taskDetails[activeThread];
+      if (info) {
+        if (previewSlug) previewSlug.textContent = info.slug;
+        if (previewMeta) previewMeta.textContent = info.meta;
+        if (previewCmd) previewCmd.textContent = info.cmd;
+        if (previewOut) previewOut.textContent = info.out;
+      }
     }
 
     function positionShuttle(t) {
       if (!shuttleEl || !paths[activeThread]) return;
-      var p = paths[activeThread];
+      var p = paths[activeThread].main;
       var len = p.getTotalLength();
       if (!len) return;
-      var pt = p.getPointAtLength(len * clamp(t, 0.08, 0.92));
-      var ptAhead = p.getPointAtLength(len * clamp(t + 0.02, 0.08, 0.96));
+      var pt = p.getPointAtLength(len * clamp(t, 0.14, 0.86));
+      var ptAhead = p.getPointAtLength(len * clamp(t + 0.025, 0.14, 0.92));
       var angle = Math.atan2(ptAhead.y - pt.y, ptAhead.x - pt.x) * (180 / Math.PI);
-      angle = clamp(angle, -24, 24);
+      angle = clamp(angle, -20, 20);
       shuttleEl.style.transform =
-        'translate(' + (pt.x - 22).toFixed(1) + 'px,' + (pt.y - 24).toFixed(1) + 'px) rotate(' + angle.toFixed(1) + 'deg)';
+        'translate(' + (pt.x - 19).toFixed(1) + 'px,' + (pt.y - 19).toFixed(1) + 'px) rotate(' + angle.toFixed(1) + 'deg)';
     }
 
-    pairs.forEach(function (el, i) {
+    turns.forEach(function (el, i) {
+      el.addEventListener('mouseenter', function () { setActiveThread(i, true); });
+    });
+    fromEls.forEach(function (el, i) {
+      el.addEventListener('click', function () { setActiveThread(i, true); });
+      el.addEventListener('focus', function () { setActiveThread(i, true); });
+    });
+    rows.forEach(function (el, i) {
       el.addEventListener('mouseenter', function () { setActiveThread(i, true); });
       el.addEventListener('click', function () { setActiveThread(i, true); });
+      el.addEventListener('focus', function () { setActiveThread(i, true); });
     });
-    cards.forEach(function (el, i) {
-      el.addEventListener('mouseenter', function () { setActiveThread(i, true); });
-      el.addEventListener('click', function () { setActiveThread(i, true); });
-    });
-    stage.addEventListener('mouseleave', function () { hoverLocked = false; });
+    split.addEventListener('mouseleave', function () { hoverLocked = false; });
 
     if ('ResizeObserver' in window) {
-      new ResizeObserver(layoutThreads).observe(stage);
+      new ResizeObserver(layoutThreads).observe(split);
     } else {
       window.addEventListener('resize', layoutThreads);
     }
@@ -425,14 +492,14 @@
     return {
       tick: function (dt) {
         if (reduced || !paths.length || window.innerWidth <= 860) return;
-        var rect = stage.getBoundingClientRect();
+        var rect = split.getBoundingClientRect();
         if (rect.bottom < 0 || rect.top > window.innerHeight) return;
         patrolT += patrolDir * dt * 0.34;
-        if (patrolT >= 0.88) {
-          patrolT = 0.88;
+        if (patrolT >= 0.84) {
+          patrolT = 0.84;
           patrolDir = -1;
-        } else if (patrolT <= 0.14) {
-          patrolT = 0.14;
+        } else if (patrolT <= 0.18) {
+          patrolT = 0.18;
           patrolDir = 1;
           if (!hoverLocked) {
             setActiveThread((activeThread + 1) % paths.length, false);
@@ -443,83 +510,119 @@
     };
   })();
 
-  /* ------------------------------------ ACT 2: Autonomous Ping-Pong Loop */
+  /* ------------------------------------ ACT 2: Autonomous Review Loop */
   var pingPongCtrl = (function initPingPong() {
     var stage = $('#pingpong-stage');
-    var path = $('#pp-path');
     var shuttle = $('#pp-shuttle');
+    var trackWrap = shuttle ? shuttle.parentElement : null;
     var stepBtn = $('#pingpong-step');
-    if (!stage || !path || !shuttle) return null;
+    if (!stage || !shuttle || !trackWrap) return null;
 
+    var topDot = $('#pp-top-dot');
+    var topLabel = $('#pp-top-label');
     var cCard = $('#pp-claude');
-    var cRing = $('#pp-claude-ring');
-    var cPill = $('#pp-claude-pill');
+    var cDot = $('#pp-claude-dot');
     var cDesc = $('#pp-claude-desc');
-    var cBar = $('#pp-claude-bar');
-
     var gCard = $('#pp-gpt');
-    var gRing = $('#pp-gpt-ring');
-    var gPill = $('#pp-gpt-pill');
+    var gDot = $('#pp-gpt-dot');
     var gDesc = $('#pp-gpt-desc');
-    var gBar = $('#pp-gpt-bar');
+    var handoffLabel = $('#pp-handoff-label');
+
+    var senderAv = $('#pp-sender-av');
+    var senderName = $('#pp-sender-name');
+    var senderDir = $('#pp-sender-dir');
+    var senderTime = $('#pp-sender-time');
+    var traceMsg = $('#pp-trace-msg');
+    var diffBox = $('#pp-diff');
+    var toolKind = $('#pp-tool-kind');
+    var toolCmd = $('#pp-tool-cmd');
+    var toolDur = $('#pp-tool-dur');
     var phaseDots = $$('[data-pp-dot]');
 
     var phases = [
       {
-        tTarget: 0.18,
-        cTone: 'tone-blue', cRing: 'ring-blue', cPill: 'pill-blue', cText: 'weaving', cDesc: 'Patching OAuth callback', cBar: 'bar-blue', cW: '68%',
-        gTone: 'tone-amber', gRing: 'ring-amber', gPill: 'pill-amber', gText: '1 issue', gDesc: 'Null check in OAuth refresh', gBar: 'bar-amber', gW: '64%'
+        pos: 0.84,
+        topDot: 'lui-dot lui-dot-warn', topLabel: 'P1 found',
+        cActive: false, cDot: 'lui-dot lui-dot-done', cDesc: 'Awaiting review feedback',
+        gActive: true, gDot: 'lui-dot lui-dot-warn', gDesc: 'Flagged P1 on line 84',
+        handoff: 'pr-review → ios-oauth',
+        av: 'G', from: 'pr-review', dir: '↳ sent to ios-oauth', time: '14:04',
+        msgHtml: '<strong>P1:</strong> <code>OAuthSession.swift:84</code> force-unwraps <code>refreshToken</code> on cold wake. Add a nil-guard and fallback to re-auth.',
+        showDiff: false,
+        kind: 'Inspect', cmd: 'ios/Auth/OAuthSession.swift:72–96', dur: '0.6s'
       },
       {
-        tTarget: 0.86,
-        cTone: 'tone-blue', cRing: 'ring-blue', cPill: 'pill-blue', cText: 'Fixing…', cDesc: 'Adding nil-guard on refresh token', cBar: 'bar-blue', cW: '86%',
-        gTone: 'tone-blue', gRing: 'ring-blue', gPill: 'pill-muted', gText: 'waiting', gDesc: 'Awaiting Claude patch', gBar: 'bar-blue', gW: '64%'
+        pos: 0.14,
+        topDot: 'lui-dot lui-dot-active is-pulse', topLabel: 'Patching…',
+        cActive: true, cDot: 'lui-dot lui-dot-active is-pulse', cDesc: 'Adding nil-guard + unit test',
+        gActive: false, gDot: 'lui-dot lui-dot-done', gDesc: 'Waiting for updated diff',
+        handoff: 'ios-oauth patching',
+        av: 'C', from: 'ios-oauth', dir: '↳ editing worktree', time: '14:05',
+        msgHtml: 'Guarded nil <code>refreshToken</code> and added <code>testColdWakeNilRefresh</code> regression test.',
+        showDiff: true,
+        kind: 'Test', cmd: 'swift test --filter OAuthRefreshTests · 12/12 passed', dur: '1.8s'
       },
       {
-        tTarget: 0.22,
-        cTone: 'tone-blue', cRing: 'ring-blue', cPill: 'pill-blue', cText: 'patched', cDesc: 'Unit & edge tests passing', cBar: 'bar-blue', cW: '96%',
-        gTone: 'tone-blue', gRing: 'ring-blue', gPill: 'pill-blue', gText: 'Re-checking', gDesc: 'Verifying OAuth nil-guard diff', gBar: 'bar-blue', gW: '88%'
+        pos: 0.84,
+        topDot: 'lui-dot lui-dot-active is-pulse', topLabel: 'Re-checking…',
+        cActive: false, cDot: 'lui-dot lui-dot-review', cDesc: '12/12 auth tests passing',
+        gActive: true, gDot: 'lui-dot lui-dot-active is-pulse', gDesc: 'Verifying nil-guard patch',
+        handoff: 'ios-oauth → pr-review',
+        av: 'C', from: 'ios-oauth', dir: '↳ sent to pr-review', time: '14:05',
+        msgHtml: 'Patch landed with nil-guard and cold-wake regression test. Ready for re-verification.',
+        showDiff: true,
+        kind: 'Diff', cmd: 'git diff HEAD~1 ios/Auth/OAuthSession.swift (+6 -2)', dur: '0.9s'
       },
       {
-        tTarget: 0.52,
-        cTone: 'tone-green', cRing: 'ring-green', cPill: 'pill-green', cText: 'Ready ✓', cDesc: 'Clean diff · ready to ship', cBar: 'bar-green', cW: '100%',
-        gTone: 'tone-green', gRing: 'ring-green', gPill: 'pill-green', gText: 'Approved ✓', gDesc: 'LGTM · zero issues', gBar: 'bar-green', gW: '100%'
+        pos: 0.50,
+        topDot: 'lui-dot lui-dot-review', topLabel: 'Approved ✓',
+        cActive: false, cDot: 'lui-dot lui-dot-review', cDesc: 'Clean diff · ready to ship',
+        gActive: false, gDot: 'lui-dot lui-dot-review', gDesc: 'APPROVE · zero issues',
+        handoff: 'Loop settled · ready to ship',
+        av: 'G', from: 'pr-review', dir: '↳ approved ios-oauth', time: '14:06',
+        msgHtml: '<strong>APPROVE:</strong> Cold-wake refresh path is nil-safe and covered by unit tests. Cleared for TestFlight.',
+        showDiff: false,
+        kind: 'Verify', cmd: 'Review gate passed · 0 blocking findings', dur: '0.4s'
       }
     ];
 
     var phaseIdx = 0;
-    var curT = 0.18;
+    var curPos = 0.84;
     var elapsed = 0;
 
+    function placeShuttle(u) {
+      var usableW = Math.max(60, trackWrap.clientWidth - 28);
+      var padX = usableW * 0.067;
+      var x = padX + (usableW - padX * 2) * clamp(u, 0, 1);
+      shuttle.style.transform = 'translate(' + (x - 17).toFixed(1) + 'px, 2px)';
+    }
+
     function applyPhase(idx) {
-      phaseIdx = idx % phases.length;
+      phaseIdx = ((idx % phases.length) + phases.length) % phases.length;
       var p = phases[phaseIdx];
       stage.setAttribute('data-phase', String(phaseIdx));
 
-      cCard.className = 'task-card ' + p.cTone;
-      cRing.className = 'status-ring ' + p.cRing;
-      cPill.className = 'state-pill ' + p.cPill;
-      cPill.textContent = p.cText;
-      cDesc.textContent = p.cDesc;
-      cBar.className = 'stitch-bar ' + p.cBar;
-      cBar.firstElementChild.style.width = p.cW;
+      if (topDot) topDot.className = p.topDot;
+      if (topLabel) topLabel.textContent = p.topLabel;
+      if (cCard) cCard.classList.toggle('is-active', p.cActive);
+      if (cDot) cDot.className = p.cDot;
+      if (cDesc) cDesc.textContent = p.cDesc;
+      if (gCard) gCard.classList.toggle('is-active', p.gActive);
+      if (gDot) gDot.className = p.gDot;
+      if (gDesc) gDesc.textContent = p.gDesc;
+      if (handoffLabel) handoffLabel.textContent = p.handoff;
 
-      gCard.className = 'task-card ' + p.gTone;
-      gRing.className = 'status-ring ' + p.gRing;
-      gPill.className = 'state-pill ' + p.gPill;
-      gPill.textContent = p.gText;
-      gDesc.textContent = p.gDesc;
-      gBar.className = 'stitch-bar ' + p.gBar;
-      gBar.firstElementChild.style.width = p.gW;
+      if (senderAv) senderAv.textContent = p.av;
+      if (senderName) senderName.textContent = p.from;
+      if (senderDir) senderDir.textContent = p.dir;
+      if (senderTime) senderTime.textContent = p.time;
+      if (traceMsg) traceMsg.innerHTML = p.msgHtml;
+      if (diffBox) diffBox.hidden = !p.showDiff;
+      if (toolKind) toolKind.textContent = p.kind;
+      if (toolCmd) toolCmd.textContent = p.cmd;
+      if (toolDur) toolDur.textContent = p.dur;
 
       phaseDots.forEach(function (el, i) { el.classList.toggle('is-active', i === phaseIdx); });
-    }
-
-    function placeShuttle(t) {
-      var len = path.getTotalLength();
-      if (!len) return;
-      var pt = path.getPointAtLength(len * clamp(t, 0.06, 0.94));
-      shuttle.style.transform = 'translate(' + (pt.x - 19).toFixed(1) + 'px,' + (pt.y - 12).toFixed(1) + 'px)';
     }
 
     if (stepBtn) {
@@ -528,9 +631,19 @@
         applyPhase(phaseIdx + 1);
       });
     }
+    phaseDots.forEach(function (btn, idx) {
+      btn.addEventListener('click', function () {
+        elapsed = 0;
+        applyPhase(idx);
+      });
+    });
+
+    if ('ResizeObserver' in window) {
+      new ResizeObserver(function () { placeShuttle(curPos); }).observe(trackWrap);
+    }
 
     applyPhase(0);
-    placeShuttle(curT);
+    placeShuttle(curPos);
 
     return {
       tick: function (dt) {
@@ -538,14 +651,14 @@
         if (rect.bottom < 0 || rect.top > window.innerHeight) return;
         if (!reduced) {
           elapsed += dt;
-          if (elapsed > 2.6) {
+          if (elapsed > 3.2) {
             elapsed = 0;
             applyPhase(phaseIdx + 1);
           }
         }
-        var target = phases[phaseIdx].tTarget;
-        curT = reduced ? target : lerp(curT, target, Math.min(1, dt * 4.5));
-        placeShuttle(curT);
+        var target = phases[phaseIdx].pos;
+        curPos = reduced ? target : lerp(curPos, target, Math.min(1, dt * 4.8));
+        placeShuttle(curPos);
       }
     };
   })();
@@ -555,21 +668,19 @@
     var stage = $('#decide-stage');
     var path = $('#decide-path');
     var shuttle = $('#decide-shuttle');
-    var btnShip = $('#btn-ship');
-    var btnLater = $('#btn-later');
+    var optionBtns = $$('.lui-dc-opt', stage || document);
     var btnResetTop = $('#decision-reset');
     var btnResetInline = $('#decision-reset-inline');
     if (!stage || !path || !shuttle) return null;
 
-    var taskCard = $('#decide-task');
-    var taskRing = $('#decide-task-ring');
-    var taskPill = $('#decide-task-pill');
-    var taskDesc = $('#decide-task-desc');
-    var taskBar = $('#decide-task-bar');
-
-    var badge = $('#decision-badge');
-    var actions = $('#decision-actions');
+    var topDot = $('#decide-top-dot');
+    var topLabel = $('#decide-top-label');
+    var chipDot = $('#decide-chip-dot');
+    var chipState = $('#decide-chip-state');
+    var footBox = $('#decision-foot');
     var resultBox = $('#decision-result');
+    var userReceipt = $('#decision-user-receipt');
+    var settledDot = $('#decision-settled-dot');
     var resultText = $('#decision-result-text');
 
     var state = 'pending';
@@ -578,11 +689,47 @@
     var dashStart = 0;
     var dashing = false;
 
+    var outcomes = {
+      ship: {
+        stateAttr: 'shipped',
+        topDot: 'lui-dot lui-dot-review',
+        topLabel: 'Build 44 live',
+        chipDot: 'lui-dot lui-dot-review',
+        chipState: '· Done',
+        receipt: 'Ship Build 44 to TestFlight',
+        settledDot: 'lui-dot lui-dot-review',
+        result: 'Signed & uploaded · Build 44 live on TestFlight',
+        dash: true
+      },
+      archive: {
+        stateAttr: 'archive',
+        topDot: 'lui-dot lui-dot-review',
+        topLabel: 'Archive ready',
+        chipDot: 'lui-dot lui-dot-review',
+        chipState: '· Done',
+        receipt: 'Archive signed .ipa locally',
+        settledDot: 'lui-dot lui-dot-review',
+        result: 'Exported signed build/Loom-44.ipa locally',
+        dash: true
+      },
+      later: {
+        stateAttr: 'later',
+        topDot: 'lui-dot lui-dot-done',
+        topLabel: '1 snoozed',
+        chipDot: 'lui-dot lui-dot-done',
+        chipState: '· Paused',
+        receipt: 'Hold for later',
+        settledDot: 'lui-dot lui-dot-done',
+        result: 'Held in Needs You — ready whenever you say go',
+        dash: false
+      }
+    };
+
     function placeShuttle(t) {
       var len = path.getTotalLength();
       if (!len) return;
       var pt = path.getPointAtLength(len * clamp(t, 0.08, 0.92));
-      shuttle.style.transform = 'translate(' + (pt.x - 20).toFixed(1) + 'px,' + (pt.y - 12).toFixed(1) + 'px)';
+      shuttle.style.transform = 'translate(' + (pt.x - 17).toFixed(1) + 'px,' + (pt.y - 10).toFixed(1) + 'px)';
     }
 
     function setPending() {
@@ -591,68 +738,53 @@
       targetT = 0.22;
       stage.setAttribute('data-state', 'pending');
 
-      taskCard.className = 'task-card tone-amber';
-      taskRing.className = 'status-ring ring-amber';
-      taskPill.className = 'state-pill pill-amber';
-      taskPill.textContent = 'Needs you';
-      taskDesc.textContent = 'Ready for TestFlight build';
-      taskBar.className = 'stitch-bar bar-amber';
-      taskBar.firstElementChild.style.width = '92%';
+      if (topDot) topDot.className = 'lui-dot lui-dot-warn';
+      if (topLabel) topLabel.textContent = '1 needs you';
+      if (chipDot) chipDot.className = 'lui-dot lui-dot-warn';
+      if (chipState) chipState.textContent = '· Needs input';
 
-      badge.className = 'state-pill pill-amber';
-      badge.textContent = 'Needs you';
-      actions.hidden = false;
-      resultBox.hidden = true;
+      optionBtns.forEach(function (btn) {
+        btn.disabled = false;
+        btn.classList.remove('is-chosen', 'is-dimmed');
+      });
+      if (footBox) footBox.hidden = false;
+      if (resultBox) resultBox.hidden = true;
       if (btnResetTop) btnResetTop.hidden = true;
     }
 
-    function setShipped() {
-      state = 'shipped';
-      dashing = !reduced;
+    function selectChoice(choiceKey) {
+      var cfg = outcomes[choiceKey];
+      if (!cfg) return;
+      state = cfg.stateAttr;
+      dashing = cfg.dash && !reduced;
       dashStart = performance.now();
-      targetT = 0.88;
-      stage.setAttribute('data-state', 'shipped');
+      targetT = cfg.dash ? 0.88 : 0.14;
+      stage.setAttribute('data-state', cfg.stateAttr);
 
-      taskCard.className = 'task-card tone-green';
-      taskRing.className = 'status-ring ring-green';
-      taskPill.className = 'state-pill pill-green';
-      taskPill.textContent = 'TestFlight ✓';
-      taskDesc.textContent = 'Build 44 live on TestFlight';
-      taskBar.className = 'stitch-bar bar-green';
-      taskBar.firstElementChild.style.width = '100%';
+      if (topDot) topDot.className = cfg.topDot;
+      if (topLabel) topLabel.textContent = cfg.topLabel;
+      if (chipDot) chipDot.className = cfg.chipDot;
+      if (chipState) chipState.textContent = cfg.chipState;
 
-      badge.className = 'state-pill pill-green';
-      badge.textContent = 'Shipped ✓';
-      actions.hidden = true;
-      resultBox.hidden = false;
-      resultText.textContent = '✓ Shipped · Build 44 live on TestFlight';
+      optionBtns.forEach(function (btn) {
+        var isMatch = btn.getAttribute('data-choice') === choiceKey;
+        btn.disabled = true;
+        btn.classList.toggle('is-chosen', isMatch);
+        btn.classList.toggle('is-dimmed', !isMatch);
+      });
+      if (footBox) footBox.hidden = true;
+      if (userReceipt) userReceipt.textContent = cfg.receipt;
+      if (settledDot) settledDot.className = cfg.settledDot;
+      if (resultText) resultText.textContent = cfg.result;
+      if (resultBox) resultBox.hidden = false;
       if (btnResetTop) btnResetTop.hidden = false;
     }
 
-    function setLater() {
-      state = 'later';
-      dashing = false;
-      targetT = 0.14;
-      stage.setAttribute('data-state', 'later');
-
-      taskCard.className = 'task-card';
-      taskRing.className = 'status-ring ring-blue';
-      taskPill.className = 'state-pill pill-muted';
-      taskPill.textContent = 'Snoozed';
-      taskDesc.textContent = 'Held in Inbox until you say go';
-      taskBar.className = 'stitch-bar bar-blue';
-      taskBar.firstElementChild.style.width = '92%';
-
-      badge.className = 'state-pill pill-muted';
-      badge.textContent = 'Snoozed';
-      actions.hidden = true;
-      resultBox.hidden = false;
-      resultText.textContent = 'Held in Inbox — ready whenever you are';
-      if (btnResetTop) btnResetTop.hidden = false;
-    }
-
-    if (btnShip) btnShip.addEventListener('click', setShipped);
-    if (btnLater) btnLater.addEventListener('click', setLater);
+    optionBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        selectChoice(btn.getAttribute('data-choice'));
+      });
+    });
     if (btnResetTop) btnResetTop.addEventListener('click', setPending);
     if (btnResetInline) btnResetInline.addEventListener('click', setPending);
 
@@ -662,11 +794,11 @@
     return {
       tick: function (dt, now) {
         if (dashing) {
-          var u = clamp((now - dashStart) / 620, 0, 1);
+          var u = clamp((now - dashStart) / 600, 0, 1);
           animT = lerp(0.22, 0.88, easeOutBack(u));
           if (u >= 1) dashing = false;
         } else {
-          var hoverBob = (state === 'pending' && !reduced) ? Math.sin(now * 0.003) * 0.06 : 0;
+          var hoverBob = (state === 'pending' && !reduced) ? Math.sin(now * 0.003) * 0.055 : 0;
           animT = reduced ? targetT : lerp(animT, targetT + hoverBob, Math.min(1, dt * 6));
         }
         placeShuttle(animT);
@@ -683,35 +815,79 @@
     var triggerBtn = $('#recall-trigger');
     if (!stage || !path || !shuttle) return null;
 
-    var phase = 0; // 0: searching (?), 1: spotted (!), 2: hooked & live
-    var curT = 0.14;
+    var topDot = $('#recall-top-dot');
+    var topLabel = $('#recall-top-label');
+    var oldDot = $('#recall-old-dot');
+    var oldState = $('#recall-old-state');
+    var replyEl = $('#recall-reply');
+    var taskDot = $('#recall-task-dot');
+    var taskPill = $('#recall-pill');
+    var taskStep = $('#recall-task-step');
+
+    var phase = 2; // 0: searching (?), 1: located #184 (!), 2: resumed (✓)
+    var curT = 0.88;
     var elapsed = 0;
 
     function applyPhase(p) {
       phase = p % 3;
       stage.setAttribute('data-phase', String(phase));
-      if (badge) {
-        badge.textContent = phase === 0 ? '?' : '!';
+      if (phase === 0) {
+        if (badge) badge.textContent = '?';
+        if (topDot) topDot.className = 'lui-dot lui-dot-warn is-pulse';
+        if (topLabel) topLabel.textContent = 'Searching Main…';
+        if (oldDot) oldDot.className = 'lui-dot lui-dot-done';
+        if (oldState) oldState.textContent = '· Paused Dec 19';
+        if (replyEl) replyEl.innerHTML = 'Searching <code>Main</code> timeline &amp; Topic summaries for last week&rsquo;s idea…';
+        if (taskDot) taskDot.className = 'lui-dot lui-dot-done';
+        if (taskPill) taskPill.textContent = 'Paused';
+        if (taskStep) taskStep.textContent = 'Last updated Dec 19 · 21:14';
+      } else if (phase === 1) {
+        if (badge) badge.textContent = '!';
+        if (topDot) topDot.className = 'lui-dot lui-dot-active is-pulse';
+        if (topLabel) topLabel.textContent = 'Matched #184 · Dec 19';
+        if (oldDot) oldDot.className = 'lui-dot lui-dot-active';
+        if (oldState) oldState.textContent = '· Located';
+        if (replyEl) replyEl.innerHTML = 'Located <span class="lui-msg-chip">#184 · Dec 19</span> in Voice Notes &mdash; loading saved Whisper notes…';
+        if (taskDot) taskDot.className = 'lui-dot lui-dot-active';
+        if (taskPill) taskPill.textContent = 'Waking…';
+        if (taskStep) taskStep.textContent = 'Restoring Dec 19 PCM chunking context';
+      } else {
+        if (badge) badge.textContent = '✓';
+        if (topDot) topDot.className = 'lui-dot lui-dot-review';
+        if (topLabel) topLabel.textContent = 'Anchored #184 · Live';
+        if (oldDot) oldDot.className = 'lui-dot lui-dot-active is-pulse';
+        if (oldState) oldState.textContent = '· Resumed';
+        if (replyEl) replyEl.innerHTML = 'Located <span class="lui-msg-chip">#184 · Dec 19</span> and resumed <span class="lui-inline-chip"><i class="lui-dot lui-dot-active is-pulse" aria-hidden="true"></i><span>voice-notes</span></span> with full chunking context.';
+        if (taskDot) taskDot.className = 'lui-dot lui-dot-active is-pulse';
+        if (taskPill) taskPill.textContent = 'Running';
+        if (taskStep) taskStep.textContent = 'Resuming Whisper digest from Dec 19';
       }
     }
 
     function placeShuttle(t) {
-      var len = path.getTotalLength();
-      if (!len) return;
-      var pt = path.getPointAtLength(len * clamp(t, 0.08, 0.92));
-      shuttle.style.transform = 'translate(' + (pt.x - 20).toFixed(1) + 'px,' + (pt.y - 12).toFixed(1) + 'px)';
+      var svgEl = path.ownerSVGElement;
+      if (!svgEl) return;
+      var h = svgEl.getBoundingClientRect().height || 260;
+      var w = svgEl.getBoundingClientRect().width || 56;
+      var y = lerp(h * 0.91, h * 0.12, clamp(t, 0, 1));
+      var x = w * 0.5;
+      shuttle.style.transform = 'translate(' + (x - 17).toFixed(1) + 'px,' + (y - 10).toFixed(1) + 'px)';
     }
 
     if (triggerBtn) {
       triggerBtn.addEventListener('click', function () {
         elapsed = 0;
-        curT = 0.10;
+        curT = 0.08;
         applyPhase(0);
       });
     }
 
+    if ('ResizeObserver' in window && path.ownerSVGElement) {
+      new ResizeObserver(function () { placeShuttle(curT); }).observe(path.ownerSVGElement);
+    }
+
     applyPhase(2);
-    curT = 0.82;
+    curT = 0.88;
     placeShuttle(curT);
 
     return {
@@ -720,15 +896,41 @@
         if (rect.bottom < 0 || rect.top > window.innerHeight) return;
         if (!reduced) {
           elapsed += dt;
-          if (phase === 0 && elapsed > 1.7) { elapsed = 0; applyPhase(1); }
-          else if (phase === 1 && elapsed > 1.2) { elapsed = 0; applyPhase(2); }
-          else if (phase === 2 && elapsed > 3.2) { elapsed = 0; applyPhase(0); }
+          if (phase === 0 && elapsed > 1.8) { elapsed = 0; applyPhase(1); }
+          else if (phase === 1 && elapsed > 1.5) { elapsed = 0; applyPhase(2); }
+          else if (phase === 2 && elapsed > 3.8) { elapsed = 0; applyPhase(0); }
         }
-        var target = phase === 0 ? 0.26 : phase === 1 ? 0.72 : 0.86;
-        curT = reduced ? 0.82 : lerp(curT, target, Math.min(1, dt * 3.8));
+        var target = phase === 0 ? 0.22 : phase === 1 ? 0.72 : 0.88;
+        curT = reduced ? 0.88 : lerp(curT, target, Math.min(1, dt * 3.8));
         placeShuttle(curT);
       }
     };
+  })();
+
+  /* ------------------------------- ACT 5: Mac <-> iPhone Sync Selection */
+  (function initSyncTheater() {
+    var stage = $('#sync-stage');
+    var bridge = $('#sync-bridge');
+    if (!stage) return;
+    var syncRows = $$('[data-sync-id]', stage);
+    var pulseTimer = 0;
+
+    function selectSync(id) {
+      syncRows.forEach(function (el) {
+        el.classList.toggle('is-active', el.getAttribute('data-sync-id') === id);
+      });
+      if (bridge && !reduced) {
+        bridge.classList.add('is-pulse');
+        clearTimeout(pulseTimer);
+        pulseTimer = setTimeout(function () { bridge.classList.remove('is-pulse'); }, 320);
+      }
+    }
+
+    syncRows.forEach(function (el) {
+      var id = el.getAttribute('data-sync-id');
+      el.addEventListener('click', function () { selectSync(id); });
+      el.addEventListener('mouseenter', function () { selectSync(id); });
+    });
   })();
 
   /* --------------------------------------------------- Main Animation Loop */
