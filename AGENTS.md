@@ -108,6 +108,10 @@ MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build
 
 # The dev watcher and CF deployment use --build --shell-only. Do not copy the
 # unstamped index.html over build/web or mix static files from separate builds.
+# app.loomd.dev (cf-shell) and signal.loomd.dev (cf-signal) auto-deploy via
+# .github/workflows/deploy-workers.yml on push to main (requires repo secrets
+# CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID). loomd.dev is served by
+# GitHub Pages (.github/workflows/pages.yml), not cf-site.
 
 # After pushing UI, iOS or Carafe updates to main and hot-reloading the WebUI
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl list devices
