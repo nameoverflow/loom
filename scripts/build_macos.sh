@@ -239,11 +239,35 @@ codesign --verify --deep --strict --verbose=2 "$OUT_APP"
 codesign -dvv "$OUT_APP" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|CodeDirectory)' || true
 
 if [[ -n "$INSTALL_DIR" ]]; then
-  DEST_APP="$INSTALL_DIR/$(basename "$OUT_APP")"
+  APP_BASENAME="$(basename "$OUT_APP")"
+  DEST_APP="$INSTALL_DIR/$APP_BASENAME"
   echo "==> Installing $OUT_APP -> $DEST_APP..."
-  rm -rf "$DEST_APP"
+  # Never stage a `.app.new` bundle inside $INSTALL_DIR (e.g. /Applications) — Spotlight/Raycast
+  # watch /Applications via FSEvents and can index a transient `Loom.app.new` name; and never
+  # `mv` onto an existing `.app` directory (POSIX `mv` nests inside the target directory).
+  BACKUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/loom-install-backup.XXXXXX")"
+  BACKUP_APP="$BACKUP_DIR/$APP_BASENAME"
+  HAD_PREV=0
+  restore_prev_app() {
+    if [[ "$HAD_PREV" -eq 1 && -d "$BACKUP_APP" ]]; then
+      rm -rf "$DEST_APP"
+      mv "$BACKUP_APP" "$DEST_APP"
+    fi
+    rm -rf "$BACKUP_DIR"
+  }
+  trap restore_prev_app ERR
+  if [[ -e "$DEST_APP" ]]; then
+    mv "$DEST_APP" "$BACKUP_APP"
+    HAD_PREV=1
+  fi
   ditto "$OUT_APP" "$DEST_APP"
   codesign --verify --deep --strict "$DEST_APP"
+  trap - ERR
+  rm -rf "$BACKUP_DIR"
+  LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [[ -x "$LSREG" ]]; then
+    "$LSREG" -f "$DEST_APP" >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "==> Done: $OUT_APP"
