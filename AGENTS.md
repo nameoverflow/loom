@@ -72,7 +72,7 @@
    - Running `sidra test` inside a Loom Worker inherits `LOOM_TASK_ID`, `LOOM_WORKSPACE`, `LOOM_API_URL`, and `LOOM_API_TOKEN`, which can interfere with offline MCP/config tests. Always wrap backend `sidra test` with `env -u ...` as shown below.
 7. **Reinstall Loom on the paired iPhone after pushing to `main`**
    - After each push to `main` that changes `ui/` or `ios/` or syncs Carafe, hot-reload the local WebUI and run `xcrun devicectl list devices`.
-   - If hcyue’s iPhone (`00008150-001A74C23A52401C`) is online and paired (`available (paired)` or `connected`), fast-forward the clean `~/code/loom` checkout to the latest `origin/main`. Rebuild and install from there, verify the signature and confirm the app appears on the device.
+   - If the paired iPhone (`LOOM_IOS_DEVICE_ID`) is online and paired (`available (paired)` or `connected`), fast-forward the clean `~/code/loom` checkout to the latest `origin/main`. Rebuild and install from there, verify the signature and confirm the app appears on the device.
    - If the phone is offline or unpaired, report the skipped install and continue delivery.
 
 ## Verification Commands
@@ -116,18 +116,19 @@ MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build
 # After pushing UI, iOS or Carafe updates to main and hot-reloading the WebUI
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl list devices
 
-# Only when the paired iPhone above is online
+# Only when the paired iPhone above is online (set LOOM_IOS_DEVICE_ID)
 (
   set -e
+  : "${LOOM_IOS_DEVICE_ID:?set LOOM_IOS_DEVICE_ID to paired iPhone UDID}"
   cd ~/code/loom
   test "$(git branch --show-current)" = main
   test -z "$(git status --porcelain)"
   git fetch origin main
   git merge --ff-only origin/main
   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
-  MACOSX_DEPLOYMENT_TARGET=14.0 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./scripts/build_ios.sh --install --device 00008150-001A74C23A52401C
+  MACOSX_DEPLOYMENT_TARGET=14.0 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer ./scripts/build_ios.sh --install --device "$LOOM_IOS_DEVICE_ID"
   codesign --verify --deep --strict ios/build/Loom.app
-  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl device info apps --device 00008150-001A74C23A52401C --bundle-id dev.loomd.app
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl device info apps --device "$LOOM_IOS_DEVICE_ID" --bundle-id dev.loomd.app
 )
 
 # Remote iOS OTA update via TestFlight Internal (auto-bumps build number, signs, uploads, waits for VALID)

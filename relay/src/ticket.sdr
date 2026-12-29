@@ -4,8 +4,9 @@
 /// canonical JCS payloads and domain separation (`loom/relay/1/ticket\0`).
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.codec.{Value, VInt, VObj, VStr}
+use std.conc.{MVar, mvarNew, mvarPut, mvarRead, mvarTake}
 use std.control.{findMap}
-use std.list.{listAny, listFilter, listLen}
+use std.list.{listAny, listFilter, listLen, listRev}
 use std.str.{strContains, strSplitChar, strStartsWith, strTrim}
 use crypto_box.{edSign, edVerify, hashBytes, mac256, octet}
 use crypto_sdr.{base64UrlDecode, base64UrlEncodeNoPad as b64, constantTimeEq}
@@ -481,3 +482,262 @@ pub def issueWhitelistedTicket(
     };
     Ok((ticket, encoded))
 }
+
+// ---------------------------------------------------------------------------
+// Bounded TTL Replay Protection (`jti` Dedup Cache + `verified def` Kernel)
+// ---------------------------------------------------------------------------
+// Role bit encoding: 1 = "src", 2 = "dst", 0 = invalid.
+// Decision codes:
+//   0 = admit new entry (miss or expired entry replaced)
+//   1 = admit paired opposite role on an existing live entry
+//   2 = reject replay (already consumed for this role, or opposite role disallowed)
+//   3 = reject expired ticket (ticketExpSec <= nowSec)
+//   4 = reject invalid role
+//   5 = reject invalid cache capacity (maxEntries <= 0)
+
+pub def jtiRoleBit(role: String): Int =
+    if (role == "src") 1
+    else if (role == "dst") 2
+    else 0
+
+/// True when a ticket may share its `jti` across opposite roles (`src` and `dst`)
+/// for the self-hosted single-ticket HS256 flow. Public/standard and Ed25519
+/// dual-ticket sessions enforce strict single-use `jti` across all roles.
+pub def ticketAllowsPairedRoleReuse(t: RelayTicket): Bool =
+    match t.alg {
+        AlgHs256 -> match t.tier {
+            TierSelfHosted -> true,
+            TierOwner -> true,
+            TierStandard -> false,
+        },
+        AlgEd25519 -> false,
+    }
+
+/// Formally verified expiry predicate: an entry expires once `entryExpSec <= nowSec`,
+/// matching `verifyTicket`'s strict `ticket.exp > nowSec` admission check.
+pub verified def jtiEntryExpired(entryExpSec: Int, nowSec: Int): Bool
+    ensures expired -> (expired <==> (entryExpSec <= nowSec))
+=
+    entryExpSec <= nowSec
+
+/// Formally verified TTL clamp preventing unbounded retention of mis-scoped expiries.
+pub verified def jtiClampExpSec(ticketExpSec: Int, nowSec: Int, maxTtlSec: Int): Int
+    requires nowSec >= 0 && nowSec <= 4000000000000 && maxTtlSec > 0 && maxTtlSec <= 86400
+    ensures exp -> exp >= nowSec
+        && exp - nowSec <= maxTtlSec
+        && (ticketExpSec <= nowSec ==> exp == nowSec)
+        && ((ticketExpSec > nowSec && ticketExpSec - nowSec <= maxTtlSec) ==> exp == ticketExpSec)
+=
+    if (ticketExpSec <= nowSec) nowSec
+    else if (ticketExpSec - nowSec > maxTtlSec) nowSec + maxTtlSec
+    else ticketExpSec
+
+/// Formally verified role-mask merge without losing previously consumed roles.
+pub verified def jtiNextRoleMask(existingRoleMask: Int, roleBit: Int): Int
+    requires (existingRoleMask >= 0 && existingRoleMask <= 3) && (roleBit == 1 || roleBit == 2)
+    ensures mask -> mask >= 1 && mask <= 3
+        && (existingRoleMask == 0 ==> mask == roleBit)
+        && (existingRoleMask == roleBit ==> mask == roleBit)
+        && (existingRoleMask == 3 ==> mask == 3)
+        && ((existingRoleMask == 1 && roleBit == 2) ==> mask == 3)
+        && ((existingRoleMask == 2 && roleBit == 1) ==> mask == 3)
+=
+    if (existingRoleMask == 0) roleBit
+    else if (existingRoleMask == roleBit) existingRoleMask
+    else 3
+
+/// Formally verified cache-hit admission decision.
+pub verified def jtiDecideHit(
+    existingRoleMask: Int,
+    existingExpSec: Int,
+    nowSec: Int,
+    roleBit: Int,
+    allowPairedRole: Bool
+): Int
+    requires existingRoleMask >= 0 && existingRoleMask <= 3
+    ensures dec -> ((roleBit != 1 && roleBit != 2) ==> dec == 4)
+        && (((roleBit == 1 || roleBit == 2) && existingExpSec <= nowSec) ==> dec == 0)
+        && ((roleBit == 1 && (existingRoleMask == 1 || existingRoleMask == 3) && existingExpSec > nowSec) ==> dec == 2)
+        && ((roleBit == 2 && (existingRoleMask == 2 || existingRoleMask == 3) && existingExpSec > nowSec) ==> dec == 2)
+        && ((roleBit == 1 && (existingRoleMask == 0 || existingRoleMask == 2) && existingExpSec > nowSec && !allowPairedRole) ==> dec == 2)
+        && ((roleBit == 2 && (existingRoleMask == 0 || existingRoleMask == 1) && existingExpSec > nowSec && !allowPairedRole) ==> dec == 2)
+        && ((roleBit == 1 && (existingRoleMask == 0 || existingRoleMask == 2) && existingExpSec > nowSec && allowPairedRole) ==> dec == 1)
+        && ((roleBit == 2 && (existingRoleMask == 0 || existingRoleMask == 1) && existingExpSec > nowSec && allowPairedRole) ==> dec == 1)
+=
+    if (roleBit != 1 && roleBit != 2) 4
+    else if (jtiEntryExpired(existingExpSec, nowSec)) 0
+    else {
+        let roleAlreadyUsed =
+            (roleBit == 1 && (existingRoleMask == 1 || existingRoleMask == 3))
+                || (roleBit == 2 && (existingRoleMask == 2 || existingRoleMask == 3));
+        if (roleAlreadyUsed) 2
+        else if (!allowPairedRole) 2
+        else 1
+    }
+
+/// Formally verified admission check for a cache miss.
+pub verified def jtiShouldAdmitNew(
+    ticketExpSec: Int,
+    nowSec: Int,
+    roleBit: Int,
+    maxEntries: Int
+): Int
+    ensures dec -> ((roleBit != 1 && roleBit != 2) ==> dec == 4)
+        && (((roleBit == 1 || roleBit == 2) && maxEntries <= 0) ==> dec == 5)
+        && (((roleBit == 1 || roleBit == 2) && maxEntries > 0 && ticketExpSec <= nowSec) ==> dec == 3)
+        && (((roleBit == 1 || roleBit == 2) && maxEntries > 0 && ticketExpSec > nowSec) ==> dec == 0)
+=
+    if (roleBit != 1 && roleBit != 2) 4
+    else if (maxEntries <= 0) 5
+    else if (jtiEntryExpired(ticketExpSec, nowSec)) 3
+    else 0
+
+/// Formally verified eviction count required before inserting 1 new entry.
+pub verified def jtiNeedEvictCount(liveCount: Int, maxEntries: Int): Int
+    requires liveCount >= 0 && liveCount <= 1000000000 && maxEntries > 0 && maxEntries <= 1000000000
+    ensures n -> n >= 0
+        && liveCount - n < maxEntries
+        && (liveCount < maxEntries ==> n == 0)
+        && (liveCount >= maxEntries ==> liveCount - n + 1 == maxEntries)
+=
+    if (liveCount < maxEntries) 0 else (liveCount - maxEntries) + 1
+
+/// Formally verified eviction victim selector: prefers the soonest-expiring entry
+/// (minimizing any residual replay window), breaking ties by oldest insertion sequence.
+pub verified def jtiPickEvictVictim(
+    candExpSec: Int,
+    candSeq: Int,
+    bestExpSec: Int,
+    bestSeq: Int
+): Bool
+    ensures pick -> (pick <==> (candExpSec < bestExpSec || (candExpSec == bestExpSec && candSeq < bestSeq)))
+=
+    candExpSec < bestExpSec || (candExpSec == bestExpSec && candSeq < bestSeq)
+
+pub data JtiEntry {
+    jti: String,
+    roleMask: Int,
+    expSec: Int,
+    seq: Int,
+} : Eq
+
+data JtiCacheState {
+    entries: List JtiEntry,
+    nextSeq: Int,
+    maxEntries: Int,
+    maxTtlSec: Int,
+}
+
+pub data JtiReplayCache {
+    box: MVar JtiCacheState,
+}
+
+pub def newJtiReplayCache(maxEntries: Int, maxTtlSec: Int): JtiReplayCache = {
+    let effCap = if (maxEntries > 0) maxEntries else 16384;
+    let effTtl = if (maxTtlSec > 0 && maxTtlSec <= 86400) maxTtlSec else 660;
+    JtiReplayCache {
+        box: mvarNew(JtiCacheState {
+            entries: Nil,
+            nextSeq: 0,
+            maxEntries: effCap,
+            maxTtlSec: effTtl,
+        }),
+    }
+}
+
+def jtiDropOneVictim(entries: List JtiEntry): List JtiEntry = match entries {
+    Nil -> Nil,
+    Cons(first, rest) -> {
+        let best = cell first;
+        for e in rest {
+            let b = @best;
+            if (jtiPickEvictVictim(e.expSec, e.seq, b.expSec, b.seq)) {
+                best <- e
+            }
+        };
+        let victim = @best;
+        listFilter(entries, (e: JtiEntry) -> !(e.jti == victim.jti && e.seq == victim.seq))
+    },
+}
+
+/// Consume a verified ticket's `jti` for `role` (`"src"` or `"dst"`).
+/// Lazily purges expired entries, rejects replays within the TTL window,
+/// and safely evicts soonest-expiring entries when over capacity.
+pub def jtiCacheTryConsume(
+    cache: JtiReplayCache,
+    jti: String,
+    role: String,
+    allowPairedRole: Bool,
+    ticketExpSec: Int,
+    nowSec: Int
+): Result Void String = {
+    let roleBit = jtiRoleBit(role);
+    let safeNow = if (nowSec < 0) 0 else if (nowSec > 4000000000000) 4000000000000 else nowSec;
+    let st = mvarTake(cache.box);
+    let liveRev = cell Nil;
+    let hitOpt: Cell (Option JtiEntry) = cell None;
+    for e in st.entries {
+        if (!jtiEntryExpired(e.expSec, safeNow)) {
+            if (e.jti == jti) {
+                hitOpt <- Some(e)
+            };
+            liveRev <- Cons(e, @liveRev)
+        }
+    };
+    let live = listRev(@liveRev);
+    match @hitOpt {
+        Some(hit) -> {
+            let decision = jtiDecideHit(hit.roleMask, hit.expSec, safeNow, roleBit, allowPairedRole);
+            if (decision == 1) {
+                let updated = JtiEntry { ..hit, roleMask: jtiNextRoleMask(hit.roleMask, roleBit) };
+                let replaced = listRev(Cons(updated, listFilter(live, (e: JtiEntry) -> e.jti != jti)));
+                mvarPut(cache.box, JtiCacheState { ..st, entries: replaced });
+                Ok(())
+            } else if (decision == 4) {
+                mvarPut(cache.box, JtiCacheState { ..st, entries: live });
+                Err("invalid ticket role")
+            } else {
+                mvarPut(cache.box, JtiCacheState { ..st, entries: live });
+                Err("ticket jti already consumed")
+            }
+        },
+        None -> {
+            let decision = jtiShouldAdmitNew(ticketExpSec, safeNow, roleBit, st.maxEntries);
+            if (decision == 0) {
+                let evictN = cell jtiNeedEvictCount(listLen(live), st.maxEntries);
+                let trimmed = cell live;
+                while (@evictN > 0) {
+                    trimmed <- jtiDropOneVictim(@trimmed);
+                    evictN <- @evictN - 1
+                };
+                let entryExp = jtiClampExpSec(ticketExpSec, safeNow, st.maxTtlSec);
+                let entry = JtiEntry { jti: jti, roleMask: roleBit, expSec: entryExp, seq: st.nextSeq };
+                mvarPut(cache.box, JtiCacheState {
+                    ..st,
+                    entries: Cons(entry, @trimmed),
+                    nextSeq: st.nextSeq + 1,
+                });
+                Ok(())
+            } else {
+                mvarPut(cache.box, JtiCacheState { ..st, entries: live });
+                if (decision == 4) Err("invalid ticket role")
+                else if (decision == 5) Err("jti replay cache misconfigured")
+                else Err("ticket expired")
+            }
+        },
+    }
+}
+
+/// Purge all expired entries from the replay cache and return how many were removed.
+pub def jtiCachePrune(cache: JtiReplayCache, nowSec: Int): Int = {
+    let safeNow = if (nowSec < 0) 0 else if (nowSec > 4000000000000) 4000000000000 else nowSec;
+    let st = mvarTake(cache.box);
+    let before = listLen(st.entries);
+    let kept = listFilter(st.entries, (e: JtiEntry) -> !jtiEntryExpired(e.expSec, safeNow));
+    let after = listLen(kept);
+    mvarPut(cache.box, JtiCacheState { ..st, entries: kept });
+    before - after
+}
+
+pub def jtiCacheSize(cache: JtiReplayCache): Int =
+    listLen((mvarRead(cache.box)).entries)

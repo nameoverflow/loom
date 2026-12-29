@@ -11,7 +11,10 @@
 #   ./scripts/upload_testflight.sh --validate               # run altool --validate-app before upload
 #   ./scripts/upload_testflight.sh --no-wait                # don't poll ASC API after upload
 #   ./scripts/upload_testflight.sh --profile /path/to.mobileprovision
-#   ./scripts/upload_testflight.sh --api-key 8W27FV827X --api-issuer <UUID>
+#   ./scripts/upload_testflight.sh --api-key <KEY_ID> --api-issuer <UUID>
+#
+# Env vars:
+#   ASC_API_KEY_ID, ASC_API_ISSUER_ID, LOOM_TF_TESTER_EMAIL (optional)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,9 +36,9 @@ DO_UPLOAD=1
 DO_WAIT=1
 ENSURE_INTERNAL=1
 INTERNAL_GROUP_NAME="${LOOM_TF_GROUP_NAME:-Internal}"
-TESTER_EMAIL="${LOOM_TF_TESTER_EMAIL:-hcyue1021@outlook.com}"
+TESTER_EMAIL="${LOOM_TF_TESTER_EMAIL:-}"
 API_KEY_ID="${ASC_API_KEY_ID:-}"
-API_ISSUER_ID="${ASC_API_ISSUER_ID:-3180efa3-6a64-4b53-a067-fd72154e6b23}"
+API_ISSUER_ID="${ASC_API_ISSUER_ID:-}"
 WAIT_TIMEOUT_SECS="${LOOM_TF_WAIT_TIMEOUT:-600}"
 
 while [[ $# -gt 0 ]]; do

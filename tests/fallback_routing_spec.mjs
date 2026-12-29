@@ -27,21 +27,21 @@ const sha256B64Url = async (s) =>
 const nowSec = () => Math.floor(Date.now() / 1000);
 
 test("normalizeFallbackUrl and fallbackUrlValid validate HTTPS origins strictly", () => {
-  assert.equal(normalizeFallbackUrl(" https://loom.hcyue.me/ "), "https://loom.hcyue.me");
-  assert.equal(normalizeFallbackUrl("https://loom.hcyue.me"), "https://loom.hcyue.me");
+  assert.equal(normalizeFallbackUrl(" https://loom.example.com/ "), "https://loom.example.com");
+  assert.equal(normalizeFallbackUrl("https://loom.example.com"), "https://loom.example.com");
   assert.equal(normalizeFallbackUrl(""), "");
 
-  assert.equal(fallbackUrlValid("https://loom.hcyue.me"), true);
-  assert.equal(fallbackUrlValid("https://loom.hcyue.me/"), true);
-  assert.equal(fallbackUrlValid("https://loom.hcyue.me:8443"), true);
+  assert.equal(fallbackUrlValid("https://loom.example.com"), true);
+  assert.equal(fallbackUrlValid("https://loom.example.com/"), true);
+  assert.equal(fallbackUrlValid("https://loom.example.com:8443"), true);
 
   for (const bad of [
     "",
-    "http://loom.hcyue.me",
-    "https://loom.hcyue.me/api",
-    "https://loom.hcyue.me/?a=1",
-    "https://user:pass@loom.hcyue.me",
-    "wss://loom.hcyue.me/v1/ws",
+    "http://loom.example.com",
+    "https://loom.example.com/api",
+    "https://loom.example.com/?a=1",
+    "https://user:pass@loom.example.com",
+    "wss://loom.example.com/v1/ws",
     "not-a-url",
   ]) {
     assert.equal(fallbackUrlValid(bad), false, `expected invalid: ${bad}`);
@@ -76,9 +76,9 @@ test("invitation parses optional qr.fb and preserves backward compatibility when
 
   const uriFb =
     "loom://pair/v1#" +
-    encode(utf(canonical({ ...baseQr, fb: "https://loom.hcyue.me/" })));
+    encode(utf(canonical({ ...baseQr, fb: "https://loom.example.com/" })));
   const invFb = await invitation(uriFb);
-  assert.equal(invFb.fallback_url, "https://loom.hcyue.me");
+  assert.equal(invFb.fallback_url, "https://loom.example.com");
 
   const uriBadFb =
     "loom://pair/v1#" +
@@ -168,7 +168,7 @@ test("fallbackHttpsPeer completes Ed25519 handshake, RFC 9421 signing, 401 lease
   const devKeys = await deviceKeys();
   const nodeId = await keyId("ln1_", nodeKeys.ed);
   const devId = await keyId("ld1_", devKeys.ed);
-  const origin = "https://loom.hcyue.me";
+  const origin = "https://loom.example.com";
   const profile = {
     schema: 2,
     mode: "paired",
@@ -839,7 +839,7 @@ test("relayPeer supports first-time invite pairing with PAIR_FINISH and persists
       keys: devKeys,
       invite: inv,
       alias: "HomeMac",
-      fallback_url: "https://loom.hcyue.me/",
+      fallback_url: "https://loom.example.com/",
       signal: new AbortController().signal,
       wsFactory: () => new MockRelayWs(),
       persist: async (p) => {
@@ -850,7 +850,7 @@ test("relayPeer supports first-time invite pairing with PAIR_FINISH and persists
     assert.equal(peer.path.type, "relay");
     assert.equal(peer.profile.node_id, nodeId);
     assert.equal(peer.profile.alias, "HomeMac");
-    assert.equal(peer.profile.fallback_url, "https://loom.hcyue.me");
+    assert.equal(peer.profile.fallback_url, "https://loom.example.com");
     assert.deepEqual(persistedProfile, peer.profile);
     assert.deepEqual(events, ["pair.accept", "answer:relay", "ctrl:hello", "persist", "ctrl:PAIR_FINISH"]);
     peer.close();
