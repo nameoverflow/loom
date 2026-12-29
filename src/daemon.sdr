@@ -1,8 +1,9 @@
 /// Background daemon, async Worker launcher, unified Trigger evaluator, and stale-task watchdog (`daemon`).
 
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
-use std.control.{forEach}
+use std.control.{contains, forEach}
 use std.list.{listAny, listAppend, listFilter, listFold, listMap, listRev}
+use std.map.{Map, mapGet, mapInsert, mapNew}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strJoin, strTrim}
 use std.conc.{Chan, chanTryRecv, spawn}
@@ -10,6 +11,7 @@ use sys.fs.{fileExists, isDir, readFile, removeDirAll, writeFileAtomic}
 use sys.proc.{cmdOwnGroup, command, runTimeout}
 use sys.time.{nowMs, sleepMs}
 use types.*
+use after_tasks_kernel.{afterTasksTriggerCanEvaluate}
 use util.{stripSidraThreadEnv}
 use store.{
     appendNotification, appendSessionEntry, autoResolveTopicOpenItemsForTaskInDir,
@@ -26,7 +28,7 @@ use runtime.{
 }
 use dev_tools.{sendWebhookNotification}
 use jobs.{checkRunningBgJobsWatchdog}
-use worker.{TriggerTickOutcome, runTaskByIdKeepingLiveWithSeq, runTaskWorkerWithSeq, runTriggerTickWithDispatch}
+use worker.{TriggerTickOutcome, evalAfterTasksTriggerWithDispatch, runTaskByIdKeepingLiveWithSeq, runTaskWorkerWithSeq, runTriggerTickWithDispatch}
 
 /// Format a DaemonEvent into a concise single-line status notice.
 pub def formatDaemonEvent(ev: DaemonEvent): String = match ev {
@@ -215,7 +217,19 @@ pub def emitAsyncTaskCompletion(
                         maybeNotifyAll(cfg, "Loom Task " + doneTask.id + " (" + stLabel + ")", "task", doneTask.lastResult)
                     }
                 },
-            }},
+            };
+                let isTerminalStatus = match doneTask.status {
+                    TaskDone -> true,
+                    TaskFailed(_) -> true,
+                    TaskCancelled -> true,
+                    _ -> false,
+                };
+                if (isTerminalStatus) {
+                    let cfgTrig = loadConfig(dataDir);
+                    let _ = checkAfterTasksTriggersForTask(cfgTrig, hub, doneTask.id, nowMs(), Some(eventCh));
+                    ()
+                }
+            },
             Err(err) -> {
                 let diskTaskOpt = match loadTask(dataDir, taskId) {
                     Ok(t) -> Some(t),
@@ -247,6 +261,24 @@ pub def emitAsyncTaskCompletion(
                     };
                     let cfg = loadConfig(dataDir);
                     maybeNotifyAll(cfg, "Loom Task " + taskId + " failed", "error", err)
+                };
+                match diskTaskOpt {
+                    Some(dt) -> match dt.status {
+                        TaskDone -> {
+                            let _ = checkAfterTasksTriggersForTask(loadConfig(dataDir), hub, dt.id, nowMs(), Some(eventCh));
+                            ()
+                        },
+                        TaskFailed(_) -> {
+                            let _ = checkAfterTasksTriggersForTask(loadConfig(dataDir), hub, dt.id, nowMs(), Some(eventCh));
+                            ()
+                        },
+                        TaskCancelled -> {
+                            let _ = checkAfterTasksTriggersForTask(loadConfig(dataDir), hub, dt.id, nowMs(), Some(eventCh));
+                            ()
+                        },
+                        _ -> (),
+                    },
+                    None -> (),
                 }
             },
         }
@@ -1005,6 +1037,224 @@ def maybeRunHourlyTopicLifecycleSweep(dataDir: String, hub: RuntimeHub, currentM
     }
 }
 
+def emitTriggerOutcomeEvent(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    tr: TriggerSpec,
+    out: TriggerTickOutcome,
+    currentMs: Int,
+    asyncCh: Option (Chan String),
+    emitToEventCh: Bool
+): Option DaemonEvent = {
+    let updated = out.updatedTrigger;
+    if (out.wakeRouter) {
+        let trigSummary = if (updated.lastResult != "") updated.lastResult else updated.content;
+        let ev = EvtTriggerFired {
+            taskId: updated.id,
+            title: updated.title,
+            summary: trigSummary,
+            channel: tr.channel,
+        };
+        let evLine = formatDaemonEvent(ev);
+        let _ = appendNotification(cfg.dataDir, currentMs, "trigger", evLine);
+        let noticeKind = match updated.status {
+            TaskNeedsInput(_) -> "task_needs_input",
+            TaskFailed(_) -> "task_failed",
+            _ -> "trigger_fired",
+        };
+        let noticeTitle = if (strTrim(updated.title) != "") updated.title else updated.id;
+        let _ = publishDesktopNotice(hub, noticeKind, noticeTitle, trigSummary, updated.id, normalizeSpaceId(updated.spaceId));
+        maybeNotifyAll(cfg, "Loom Trigger " + updated.id + ": " + updated.title, "trigger", trigSummary);
+        if (emitToEventCh && !isHubDraining(hub)) {
+            match asyncCh {
+                Some(evCh) -> {
+                    let _ = sendHubEvent(hub, evCh, evLine);
+                    ()
+                },
+                None -> (),
+            };
+            let _ = bumpHubVersion(hub);
+            ()
+        };
+        Some(ev)
+    } else if (out.dispatchedWorkerTaskId != "") {
+        let ev = EvtTriggerDispatchedWorker {
+            taskId: updated.id,
+            title: updated.title,
+            targetTaskId: out.dispatchedWorkerTaskId,
+            runCount: out.runCount,
+        };
+        let _ = appendNotification(cfg.dataDir, currentMs, "trigger", formatDaemonEvent(ev));
+        if (emitToEventCh && !isHubDraining(hub)) {
+            let _ = bumpHubVersion(hub);
+            ()
+        };
+        Some(ev)
+    } else if (out.skippedBusyWorkerTaskId != "") {
+        let ev = EvtTriggerSkippedBusy {
+            taskId: updated.id,
+            title: updated.title,
+            targetTaskId: out.skippedBusyWorkerTaskId,
+        };
+        let _ = appendNotification(cfg.dataDir, currentMs, "trigger", formatDaemonEvent(ev));
+        Some(ev)
+    } else {
+        None
+    }
+}
+
+def makeDaemonWorkerDispatcher(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    currentMs: Int,
+    asyncCh: Option (Chan String)
+): (TaskRecord, String, Int) -> Result Void String =
+    (workerTask: TaskRecord, wakePrompt: String, loggedSeq: Int) -> match asyncCh {
+        Some(ch) -> {
+            let _ = spawnAsyncWorkerWithSeq(cfg.dataDir, hub, workerTask.id, wakePrompt, currentMs, loggedSeq, ch);
+            Ok(())
+        },
+        None -> {
+            let _ = runTaskWorkerWithSeq(cfg, hub, workerTask, wakePrompt, currentMs, loggedSeq)?;
+            Ok(())
+        },
+    }
+
+/// Event-driven check of armed `after_tasks` Triggers depending on `changedTaskId` (zero polling).
+/// Cascades through chained `after_tasks` triggers via a cycle-safe worklist when a trigger itself settles.
+pub def checkAfterTasksTriggersForTask(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    changedTaskId: String,
+    currentMs: Int,
+    asyncCh: Option (Chan String)
+): Result (List DaemonEvent) String = {
+    let startId = strTrim(changedTaskId);
+    if (startId == "") {
+        Ok(Nil)
+    } else {
+        let dispatchWorker = makeDaemonWorkerDispatcher(cfg, hub, currentMs, asyncCh);
+        let queue: Cell (List String) = cell [startId];
+        let evaluatedTriggers: Map String Bool = mapNew();
+        let eventsRev: Cell (List DaemonEvent) = cell Nil;
+        let errBox: Cell (Option String) = cell None;
+        while (match @errBox { None -> true, Some(_) -> false } && match @queue { Cons(_, _) -> true, Nil -> false }) {
+            match @queue {
+                Nil -> (),
+                Cons(depId, rest) -> {
+                    queue <- rest;
+                    let openTasks = listOpenTasks(cfg.dataDir);
+                    forEach(openTasks, (cand: TaskRecord) -> {
+                        match @errBox {
+                            Some(_) -> (),
+                            None -> match cand.kind {
+                                TriggerTask(tr) -> {
+                                    let safeMax = if (tr.maxRuns < 0) 0 else tr.maxRuns;
+                                    let safeRuns = if (tr.runCount < 0) 0 else tr.runCount;
+                                    let alreadyChecked = match mapGet(evaluatedTriggers, cand.id) { Some(true) -> true, _ -> false };
+                                    if (!alreadyChecked
+                                        && contains(tr.afterTasks, depId)
+                                        && afterTasksTriggerCanEvaluate(true, taskStatusToCode(cand.status), tr.paused, isAfterTasksTrigger(tr), safeMax, safeRuns)) {
+                                        match evalAfterTasksTriggerWithDispatch(cfg, hub, cand, currentMs, dispatchWorker) {
+                                            Err(e) -> errBox <- Some(e),
+                                            Ok(out) -> {
+                                                match emitTriggerOutcomeEvent(cfg, hub, tr, out, currentMs, asyncCh, true) {
+                                                    Some(ev) -> {
+                                                        mapInsert(evaluatedTriggers, cand.id, true);
+                                                        eventsRev <- Cons(ev, @eventsRev);
+                                                        match out.updatedTrigger.status {
+                                                            TaskDone -> queue <- Cons(out.updatedTrigger.id, @queue),
+                                                            TaskFailed(_) -> queue <- Cons(out.updatedTrigger.id, @queue),
+                                                            TaskCancelled -> queue <- Cons(out.updatedTrigger.id, @queue),
+                                                            _ -> (),
+                                                        }
+                                                    },
+                                                    None -> (),
+                                                }
+                                            },
+                                        }
+                                    }
+                                },
+                                JobTask -> (),
+                            },
+                        }
+                    })
+                },
+            }
+        };
+        match @errBox {
+            Some(e) -> Err(e),
+            None -> Ok(listRev(@eventsRev)),
+        }
+    }
+}
+
+/// Immediately evaluate a specific `after_tasks` Trigger by ID (e.g. right after creation or `task_update`).
+/// Returns `(latestTriggerRecord, emittedEventOpt)` and cascades if the trigger settled into a terminal state.
+pub def checkAfterTasksTriggerById(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    triggerId: String,
+    currentMs: Int,
+    asyncCh: Option (Chan String)
+): Result (TaskRecord, Option DaemonEvent) String = {
+    let trig = loadTask(cfg.dataDir, triggerId)?;
+    match trig.kind {
+        TriggerTask(tr) if (isAfterTasksTrigger(tr)) -> {
+            let dispatchWorker = makeDaemonWorkerDispatcher(cfg, hub, currentMs, asyncCh);
+            let out = evalAfterTasksTriggerWithDispatch(cfg, hub, trig, currentMs, dispatchWorker)?;
+            let evOpt = emitTriggerOutcomeEvent(cfg, hub, tr, out, currentMs, asyncCh, true);
+            match evOpt {
+                Some(_) -> match out.updatedTrigger.status {
+                    TaskDone -> {
+                        let _ = checkAfterTasksTriggersForTask(cfg, hub, out.updatedTrigger.id, currentMs, asyncCh);
+                        ()
+                    },
+                    TaskFailed(_) -> {
+                        let _ = checkAfterTasksTriggersForTask(cfg, hub, out.updatedTrigger.id, currentMs, asyncCh);
+                        ()
+                    },
+                    _ -> (),
+                },
+                None -> (),
+            };
+            Ok((out.updatedTrigger, evOpt))
+        },
+        _ -> Ok((trig, None)),
+    }
+}
+
+/// One-shot startup reconciliation of all armed `after_tasks` Triggers after `loomd` restart/hot-reload.
+pub def reconcileAllAfterTasksTriggers(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    currentMs: Int,
+    asyncCh: Option (Chan String)
+): Result (List DaemonEvent) String = {
+    let openTasks = listOpenTasks(cfg.dataDir);
+    let eventsRev: Cell (List DaemonEvent) = cell Nil;
+    let errBox: Cell (Option String) = cell None;
+    forEach(openTasks, (t: TaskRecord) -> {
+        match @errBox {
+            Some(_) -> (),
+            None -> match t.kind {
+                TriggerTask(tr) if (isAfterTasksTrigger(tr)) -> {
+                    match checkAfterTasksTriggerById(cfg, hub, t.id, currentMs, asyncCh) {
+                        Err(e) -> errBox <- Some(e),
+                        Ok((_, Some(ev))) -> eventsRev <- Cons(ev, @eventsRev),
+                        Ok((_, None)) -> (),
+                    }
+                },
+                _ -> (),
+            },
+        }
+    });
+    match @errBox {
+        Some(e) -> Err(e),
+        None -> Ok(listRev(@eventsRev)),
+    }
+}
+
 /// Run one background daemon tick using a preloaded `openTasks` list so triggers + watchdog share ONE scan.
 /// When `asyncCh` is `Some(ch)`, `target == "worker"` and `target == "new_task"` triggers dispatch their Worker Task
 /// asynchronously on `ch` without blocking the scheduler loop or waking Router.
@@ -1018,56 +1268,15 @@ pub def runDaemonTickWithOpenEx(
 ): Result (List DaemonEvent) String = {
     maybeRunHourlyWorkspaceGc(cfg.dataDir, currentMs);
     maybeRunHourlyTopicLifecycleSweep(cfg.dataDir, hub, currentMs);
-    let dispatchWorker = (workerTask: TaskRecord, wakePrompt: String, loggedSeq: Int) -> match asyncCh {
-        Some(ch) -> {
-            let _ = spawnAsyncWorkerWithSeq(cfg.dataDir, hub, workerTask.id, wakePrompt, currentMs, loggedSeq, ch);
-            Ok(())
-        },
-        None -> {
-            let _ = runTaskWorkerWithSeq(cfg, hub, workerTask, wakePrompt, currentMs, loggedSeq)?;
-            Ok(())
-        },
-    };
+    let dispatchWorker = makeDaemonWorkerDispatcher(cfg, hub, currentMs, asyncCh);
     let trigEventsRev = cell Nil;
     for t in openTasks {
         match t.kind {
             TriggerTask(tr) -> {
                 let out: TriggerTickOutcome = runTriggerTickWithDispatch(cfg, hub, t, currentMs, dispatchWorker)?;
-                let updated = out.updatedTrigger;
-                if (out.wakeRouter) {
-                    let trigSummary = if (updated.lastResult != "") updated.lastResult else updated.content;
-                    let ev = EvtTriggerFired {
-                        taskId: updated.id,
-                        title: updated.title,
-                        summary: trigSummary,
-                        channel: tr.channel,
-                    };
-                    let _ = appendNotification(cfg.dataDir, currentMs, "trigger", formatDaemonEvent(ev));
-                    let noticeKind = match updated.status {
-                        TaskNeedsInput(_) -> "task_needs_input",
-                        _ -> "trigger_fired",
-                    };
-                    let noticeTitle = if (strTrim(updated.title) != "") updated.title else updated.id;
-                    let _ = publishDesktopNotice(hub, noticeKind, noticeTitle, trigSummary, updated.id, normalizeSpaceId(updated.spaceId));
-                    maybeNotifyAll(cfg, "Loom Trigger " + updated.id + ": " + updated.title, "trigger", trigSummary);
-                    trigEventsRev <- Cons(ev, @trigEventsRev)
-                } else if (out.dispatchedWorkerTaskId != "") {
-                    let ev = EvtTriggerDispatchedWorker {
-                        taskId: updated.id,
-                        title: updated.title,
-                        targetTaskId: out.dispatchedWorkerTaskId,
-                        runCount: out.runCount,
-                    };
-                    let _ = appendNotification(cfg.dataDir, currentMs, "trigger", formatDaemonEvent(ev));
-                    trigEventsRev <- Cons(ev, @trigEventsRev)
-                } else if (out.skippedBusyWorkerTaskId != "") {
-                    let ev = EvtTriggerSkippedBusy {
-                        taskId: updated.id,
-                        title: updated.title,
-                        targetTaskId: out.skippedBusyWorkerTaskId,
-                    };
-                    let _ = appendNotification(cfg.dataDir, currentMs, "trigger", formatDaemonEvent(ev));
-                    trigEventsRev <- Cons(ev, @trigEventsRev)
+                match emitTriggerOutcomeEvent(cfg, hub, tr, out, currentMs, asyncCh, false) {
+                    Some(ev) -> trigEventsRev <- Cons(ev, @trigEventsRev),
+                    None -> (),
                 }
             },
             JobTask -> (),
