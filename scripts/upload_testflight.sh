@@ -340,13 +340,24 @@ xcrun actool "$IOS_DIR/Assets.xcassets" \
   --output-partial-info-plist "$AC_PLIST" >/dev/null
 
 # 6. Populate required App Store Info.plist metadata
+# Match Xcode's own iPhoneOS.platform/Info.plist AdditionalInfo contract:
+#   DTXcodeBuild = $(XCODE_PRODUCT_BUILD_VERSION) -> Contents/version.plist:ProductBuildVersion
+# (Contents/Info.plist:DTXcodeBuild records the *build host* Xcode that compiled Xcode.app itself,
+# which can be one build behind the GA release and get rejected by App Store Connect as beta.)
 SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
 SDK_BUILD="$(xcrun --sdk iphoneos --show-sdk-build-version)"
 SDK_NAME="iphoneos${SDK_VERSION}"
 BUILD_OS="$(sw_vers -buildVersion)"
 XCODE_APP_DIR="$(cd "$DEV_DIR/.." && pwd)"
 DT_XCODE="$(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$XCODE_APP_DIR/Info.plist" 2>/dev/null || echo "2600")"
-DT_XCODE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :DTXcodeBuild' "$XCODE_APP_DIR/Info.plist" 2>/dev/null || echo "$SDK_BUILD")"
+DT_XCODE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$XCODE_APP_DIR/version.plist" 2>/dev/null || true)"
+if [[ -z "$DT_XCODE_BUILD" ]]; then
+  DT_XCODE_BUILD="$(DEVELOPER_DIR="$DEV_DIR" xcodebuild -version 2>/dev/null | awk '/^Build version / {print $3}' || true)"
+fi
+if [[ -z "$DT_XCODE_BUILD" ]]; then
+  DT_XCODE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :DTXcodeBuild' "$XCODE_APP_DIR/Info.plist" 2>/dev/null || echo "$SDK_BUILD")"
+fi
+echo "==> Xcode metadata: DTXcode=${DT_XCODE}, DTXcodeBuild=${DT_XCODE_BUILD}, SDK=${SDK_NAME} (${SDK_BUILD}), OS=${BUILD_OS}"
 
 python3 - "$SIGNED_APP/Info.plist" "$AC_PLIST" "$BUNDLE_ID" "$SHORT_VER" "$BUILD_VER" \
   "$SDK_VERSION" "$SDK_BUILD" "$SDK_NAME" "$DT_XCODE" "$DT_XCODE_BUILD" "$BUILD_OS" <<'PY'
