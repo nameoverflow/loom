@@ -115,7 +115,7 @@ args = ["--data", "{root}", "worker-mcp"]
             first, second, third, _ = server.requests
             tools = {t["name"] for t in first["tools"]}
             assert tools == {"grep", "find", "ls"} | {"mcp__loom__" + name for name in (
-                "read_file", "http_request", "web_search", "search", "send_message", "task_create",
+                "list_dir", "read_file", "http_request", "web_search", "search", "send_message", "task_create",
                 "task_send", "task_update", "task_cancel", "topic_update", "trigger_create",
                 "job_manage", "memory_update", "skill_upsert")}, tools
             image = {"type": "image", "mime_type": "image/gif", "data": GIF}
