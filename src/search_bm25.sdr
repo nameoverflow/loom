@@ -1,0 +1,437 @@
+/// Zero-dependency CJK + English tokenizer and Okapi BM25 ranked recall kernel.
+/// Used across Router `search`, Worker `loom_search`, Topic joint search (`topic_id` + `query`),
+/// task search, and cold handover archive search.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.control.{forEach}
+use std.list.{listAny, listAppend, listFold, listLen, listMap, listRev}
+use std.map.{Map, mapGet, mapInsert, mapNew}
+use std.math.{log}
+use std.str.{strContains, strTrim}
+use util.{sortBy, toLowerAscii}
+
+/// Maximum limit allowed for a BM25 top-K search result list.
+pub verified def bm25ClampLimit(limit: Int): Int
+    ensures out -> out >= 0 && out <= 100
+= if (limit <= 0) 0 else if (limit > 100) 100 else limit
+
+def isAsciiUpper(b: Int): Bool = b >= 65 && b <= 90
+def isAsciiLower(b: Int): Bool = b >= 97 && b <= 122
+def isAsciiDigit(b: Int): Bool = b >= 48 && b <= 57
+def isAsciiAlnum(b: Int): Bool = isAsciiUpper(b) || isAsciiLower(b) || isAsciiDigit(b)
+
+def asciiToLowerByte(b: Int): Int = if (isAsciiUpper(b)) b + 32 else b
+
+/// Decode one UTF-8 codepoint starting at byte index `i` of `s`.
+/// Returns `(codepoint, nextByteIndex)`. Invalid sequences advance by 1 byte.
+def decodeUtf8At(s: String, n: Int, i: Int): (Int, Int) = {
+    let b0 = strByteAt(s, i) & 255;
+    if (b0 < 128) {
+        (b0, i + 1)
+    } else if ((b0 & 224) == 192 && i + 1 < n) {
+        let b1 = strByteAt(s, i + 1) & 255;
+        if ((b1 & 192) == 128) {
+            (((b0 & 31) << 6) | (b1 & 63), i + 2)
+        } else {
+            (0, i + 1)
+        }
+    } else if ((b0 & 240) == 224 && i + 2 < n) {
+        let b1 = strByteAt(s, i + 1) & 255;
+        let b2 = strByteAt(s, i + 2) & 255;
+        if ((b1 & 192) == 128 && (b2 & 192) == 128) {
+            (((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63), i + 3)
+        } else {
+            (0, i + 1)
+        }
+    } else if ((b0 & 248) == 240 && i + 3 < n) {
+        let b1 = strByteAt(s, i + 1) & 255;
+        let b2 = strByteAt(s, i + 2) & 255;
+        let b3 = strByteAt(s, i + 3) & 255;
+        if ((b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128) {
+            (((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63), i + 4)
+        } else {
+            (0, i + 1)
+        }
+    } else {
+        (0, i + 1)
+    }
+}
+
+def isCjkCodepoint(cp: Int): Bool =
+    (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0x20000 && cp <= 0x2A6DF)
+        || (cp >= 0x3040 && cp <= 0x30FF)
+        || (cp >= 0xAC00 && cp <= 0xD7AF)
+
+def pushLowerSlice(s: String, start: Int, end: Int, outRev: Cell (List String)): Void = {
+    if (end > start) {
+        let b = bytesNew();
+        let i = cell start;
+        while (@i < end) {
+            bytesPushByte(b, asciiToLowerByte(strByteAt(s, @i) & 255));
+            i <- @i + 1
+        };
+        let tok = bytesToString(b);
+        if (strLen(tok) > 0) {
+            outRev <- Cons(tok, @outRev)
+        }
+    }
+}
+
+/// Emit ASCII identifier sub-tokens on camelCase / digit boundaries, plus the full lowercased word
+/// when it splits into 2+ parts (so both `cell`/`mut` and `cellmut` match).
+def emitAsciiWord(s: String, start: Int, end: Int, outRev: Cell (List String)): Void = {
+    if (end <= start) {
+        ()
+    } else {
+        let partStart = cell start;
+        let parts = cell 0;
+        let k = cell (start + 1);
+        while (@k < end) {
+            let cur = strByteAt(s, @k) & 255;
+            let prev = strByteAt(s, @k - 1) & 255;
+            let next = if (@k + 1 < end) strByteAt(s, @k + 1) & 255 else 0;
+            let boundary = (isAsciiUpper(cur) && (isAsciiLower(prev) || isAsciiDigit(prev)))
+                || (isAsciiUpper(cur) && isAsciiUpper(prev) && isAsciiLower(next));
+            if (boundary) {
+                pushLowerSlice(s, @partStart, @k, outRev);
+                parts <- @parts + 1;
+                partStart <- @k
+            };
+            k <- @k + 1
+        };
+        pushLowerSlice(s, @partStart, end, outRev);
+        parts <- @parts + 1;
+        if (@parts > 1) {
+            pushLowerSlice(s, start, end, outRev)
+        }
+    }
+}
+
+/// Emit tokens for a contiguous CJK run given chronological `(startByte, endByte)` codepoint spans:
+/// - length 1: unigram
+/// - length >= 2: all overlapping bigrams
+/// - length 3..8: also emit the full contiguous segment for exact phrase precision
+def emitCjkRun(s: String, spansRev: List (Int, Int), outRev: Cell (List String)): Void = {
+    let spans = listRev(spansRev);
+    let count = listLen(spans);
+    if (count == 0) {
+        ()
+    } else if (count == 1) {
+        match spans {
+            Cons((st, en), _) -> outRev <- Cons(strSlice(s, st, en), @outRev),
+            Nil -> (),
+        }
+    } else {
+        let cur = cell spans;
+        while (match @cur { Cons(_, Cons(_, _)) -> true, _ -> false }) {
+            match @cur {
+                Cons((st0, _), Cons((_, en1), _)) -> {
+                    outRev <- Cons(strSlice(s, st0, en1), @outRev)
+                },
+                _ -> (),
+            };
+            match @cur {
+                Cons(_, rest) -> cur <- rest,
+                Nil -> (),
+            }
+        };
+        if (count >= 3 && count <= 8) {
+            match spans {
+                Cons((firstSt, _), _) -> match spansRev {
+                    Cons((_, lastEn), _) -> {
+                        outRev <- Cons(strSlice(s, firstSt, lastEn), @outRev)
+                    },
+                    Nil -> (),
+                },
+                Nil -> (),
+            }
+        }
+    }
+}
+
+/// Unified Chinese/English tokenizer:
+/// - English/ASCII: lowercased words split on whitespace, punctuation, `_`, `-`, and camelCase boundaries
+///   (multi-part camelCase identifiers also emit their joined lowercase form).
+/// - CJK: single-char unigram, overlapping bigrams for runs >= 2, plus full segment for runs of 3..8 chars.
+pub def tokenizeForSearch(raw: String): List String = {
+    let n = strLen(raw);
+    if (n == 0) {
+        Nil
+    } else {
+        let outRev: Cell (List String) = cell Nil;
+        let asciiStart = cell (-1);
+        let cjkSpansRev: Cell (List (Int, Int)) = cell Nil;
+        let i = cell 0;
+        let flushAscii = (endIdx: Int) -> {
+            if (@asciiStart >= 0) {
+                emitAsciiWord(raw, @asciiStart, endIdx, outRev);
+                asciiStart <- -1
+            }
+        };
+        let flushCjk = () -> {
+            match @cjkSpansRev {
+                Nil -> (),
+                spans -> {
+                    emitCjkRun(raw, spans, outRev);
+                    cjkSpansRev <- Nil
+                },
+            }
+        };
+        while (@i < n) {
+            let b0 = strByteAt(raw, @i) & 255;
+            if (b0 < 128) {
+                flushCjk();
+                if (isAsciiAlnum(b0)) {
+                    if (@asciiStart < 0) {
+                        asciiStart <- @i
+                    }
+                } else {
+                    flushAscii(@i)
+                };
+                i <- @i + 1
+            } else {
+                flushAscii(@i);
+                let (cp, nextI) = decodeUtf8At(raw, n, @i);
+                if (isCjkCodepoint(cp)) {
+                    cjkSpansRev <- Cons((@i, nextI), @cjkSpansRev)
+                } else {
+                    flushCjk()
+                };
+                i <- nextI
+            }
+        };
+        flushAscii(n);
+        flushCjk();
+        listRev(@outRev)
+    }
+}
+
+/// Deduplicated query token list preserving original discovery order.
+pub def tokenizeUniqueQuery(raw: String): List String = {
+    let seen: Map String Bool = mapNew();
+    let outRev: Cell (List String) = cell Nil;
+    forEach(tokenizeForSearch(raw), (tok: String) -> {
+        match mapGet(seen, tok) {
+            Some(true) -> (),
+            _ -> {
+                mapInsert(seen, tok, true);
+                outRev <- Cons(tok, @outRev)
+            },
+        }
+    });
+    listRev(@outRev)
+}
+
+def docMightMatchQuery(docLower: String, qLower: String, qTerms: List String): Bool =
+    if (qLower != "" && strContains(docLower, qLower)) {
+        true
+    } else {
+        listAny(qTerms, (tok: String) -> strContains(docLower, tok))
+    }
+
+data Bm25Cand {
+    idx: Int,
+    recency: Int,
+    exactFull: Bool,
+    docLen: Int,
+    termCounts: Map String Int,
+    matchedTerms: Int,
+}
+
+data Bm25Ranked {
+    idx: Int,
+    recency: Int,
+    score: Float,
+}
+
+/// Rank documents by Okapi BM25 + term-coverage weighting + exact full-substring priority tier.
+/// Returns up to `limit` `(docIndex, score)` pairs sorted by `score DESC`, then `recency DESC`.
+/// `recencyKeys` may be shorter/empty (defaults to `0` per missing entry).
+pub def bm25RankDocsWithRecency(
+    docs: List String,
+    recencyKeys: List Int,
+    query: String,
+    limit: Int
+): List (Int, Float) = {
+    let lim = bm25ClampLimit(limit);
+    let qClean = strTrim(query);
+    if (lim == 0 || qClean == "") {
+        Nil
+    } else {
+        let qLower = toLowerAscii(qClean);
+        let qTerms = tokenizeUniqueQuery(qClean);
+        let qTermSet: Map String Bool = mapNew();
+        forEach(qTerms, (t: String) -> mapInsert(qTermSet, t, true));
+        let numQTerms = listLen(qTerms);
+
+        let dfMap: Map String Int = mapNew();
+        let candsRev: Cell (List Bm25Cand) = cell Nil;
+        let totalDocs = cell 0;
+        let totalDl = cell 0;
+
+        let docCur = cell docs;
+        let recCur = cell recencyKeys;
+        let idx = cell 0;
+        while (match @docCur { Cons(_, _) -> true, Nil -> false }) {
+            let doc = match @docCur { Cons(d, _) -> d, Nil -> "" };
+            let rec = match @recCur { Cons(r, _) -> r, Nil -> 0 };
+            let nextDoc = match @docCur { Cons(_, rest) -> rest, Nil -> Nil };
+            let nextRec = match @recCur { Cons(_, rest) -> rest, Nil -> Nil };
+            totalDocs <- @totalDocs + 1;
+
+            let docLower = toLowerAscii(doc);
+            if (docMightMatchQuery(docLower, qLower, qTerms)) {
+                let exactFull = qLower != "" && strContains(docLower, qLower);
+                let toks = tokenizeForSearch(doc);
+                let dl = listLen(toks);
+                let effDl = if (dl > 0) dl else 1;
+                totalDl <- @totalDl + effDl;
+
+                let tfMap: Map String Int = mapNew();
+                let matched = cell 0;
+                forEach(toks, (tok: String) -> {
+                    match mapGet(qTermSet, tok) {
+                        Some(true) -> {
+                            let prev = match mapGet(tfMap, tok) { Some(c) -> c, None -> 0 };
+                            if (prev == 0) {
+                                matched <- @matched + 1;
+                                let prevDf = match mapGet(dfMap, tok) { Some(d) -> d, None -> 0 };
+                                mapInsert(dfMap, tok, prevDf + 1)
+                            };
+                            mapInsert(tfMap, tok, prev + 1)
+                        },
+                        _ -> (),
+                    }
+                });
+                if (exactFull || @matched > 0) {
+                    candsRev <- Cons(Bm25Cand {
+                        idx: @idx,
+                        recency: rec,
+                        exactFull: exactFull,
+                        docLen: effDl,
+                        termCounts: tfMap,
+                        matchedTerms: @matched,
+                    }, @candsRev)
+                }
+            } else {
+                // Fast byte-length token estimate for non-matching documents in avgdl.
+                let est = strLen(doc) / 4;
+                totalDl <- @totalDl + (if (est > 0) est else 1)
+            };
+            idx <- @idx + 1;
+            docCur <- nextDoc;
+            recCur <- nextRec
+        };
+
+        let nDocs = intToFloat(if (@totalDocs > 0) @totalDocs else 1);
+        let avgDl0 = intToFloat(if (@totalDl > 0) @totalDl else 1) / nDocs;
+        let avgDl = if (avgDl0 >= 1.0) avgDl0 else 1.0;
+        let k1 = 1.2;
+        let b = 0.75;
+        let qDenom = intToFloat(if (numQTerms > 0) numQTerms else 1);
+
+        let scored = listMap(listRev(@candsRev), (c: Bm25Cand) -> {
+            let dlF = intToFloat(c.docLen);
+            let lenNorm = k1 * (1.0 - b + b * (dlF / avgDl));
+            let bm25 = listFold(qTerms, 0.0, (acc: Float, term: String) -> {
+                let tf = match mapGet(c.termCounts, term) { Some(x) -> x, None -> 0 };
+                if (tf <= 0) {
+                    acc
+                } else {
+                    let df = intToFloat(match mapGet(dfMap, term) { Some(x) -> x, None -> 1 });
+                    let idf = log(((nDocs - df + 0.5) / (df + 0.5)) + 1.0);
+                    let tfF = intToFloat(tf);
+                    acc + idf * (tfF * (k1 + 1.0)) / (tfF + lenNorm)
+                }
+            });
+            let coverage = intToFloat(c.matchedTerms) / qDenom;
+            let baseScore = bm25 * (0.5 + 0.5 * coverage) + coverage * 1.5;
+            let totalScore = if (c.exactFull) baseScore + 100.0 else baseScore;
+            Bm25Ranked {
+                idx: c.idx,
+                recency: c.recency,
+                score: totalScore,
+            }
+        });
+
+        let sorted = sortBy(scored, (a: Bm25Ranked, c: Bm25Ranked) ->
+            if (a.score != c.score) a.score > c.score
+            else if (a.recency != c.recency) a.recency > c.recency
+            else a.idx < c.idx
+        );
+
+        let outRev: Cell (List (Int, Float)) = cell Nil;
+        let taken = cell 0;
+        let cur = cell sorted;
+        while (@taken < lim && match @cur { Cons(_, _) -> true, Nil -> false }) {
+            match @cur {
+                Cons(r, rest) -> {
+                    outRev <- Cons((r.idx, r.score), @outRev);
+                    taken <- @taken + 1;
+                    cur <- rest
+                },
+                Nil -> (),
+            }
+        };
+        listRev(@outRev)
+    }
+}
+
+/// Convenience wrapper without explicit recency keys (ties break by earlier index).
+pub def bm25RankDocs(docs: List String, query: String, limit: Int): List (Int, Float) =
+    bm25RankDocsWithRecency(docs, Nil, query, limit)
+
+/// Extract a single-line matching snippet from `raw`, preferring a line containing the exact
+/// query substring, otherwise the line hitting the most distinct query tokens.
+pub def extractBestMatchingSnippet(raw: String, query: String, maxBytes: Int): String = {
+    let qClean = strTrim(query);
+    if (qClean == "") {
+        ""
+    } else {
+        let qLower = toLowerAscii(qClean);
+        let qTerms = tokenizeUniqueQuery(qClean);
+        let bestLine = cell "";
+        let bestScore = cell 0;
+        let start = cell 0;
+        let n = strLen(raw);
+        let i = cell 0;
+        let checkLine = (lineRaw: String) -> {
+            let ln = strTrim(lineRaw);
+            if (ln != "") {
+                let lnLow = toLowerAscii(ln);
+                let sc = if (strContains(lnLow, qLower)) {
+                    10000
+                } else {
+                    listFold(qTerms, 0, (acc: Int, tok: String) ->
+                        if (strContains(lnLow, tok)) acc + 1 else acc
+                    )
+                };
+                if (sc > @bestScore) {
+                    bestScore <- sc;
+                    bestLine <- ln
+                }
+            }
+        };
+        while (@i <= n) {
+            if (@i == n || strByteAt(raw, @i) == 10) {
+                checkLine(strSlice(raw, @start, @i));
+                start <- @i + 1
+            };
+            i <- @i + 1
+        };
+        let chosen = if (@bestLine != "") @bestLine else strTrim(raw);
+        let cLen = strLen(chosen);
+        if (maxBytes <= 0 || cLen <= maxBytes) {
+            chosen
+        } else {
+            let cut = cell maxBytes;
+            while (@cut > 0 && (strByteAt(chosen, @cut) & 192) == 128) {
+                cut <- @cut - 1
+            };
+            strSlice(chosen, 0, @cut) + "…"
+        }
+    }
+}
