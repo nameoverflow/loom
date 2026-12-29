@@ -66,6 +66,7 @@ fi
     printf 'loom_wire = { path = "%s" }\n' "$WIRE_DIR"
     printf 'pq_kem = { path = "%s" }\n' "$PQ_KEM_DIR"
     grep '^json_sdr ' "$UI_DIR/sidra.toml"
+    grep '^toml_sdr ' "$UI_DIR/sidra.toml" || true
     grep '^crypto_sdr ' "$UI_DIR/sidra.toml"
     grep '^js ' "$UI_DIR/sidra.toml" || true
 } > "$TMP_DIR/sidra.toml"
