@@ -12,7 +12,7 @@ use std.map.{Map, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strEndsWith, strJoin, strSplitChar, strStartsWith, strTrim}
 use std.vec.{Vec, vecGet, vecLen, vecNew, vecPush, vecSet, vecToList, vecWithCap}
-use sys.fs.{fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, mmapByteAt, mmapLen, mmapSliceToString, readDir, readFile, withMmap, writeFileAtomic}
+use sys.fs.{Mmap, fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, mmapByteAt, mmapFindByteSet16, mmapLen, mmapSliceToString, readDir, readFile, withMmap, writeFileAtomic}
 use sys.time.{monotonicMs}
 use sys.io.{eprintLn}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
@@ -21,8 +21,9 @@ use loom_wire.{DraftTargetRouter, DraftTargetTask, parseDraftTarget}
 use media.{artifactFullPath, artifactNameStr, mimeTypeFromName, parseArtifactName}
 use types.*
 use model_aliases.{canonicalModelIdentity}
+use search_bm25.{SearchNeedle, asciiByteEqLower}
 use util.{listFilterMap, strCompare, takeFirstN, toLowerAscii, utf8SafeCut}
-use handover.{estimateEntryTokenUnits, estimateLiveTokens, listAppendOne}
+use handover.{estimateEntryTokenUnits, estimateLiveTokens, historySearchRanked, listAppendOne}
 use store.io.{appendFileJsonlLine, ensureLayout, loadJsonValue, objGet, saveJsonPrettyFile, valBool, valField, valInt, valStr, valStrList}
 use vault.redact.{redactActiveSecrets}
 
@@ -1053,16 +1054,26 @@ def buildCachedSessionFromEntries(
 
 def evictOldestCachedSessionIfNeeded(st: SessionCacheState, keepPath: String): Void = {
     if (mapLen(st.sessions) >= 64) {
-        let oldestKey = cell "";
-        let oldestMono = cell 9223372036854775807;
+        let oldestNonRouterKey = cell "";
+        let oldestNonRouterMono = cell 9223372036854775807;
+        let oldestAnyKey = cell "";
+        let oldestAnyMono = cell 9223372036854775807;
         forEach(mapEntries(st.sessions), (pair: (String, CachedSession)) -> match pair {
-            (k, cs) -> if (k != keepPath && @(cs.lastAccessMonoMs) < @oldestMono) {
-                oldestMono <- @(cs.lastAccessMonoMs);
-                oldestKey <- k
+            (k, cs) -> if (k != keepPath) {
+                let accMono = @(cs.lastAccessMonoMs);
+                if (accMono < @oldestAnyMono) {
+                    oldestAnyMono <- accMono;
+                    oldestAnyKey <- k
+                };
+                if (!isRouterSessionId(cs.sessionId) && accMono < @oldestNonRouterMono) {
+                    oldestNonRouterMono <- accMono;
+                    oldestNonRouterKey <- k
+                }
             },
         });
-        if (@oldestKey != "") {
-            let _ = mapRemove(st.sessions, @oldestKey);
+        let victim = if (@oldestNonRouterKey != "") @oldestNonRouterKey else @oldestAnyKey;
+        if (victim != "") {
+            let _ = mapRemove(st.sessions, victim);
             ()
         }
     }
@@ -1801,6 +1812,104 @@ pub def loadSessionLastTsAndSeq(dataDir: String, sessionId: String): (Int, Int) 
 }
 
 /// Load a Session from its append-only JSONL file (hitting hot in-memory cache validated by `(size, mtime)`).
+def mmapContainsNeedle(mm: local Mmap, nd: SearchNeedle): Bool = {
+    if (nd.len <= 0) {
+        true
+    } else {
+        let n = mmapLen(mm);
+        if (n < nd.len) {
+            false
+        } else {
+            let maxHit = n - nd.len + nd.anchorIdx;
+            let pos = cell nd.anchorIdx;
+            let found = cell false;
+            while (!@found && @pos <= maxHit) {
+                let hit = mmapFindByteSet16(mm, @pos, nd.anchorSet);
+                if (hit < 0 || hit > maxHit) {
+                    pos <- maxHit + 1
+                } else {
+                    let start = hit - nd.anchorIdx;
+                    let k = cell 0;
+                    let ok = cell true;
+                    while (@k < nd.len && @ok) {
+                        if (!asciiByteEqLower(mmapByteAt(mm, start + @k), strByteAt(nd.lower, @k))) {
+                            ok <- false
+                        } else {
+                            k <- @k + 1
+                        }
+                    };
+                    if (@ok) {
+                        found <- true
+                    } else {
+                        pos <- hit + 1
+                    }
+                }
+            };
+            @found
+        }
+    }
+}
+
+/// Search a session transcript for the top matching entry without thrashing the hot
+/// `SessionCacheActor` LRU cache.
+/// - Hot cache hit: searches cached entries in memory with zero disk I/O.
+/// - Cold file on disk: pre-filters raw bytes via zero-copy SIMD `withMmap` + `mmapFindByteSet16`,
+///   only reading and JSON-parsing the file when a query term is actually present.
+pub def searchSessionTopHit(
+    dataDir: String,
+    sessionId: String,
+    query: String,
+    qNeedles: List SearchNeedle
+): Option TranscriptEntry = {
+    let p = sessionFilePath(dataDir, sessionId);
+    let (sz, mt) = statFileStamp(p);
+    if (sz <= 0) {
+        None
+    } else {
+        let actor = getSessionCacheActor();
+        let cachedEntriesOpt = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+            Some(cs) if (@(cs.fileSize) == sz && @(cs.mtimeMs) == mt) -> Some(cachedSessionToState(cs).entries),
+            _ -> None,
+        });
+        match cachedEntriesOpt {
+            Some(entries) -> match historySearchRanked(entries, query, 1) {
+                Cons(e, _) -> Some(e),
+                Nil -> None,
+            },
+            None -> {
+                let mightMatch = match qNeedles {
+                    Nil -> true,
+                    Cons(_, _) -> match withMmap(p, (mm) -> {
+                        let matched = cell false;
+                        for nd in qNeedles {
+                            if (mmapContainsNeedle(mm, nd)) {
+                                matched <- true;
+                                break
+                            }
+                        };
+                        @matched
+                    }) {
+                        Ok(b) -> b,
+                        Err(_) -> true,
+                    },
+                };
+                if (!mightMatch) {
+                    None
+                } else match readFile(p) {
+                    Err(_) -> None,
+                    Ok(raw) -> {
+                        let (entries, _) = parseRawSessionEntries(raw);
+                        match historySearchRanked(entries, query, 1) {
+                            Cons(e, _) -> Some(e),
+                            Nil -> None,
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
 pub def loadSession(dataDir: String, sessionId: String): SessionState = {
     if (!ensureSessionCached(dataDir, sessionId)) {
         emptySession(sessionId)

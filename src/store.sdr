@@ -4,13 +4,14 @@
 
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.control.{forEach}
-use std.list.{listFilter, listLen, listMap, listRev}
+use std.list.{listLen, listRev}
 use std.map.{Map, mapGet, mapInsert, mapNew}
 use std.str.{intToStr, strContains, strJoin, strTrim}
+use std.vec.{Vec, vecGet, vecLen, vecNew, vecPush}
 use types.*
-use util.{compactText, sortBy, takeFirstN, toLowerAscii}
+use util.{compactText, listFilterSafe, sortBy, takeFirstN, toLowerAscii}
 use handover.{historyAroundSeq, historyRead, historySearch, historySearchDetailed, historySearchRanked}
-use search_bm25.{bm25AbstainMessage, bm25RankDocsWithRecency, extractBestMatchingSnippet}
+use search_bm25.{bm25AbstainMessage, bm25SearchIndexedDetailed, buildQueryNeedles, extractBestMatchingSnippet}
 use topic_open_items_kernel.{topicAutoDormantMs, topicFollowupMaxAgeMs}
 
 pub use store.io.{
@@ -45,7 +46,7 @@ pub use store.session.{
     usageShardPath, appendUsageLedgerEntry, loadUsageLedgerEntries, loadUsageLedgerEntriesInMonthRange,
     repairUsageLedgerEmptyModels, repairSessionMetaModelIfEmpty,
     listAllRouterSessionMetas, listPersistedSessionUsageMetas,
-    bindRouterTarget, loadRouterContext, loadRouterCliCompacted, saveSessionMeta, loadSessionLastTsAndSeq, loadSession,
+    bindRouterTarget, loadRouterContext, loadRouterCliCompacted, saveSessionMeta, loadSessionLastTsAndSeq, loadSession, searchSessionTopHit,
     appendSessionEntry, newSessionAppendCursor, appendSessionEntryWithCursor,
     batchUpdateSessionEntryTopicIds, updateSessionEntryTopicIds, removeSessionEntryTopicIds, remapSessionEntryTopicId,
     spaceMemoryPath, memoryFileStamp, spaceMemoryFileStamp, loadMemory, loadSpaceMemory, saveMemory, saveSpaceMemory,
@@ -157,11 +158,11 @@ pub def wakeDormantTopicsForTaskInDir(
     } else {
         let topics = match spaceIdOpt {
             Some(sp) -> listTopicsForSpace(dataDir, sp, false),
-            None -> listFilter(listTopics(dataDir), (tp: TopicRecord) -> tp.status != TopicArchived),
+            None -> listFilterSafe(listTopics(dataDir), (tp: TopicRecord) -> tp.status != TopicArchived),
         };
         let wokenCount = cell 0;
         forEach(topics, (tp: TopicRecord) -> {
-            if (tp.status == TopicDormant && listFilter(tp.taskIds, (id: String) -> strTrim(id) == tid) != Nil) {
+            if (tp.status == TopicDormant && listFilterSafe(tp.taskIds, (id: String) -> strTrim(id) == tid) != Nil) {
                 let nextTp = wakeDormantTopic(tp);
                 if (nextTp.status != tp.status) {
                     let _ = saveTopic(dataDir, nextTp);
@@ -185,7 +186,7 @@ pub def sweepTopicsLifecycleWithSnapshot(
 ): (Int, Int) = {
     let topics = match spaceIdOpt {
         Some(sp) -> listTopicsForSpace(dataDir, sp, false),
-        None -> listFilter(listTopics(dataDir), (tp: TopicRecord) -> tp.status != TopicArchived),
+        None -> listFilterSafe(listTopics(dataDir), (tp: TopicRecord) -> tp.status != TopicArchived),
     };
     let resolvedCount = cell 0;
     let dormantCount = cell 0;
@@ -266,11 +267,13 @@ pub def filterTasksBySpace(tasks: List TaskRecord, spaceFilter: String): List Ta
         tasks
     } else {
         let sid = normalizeSpaceId(sf);
-        listFilter(tasks, (t: TaskRecord) -> normalizeSpaceId(t.spaceId) == sid)
+        listFilterSafe(tasks, (t: TaskRecord) -> normalizeSpaceId(t.spaceId) == sid)
     }
 }
 
 /// Search `tasks` (metadata + isolated Worker transcripts) using CJK/English BM25 ranked recall up to `limit` hits.
+/// Runs in O(1) stack space and uses zero-copy SIMD mmap pre-filtering for cold task transcripts
+/// so large task histories never overflow 128 KiB fibers or thrash the hot session cache.
 pub def searchTasksInList(
     dataDir: String,
     tasks: List TaskRecord,
@@ -283,16 +286,37 @@ pub def searchTasksInList(
     if (qClean == "") {
         "(no matching tasks)"
     } else {
-        let metaDocs = listMap(tasks, (t: TaskRecord) ->
-            t.id + " " + t.title + " " + t.content + " " + t.project + " " + t.workdir + " " + t.lastResult
-        );
-        let metaRecs = listMap(tasks, (t: TaskRecord) -> t.updatedAtMs);
-        let metaRanked = bm25RankDocsWithRecency(metaDocs, metaRecs, qClean, cap * 2);
+        let taskVec: Vec TaskRecord = vecNew();
+        for t in tasks {
+            vecPush(taskVec, t)
+        };
+        let nTasks = vecLen(taskVec);
+        let metaRanked = bm25SearchIndexedDetailed(
+            nTasks,
+            (i: Int) -> match vecGet(taskVec, i) {
+                Some(t) -> t.id + " " + t.title + " " + t.content + " " + t.project + " " + t.workdir + " " + t.lastResult,
+                None -> "",
+            },
+            (i: Int) -> match vecGet(taskVec, i) {
+                Some(t) -> t.updatedAtMs,
+                None -> 0,
+            },
+            qClean,
+            cap * 2
+        ).hits;
         let metaScoreByIdx: Map Int Float = mapNew();
+        let metaStrongCount = cell 0;
         forEach(metaRanked, (pair: (Int, Float)) -> {
             let (idx, sc) = pair;
-            mapInsert(metaScoreByIdx, idx, sc)
+            mapInsert(metaScoreByIdx, idx, sc);
+            if (sc > 0.5) {
+                metaStrongCount <- @metaStrongCount + 1
+            }
         });
+        // Non-metadata transcript-only hits always score 0.5, so they can only enter the top `cap`
+        // when fewer than `cap` metadata hits already exceed 0.5.
+        let txOnlyQuota = if (cap > @metaStrongCount) cap - @metaStrongCount else 0;
+        let qNeedles = buildQueryNeedles(qClean);
 
         let matchedRev: Cell (List (Float, Int, TaskRecord, Option String)) = cell Nil;
         let idx = cell 0;
@@ -304,14 +328,12 @@ pub def searchTasksInList(
             let metaSc = match metaScOpt { Some(s) -> s, None -> 0.0 };
             let shouldLoadTx = match metaScOpt {
                 Some(_) -> true,
-                None -> @txOnlyHits < cap,
+                None -> @txOnlyHits < txOnlyQuota,
             };
             let matchedSnippet = if (shouldLoadTx) {
-                let sess = loadSession(dataDir, "task_" + t.id);
-                let txHits = historySearchRanked(sess.entries, qClean, 1);
-                match txHits {
-                    Cons(e, _) -> Some("#" + intToStr(e.seq) + " [" + entryRoleLabel(e.role) + "] " + compactText(e.content, 140)),
-                    Nil -> None,
+                match searchSessionTopHit(dataDir, "task_" + t.id, qClean, qNeedles) {
+                    Some(e) -> Some("#" + intToStr(e.seq) + " [" + entryRoleLabel(e.role) + "] " + compactText(e.content, 140)),
+                    None -> None,
                 }
             } else {
                 None
