@@ -1,0 +1,384 @@
+// Pure SMT-verified `@` Task Mention trigger, fuzzy ranking, formatting & popover geometry kernel (`mention_kernel`).
+// Shared across WebUI, macOS Desktop, and iOS composers (single source of truth).
+
+use std.option.{Option, Some, None}
+use std.control.{forEach, len, map}
+use std.list.listRev
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.str.{strStartsWith, strContains, strTrim}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use carafe.geom.{minFloat, maxFloat, clampFloat}
+use model.{TaskDto, asciiLower, isScheduledTriggerTask}
+
+/// Active `@query` span under the composer caret (UTF-8 byte offsets).
+pub data MentionQuery {
+    startByte: Int,
+    endByte: Int,
+    query: String,
+} : Eq
+
+// ============================================================================
+// 1. SMT-Verified Pure Decision & Index Kernels
+// ============================================================================
+
+/// Clamp candidate highlight index into `[0, count - 1]` (or `-1` when `count == 0`).
+pub verified def mentionClampIndex(idx: Int, count: Int): Int
+    requires count >= 0
+    ensures r -> (count == 0 ==> r == -1) && (count > 0 ==> (r >= 0 && r < count))
+= if (count == 0) -1
+  else if (idx < 0) 0
+  else if (idx >= count) count - 1
+  else idx
+
+/// Cyclic keyboard step (`ArrowDown` when `forward == true`, `ArrowUp` when `forward == false`).
+pub verified def mentionStepIndex(cur: Int, count: Int, forward: Bool): Int
+    requires count >= 0 && count <= 1000000
+    ensures r -> (count == 0 ==> r == -1) && (count > 0 ==> (r >= 0 && r < count))
+= if (count == 0) -1
+  else {
+    let clamped = if (cur < 0) 0 else if (cur >= count) count - 1 else cur;
+    if (forward) {
+        if (clamped + 1 < count) clamped + 1 else 0
+    } else {
+        if (clamped > 0) clamped - 1 else count - 1
+    }
+  }
+
+/// Whether byte `b` is ASCII whitespace (`' '`, `\t`, `\n`, `\r`).
+pub verified def mentionIsWhitespaceByte(b: Int): Bool
+    ensures ok -> (ok <==> (b == 32 || b == 9 || b == 10 || b == 13))
+= b == 32 || b == 9 || b == 10 || b == 13
+
+/// Whether byte `b` terminates a `@query` token while scanning backwards from caret.
+/// Stops on whitespace, `@`, and Markdown link delimiters `[` `]` `(` `)`.
+pub verified def mentionIsQueryStopByte(b: Int): Bool
+    ensures ok -> (ok <==> (b == 32 || b == 9 || b == 10 || b == 13 || b == 64 || b == 91 || b == 93 || b == 40 || b == 41))
+= b == 32 || b == 9 || b == 10 || b == 13 || b == 64 || b == 91 || b == 93 || b == 40 || b == 41
+
+/// Whether inserting a mention at `endByte` should append a trailing space.
+/// Appends a space unless the character immediately following `endByte` is already ASCII whitespace.
+pub verified def mentionShouldInsertTrailingSpace(hasNextByte: Bool, nextByte: Int): Bool
+    ensures addSpace -> (hasNextByte && (nextByte == 32 || nextByte == 9 || nextByte == 10 || nextByte == 13) ==> !addSpace)
+        && (!hasNextByte ==> addSpace)
+= !hasNextByte || !(nextByte == 32 || nextByte == 9 || nextByte == 10 || nextByte == 13)
+
+/// Whether a `@` mention query is active given selection state and dismissed-at byte position.
+pub verified def mentionIsActiveGivenDismiss(
+    hasQuery: Bool,
+    queryStart: Int,
+    hasDismissed: Bool,
+    dismissedStart: Int,
+    isGhost: Bool
+): Bool
+    ensures ok -> (isGhost ==> !ok)
+        && (!hasQuery ==> !ok)
+        && (hasQuery && hasDismissed && queryStart == dismissedStart ==> !ok)
+        && (!isGhost && hasQuery && (!hasDismissed || queryStart != dismissedStart) ==> ok)
+= !isGhost && hasQuery && (!hasDismissed || queryStart != dismissedStart)
+
+/// Pure bounded integer score tier for mention ranking (higher is better).
+pub verified def mentionScoreWithBonus(baseScore: Int, isActive: Bool, isArchived: Bool): Int
+    requires baseScore >= 0 && baseScore <= 10000
+    ensures s -> (baseScore == 0 ==> s == 0)
+        && (baseScore > 0 ==> s >= baseScore)
+        && (baseScore > 0 && isActive && !isArchived ==> s == baseScore + 55)
+= if (baseScore == 0) 0
+  else baseScore + (if (isActive) 40 else 0) + (if (!isArchived) 15 else 0)
+
+// ============================================================================
+// 2. `@` Trigger Detection & Markdown Link Formatting
+// ============================================================================
+
+/// Whether the byte(s) immediately preceding `atIdx` form a valid `@` trigger boundary:
+/// start of string, ASCII whitespace, or CJK fullwidth space (`\u3000` = `0xE3 0x80 0x80`).
+def hasMentionBoundaryBefore(text: String, atIdx: Int): Bool =
+    if (atIdx <= 0) {
+        true
+    } else {
+        let prev = strByteAt(text, atIdx - 1) & 255;
+        if (mentionIsWhitespaceByte(prev)) {
+            true
+        } else if (atIdx >= 3) {
+            let b0 = strByteAt(text, atIdx - 3) & 255;
+            let b1 = strByteAt(text, atIdx - 2) & 255;
+            let b2 = strByteAt(text, atIdx - 1) & 255;
+            b0 == 0xE3 && b1 == 0x80 && b2 == 0x80
+        } else {
+            false
+        }
+    }
+
+/// Detect an active `@query` immediately before `caretByte` (UTF-8 byte offset).
+/// Returns `None` for emails (`foo@bar`), Markdown links (`[a](loom://task/x)`), or queries > 64 bytes.
+pub def findTaskMentionAt(text: String, caretByte: Int): Option MentionQuery = {
+    let n = strLen(text);
+    if (caretByte <= 0 || caretByte > n) {
+        None
+    } else {
+        let minScan = if (caretByte > 65) caretByte - 65 else 0;
+        let i = cell (caretByte - 1);
+        let foundAt = cell (-1);
+        let stopped = cell false;
+        while (@i >= minScan && @foundAt < 0 && !(@stopped)) {
+            let b = strByteAt(text, @i) & 255;
+            if (b == 64) {
+                foundAt <- @i
+            } else if (mentionIsQueryStopByte(b)) {
+                stopped <- true
+            } else if (@i >= 2 && b == 0x80 && (strByteAt(text, @i - 1) & 255) == 0x80 && (strByteAt(text, @i - 2) & 255) == 0xE3) {
+                // Fullwidth ideographic space `\u3000` terminates query scan
+                stopped <- true
+            } else {
+                i <- @i - 1
+            }
+        };
+        let atIdx = @foundAt;
+        if (atIdx >= 0 && hasMentionBoundaryBefore(text, atIdx)) {
+            let q = strSlice(text, atIdx + 1, caretByte);
+            Some(MentionQuery {
+                startByte: atIdx,
+                endByte: caretByte,
+                query: q,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Sanitize a task title for safe Markdown link label `[Title](loom://task/<id>)`:
+/// replaces `[` `]` `\n` `\r` `\t` with single spaces, collapses whitespace, and caps length at UTF-8 boundaries.
+pub def sanitizeMentionTitle(rawTitle: String, fallbackId: String): String = {
+    let s = strTrim(rawTitle);
+    let n = strLen(s);
+    let buf = bytesNew();
+    let i = cell 0;
+    let prevSpace = cell true;
+    let written = cell 0;
+    let maxBytes = 96;
+    while (@i < n && @written < maxBytes) {
+        let b = strByteAt(s, @i) & 255;
+        let isUnsafe = b == 91 || b == 93 || b == 10 || b == 13 || b == 9 || b == 32;
+        if (isUnsafe) {
+            if (!(@prevSpace)) {
+                let _ = bytesPushByte(buf, 32);
+                written <- @written + 1;
+                prevSpace <- true
+            };
+            i <- @i + 1
+        } else {
+            // Copy full UTF-8 codepoint atomically so we never split a multi-byte character
+            let cpLen = if (b < 0x80) 1
+                else if ((b & 0xE0) == 0xC0) 2
+                else if ((b & 0xF0) == 0xE0) 3
+                else if ((b & 0xF8) == 0xF0) 4
+                else 1;
+            if (@i + cpLen <= n && @written + cpLen <= maxBytes) {
+                let k = cell 0;
+                while (@k < cpLen) {
+                    let _ = bytesPushByte(buf, strByteAt(s, @i + @k) & 255);
+                    k <- @k + 1
+                };
+                written <- @written + cpLen;
+                prevSpace <- false;
+                i <- @i + cpLen
+            } else {
+                i <- n
+            }
+        }
+    };
+    let clean = strTrim(bytesToString(buf));
+    if (strLen(clean) > 0) clean else strTrim(fallbackId)
+}
+
+/// Format the replacement string inserted when picking a Task from the `@` mention menu.
+/// Produces `[Sanitized Title](loom://task/<id>)` plus a trailing space unless already followed by whitespace.
+pub def formatTaskMentionInsertion(title: String, taskId: String, fullText: String, endByte: Int): String = {
+    let tid = strTrim(taskId);
+    let label = sanitizeMentionTitle(title, tid);
+    let link = "[" + label + "](loom://task/" + tid + ")";
+    let n = strLen(fullText);
+    let hasNext = endByte >= 0 && endByte < n;
+    let nextB = if (hasNext) (strByteAt(fullText, endByte) & 255) else 0;
+    if (mentionShouldInsertTrailingSpace(hasNext, nextB)) link + " " else link
+}
+
+// ============================================================================
+// 3. Fuzzy Candidate Matching, Deduplication & Ranking
+// ============================================================================
+
+def isTaskMentionActiveStatus(status: String): Bool =
+    status == "running" || status == "needs_input" || status == "waiting"
+
+def isSegmentSepByte(b: Int): Bool =
+    b == 32 || b == 45 || b == 95 || b == 47 || b == 46 || b == 58
+
+/// True when `needle` (lowercase) starts at a word/slug segment boundary inside `haystack` (lowercase).
+def hasSegmentPrefixMatch(haystack: String, needle: String): Bool = {
+    let hn = strLen(haystack);
+    let nn = strLen(needle);
+    if (nn == 0) true
+    else if (nn > hn) false
+    else {
+        let i = cell 0;
+        let matched = cell false;
+        while (@i + nn <= hn && !(@matched)) {
+            let atBoundary = @i == 0 || isSegmentSepByte(strByteAt(haystack, @i - 1) & 255);
+            if (atBoundary && strSlice(haystack, @i, @i + nn) == needle) {
+                matched <- true
+            };
+            i <- @i + 1
+        };
+        @matched
+    }
+}
+
+/// True when every byte of `needle` appears in order inside `haystack` (ASCII case-folded fuzzy subsequence).
+def isOrderedSubsequence(haystack: String, needle: String): Bool = {
+    let hn = strLen(haystack);
+    let nn = strLen(needle);
+    if (nn == 0) true
+    else if (nn > hn) false
+    else {
+        let hi = cell 0;
+        let ni = cell 0;
+        while (@hi < hn && @ni < nn) {
+            if ((strByteAt(haystack, @hi) & 255) == (strByteAt(needle, @ni) & 255)) {
+                ni <- @ni + 1
+            };
+            hi <- @hi + 1
+        };
+        @ni == nn
+    }
+}
+
+/// Compute relevance score for task `t` against lowercased query `qLower` (`0` = excluded).
+pub def mentionTaskMatchScore(t: TaskDto, qLower: String): Int = {
+    let active = isTaskMentionActiveStatus(t.status);
+    let scheduled = isScheduledTriggerTask(t);
+    if (strLen(qLower) == 0) {
+        if (t.archived) {
+            0
+        } else {
+            let base = if (t.status == "needs_input") 500
+                else if (t.status == "running") 420
+                else if (t.status == "waiting") 360
+                else if (scheduled) 280
+                else 200;
+            mentionScoreWithBonus(base, active, false)
+        }
+    } else {
+        let idLow = asciiLower(strTrim(t.id));
+        let titleLow = asciiLower(strTrim(t.title));
+        let base = if (idLow == qLower || titleLow == qLower) {
+            1000
+        } else if (strStartsWith(idLow, qLower) || strStartsWith(titleLow, qLower)) {
+            820
+        } else if (hasSegmentPrefixMatch(idLow, qLower) || hasSegmentPrefixMatch(titleLow, qLower)) {
+            660
+        } else if (strContains(titleLow, qLower) || strContains(idLow, qLower)) {
+            520
+        } else if (isOrderedSubsequence(idLow, qLower) || isOrderedSubsequence(titleLow, qLower)) {
+            300
+        } else {
+            0
+        };
+        mentionScoreWithBonus(base, active, t.archived)
+    }
+}
+
+def taskMentionRankBefore(a: (Int, TaskDto), b: (Int, TaskDto)): Bool = {
+    let (sa, ta) = a;
+    let (sb, tb) = b;
+    if (sa != sb) sa > sb
+    else if (ta.updatedAtMs != tb.updatedAtMs) ta.updatedAtMs > tb.updatedAtMs
+    else ta.id < tb.id
+}
+
+def insertScoredBounded(acc: List (Int, TaskDto), item: (Int, TaskDto), cap: Int): List (Int, TaskDto) =
+    if (cap <= 0) Nil
+    else match acc {
+        Nil -> Cons(item, Nil),
+        Cons(h, tl) ->
+            if (taskMentionRankBefore(item, h)) {
+                Cons(item, takeScored(Cons(h, tl), cap - 1))
+            } else {
+                Cons(h, insertScoredBounded(tl, item, cap - 1))
+            },
+    }
+
+def takeScored(xs: List (Int, TaskDto), cap: Int): List (Int, TaskDto) =
+    if (cap <= 0) Nil
+    else match xs {
+        Nil -> Nil,
+        Cons(h, tl) -> Cons(h, takeScored(tl, cap - 1)),
+    }
+
+/// Filter, deduplicate, and rank `@` mention candidates across local live snapshot tasks,
+/// cached base tasks, and debounced remote `/api/tasks?q=...` search hits.
+pub def filterMentionTasks(
+    localTasks: List TaskDto,
+    cachedTasks: List TaskDto,
+    remoteTasks: List TaskDto,
+    spaceId: String,
+    excludeTaskId: String,
+    query: String,
+    limit: Int
+): List TaskDto = {
+    let cap = if (limit <= 0) 8 else limit;
+    let qLower = asciiLower(strTrim(query));
+    let curSp = strTrim(spaceId);
+    let excl = strTrim(excludeTaskId);
+    let seen: Map String Bool = mapNew();
+    let best: Cell (List (Int, TaskDto)) = cell Nil;
+    let consider = (t: TaskDto) -> {
+        let tid = strTrim(t.id);
+        let spOk = strLen(curSp) == 0 || strLen(strTrim(t.spaceId)) == 0 || strTrim(t.spaceId) == curSp;
+        let notSelf = strLen(excl) == 0 || tid != excl;
+        if (strLen(tid) > 0 && spOk && notSelf && match mapGet(seen, tid) { Some(_) -> false, None -> true }) {
+            mapInsert(seen, tid, true);
+            let sc = mentionTaskMatchScore(t, qLower);
+            if (sc > 0) {
+                best <- insertScoredBounded(@best, (sc, t), cap)
+            }
+        }
+    };
+    forEach(localTasks, consider);
+    forEach(cachedTasks, consider);
+    forEach(remoteTasks, consider);
+    map(@best, (pair: (Int, TaskDto)) -> match pair { (_, t) -> t })
+}
+
+// ============================================================================
+// 4. Anchored Floating Popover Geometry (Above Composer)
+// ============================================================================
+
+/// Compute `(leftPad, rightPad, bottomPad, panelW, maxListH)` so the `@` mention popover
+/// sits 8px directly above the composer pill, stays clamped inside viewport margins,
+/// and never clips off the top edge (including on iOS with soft keyboard visible).
+pub def mentionPopoverGeometry(
+    anchorX: Float,
+    anchorY: Float,
+    anchorW: Float,
+    vpW: Float,
+    vpH: Float,
+    safeTop: Float,
+    mobile: Bool
+): (Float, Float, Float, Float, Float) = {
+    let margin = if (mobile) 10.0 else 12.0;
+    let maxAvailW = maxFloat(220.0, vpW - margin * 2.0);
+    let prefW = if (mobile) {
+        if (anchorW > 180.0) minFloat(anchorW, maxAvailW) else maxAvailW
+    } else {
+        let baseW = if (anchorW > 220.0) anchorW else 480.0;
+        minFloat(minFloat(baseW, 520.0), maxAvailW)
+    };
+    let panelW = maxFloat(220.0, prefW);
+    let maxLeft = maxFloat(margin, vpW - panelW - margin);
+    let leftPad = clampFloat(margin, maxLeft, anchorX);
+    let rightPad = maxFloat(margin, vpW - leftPad - panelW);
+    let bottomPad = clampFloat(12.0, maxFloat(12.0, vpH - safeTop - 120.0), vpH - anchorY + 8.0);
+    let availAbove = vpH - bottomPad - safeTop - 16.0;
+    let maxListH = clampFloat(104.0, if (mobile) 224.0 else 284.0, availAbove - 36.0);
+    (leftPad, rightPad, bottomPad, panelW, maxListH)
+}
