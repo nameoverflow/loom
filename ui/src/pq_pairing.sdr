@@ -20,7 +20,7 @@ use sys.time.{monotonicMs, nowMs}
 use json_sdr.{parseWithMaxDepth, stringify as jsonStringify}
 use crypto_sdr.{
     Bytes as CBytes, MkBytes, bytesFromString as cBytesFromStr, bytesGet as cBytesGet, bytesLen as cBytesLen,
-    hexDecodeBytes, hmacSha256HexBytes,
+    base64UrlDecode, hexDecodeBytes, hmacSha256HexBytes,
 }
 use pq_kem.{
     HybridKeypair,
@@ -38,7 +38,7 @@ use loom_wire.control_plane.{
 }
 use state.types.{CloudAccountState, sharedCloudAccountState}
 use control_plane.{CloudHttpFn, cloudHeadersJson, resolveCloudChrome}
-use node_bridge.{NodeDeviceEntry, NodeManagerState, LoomNodesOps, applyNodeDevicesJson}
+use node_bridge.{NodeDeviceEntry, NodeManagerState, LoomNodesOps, applyNodeDevicesJson, setPendingApprovalInviteMeta, takePendingApprovalInviteMeta}
 
 // ============================================================================
 // Host CSPRNG Injection (WebCrypto `getRandomValues` on WasmGC; OpenSSL `RAND_bytes` on Apple/Native)
@@ -474,8 +474,24 @@ pub def pqKickCloudSession(c: CloudAccountState, targetId: String): Void =
 // 3. Requester Flow: Zero-Knowledge Hybrid PQ Pairing (`POST /v1/pair-requests` + Poll + Decrypt)
 // ============================================================================
 
-/// Parse decrypted approval payload JSON (`{"v":1,"code":"...","uri":"...","alias":"...","fallback_url":"..."}`).
-pub def parseDecryptedApprovalPayload(rawJson: String): Result (String, String, String) String =
+/// Extract the node-issued `exp` unix timestamp from a `loom://pair/v1#...` invitation URI
+/// (fallback for older approver clients that did not include `exp` at the top level).
+pub def extractQrExp(uri: String): Int =
+    if (!strStartsWith(uri, "loom://pair/v1#")) 0
+    else match base64UrlDecode(strSlice(uri, 15, strLen(uri))) {
+        Err(_) -> 0,
+        Ok(raw) -> match parseWithMaxDepth(4, raw) {
+            Err(_) -> 0,
+            Ok(v) -> {
+                let e = valInt(v, "exp", 0);
+                if (e > 0) e else 0
+            },
+        },
+    }
+
+/// Parse decrypted approval payload JSON (`{"v":1,"code":"...","uri":"...","alias":"...","fallback_url":"...","exp":...}`).
+/// Returns `(invite, alias, fallbackUrl, nodeExpSec)` where `nodeExpSec` is `0` if unavailable.
+pub def parseDecryptedApprovalPayloadWithExp(rawJson: String): Result (String, String, String, Int) String =
     match parseWithMaxDepth(6, strTrim(rawJson)) {
         Err(e) -> Err(e),
         Ok(v) -> {
@@ -484,9 +500,18 @@ pub def parseDecryptedApprovalPayload(rawJson: String): Result (String, String, 
             let invite = if (strLen(uri) > 0) uri else code;
             let alias = strTrim(valStr(v, "alias", ""));
             let fb = strTrim(valStr(v, "fallback_url", ""));
+            let topExp = valInt(v, "exp", 0);
+            let nodeExp = if (topExp > 0) topExp else extractQrExp(uri);
             if (strLen(invite) == 0) Err("approval payload missing pairing invitation")
-            else Ok((invite, alias, fb))
+            else Ok((invite, alias, fb, nodeExp))
         },
+    }
+
+/// Parse decrypted approval payload JSON (`{"v":1,"code":"...","uri":"...","alias":"...","fallback_url":"..."}`).
+pub def parseDecryptedApprovalPayload(rawJson: String): Result (String, String, String) String =
+    match parseDecryptedApprovalPayloadWithExp(rawJson) {
+        Err(e) -> Err(e),
+        Ok((invite, alias, fb, _)) -> Ok((invite, alias, fb)),
     }
 
 /// Poll the active outgoing pair request ONCE (`GET /v1/pair-requests/:id?consume=1`).
@@ -525,6 +550,8 @@ pub def pqPollOutgoingOnceWithHttp(
                             },
                             Ok(rec) -> {
                                 let nowSec = nowMs() / 1000;
+                                // Let loom-cloud enforce request expiration authoritatively in SQL (`status == "expired"`)
+                                // so a skewed client clock ahead by >3m does not abort polling prematurely.
                                 let action = decidePairPollAction(
                                     rec.status == "pending",
                                     rec.status == "approved",
@@ -533,7 +560,7 @@ pub def pqPollOutgoingOnceWithHttp(
                                     rec.status == "expired",
                                     strLen(rec.sealedPayload) > 0,
                                     if (nowSec > 0) nowSec else 0,
-                                    rec.expiresAt,
+                                    0,
                                 );
                                 if (action == 1) {
                                     // Approved & consumed! Decrypt locally and wipe ephemeral private key.
@@ -551,18 +578,20 @@ pub def pqPollOutgoingOnceWithHttp(
                                                 pq.outgoingStatus := "error";
                                                 pq.outgoingError := "Decryption failed: " + e
                                             },
-                                            Ok(plainJson) -> match parseDecryptedApprovalPayload(plainJson) {
+                                            Ok(plainJson) -> match parseDecryptedApprovalPayloadWithExp(plainJson) {
                                                 Err(e) -> {
                                                     pq.outgoingStatus := "error";
                                                     pq.outgoingError := e
                                                 },
-                                                Ok((invite, alias, fb)) -> {
+                                                Ok((invite, alias, fb, nodeExp)) -> {
                                                     let effAlias = if (strLen(alias) > 0) alias else peek(pq.outgoingNodeName);
+                                                    let nodeNowSec = if (nodeExp > 300) nodeExp - 300 else 0;
                                                     pq.outgoingStatus := "connecting";
                                                     pq.outgoingError := "";
+                                                    setPendingApprovalInviteMeta(invite, nodeNowSec);
                                                     match cbOpt {
                                                         Some(enroll) -> enroll(invite, "", effAlias, fb),
-                                                        None -> (),
+                                                        None -> { let _ = takePendingApprovalInviteMeta(invite); () },
                                                     };
                                                     clearOutgoingState(pq)
                                                 },
@@ -794,18 +823,22 @@ pub def pqApproveIncomingWithHttp(
                         let code = strTrim(valStr(pv, "code", ""));
                         let uri = strTrim(valStr(pv, "uri", ""));
                         let fb = strTrim(valStr(pv, "fallback_url", peek(pq.connectedNodeFallbackUrl)));
+                        let exp = valInt(pv, "exp", 0);
                         if (strLen(code) == 0 && strLen(uri) == 0) {
                             pq.approvingId := "";
                             pq.approverError := "loomd returned empty pairing invitation"
                         } else {
-                            let plainJson = jsonStringify(VObj([
+                            let basePlain = [
                                 ("v", VInt(1)),
                                 ("code", VStr(code)),
                                 ("uri", VStr(uri)),
                                 ("alias", VStr(req.nodeName)),
                                 ("signal_url", VStr(peek(pq.connectedNodeSignalUrl))),
                                 ("fallback_url", VStr(fb)),
-                            ]));
+                            ];
+                            let plainJson = jsonStringify(VObj(
+                                if (exp > 0) Cons(("exp", VInt(exp)), basePlain) else basePlain
+                            ));
                             // Step 2: E2EE Hybrid PQ seal (ML-KEM-768 + X25519 + HKDF-SHA256 + ChaCha20-Poly1305)
                             let ent64 = pqRandomBytes(64);
                             match hybridSealApproval(req.requestId, req.nodeId, req.requesterPk, plainJson, ent64) {
