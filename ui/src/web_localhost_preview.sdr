@@ -1,0 +1,1053 @@
+// Web WasmGC Isolated Localhost Preview Bridge (`web_localhost_preview`).
+//
+// 100% pure-Sidra DOM iframe + MessageChannel + NDJSON streaming HTTP/WebSocket bridge
+// via `sidra-lang/js.sdr`. Imported ONLY by `web_entry.sdr` so `ios/` and native `ui/` tests
+// stay 100% free of `env.js_*` host externs.
+//
+// Transport-agnostic: routes `/api/preview/*` through `window.__loomActiveRuntime.request(...)`
+// whenever present (Local HTTP, LAN Direct, WebRTC P2P `loom-rpc/1`, E2EE Relay), with
+// fallback to same-origin `fetch(...)`.
+
+use std.bytes.{
+    Bytes, bytesNew, bytesWithCap, bytesLen, bytesGet, bytesPushByte, bytesToString
+}
+use std.codec.{Value, VArr, VInt, VObj, VStr}
+use std.list.{listRev}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapKeys}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strIndexOfByte, strStartsWith, strTrim}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use loom_wire.{valArr, valBool, valInt, valStr}
+use loom_wire.localhost_preview_kernel.{previewResolveOrigin}
+use js.{
+    JsHandle, jsNull, drop, withHandle,
+    global, get, set, hasProp, typeofVal, isNullish, isFunction, strictEq, instanceOf,
+    fromStr, toStr, fromInt, toInt, fromBool, toBool, fromBytes, toBytes,
+    setStr, setInt, setBool, getStr, getInt, getBool,
+    objNew, arrNew, arrLen, arrGet, arrPush,
+    new0, new1, new2,
+    call0, call1, call2, call3, tryCall0, tryCall1, tryCall2, tryCall3,
+    JsAsync, ClosureId, promiseFromHandle, awaitResult, spawnAsync,
+    jsVoidClosure, dropClosure, dropClosures,
+    EventSubscription, eventTargetFromHandle, onEvent, offEvent,
+    AbortController, abortControllerNew, abortControllerDrop, abortControllerSignal,
+    abortControllerAbort, abortSignalHandle,
+}
+use platform.{LocalhostPreviewRect, LocalhostPreviewStatus, LoomLocalhostPreviewOps}
+use web_host_util.{dupHandle, getErrMsg, pageOriginJs, randomHex32}
+
+// ---------------------------------------------------------------------------
+// Standard Base64 Codec (Binary-Safe, Pure Sidra)
+// ---------------------------------------------------------------------------
+
+def b64StdEncode(bs: Bytes): String = {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let n = bytesLen(bs);
+    let out = bytesWithCap(((n + 2) / 3) * 4);
+    let i = cell 0;
+    while (@i < n) {
+        let b0 = bytesGet(bs, @i) & 255;
+        let has1 = (@i + 1) < n;
+        let has2 = (@i + 2) < n;
+        let b1 = if (has1) (bytesGet(bs, @i + 1) & 255) else 0;
+        let b2 = if (has2) (bytesGet(bs, @i + 2) & 255) else 0;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        bytesPushByte(out, strByteAt(alpha, (triple >>> 18) & 63));
+        bytesPushByte(out, strByteAt(alpha, (triple >>> 12) & 63));
+        bytesPushByte(out, if (has1) strByteAt(alpha, (triple >>> 6) & 63) else 61);
+        bytesPushByte(out, if (has2) strByteAt(alpha, triple & 63) else 61);
+        i <- @i + 3
+    };
+    bytesToString(out)
+}
+
+def b64DecVal(c: Int): Int =
+    if (c >= 65 && c <= 90) c - 65
+    else if (c >= 97 && c <= 122) c - 71
+    else if (c >= 48 && c <= 57) c + 4
+    else if (c == 43 || c == 45) 62
+    else if (c == 47 || c == 95) 63
+    else -1
+
+def b64StdDecode(input: String): Bytes = {
+    let n = strLen(input);
+    let out = bytesWithCap((n / 4) * 3 + 3);
+    let acc = cell 0;
+    let bits = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(input, @i) & 255;
+        if (c == 61) {
+            // Padding '=' ends stream
+            i <- n
+        } else {
+            let v = b64DecVal(c);
+            if (v >= 0) {
+                acc <- (@acc << 6) | v;
+                bits <- @bits + 6;
+                if (@bits >= 8) {
+                    bits <- @bits - 8;
+                    bytesPushByte(out, (@acc >>> @bits) & 255)
+                }
+            };
+            i <- @i + 1
+        }
+    };
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Active Session State
+// ---------------------------------------------------------------------------
+
+data ActiveHttpCall {
+    reqId: String,
+    ctrl: AbortController,
+}
+
+data ActiveWsSendItem {
+    kind: String,    // "text" | "bin" | "close"
+    textData: String,
+    b64Data: String,
+    closeCode: Int,
+    closeReason: String,
+}
+
+data ActiveWsCall {
+    ctrl: AbortController,
+    queueRev: Cell (List ActiveWsSendItem),
+    draining: Cell Bool,
+}
+
+data ActivePreviewSession {
+    gen: Int,
+    port: Int,
+    previewOrigin: String,
+    nonce: String,
+    wrapEl: JsHandle,
+    iframeEl: JsHandle,
+    port1: Cell (Option JsHandle),
+    portClosures: Cell (List ClosureId),
+    subs: List EventSubscription,
+    activeHttp: Map Int ActiveHttpCall,
+    activeWs: Map String ActiveWsCall,
+    onStatus: LocalhostPreviewStatus -> Void,
+}
+
+def gPreviewGen: Cell Int = cell 0
+def gActivePreview: Cell (Option ActivePreviewSession) = cell None
+
+def requestUiRedraw(): Void = {
+    let win = global("window");
+    defer drop(win);
+    if (hasProp(win, "__loomUi")) {
+        let ui = get(win, "__loomUi");
+        if (!isNullish(ui) && hasProp(ui, "redraw")) {
+            let fnH = get(ui, "redraw");
+            if (isFunction(fnH)) {
+                match tryCall1(ui, "redraw", jsNull()) { Ok(v) -> drop(v), Err(e) -> drop(e) }
+            };
+            drop(fnH)
+        };
+        drop(ui)
+    }
+}
+
+def setStyleProp(el: JsHandle, prop: String, val: String): Void = {
+    let st = get(el, "style");
+    defer drop(st);
+    setStr(st, prop, val)
+}
+
+def applyWrapRect(wrapEl: JsHandle, rect: LocalhostPreviewRect): Void = {
+    let x = if (rect.x < 0.0) 0 else floatToInt(rect.x);
+    let y = if (rect.y < 0.0) 0 else floatToInt(rect.y);
+    let w = if (rect.w < 1.0) 1 else floatToInt(rect.w);
+    let h = if (rect.h < 1.0) 1 else floatToInt(rect.h);
+    setStyleProp(wrapEl, "left", intToStr(x) + "px");
+    setStyleProp(wrapEl, "top", intToStr(y) + "px");
+    setStyleProp(wrapEl, "width", intToStr(w) + "px");
+    setStyleProp(wrapEl, "height", intToStr(h) + "px")
+}
+
+def activeRuntimeOpt(): Option JsHandle = {
+    let win = global("window");
+    defer drop(win);
+    if (!hasProp(win, "__loomActiveRuntime")) None
+    else {
+        let rt = get(win, "__loomActiveRuntime");
+        if (isNullish(rt)) { drop(rt); None } else Some(rt)
+    }
+}
+
+/// Issue a POST JSON call to `loomd` via `NodeRuntime.request` (Local/LAN/P2P/Relay) or native `fetch`.
+def callLoomPreviewApi(apiPath: String, jsonBody: String, sigH: JsHandle): Result JsHandle JsHandle / JsAsync = {
+    let init = objNew();
+    defer drop(init);
+    setStr(init, "method", "POST");
+    let hdrs = objNew();
+    setStr(hdrs, "Content-Type", "application/json");
+    setStr(hdrs, "Accept", "application/x-ndjson");
+    set(init, "headers", hdrs);
+    drop(hdrs);
+    setStr(init, "body", jsonBody);
+    if (!isNullish(sigH)) {
+        set(init, "signal", sigH)
+    };
+    let pH = fromStr(apiPath);
+    defer drop(pH);
+    match activeRuntimeOpt() {
+        Some(rt) -> {
+            defer drop(rt);
+            if (hasProp(rt, "request")) {
+                match tryCall2(rt, "request", pH, init) {
+                    Ok(prom) -> awaitResult(promiseFromHandle(prom)),
+                    Err(e) -> Err(e),
+                }
+            } else {
+                setStr(init, "credentials", "same-origin");
+                let fetchFn = global("fetch");
+                defer drop(fetchFn);
+                match tryCall2(fetchFn, "", pH, init) {
+                    Ok(prom) -> awaitResult(promiseFromHandle(prom)),
+                    Err(e) -> Err(e),
+                }
+            }
+        },
+        None -> {
+            setStr(init, "credentials", "same-origin");
+            let fetchFn = global("fetch");
+            defer drop(fetchFn);
+            match tryCall2(fetchFn, "", pH, init) {
+                Ok(prom) -> awaitResult(promiseFromHandle(prom)),
+                Err(e) -> Err(e),
+            }
+        },
+    }
+}
+
+def fireAndForgetPost(apiPath: String, jsonBody: String): Void = {
+    let _ = spawnAsync(() -> {
+        match callLoomPreviewApi(apiPath, jsonBody, jsNull()) {
+            Ok(resp) -> drop(resp),
+            Err(e) -> drop(e),
+        }
+    });
+    ()
+}
+
+def postToPort(sess: ActivePreviewSession, msg: JsHandle, transferH: Option JsHandle): Void =
+    match @(sess.port1) {
+        None -> (),
+        Some(p1) -> match transferH {
+            None -> match tryCall1(p1, "postMessage", msg) { Ok(v) -> drop(v), Err(e) -> drop(e) },
+            Some(buf) -> {
+                let xfer = arrNew();
+                arrPush(xfer, buf);
+                match tryCall2(p1, "postMessage", msg, xfer) { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                drop(xfer)
+            },
+        },
+    }
+
+def extractHeadersFromJs(hdrsH: JsHandle): List Value =
+    if (isNullish(hdrsH)) Nil
+    else {
+        let n = arrLen(hdrsH);
+        let acc: Cell (List Value) = cell Nil;
+        let i = cell 0;
+        while (@i < n) {
+            let pair = arrGet(hdrsH, @i);
+            if (!isNullish(pair) && arrLen(pair) >= 2) {
+                let k = withHandle(arrGet(pair, 0), toStr);
+                let v = withHandle(arrGet(pair, 1), toStr);
+                acc <- Cons(VArr([VStr(k), VStr(v)]), @acc)
+            };
+            drop(pair);
+            i <- @i + 1
+        };
+        listRev(@acc)
+    }
+
+def extractStrListFromJs(arrH: JsHandle): List Value =
+    if (isNullish(arrH)) Nil
+    else {
+        let n = arrLen(arrH);
+        let acc: Cell (List Value) = cell Nil;
+        let i = cell 0;
+        while (@i < n) {
+            let item = arrGet(arrH, @i);
+            if (!isNullish(item)) {
+                acc <- Cons(VStr(toStr(item)), @acc)
+            };
+            drop(item);
+            i <- @i + 1
+        };
+        listRev(@acc)
+    }
+
+def valueHeadersToJsArray(v: Value): JsHandle = {
+    let out = arrNew();
+    for pair in valArr(v, "headers") {
+        match pair {
+            VArr(Cons(VStr(k), Cons(VStr(val), _))) -> {
+                let row = arrNew();
+                let kH = fromStr(k);
+                let vH = fromStr(val);
+                arrPush(row, kH);
+                arrPush(row, vH);
+                drop(kH);
+                drop(vH);
+                arrPush(out, row);
+                drop(row)
+            },
+            _ -> (),
+        }
+    };
+    out
+}
+
+/// Stream NDJSON lines from a Fetch `Response.body` and invoke `onLine(line)` for each non-empty line.
+def readNdjsonStream(respH: JsHandle, isStillLive: () -> Bool, onLine: String -> Void): Result Void String / JsAsync = {
+    let bodyH = get(respH, "body");
+    if (isNullish(bodyH)) {
+        drop(bodyH);
+        match tryCall0(respH, "text") {
+            Err(e) -> { let m = getErrMsg(e); drop(e); Err(m) },
+            Ok(tp) -> match awaitResult(promiseFromHandle(tp)) {
+                Err(e) -> { let m = getErrMsg(e); drop(e); Err(m) },
+                Ok(tH) -> {
+                    let full = toStr(tH);
+                    drop(tH);
+                    let pos = cell 0;
+                    let total = strLen(full);
+                    while (@pos < total && isStillLive()) {
+                        match strIndexOfByte(full, 10, @pos) {
+                            Some(nl) -> {
+                                let line = strTrim(strSlice(full, @pos, nl));
+                                if (strLen(line) > 0) onLine(line);
+                                pos <- nl + 1
+                            },
+                            None -> {
+                                let line = strTrim(strSlice(full, @pos, total));
+                                if (strLen(line) > 0) onLine(line);
+                                pos <- total
+                            },
+                        }
+                    };
+                    Ok(())
+                },
+            },
+        }
+    } else {
+        defer drop(bodyH);
+        let readerH = call0(bodyH, "getReader");
+        defer drop(readerH);
+        let tdCtor = global("TextDecoder");
+        let encStr = fromStr("utf-8");
+        let decoderH = new1(tdCtor, encStr);
+        drop(tdCtor);
+        drop(encStr);
+        defer drop(decoderH);
+        let streamOpt = objNew();
+        setBool(streamOpt, "stream", true);
+        defer drop(streamOpt);
+
+        let pending = cell "";
+        let done = cell false;
+        let errOpt: Cell (Option String) = cell None;
+        while (!@done && isStillLive() && match @errOpt { None -> true, Some(_) -> false }) {
+            match tryCall0(readerH, "read") {
+                Err(e) -> { errOpt <- Some(getErrMsg(e)); drop(e) },
+                Ok(rp) -> match awaitResult(promiseFromHandle(rp)) {
+                    Err(e) -> { errOpt <- Some(getErrMsg(e)); drop(e) },
+                    Ok(resObj) -> {
+                        let isDone = getBool(resObj, "done");
+                        let valH = get(resObj, "value");
+                        drop(resObj);
+                        if (!isNullish(valH)) {
+                            let pieceH = call2(decoderH, "decode", valH, streamOpt);
+                            let piece = toStr(pieceH);
+                            drop(pieceH);
+                            pending <- @pending + piece;
+                            let nlLoop = cell true;
+                            while (@nlLoop && isStillLive()) {
+                                match strIndexOfByte(@pending, 10, 0) {
+                                    Some(nl) -> {
+                                        let line = strTrim(strSlice(@pending, 0, nl));
+                                        pending <- strSlice(@pending, nl + 1, strLen(@pending));
+                                        if (strLen(line) > 0) onLine(line)
+                                    },
+                                    None -> nlLoop <- false,
+                                }
+                            }
+                        };
+                        drop(valH);
+                        if (isDone) {
+                            let tailH = call0(decoderH, "decode");
+                            let tail = toStr(tailH);
+                            drop(tailH);
+                            let rem = strTrim(@pending + tail);
+                            if (strLen(rem) > 0 && isStillLive()) onLine(rem);
+                            done <- true
+                        }
+                    },
+                },
+            }
+        };
+        match @errOpt {
+            Some(e) -> Err(e),
+            None -> Ok(()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MessagePort Bridge Handlers (HTTP Streaming + Cancel + WebSocket)
+// ---------------------------------------------------------------------------
+
+def handlePortFetch(sess: ActivePreviewSession, msgH: JsHandle): Void = {
+    let id = getInt(msgH, "id");
+    let method = {
+        let m = getStr(msgH, "method");
+        if (strLen(m) > 0) m else "GET"
+    };
+    let path = {
+        let p = getStr(msgH, "path");
+        if (strLen(p) > 0) p else "/"
+    };
+    let hdrsH = get(msgH, "headers");
+    let hdrsVals = extractHeadersFromJs(hdrsH);
+    drop(hdrsH);
+    let bodyH = get(msgH, "body");
+    let bodyB64 = if (isNullish(bodyH)) "" else b64StdEncode(toBytes(bodyH));
+    drop(bodyH);
+
+    let reqId = "pr_" + intToStr(sess.gen) + "_" + intToStr(id) + "_" + randomHex32();
+    let ctrl = abortControllerNew();
+    let sig = abortControllerSignal(ctrl);
+    let sigH = dupHandle(abortSignalHandle(sig));
+    mapInsert(sess.activeHttp, id, ActiveHttpCall { reqId: reqId, ctrl: ctrl });
+
+    let payloadJson = jsonStringify(VObj([
+        ("req_id", VStr(reqId)),
+        ("host", VStr("127.0.0.1")),
+        ("port", VInt(sess.port)),
+        ("method", VStr(method)),
+        ("path", VStr(path)),
+        ("headers", VArr(hdrsVals)),
+        ("body_b64", VStr(bodyB64)),
+    ]));
+
+    let gen = sess.gen;
+    let _ = spawnAsync(() -> {
+        defer drop(sigH);
+        let isLive = () -> @gPreviewGen == gen && !getBool(sigH, "aborted");
+        let sendErr = (status: Int, errText: String) -> {
+            if (isLive()) {
+                let m = objNew();
+                setInt(m, "id", id);
+                setInt(m, "status", status);
+                setStr(m, "error", errText);
+                postToPort(sess, m, None);
+                drop(m)
+            }
+        };
+        let sentEnd = cell false;
+        match callLoomPreviewApi("/api/preview/http", payloadJson, sigH) {
+            Err(e) -> {
+                let msg = getErrMsg(e);
+                drop(e);
+                sendErr(502, if (strLen(msg) > 0) msg else "Preview proxy request failed")
+            },
+            Ok(resp) -> {
+                defer drop(resp);
+                let httpStatus = getInt(resp, "status");
+                if (httpStatus < 200 || httpStatus >= 300) {
+                    let errMsg = match tryCall0(resp, "text") {
+                        Ok(tp) -> match awaitResult(promiseFromHandle(tp)) {
+                            Ok(tH) -> {
+                                let raw = toStr(tH);
+                                drop(tH);
+                                match jsonParse(raw) {
+                                    Ok(v) -> {
+                                        let em = valStr(v, "error", "");
+                                        if (strLen(em) > 0) em else raw
+                                    },
+                                    Err(_) -> raw,
+                                }
+                            },
+                            Err(e) -> { drop(e); "HTTP " + intToStr(httpStatus) },
+                        },
+                        Err(e) -> { drop(e); "HTTP " + intToStr(httpStatus) },
+                    };
+                    sendErr(httpStatus, if (strLen(errMsg) > 0) errMsg else "Preview proxy HTTP " + intToStr(httpStatus))
+                } else {
+                    let res = readNdjsonStream(resp, isLive, (line: String) -> {
+                        match jsonParse(line) {
+                            Err(_) -> (),
+                            Ok(v) -> {
+                                let tag = valStr(v, "t", "");
+                                if (tag == "head") {
+                                    let headObj = objNew();
+                                    setInt(headObj, "status", valInt(v, "status", 200));
+                                    let hArr = valueHeadersToJsArray(v);
+                                    set(headObj, "headers", hArr);
+                                    drop(hArr);
+                                    let m = objNew();
+                                    setInt(m, "id", id);
+                                    set(m, "head", headObj);
+                                    drop(headObj);
+                                    postToPort(sess, m, None);
+                                    drop(m)
+                                } else if (tag == "chunk") {
+                                    let b64 = valStr(v, "b64", "");
+                                    if (strLen(b64) > 0) {
+                                        let raw = b64StdDecode(b64);
+                                        let u8 = fromBytes(raw);
+                                        let buf = get(u8, "buffer");
+                                        let m = objNew();
+                                        setInt(m, "id", id);
+                                        set(m, "chunk", u8);
+                                        postToPort(sess, m, Some(buf));
+                                        drop(buf);
+                                        drop(u8);
+                                        drop(m)
+                                    }
+                                } else if (tag == "end") {
+                                    sentEnd <- true;
+                                    let m = objNew();
+                                    setInt(m, "id", id);
+                                    setBool(m, "end", true);
+                                    postToPort(sess, m, None);
+                                    drop(m)
+                                } else if (tag == "err") {
+                                    sentEnd <- true;
+                                    sendErr(valInt(v, "status", 502), valStr(v, "message", "Upstream error"))
+                                }
+                            },
+                        }
+                    });
+                    match res {
+                        Ok(()) -> if (!@sentEnd && isLive()) {
+                            let m = objNew();
+                            setInt(m, "id", id);
+                            setBool(m, "end", true);
+                            postToPort(sess, m, None);
+                            drop(m)
+                        },
+                        Err(e) -> if (!@sentEnd) sendErr(502, e),
+                    }
+                }
+            },
+        };
+        match mapGet(sess.activeHttp, id) {
+            Some(entry) -> {
+                let _ = mapRemove(sess.activeHttp, id);
+                abortControllerDrop(entry.ctrl)
+            },
+            None -> (),
+        }
+    });
+    ()
+}
+
+def handlePortCancel(sess: ActivePreviewSession, msgH: JsHandle): Void = {
+    let id = getInt(msgH, "id");
+    match mapGet(sess.activeHttp, id) {
+        None -> (),
+        Some(entry) -> {
+            let _ = mapRemove(sess.activeHttp, id);
+            abortControllerAbort(entry.ctrl);
+            abortControllerDrop(entry.ctrl);
+            let body = jsonStringify(VObj([("req_id", VStr(entry.reqId))]));
+            fireAndForgetPost("/api/preview/http/cancel", body)
+        },
+    }
+}
+
+def drainWsSendQueue(sess: ActivePreviewSession, sid: String, wsCall: ActiveWsCall): Void = {
+    if (@(wsCall.draining)) ()
+    else {
+        wsCall.draining <- true;
+        let gen = sess.gen;
+        let _ = spawnAsync(() -> {
+            let keepGoing = cell true;
+            while (@keepGoing && @gPreviewGen == gen) {
+                let batch = listRev(@(wsCall.queueRev));
+                wsCall.queueRev <- Nil;
+                match batch {
+                    Nil -> {
+                        wsCall.draining <- false;
+                        keepGoing <- false
+                    },
+                    items -> {
+                        for item in items {
+                            let payload = if (item.kind == "text") {
+                                jsonStringify(VObj([
+                                    ("sid", VStr(sid)),
+                                    ("kind", VStr("text")),
+                                    ("data", VStr(item.textData)),
+                                ]))
+                            } else if (item.kind == "bin") {
+                                jsonStringify(VObj([
+                                    ("sid", VStr(sid)),
+                                    ("kind", VStr("bin")),
+                                    ("b64", VStr(item.b64Data)),
+                                ]))
+                            } else {
+                                jsonStringify(VObj([
+                                    ("sid", VStr(sid)),
+                                    ("kind", VStr("close")),
+                                    ("code", VInt(item.closeCode)),
+                                    ("reason", VStr(item.closeReason)),
+                                ]))
+                            };
+                            match callLoomPreviewApi("/api/preview/ws/send", payload, jsNull()) {
+                                Ok(r) -> drop(r),
+                                Err(e) -> {
+                                    drop(e);
+                                    if (item.kind == "close") {
+                                        abortControllerAbort(wsCall.ctrl)
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        });
+        ()
+    }
+}
+
+def handlePortSocketOpen(sess: ActivePreviewSession, msgH: JsHandle): Void = {
+    let sid = getStr(msgH, "sid");
+    let path = {
+        let p = getStr(msgH, "path");
+        if (strLen(p) > 0) p else "/"
+    };
+    let protosH = get(msgH, "protocols");
+    let protosVals = extractStrListFromJs(protosH);
+    drop(protosH);
+
+    let ctrl = abortControllerNew();
+    let sig = abortControllerSignal(ctrl);
+    let sigH = dupHandle(abortSignalHandle(sig));
+    let wsCall = ActiveWsCall {
+        ctrl: ctrl,
+        queueRev: cell Nil,
+        draining: cell false,
+    };
+    mapInsert(sess.activeWs, sid, wsCall);
+
+    let payloadJson = jsonStringify(VObj([
+        ("sid", VStr(sid)),
+        ("host", VStr("127.0.0.1")),
+        ("port", VInt(sess.port)),
+        ("path", VStr(path)),
+        ("protocols", VArr(protosVals)),
+    ]));
+
+    let gen = sess.gen;
+    let _ = spawnAsync(() -> {
+        defer drop(sigH);
+        let isLive = () -> @gPreviewGen == gen && !getBool(sigH, "aborted");
+        let sentClose = cell false;
+        let emitClose = (code: Int, reason: String, failed: Bool) -> {
+            if (!@sentClose && @gPreviewGen == gen) {
+                sentClose <- true;
+                let m = objNew();
+                setStr(m, "type", "socket-close");
+                setStr(m, "sid", sid);
+                setInt(m, "code", code);
+                setStr(m, "reason", reason);
+                setBool(m, "failed", failed);
+                postToPort(sess, m, None);
+                drop(m)
+            }
+        };
+        match callLoomPreviewApi("/api/preview/ws/open", payloadJson, sigH) {
+            Err(e) -> { drop(e); emitClose(1006, "", true) },
+            Ok(resp) -> {
+                defer drop(resp);
+                let st = getInt(resp, "status");
+                if (st < 200 || st >= 300) {
+                    emitClose(1006, "HTTP " + intToStr(st), true)
+                } else {
+                    let res = readNdjsonStream(resp, isLive, (line: String) -> {
+                        match jsonParse(line) {
+                            Err(_) -> (),
+                            Ok(v) -> {
+                                let tag = valStr(v, "t", "");
+                                if (tag == "open") {
+                                    let m = objNew();
+                                    setStr(m, "type", "socket-open");
+                                    setStr(m, "sid", sid);
+                                    setStr(m, "protocol", valStr(v, "protocol", ""));
+                                    postToPort(sess, m, None);
+                                    drop(m)
+                                } else if (tag == "text") {
+                                    let m = objNew();
+                                    setStr(m, "type", "socket-message");
+                                    setStr(m, "sid", sid);
+                                    setStr(m, "text", valStr(v, "data", ""));
+                                    postToPort(sess, m, None);
+                                    drop(m)
+                                } else if (tag == "bin") {
+                                    let raw = b64StdDecode(valStr(v, "b64", ""));
+                                    let u8 = fromBytes(raw);
+                                    let buf = get(u8, "buffer");
+                                    let m = objNew();
+                                    setStr(m, "type", "socket-message");
+                                    setStr(m, "sid", sid);
+                                    set(m, "binary", u8);
+                                    postToPort(sess, m, Some(buf));
+                                    drop(buf);
+                                    drop(u8);
+                                    drop(m)
+                                } else if (tag == "close") {
+                                    emitClose(valInt(v, "code", 1000), valStr(v, "reason", ""), valBool(v, "failed", false))
+                                }
+                            },
+                        }
+                    });
+                    match res {
+                        Ok(()) -> emitClose(1006, "", true),
+                        Err(_) -> emitClose(1006, "", true),
+                    }
+                }
+            },
+        };
+        match mapGet(sess.activeWs, sid) {
+            Some(entry) -> {
+                let _ = mapRemove(sess.activeWs, sid);
+                abortControllerDrop(entry.ctrl)
+            },
+            None -> (),
+        }
+    });
+    ()
+}
+
+def handlePortSocketSend(sess: ActivePreviewSession, msgH: JsHandle): Void = {
+    let sid = getStr(msgH, "sid");
+    match mapGet(sess.activeWs, sid) {
+        None -> (),
+        Some(wsCall) -> {
+            let textH = get(msgH, "text");
+            let binH = get(msgH, "binary");
+            let closeH = get(msgH, "close");
+            defer { drop(textH); drop(binH); drop(closeH) };
+            if (typeofVal(textH) == "string") {
+                wsCall.queueRev <- Cons(ActiveWsSendItem {
+                    kind: "text", textData: toStr(textH), b64Data: "", closeCode: 1000, closeReason: "",
+                }, @(wsCall.queueRev));
+                drainWsSendQueue(sess, sid, wsCall)
+            } else if (!isNullish(binH)) {
+                let b64 = b64StdEncode(toBytes(binH));
+                wsCall.queueRev <- Cons(ActiveWsSendItem {
+                    kind: "bin", textData: "", b64Data: b64, closeCode: 1000, closeReason: "",
+                }, @(wsCall.queueRev));
+                drainWsSendQueue(sess, sid, wsCall)
+            } else if (!isNullish(closeH) && arrLen(closeH) >= 1) {
+                let code = withHandle(arrGet(closeH, 0), toInt);
+                let reason = if (arrLen(closeH) >= 2) withHandle(arrGet(closeH, 1), toStr) else "";
+                wsCall.queueRev <- Cons(ActiveWsSendItem {
+                    kind: "close", textData: "", b64Data: "",
+                    closeCode: if (code > 0) code else 1000,
+                    closeReason: reason,
+                }, @(wsCall.queueRev));
+                drainWsSendQueue(sess, sid, wsCall)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle: Mount / UpdateRect / Navigate / NavAction / Unmount / OpenExternal
+// ---------------------------------------------------------------------------
+
+def cleanupActivePreview(): Void = {
+    gPreviewGen <- @gPreviewGen + 1;
+    match @gActivePreview {
+        None -> (),
+        Some(sess) -> {
+            gActivePreview <- None;
+            for sub in sess.subs { offEvent(sub) };
+            for id in mapKeys(sess.activeHttp) {
+                match mapGet(sess.activeHttp, id) {
+                    Some(h) -> {
+                        let _ = mapRemove(sess.activeHttp, id);
+                        abortControllerAbort(h.ctrl);
+                        abortControllerDrop(h.ctrl);
+                        fireAndForgetPost("/api/preview/http/cancel", jsonStringify(VObj([("req_id", VStr(h.reqId))])))
+                    },
+                    None -> (),
+                }
+            };
+            for sid in mapKeys(sess.activeWs) {
+                match mapGet(sess.activeWs, sid) {
+                    Some(w) -> {
+                        let _ = mapRemove(sess.activeWs, sid);
+                        abortControllerAbort(w.ctrl);
+                        abortControllerDrop(w.ctrl);
+                        fireAndForgetPost("/api/preview/ws/send", jsonStringify(VObj([
+                            ("sid", VStr(sid)), ("kind", VStr("close")), ("code", VInt(1001)), ("reason", VStr("")),
+                        ])))
+                    },
+                    None -> (),
+                }
+            };
+            match @(sess.port1) {
+                Some(p1) -> {
+                    sess.port1 <- None;
+                    set(p1, "onmessage", jsNull());
+                    match tryCall0(p1, "close") { Ok(v) -> drop(v), Err(e) -> drop(e) };
+                    drop(p1)
+                },
+                None -> (),
+            };
+            dropClosures(@(sess.portClosures));
+            sess.portClosures <- Nil;
+            let _ = call0(sess.wrapEl, "remove");
+            drop(sess.iframeEl);
+            drop(sess.wrapEl)
+        },
+    }
+}
+
+def encodeUriComponentJs(s: String): String = {
+    let fnH = global("encodeURIComponent");
+    defer drop(fnH);
+    let sH = fromStr(s);
+    defer drop(sH);
+    withHandle(call1(fnH, "", sH), toStr)
+}
+
+def mountWebPreviewImpl(
+    port: Int,
+    path: String,
+    configuredOrigin: String,
+    rect: LocalhostPreviewRect,
+    onStatus: LocalhostPreviewStatus -> Void
+): Void = {
+    cleanupActivePreview();
+    let gen = @gPreviewGen;
+    let previewOrigin = previewResolveOrigin(configuredOrigin, pageOriginJs());
+    let nonce = randomHex32();
+    let normPath = if (strLen(path) > 0 && strStartsWith(path, "/")) path else "/";
+    let frameUrl = previewOrigin + "/_loom/frame?n=" + nonce + "&path=" + encodeUriComponentJs(normPath);
+
+    let doc = global("document");
+    defer drop(doc);
+    let body = get(doc, "body");
+    defer drop(body);
+
+    let divTag = fromStr("div");
+    let wrapEl = call1(doc, "createElement", divTag);
+    drop(divTag);
+    let idAttr = fromStr("id");
+    let idVal = fromStr("loom-localhost-preview-host");
+    drop(call2(wrapEl, "setAttribute", idAttr, idVal));
+    drop(idAttr);
+    drop(idVal);
+    setStyleProp(wrapEl, "position", "fixed");
+    setStyleProp(wrapEl, "zIndex", "9990");
+    setStyleProp(wrapEl, "backgroundColor", "#ffffff");
+    setStyleProp(wrapEl, "overflow", "hidden");
+    setStyleProp(wrapEl, "borderBottomLeftRadius", "12px");
+    setStyleProp(wrapEl, "borderBottomRightRadius", "12px");
+    applyWrapRect(wrapEl, rect);
+
+    let iframeTag = fromStr("iframe");
+    let iframeEl = call1(doc, "createElement", iframeTag);
+    drop(iframeTag);
+    let fidAttr = fromStr("id");
+    let fidVal = fromStr("loom-localhost-preview-frame");
+    drop(call2(iframeEl, "setAttribute", fidAttr, fidVal));
+    drop(fidAttr);
+    drop(fidVal);
+    let refAttr = fromStr("referrerpolicy");
+    let refVal = fromStr("no-referrer");
+    drop(call2(iframeEl, "setAttribute", refAttr, refVal));
+    drop(refAttr);
+    drop(refVal);
+    setStyleProp(iframeEl, "display", "block");
+    setStyleProp(iframeEl, "width", "100%");
+    setStyleProp(iframeEl, "height", "100%");
+    setStyleProp(iframeEl, "border", "0");
+
+    let sess = ActivePreviewSession {
+        gen: gen,
+        port: port,
+        previewOrigin: previewOrigin,
+        nonce: nonce,
+        wrapEl: wrapEl,
+        iframeEl: iframeEl,
+        port1: cell None,
+        portClosures: cell Nil,
+        subs: Nil,
+        activeHttp: mapNew(),
+        activeWs: mapNew(),
+        onStatus: onStatus,
+    };
+
+    let win = global("window");
+    let winTgt = eventTargetFromHandle(win);
+
+    let msgSub = onEvent(winTgt, "message", (ev: JsHandle) -> {
+        if (@gPreviewGen == gen) {
+            let origin = getStr(ev, "origin");
+            if (origin == previewOrigin) {
+                let dataH = get(ev, "data");
+                if (!isNullish(dataH) && typeofVal(dataH) == "object") {
+                    let msgNonce = getStr(dataH, "nonce");
+                    if (msgNonce == nonce) {
+                        let mtype = getStr(dataH, "type");
+                        if (mtype == "loom-preview-ready") {
+                            match @(sess.port1) {
+                                Some(_) -> (),
+                                None -> {
+                                    let mcCtor = global("MessageChannel");
+                                    let mc = new0(mcCtor);
+                                    drop(mcCtor);
+                                    let p1 = get(mc, "port1");
+                                    let p2 = get(mc, "port2");
+                                    drop(mc);
+                                    let (onPortMsgFn, onPortMsgCid) = jsVoidClosure(args -> {
+                                        if (@gPreviewGen == gen) {
+                                            let pev = arrGet(args, 0);
+                                            let pdata = get(pev, "data");
+                                            drop(pev);
+                                            if (!isNullish(pdata) && typeofVal(pdata) == "object") {
+                                                let pt = getStr(pdata, "type");
+                                                if (pt == "fetch") handlePortFetch(sess, pdata)
+                                                else if (pt == "cancel") handlePortCancel(sess, pdata)
+                                                else if (pt == "socket") handlePortSocketOpen(sess, pdata)
+                                                else if (pt == "socket-send") handlePortSocketSend(sess, pdata)
+                                            };
+                                            drop(pdata)
+                                        }
+                                    });
+                                    set(p1, "onmessage", onPortMsgFn);
+                                    drop(onPortMsgFn);
+                                    sess.portClosures <- Cons(onPortMsgCid, @(sess.portClosures));
+                                    sess.port1 <- Some(p1);
+                                    let cw = get(sess.iframeEl, "contentWindow");
+                                    if (!isNullish(cw)) {
+                                        let initMsg = objNew();
+                                        setStr(initMsg, "type", "loom-preview-port");
+                                        setStr(initMsg, "nonce", nonce);
+                                        let originH = fromStr(previewOrigin);
+                                        let xfer = arrNew();
+                                        arrPush(xfer, p2);
+                                        match tryCall3(cw, "postMessage", initMsg, originH, xfer) {
+                                            Ok(v) -> drop(v),
+                                            Err(e) -> drop(e),
+                                        };
+                                        drop(initMsg);
+                                        drop(originH);
+                                        drop(xfer)
+                                    };
+                                    drop(cw);
+                                    drop(p2)
+                                },
+                            }
+                        } else if (mtype == "loom-preview-at") {
+                            onStatus(LocalhostPreviewStatus {
+                                loading: false,
+                                connected: true,
+                                path: getStr(dataH, "path"),
+                                title: getStr(dataH, "title"),
+                                canBack: getBool(dataH, "back"),
+                                canForward: getBool(dataH, "forward"),
+                                error: "",
+                            });
+                            requestUiRedraw()
+                        } else if (mtype == "loom-preview-error") {
+                            onStatus(LocalhostPreviewStatus {
+                                loading: false,
+                                connected: false,
+                                path: "",
+                                title: "",
+                                canBack: false,
+                                canForward: false,
+                                error: getStr(dataH, "message"),
+                            });
+                            requestUiRedraw()
+                        }
+                    }
+                };
+                drop(dataH)
+            }
+        }
+    });
+    drop(win);
+
+    let finalSess = ActivePreviewSession { ..sess, subs: [msgSub] };
+    gActivePreview <- Some(finalSess);
+
+    let _ = call1(wrapEl, "appendChild", iframeEl);
+    let _ = call1(body, "appendChild", wrapEl);
+    setStr(iframeEl, "src", frameUrl)
+}
+
+def updateWebPreviewRectImpl(rect: LocalhostPreviewRect): Void =
+    match @gActivePreview {
+        None -> (),
+        Some(sess) -> applyWrapRect(sess.wrapEl, rect),
+    }
+
+def sendNavToFrame(action: String, path: String): Void =
+    match @gActivePreview {
+        None -> (),
+        Some(sess) -> {
+            let cw = get(sess.iframeEl, "contentWindow");
+            if (!isNullish(cw)) {
+                let msg = objNew();
+                setStr(msg, "type", "loom-preview-nav");
+                setStr(msg, "nonce", sess.nonce);
+                setStr(msg, "action", action);
+                if (strLen(path) > 0) setStr(msg, "path", path);
+                let originH = fromStr(sess.previewOrigin);
+                match tryCall2(cw, "postMessage", msg, originH) {
+                    Ok(v) -> drop(v),
+                    Err(e) -> drop(e),
+                };
+                drop(msg);
+                drop(originH)
+            };
+            drop(cw)
+        },
+    }
+
+def navigateWebPreviewImpl(port: Int, path: String): Void =
+    match @gActivePreview {
+        Some(sess) if (sess.port == port) -> sendNavToFrame("go", path),
+        _ -> (),
+    }
+
+def openExternalLocalhostImpl(port: Int, path: String): Void = {
+    let win = global("window");
+    defer drop(win);
+    let normPath = if (strLen(path) > 0 && strStartsWith(path, "/")) path else "/";
+    let uH = fromStr("http://localhost:" + intToStr(port) + normPath);
+    let tH = fromStr("_blank");
+    let fH = fromStr("noopener,noreferrer");
+    drop(call3(win, "open", uH, tH, fH));
+    drop(uH);
+    drop(tH);
+    drop(fH)
+}
+
+pub def webLocalhostPreviewOps(): LoomLocalhostPreviewOps = LoomLocalhostPreviewOps {
+    available: true,
+    mount: mountWebPreviewImpl,
+    updateRect: updateWebPreviewRectImpl,
+    navigate: navigateWebPreviewImpl,
+    navAction: action -> sendNavToFrame(action, ""),
+    unmount: cleanupActivePreview,
+    openExternal: openExternalLocalhostImpl,
+}
