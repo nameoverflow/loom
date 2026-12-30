@@ -14,7 +14,8 @@ use std.list
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strEndsWith, strStartsWith, strTrim}
 use util.{findSubstrIdx, sortBy, stripSidraThreadEnv, utf8SafeCut}
-use sys.env.{getEnv}
+use sys.env.{args, exePath, getEnv, hostOs}
+use sys.ffi.{copyFromStr, ptrSize, setByte, toInt, withBytes, writeI64Le}
 use sys.fs.{
     chmod, fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, readDir, readFile,
     readFileBytes, removeFile, renameFile, writeFileAtomic,
@@ -25,6 +26,8 @@ use sys.proc.{
     runTimeout, spawn as procSpawn,
 }
 use sys.time.{monotonicMs, nowMs, sleepMs}
+use crypto_box.{fileDigest}
+use crypto_sdr.{hexEncode}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
 use net_sdr.http.{HttpHeader, MkHttpResponse, httpRequest}
 use loom_wire.{DevReloadStatus, inactiveDevReloadStatus}
@@ -33,7 +36,19 @@ use codesign.{
     ensureSignedExecutableIfMacOs, loomCodesignId, loomShimCodesignId,
     publishSignedExecutableAtomic, signTempBinaryIfMacOs,
 }
+use dev_supervisor_kernel.{
+    ExecProceed, ExecSkipLoopGuard, SupervisorExecDecision, decideSupervisorSelfExec,
+    supervisorEffectiveExecStreak, supervisorMaxRapidExecStreak, supervisorNextExecStreak,
+    supervisorNextGen, supervisorNormalizeGen, supervisorRapidExecWindowMs,
+    supervisorShouldRollbackOnBootFail,
+}
 pub use shim.{copyExecutableAtomic}
+
+// POSIX libc primitives for in-place Supervisor self-update (`execv`).
+extern "execv" def c_dev_execv(path: String, argv: local Ptr): Int32
+extern "setenv" def c_dev_setenv(name: String, value: String, overwrite: Int32): Int32
+extern "unsetenv" def c_dev_unsetenv(name: String): Int32
+extern "sdr_ps_last_errno" def c_dev_last_errno(): Int32
 
 // ---------------------------------------------------------------------------
 // Shared Dev Reload Status (written atomically to `<dataDir>/dev_reload.json`)
@@ -322,8 +337,8 @@ pub def devBuildRetryBackoffMs(consecutiveFailures: Int): Int =
     else if (consecutiveFailures == 3) 40000
     else 60000
 
-pub def initialDevWatchState(sourceDir: String): DevWatchState = DevWatchState {
-    lastFp: scanBackendSourcesWithOptions(sourceDir, false),
+pub def initialDevWatchStateWithFp(sourceDir: String, inheritedFp: String): DevWatchState = DevWatchState {
+    lastFp: if (inheritedFp != "") inheritedFp else scanBackendSourcesWithOptions(sourceDir, false),
     dirtySinceMs: 0,
     needsBuild: false,
     lastBuildFailed: false,
@@ -331,6 +346,9 @@ pub def initialDevWatchState(sourceDir: String): DevWatchState = DevWatchState {
     consecutiveFailures: 0,
     retryAfterMs: 0,
 }
+
+pub def initialDevWatchState(sourceDir: String): DevWatchState =
+    initialDevWatchStateWithFp(sourceDir, "")
 
 /// Evaluate one poll tick of `loom dev`'s source watcher:
 /// - Defers staging builds while git rebase/merge/cherry-pick/revert is active;
@@ -722,76 +740,286 @@ def compactBuildError(stdout: String, stderr: String): String = {
     if (strLen(focused) > 1200) strSlice(focused, 0, utf8SafeCut(focused, 1200)) + "\n..." else focused
 }
 
-def buildStagingBinary(sourceDir: String, outPath: String, testGate: Bool): Result Int String = {
-    let t0 = monotonicMs();
-    let _ = mkdirAll(pathJoin(sourceDir, "build"))?;
-    let stagingTmp = outPath + ".new";
-    if (fileExists(stagingTmp)) {
-        let _ = removeFile(stagingTmp);
-        ()
-    };
-    let sidra = sidraBinPath();
-    let envVars = [
-        ("MACOSX_DEPLOYMENT_TARGET", "14.0"),
-        ("PATH", enrichedPathEnv()),
-        ("SIDRA_BIN", sidra),
-    ];
-    let uiAssetsPath = pathJoin(sourceDir, "src/ui_assets.sdr");
-    let embedRes: Result Void String = if (!fileExists(uiAssetsPath)) {
-        let embedCmd = stripSidraThreadEnv(cmdEnv(cmdCwd(cmdOwnGroup(command("python3", ["scripts/embed_ui.py", "--build"]), true), sourceDir), envVars));
-        match runTimeout(embedCmd, 180000) {
-            Err(e) -> Err("failed to invoke scripts/embed_ui.py --build: " + e),
-            Ok(None) -> Err("scripts/embed_ui.py --build timed out after 180s"),
-            Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> Ok(()),
-            Ok(Some(Output { status: _, stdout, stderr })) ->
-                Err("failed to generate src/ui_assets.sdr:\n" + compactBuildError(stdout, stderr)),
-        }
+// ---------------------------------------------------------------------------
+// Supervisor Self-Update (`execv`) Handoff & Fingerprinting
+// ---------------------------------------------------------------------------
+
+/// Inherited state passed from the outgoing `loom dev` supervisor to the newly
+/// `execv`'d binary via `LOOM_DEV_SUPERVISOR_*` environment variables.
+pub data SupervisorExecHandoff {
+    active: Bool,
+    execFp: String,
+    generation: Int,
+    buildMs: Int,
+    hasDistinctGood: Bool,
+    rollbackReady: Bool,
+    execStreak: Int,
+    execAtMs: Int,
+    watchFp: String,
+} : Eq
+
+def supervisorEnvExecFp(): String = "LOOM_DEV_SUPERVISOR_EXEC_FP"
+def supervisorEnvGen(): String = "LOOM_DEV_SUPERVISOR_GEN"
+def supervisorEnvBuildMs(): String = "LOOM_DEV_SUPERVISOR_BUILD_MS"
+def supervisorEnvDistinctGood(): String = "LOOM_DEV_SUPERVISOR_DISTINCT_GOOD"
+def supervisorEnvRollbackReady(): String = "LOOM_DEV_SUPERVISOR_ROLLBACK_READY"
+def supervisorEnvExecStreak(): String = "LOOM_DEV_SUPERVISOR_EXEC_STREAK"
+def supervisorEnvExecAtMs(): String = "LOOM_DEV_SUPERVISOR_EXEC_AT_MS"
+def supervisorEnvWatchFp(): String = "LOOM_DEV_SUPERVISOR_WATCH_FP"
+
+def parseNonNegIntOpt(raw: Option String, fallback: Int): Int =
+    match raw {
+        Some(s) -> match parseInt(strTrim(s)) {
+            Ok(n) if (n >= 0) -> n,
+            _ -> fallback,
+        },
+        None -> fallback,
+    }
+
+def parseBoolFlagOpt(raw: Option String): Bool =
+    match raw {
+        Some(s) -> {
+            let t = strTrim(s);
+            t == "1" || t == "true"
+        },
+        None -> false,
+    }
+
+/// Pure parser for `LOOM_DEV_SUPERVISOR_*` handoff variables.
+pub def parseSupervisorExecHandoff(
+    execFpRaw: Option String,
+    genRaw: Option String,
+    buildMsRaw: Option String,
+    distinctGoodRaw: Option String,
+    rollbackReadyRaw: Option String,
+    execStreakRaw: Option String,
+    execAtMsRaw: Option String,
+    watchFpRaw: Option String
+): SupervisorExecHandoff = {
+    let fp = match execFpRaw { Some(s) -> strTrim(s), None -> "" };
+    let active = fp != "";
+    let rawGen = parseNonNegIntOpt(genRaw, 1);
+    SupervisorExecHandoff {
+        active: active,
+        execFp: fp,
+        generation: supervisorNormalizeGen(rawGen),
+        buildMs: parseNonNegIntOpt(buildMsRaw, 0),
+        hasDistinctGood: if (active) parseBoolFlagOpt(distinctGoodRaw) else false,
+        rollbackReady: if (active) parseBoolFlagOpt(rollbackReadyRaw) else false,
+        execStreak: if (active) parseNonNegIntOpt(execStreakRaw, 0) else 0,
+        execAtMs: if (active) parseNonNegIntOpt(execAtMsRaw, 0) else 0,
+        watchFp: match watchFpRaw { Some(s) -> s, None -> "" },
+    }
+}
+
+/// Replace `argv[0]` with `targetBin` while preserving all original `loom dev ...` arguments.
+pub def supervisorExecArgv(targetBin: String, origArgs: List String): List String =
+    match origArgs {
+        Cons(_, rest) -> Cons(targetBin, rest),
+        Nil -> [targetBin],
+    }
+
+/// Deterministic SHA-256 hex digest of the executable at `path`, or `""` if missing/unreadable.
+pub def supervisorBinaryFingerprint(path: String): String =
+    if (strTrim(path) == "" || !fileExists(path)) {
+        ""
     } else {
-        Ok(())
+        match fileDigest(path) {
+            Ok(raw) -> hexEncode(raw),
+            Err(_) -> "",
+        }
+    }
+
+def shortFp(fp: String): String =
+    if (strLen(fp) > 12) strSlice(fp, 0, 12) else fp
+
+def clearSupervisorExecEnv(): Void = {
+    if (hostOs() != "windows") {
+        let _ = c_dev_unsetenv(supervisorEnvExecFp());
+        let _ = c_dev_unsetenv(supervisorEnvGen());
+        let _ = c_dev_unsetenv(supervisorEnvBuildMs());
+        let _ = c_dev_unsetenv(supervisorEnvDistinctGood());
+        let _ = c_dev_unsetenv(supervisorEnvRollbackReady());
+        let _ = c_dev_unsetenv(supervisorEnvExecStreak());
+        let _ = c_dev_unsetenv(supervisorEnvExecAtMs());
+        let _ = c_dev_unsetenv(supervisorEnvWatchFp());
+        ()
+    }
+}
+
+def setSupervisorExecEnv(h: SupervisorExecHandoff): Void = {
+    if (hostOs() != "windows") {
+        let _ = c_dev_setenv(supervisorEnvExecFp(), h.execFp, 1i32);
+        let _ = c_dev_setenv(supervisorEnvGen(), intToStr(supervisorNormalizeGen(h.generation)), 1i32);
+        let _ = c_dev_setenv(supervisorEnvBuildMs(), intToStr(if (h.buildMs >= 0) h.buildMs else 0), 1i32);
+        let _ = c_dev_setenv(supervisorEnvDistinctGood(), if (h.hasDistinctGood) "1" else "0", 1i32);
+        let _ = c_dev_setenv(supervisorEnvRollbackReady(), if (h.rollbackReady) "1" else "0", 1i32);
+        let _ = c_dev_setenv(supervisorEnvExecStreak(), intToStr(if (h.execStreak >= 0) h.execStreak else 0), 1i32);
+        let _ = c_dev_setenv(supervisorEnvExecAtMs(), intToStr(if (h.execAtMs >= 0) h.execAtMs else 0), 1i32);
+        let _ = c_dev_setenv(supervisorEnvWatchFp(), h.watchFp, 1i32);
+        ()
+    }
+}
+
+/// Read and immediately clear `LOOM_DEV_SUPERVISOR_*` handoff environment variables so
+/// managed child processes (`loom serve`, `sidra build`, CLI Workers) never inherit them.
+def consumeSupervisorExecHandoff(): SupervisorExecHandoff = {
+    let h = parseSupervisorExecHandoff(
+        getEnv(supervisorEnvExecFp()),
+        getEnv(supervisorEnvGen()),
+        getEnv(supervisorEnvBuildMs()),
+        getEnv(supervisorEnvDistinctGood()),
+        getEnv(supervisorEnvRollbackReady()),
+        getEnv(supervisorEnvExecStreak()),
+        getEnv(supervisorEnvExecAtMs()),
+        getEnv(supervisorEnvWatchFp()),
+    );
+    clearSupervisorExecEnv();
+    h
+}
+
+def hasNulByte(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let found = cell false;
+    while (!@found && @i < n) {
+        if (strByteAt(s, @i) == 0) found <- true;
+        i <- @i + 1
     };
-    let _ = embedRes?;
-    let timeoutSecs = devBuildTimeoutSecs();
-    let timeoutMs = timeoutSecs * 1000;
-    let buildCmd = stripSidraThreadEnv(cmdEnv(cmdCwd(cmdOwnGroup(command(sidra, ["build", "-o", stagingTmp]), true), sourceDir), envVars));
-    match runTimeout(buildCmd, timeoutMs) {
-        Err(e) -> {
-            let _ = removeFile(stagingTmp);
-            Err("failed to invoke sidra build: " + e)
-        },
-        Ok(None) -> {
-            let _ = removeFile(stagingTmp);
-            Err("sidra build timed out after " + intToStr(timeoutSecs) + "s")
-        },
-        Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> {
-            let finalized = match chmod(stagingTmp, 0o755) {
-                Err(e) -> Err("failed to chmod staging binary: " + e),
-                Ok(()) -> match signTempBinaryIfMacOs(stagingTmp, loomCodesignId()) {
-                    Err(e) -> Err(e),
-                    Ok(()) -> renameFile(stagingTmp, outPath),
-                },
+    @found
+}
+
+/// Replace the current process image in-place with `targetBin` and `execArgs` via POSIX `execv`.
+/// On success this function never returns; on failure it returns a descriptive error string.
+pub def execReplaceSelf(targetBin: String, execArgs: List String): Result Void String =
+    if (hostOs() == "windows") {
+        Err("execv self-update is unsupported on Windows")
+    } else if (strTrim(targetBin) == "" || !fileExists(targetBin)) {
+        Err("exec target binary not found: " + targetBin)
+    } else if (hasNulByte(targetBin)) {
+        Err("exec target path contains NUL byte")
+    } else {
+        let ptrSz = ptrSize();
+        if (ptrSz != 8) {
+            Err("unsupported pointer size for execv: " + intToStr(ptrSz))
+        } else {
+            let argc = std.control.len(execArgs);
+            let badArg = cell false;
+            let strBytes = cell 0;
+            forEach(execArgs, (a: String) -> {
+                if (hasNulByte(a)) badArg <- true;
+                strBytes <- @strBytes + strLen(a) + 1
+            });
+            if (argc <= 0) {
+                Err("exec argv must be non-empty")
+            } else if (@badArg) {
+                Err("exec argument contains NUL byte")
+            } else {
+                let tableBytes = (argc + 1) * ptrSz;
+                let totalBytes = tableBytes + @strBytes;
+                let errnoVal = withBytes(totalBytes, (buf: local Ptr) -> {
+                    let baseAddr = toInt(buf);
+                    let idx = cell 0;
+                    let curOff = cell tableBytes;
+                    for a in execArgs {
+                        let aLen = strLen(a);
+                        copyFromStr(buf, @curOff, a, aLen);
+                        setByte(buf, @curOff + aLen, 0);
+                        writeI64Le(buf, @idx * ptrSz, baseAddr + @curOff);
+                        idx <- @idx + 1;
+                        curOff <- @curOff + aLen + 1
+                    };
+                    writeI64Le(buf, argc * ptrSz, 0);
+                    let _ = c_dev_execv(targetBin, buf);
+                    i32ToInt(c_dev_last_errno())
+                });
+                Err("execv(" + targetBin + ") failed with errno " + intToStr(errnoVal))
+            }
+        }
+    }
+
+def buildStagingBinary(sourceDir: String, outPath: String, testGate: Bool): Result Int (Int, String) = {
+    let t0 = monotonicMs();
+    let elapsedNow = () -> {
+        let d = monotonicMs() - t0;
+        if (d >= 0) d else 0
+    };
+    match mkdirAll(pathJoin(sourceDir, "build")) {
+        Err(e) -> Err((elapsedNow(), e)),
+        Ok(()) -> {
+            let stagingTmp = outPath + ".new";
+            if (fileExists(stagingTmp)) {
+                let _ = removeFile(stagingTmp);
+                ()
             };
-            match finalized {
-                Err(e) -> {
-                    let _ = removeFile(stagingTmp);
-                    Err(e)
-                },
-                Ok(()) -> if (!testGate) {
-                    Ok(monotonicMs() - t0)
-                } else {
-                    let testCmd = stripSidraThreadEnv(cmdEnv(cmdCwd(cmdOwnGroup(command(sidra, ["test"]), true), sourceDir), envVars));
-                    match runTimeout(testCmd, 180000) {
-                        Err(e) -> Err("failed to invoke sidra test: " + e),
-                        Ok(None) -> Err("sidra test timed out after 180s"),
-                        Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> Ok(monotonicMs() - t0),
-                        Ok(Some(Output { status: _, stdout, stderr })) ->
-                            Err("test gate failed:\n" + compactBuildError(stdout, stderr)),
+            let sidra = sidraBinPath();
+            let timeoutSecs = devBuildTimeoutSecs();
+            let timeoutMs = timeoutSecs * 1000;
+            let envVars = [
+                ("MACOSX_DEPLOYMENT_TARGET", "14.0"),
+                ("PATH", enrichedPathEnv()),
+                ("SIDRA_BIN", sidra),
+            ];
+            let uiAssetsPath = pathJoin(sourceDir, "src/ui_assets.sdr");
+            let embedRes: Result Void String = if (!fileExists(uiAssetsPath)) {
+                let embedCmd = stripSidraThreadEnv(cmdEnv(cmdCwd(cmdOwnGroup(command("python3", ["scripts/embed_ui.py", "--build"]), true), sourceDir), envVars));
+                match runTimeout(embedCmd, timeoutMs) {
+                    Err(e) -> Err("failed to invoke scripts/embed_ui.py --build: " + e),
+                    Ok(None) -> Err("scripts/embed_ui.py --build timed out after " + intToStr(timeoutSecs) + "s"),
+                    Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> Ok(()),
+                    Ok(Some(Output { status: _, stdout, stderr })) ->
+                        Err("failed to generate src/ui_assets.sdr:\n" + compactBuildError(stdout, stderr)),
+                }
+            } else {
+                Ok(())
+            };
+            match embedRes {
+                Err(e) -> Err((elapsedNow(), e)),
+                Ok(()) -> {
+                    let buildCmd = stripSidraThreadEnv(cmdEnv(cmdCwd(cmdOwnGroup(command(sidra, ["build", "-o", stagingTmp]), true), sourceDir), envVars));
+                    match runTimeout(buildCmd, timeoutMs) {
+                        Err(e) -> {
+                            let _ = removeFile(stagingTmp);
+                            Err((elapsedNow(), "failed to invoke sidra build: " + e))
+                        },
+                        Ok(None) -> {
+                            let _ = removeFile(stagingTmp);
+                            Err((elapsedNow(), "sidra build timed out after " + intToStr(timeoutSecs) + "s"))
+                        },
+                        Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> {
+                            let finalized = match chmod(stagingTmp, 0o755) {
+                                Err(e) -> Err("failed to chmod staging binary: " + e),
+                                Ok(()) -> match signTempBinaryIfMacOs(stagingTmp, loomCodesignId()) {
+                                    Err(e) -> Err(e),
+                                    Ok(()) -> renameFile(stagingTmp, outPath),
+                                },
+                            };
+                            match finalized {
+                                Err(e) -> {
+                                    let _ = removeFile(stagingTmp);
+                                    Err((elapsedNow(), e))
+                                },
+                                Ok(()) -> if (!testGate) {
+                                    Ok(elapsedNow())
+                                } else {
+                                    let testCmd = stripSidraThreadEnv(cmdEnv(cmdCwd(cmdOwnGroup(command(sidra, ["test"]), true), sourceDir), envVars));
+                                    match runTimeout(testCmd, timeoutMs) {
+                                        Err(e) -> Err((elapsedNow(), "failed to invoke sidra test: " + e)),
+                                        Ok(None) -> Err((elapsedNow(), "sidra test timed out after " + intToStr(timeoutSecs) + "s")),
+                                        Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> Ok(elapsedNow()),
+                                        Ok(Some(Output { status: _, stdout, stderr })) ->
+                                            Err((elapsedNow(), "test gate failed:\n" + compactBuildError(stdout, stderr))),
+                                    }
+                                },
+                            }
+                        },
+                        Ok(Some(Output { status: _, stdout, stderr })) -> {
+                            let _ = removeFile(stagingTmp);
+                            Err((elapsedNow(), compactBuildError(stdout, stderr)))
+                        },
                     }
                 },
             }
-        },
-        Ok(Some(Output { status: _, stdout, stderr })) -> {
-            let _ = removeFile(stagingTmp);
-            Err(compactBuildError(stdout, stderr))
         },
     }
 }
@@ -944,7 +1172,7 @@ def waitChildHealthy(child: Child, host: String, port: Int, timeoutMs: Int): Res
     if (@ok) Ok(()) else Err(@errMsg)
 }
 
-def stopChildCleanly(child: Child, host: String, port: Int, supToken: String): Void = {
+def stopChildCleanly(child: Child, host: String, port: Int, supToken: String): Bool = {
     let drained = requestChildDrain(host, port, supToken);
     let waited = if (drained) {
         match childWaitTimeout(child, 6000) {
@@ -954,14 +1182,18 @@ def stopChildCleanly(child: Child, host: String, port: Int, supToken: String): V
     } else {
         false
     };
-    if (!waited) {
+    if (waited) {
+        true
+    } else {
         let _ = childSignal(child, SigTerm);
         match childWaitTimeout(child, 2500) {
-            Ok(Some(_)) -> (),
+            Ok(Some(_)) -> true,
             _ -> {
                 let _ = childSignal(child, SigKill);
-                let _ = childWaitTimeout(child, 1500);
-                ()
+                match childWaitTimeout(child, 1500) {
+                    Ok(Some(_)) -> true,
+                    _ -> false,
+                }
             },
         }
     }
@@ -998,6 +1230,8 @@ def publishStatus(
 // ---------------------------------------------------------------------------
 
 pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
+    // Always consume & clear handoff env vars immediately so child processes never inherit them.
+    let handoff = consumeSupervisorExecHandoff();
     if (!isDir(opts.sourceDir) || !fileExists(pathJoin(opts.sourceDir, "sidra.toml"))) {
         Err("dev supervisor requires a Loom source directory containing sidra.toml (pass --source <path>): " + opts.sourceDir)
     } else {
@@ -1012,53 +1246,133 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
         let nextBin = pathJoin(devBinDir, "loom.next");
         let goodBin = pathJoin(devBinDir, "loom.good");
         let supToken = "sup_" + intToStr(nowMs()) + "_" + intToStr(opts.port);
+        let startupSelfFp =
+            if (handoff.active && handoff.execFp != "") {
+                handoff.execFp
+            } else {
+                match exePath() {
+                    Some(p) if (strTrim(p) != "") -> supervisorBinaryFingerprint(strTrim(p)),
+                    _ -> "",
+                }
+            };
 
-        if (!fileExists(liveBin)) {
-            printLn("[loom-dev] building initial Loom binary...");
-            let ms = buildStagingBinary(opts.sourceDir, nextBin, false)?;
-            let _ = renameFile(nextBin, liveBin)?;
-            let _ = chmod(liveBin, 493);
-            printLn("[loom-dev] initial binary built in " + intToStr(ms) + "ms")
-        } else {
-            match ensureSignedExecutableIfMacOs(liveBin, loomCodesignId()) {
-                Ok(true) -> printLn("[loom-dev] upgraded live binary signature to " + loomCodesignId()),
-                Ok(false) -> (),
-                Err(e) -> printLn("[loom-dev] warning: could not re-sign live binary: " + e),
-            }
-        };
+        let initBuildRes: Result Void String =
+            if (!fileExists(liveBin)) {
+                printLn("[loom-dev] building initial Loom binary...");
+                match buildStagingBinary(opts.sourceDir, nextBin, false) {
+                    Err((_, e)) -> Err(e),
+                    Ok(ms) -> {
+                        let _ = renameFile(nextBin, liveBin)?;
+                        let _ = chmod(liveBin, 493);
+                        printLn("[loom-dev] initial binary built in " + intToStr(ms) + "ms");
+                        Ok(())
+                    },
+                }
+            } else if (!handoff.active) {
+                match ensureSignedExecutableIfMacOs(liveBin, loomCodesignId()) {
+                    Ok(true) -> printLn("[loom-dev] upgraded live binary signature to " + loomCodesignId()),
+                    Ok(false) -> (),
+                    Err(e) -> printLn("[loom-dev] warning: could not re-sign live binary: " + e),
+                };
+                Ok(())
+            } else {
+                Ok(())
+            };
+        let _ = initBuildRes?;
         let bootDistinctGood =
-            if (!fileExists(goodBin)) {
+            if (handoff.active) {
+                handoff.hasDistinctGood
+            } else if (!fileExists(goodBin)) {
                 let _ = copyExecutableAtomic(liveBin, goodBin);
                 false
             } else {
                 binariesDiffer(liveBin, goodBin)
             };
 
-        printLn("[loom-dev] starting managed Loom server (source=" + opts.sourceDir + ", url=http://" + opts.host + ":" + intToStr(opts.port) + ", test_gate=" + (if (opts.testGate) "on" else "off") + ")...");
-        let firstChild = spawnServeChild(opts, liveBin, supToken)?;
-        match waitChildHealthy(firstChild, opts.host, opts.port, 20000) {
-            Err(e) -> {
-                stopChildCleanly(firstChild, opts.host, opts.port, supToken);
-                Err("initial Loom startup failed: " + e)
+        let initGen = if (handoff.active) handoff.generation else 1;
+        let initBuildMs = if (handoff.active) handoff.buildMs else 0;
+        let soakMs = devGoodSoakMs();
+        let streakWindowMs = devCrashStreakWindowMs();
+        let selfFpCell = cell startupSelfFp;
+        let lastExecFpCell = cell (if (handoff.active) handoff.execFp else "");
+        let execStreakCell = cell (if (handoff.active) handoff.execStreak else 0);
+        let lastExecAtMsCell = cell (if (handoff.active) handoff.execAtMs else 0);
+
+        printLn("[loom-dev] starting managed Loom server (source=" + opts.sourceDir + ", url=http://" + opts.host + ":" + intToStr(opts.port) + ", test_gate=" + (if (opts.testGate) "on" else "off") + (if (handoff.active) ", self_exec_gen=" + intToStr(initGen) else "") + ")...");
+        let bootResult: Result (Child, Int, Int, Bool, Option String) String = match spawnServeChild(opts, liveBin, supToken) {
+            Err(se) -> {
+                if (supervisorShouldRollbackOnBootFail(handoff.rollbackReady, fileExists(goodBin))) {
+                    let rbMsg = "New build failed to spawn after supervisor self-update (" + se + "); rolled back to last known-good binary";
+                    printLn("[loom-dev] " + rbMsg);
+                    let _ = copyExecutableAtomic(goodBin, liveBin);
+                    match spawnServeChild(opts, liveBin, supToken) {
+                        Err(rbe) -> Err("initial Loom startup and rollback both failed: " + rbe),
+                        Ok(rbChild) -> match waitChildHealthy(rbChild, opts.host, opts.port, 20000) {
+                            Err(he) -> {
+                                let _ = stopChildCleanly(rbChild, opts.host, opts.port, supToken);
+                                Err("rollback Loom startup failed: " + he)
+                            },
+                            Ok(_) -> Ok((rbChild, supervisorNormalizeGen(initGen - 1), 0, false, Some(rbMsg))),
+                        },
+                    }
+                } else {
+                    Err("initial Loom startup failed: " + se)
+                }
             },
-            Ok(_) -> {
+            Ok(firstChild) -> match waitChildHealthy(firstChild, opts.host, opts.port, 20000) {
+                Ok(_) -> Ok((firstChild, initGen, initBuildMs, bootDistinctGood, None)),
+                Err(e) -> {
+                    let _ = stopChildCleanly(firstChild, opts.host, opts.port, supToken);
+                    if (supervisorShouldRollbackOnBootFail(handoff.rollbackReady, fileExists(goodBin))) {
+                        let rbMsg = "New build failed health check after supervisor self-update (" + e + "); rolled back to last known-good binary";
+                        printLn("[loom-dev] " + rbMsg);
+                        let _ = copyExecutableAtomic(goodBin, liveBin);
+                        match spawnServeChild(opts, liveBin, supToken) {
+                            Err(rbe) -> Err("initial Loom startup failed (" + e + "); rollback spawn failed: " + rbe),
+                            Ok(rbChild) -> match waitChildHealthy(rbChild, opts.host, opts.port, 20000) {
+                                Err(he) -> {
+                                    let _ = stopChildCleanly(rbChild, opts.host, opts.port, supToken);
+                                    Err("rollback Loom startup failed: " + he)
+                                },
+                                Ok(_) -> Ok((rbChild, supervisorNormalizeGen(initGen - 1), 0, false, Some(rbMsg))),
+                            },
+                        }
+                    } else {
+                        Err("initial Loom startup failed: " + e)
+                    }
+                },
+            },
+        };
+        match bootResult {
+            Err(e) -> Err(e),
+            Ok((firstChild, startGen, startBuildMs, startDistinctGood, rollbackMsgOpt)) -> {
                 let childCell = cell firstChild;
-                let genCell = cell 1;
-                let lastGoodBuildMs = cell 0;
-                let watchCell = cell initialDevWatchState(opts.sourceDir);
+                let genCell = cell startGen;
+                let lastGoodBuildMs = cell startBuildMs;
+                let watchCell = cell initialDevWatchStateWithFp(opts.sourceDir, if (handoff.active) handoff.watchFp else "");
                 let loggedGitDefer = cell false;
                 let stagedReady = cell false;
                 let stagedBuildMs = cell 0;
                 let lastPendingSig = cell "";
-                let goodStateCell = cell initialDevGoodBinState(bootDistinctGood, monotonicMs());
+                let goodStateCell = cell initialDevGoodBinState(startDistinctGood, monotonicMs());
 
-                publishStatus(opts.dataDir, opts.host, opts.port, supToken, "ready", "", 0, 1, 0, true);
-                printLn("[loom-dev] ready (gen #1) — watching src/*.sdr (backend auto-swap) + ui/ (Carafe HMR)");
+                match rollbackMsgOpt {
+                    Some(rbMsg) -> {
+                        let _ = appendNotification(opts.dataDir, nowMs(), "error", "[loom-dev] " + rbMsg);
+                        publishStatus(opts.dataDir, opts.host, opts.port, supToken, "rolled_back", rbMsg, @lastGoodBuildMs, @genCell, 0, true)
+                    },
+                    None -> {
+                        publishStatus(opts.dataDir, opts.host, opts.port, supToken, "ready", "", @lastGoodBuildMs, @genCell, 0, true);
+                        if (handoff.active) {
+                            printLn("[loom-dev] supervisor self-updated seamlessly to gen #" + intToStr(@genCell) + " (build " + intToStr(@lastGoodBuildMs) + "ms; soaking " + intToStr(soakMs / 1000) + "s before promoting loom.good)")
+                        } else {
+                            printLn("[loom-dev] ready (gen #" + intToStr(@genCell) + ") — watching src/*.sdr (backend auto-swap) + ui/ (Carafe HMR)")
+                        }
+                    },
+                };
 
                 let pollStep = if (opts.pollMs >= 100) opts.pollMs else 400;
                 let debounce = if (opts.debounceMs >= 100) opts.debounceMs else 450;
-                let soakMs = devGoodSoakMs();
-                let streakWindowMs = devCrashStreakWindowMs();
 
                 while (true) {
                     // 1. Check whether managed child exited unexpectedly
@@ -1136,15 +1450,15 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                                     stagedReady <- false;
                                     lastPendingSig <- "";
                                     printLn("[loom-dev] backend source changed — building staging binary...");
-                                    publishStatus(opts.dataDir, opts.host, opts.port, supToken, "building", "Compiling backend changes…", @lastGoodBuildMs, @genCell, 0, true);
+                                    publishStatus(opts.dataDir, opts.host, opts.port, supToken, "building", "Compiling backend changes…", 0, @genCell, 0, true);
                                     match buildStagingBinary(opts.sourceDir, nextBin, opts.testGate) {
-                                        Err(buildErr) -> {
+                                        Err((elapsedMs, buildErr)) -> {
                                             let failNowM = monotonicMs();
                                             let failedSt = onDevBuildFailedAt(@watchCell, preBuildFpWithUi, failNowM);
                                             let retrySecs = devBuildRetryBackoffMs(failedSt.consecutiveFailures) / 1000;
                                             watchCell <- failedSt;
-                                            printLn("[loom-dev] staging build failed (retry in " + intToStr(retrySecs) + "s, keeping live server running):\n" + buildErr);
-                                            publishStatus(opts.dataDir, opts.host, opts.port, supToken, "error", buildErr, @lastGoodBuildMs, @genCell, 0, true)
+                                            printLn("[loom-dev] staging build failed after " + intToStr(elapsedMs) + "ms (retry in " + intToStr(retrySecs) + "s, keeping live server running):\n" + buildErr);
+                                            publishStatus(opts.dataDir, opts.host, opts.port, supToken, "error", buildErr, elapsedMs, @genCell, 0, true)
                                         },
                                         Ok(elapsed) -> {
                                             watchCell <- onDevBuildSucceeded(@watchCell, preBuildFpNoUi);
@@ -1179,8 +1493,9 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                                         else " (idle)";
                                     printLn("[loom-dev] draining server and swapping to new binary" + swapReason + "...");
                                     publishStatus(opts.dataDir, opts.host, opts.port, supToken, decStatus, decMsg, @stagedBuildMs, @genCell, decCount, true);
-                                    stopChildCleanly(@childCell, opts.host, opts.port, supToken);
-                                    if (shouldSnapshotGoodBeforeSwap(@goodStateCell)) {
+                                    let childStopped = stopChildCleanly(@childCell, opts.host, opts.port, supToken);
+                                    let snapshotGood = shouldSnapshotGoodBeforeSwap(@goodStateCell);
+                                    if (snapshotGood) {
                                         let _ = copyExecutableAtomic(liveBin, goodBin);
                                         ()
                                     };
@@ -1203,6 +1518,50 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                                         },
                                         Ok(_) -> {
                                             let _ = chmod(liveBin, 493);
+                                            let nextFp = supervisorBinaryFingerprint(liveBin);
+                                            let rawExecNowM = monotonicMs();
+                                            let execNowM = if (rawExecNowM > 0) rawExecNowM else 0;
+                                            let rapidWinMs = supervisorRapidExecWindowMs();
+                                            let effStreak = supervisorEffectiveExecStreak(@execStreakCell, @lastExecAtMsCell, execNowM, rapidWinMs);
+                                            let execDecision = decideSupervisorSelfExec(
+                                                hostOs() != "windows",
+                                                childStopped,
+                                                fileExists(liveBin),
+                                                nextFp != "",
+                                                @selfFpCell != "" && nextFp == @selfFpCell,
+                                                @lastExecFpCell != "" && nextFp == @lastExecFpCell,
+                                                effStreak,
+                                                supervisorMaxRapidExecStreak(),
+                                            );
+                                            match execDecision {
+                                                ExecProceed -> {
+                                                    let nextGen = supervisorNextGen(@genCell);
+                                                    let nextStreak = supervisorNextExecStreak(@execStreakCell, @lastExecAtMsCell, execNowM, rapidWinMs);
+                                                    let nextDistinctGood = if (snapshotGood) true else (@goodStateCell).hasDistinctGood;
+                                                    setSupervisorExecEnv(SupervisorExecHandoff {
+                                                        active: true,
+                                                        execFp: nextFp,
+                                                        generation: nextGen,
+                                                        buildMs: @stagedBuildMs,
+                                                        hasDistinctGood: nextDistinctGood,
+                                                        rollbackReady: true,
+                                                        execStreak: nextStreak,
+                                                        execAtMs: execNowM,
+                                                        watchFp: (@watchCell).lastFp,
+                                                    });
+                                                    printLn("[loom-dev] self-updating supervisor via exec (" + shortFp(nextFp) + ", gen #" + intToStr(nextGen) + ")...");
+                                                    match execReplaceSelf(liveBin, supervisorExecArgv(liveBin, args())) {
+                                                        Err(ee) -> {
+                                                            clearSupervisorExecEnv();
+                                                            printLn("[loom-dev] warning: supervisor self-exec failed (" + ee + "); continuing in-process")
+                                                        },
+                                                        Ok(_) -> (),
+                                                    }
+                                                },
+                                                ExecSkipLoopGuard ->
+                                                    printLn("[loom-dev] warning: supervisor self-exec suppressed by rapid-restart loop guard (streak=" + intToStr(effStreak) + ")"),
+                                                _ -> (),
+                                            };
                                             match spawnServeChild(opts, liveBin, supToken) {
                                                 Err(se) -> {
                                                     let errMsg = "spawn of new build failed (" + se + "); rolled back";
@@ -1235,7 +1594,7 @@ pub def runDevSupervisor(opts: DevSupervisorOpts): Result Void String = {
                                                     Err(he) -> {
                                                         let rbMsg = "New build failed health check (" + he + "); rolled back to last known-good binary";
                                                         printLn("[loom-dev] " + rbMsg);
-                                                        stopChildCleanly(newChild, opts.host, opts.port, supToken);
+                                                        let _ = stopChildCleanly(newChild, opts.host, opts.port, supToken);
                                                         let _ = copyExecutableAtomic(goodBin, liveBin);
                                                         goodStateCell <- onDevGoodSynced(monotonicMs());
                                                         match spawnServeChild(opts, liveBin, supToken) {
