@@ -37,6 +37,8 @@
    - No `Mk*` constructor prefixes (use same-name shorthand `data Foo { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
    - Never hand-edit auto-generated `src/ui_assets.sdr` or `src/builtin_skill_assets.sdr`.
+8. **Agent Migrations Ledger (`src/agent_migrations.sdr`)**:
+   - Whenever you modify any Router- or Worker-visible MCP tool, parameter, or core behavioral rule, append a new monotonically numbered entry (1–2 concise sentences, scoped `MigrationRouter` / `MigrationWorker` / `MigrationBoth`, never reusing or reordering IDs) to `agentMigrations()` in `src/agent_migrations.sdr` so already-running `--resume` sessions receive a one-shot delta notification without invalidating prompt caches.
 
 ## Concurrent Worktree & Main Merge Workflow
 
