@@ -1,0 +1,458 @@
+/// Regression tests for pure-Sidra Apple WKWebView loopback HTTP/1.1 + RFC 6455 WebSocket
+/// preview tunnel (`transport.preview_tunnel`) and native Apple preview stream bridge.
+
+use std.bytes.{
+    Bytes, bytesFromString, bytesGet, bytesLen, bytesNew, bytesPushByte,
+    bytesPushBytes, bytesPushStr, bytesSlice, bytesToString, bytesWithCap
+}
+use std.codec.{Value, VArr, VInt, VObj, VStr}
+use std.conc.{
+    AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore,
+    mvarNew, mvarPut, mvarTake, spawn
+}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strContains, strIndexOfByte, strStartsWith}
+use sys.net.{
+    tcpClose, tcpCloseListener, tcpConnectTimeout, tcpListen, tcpLocalPort,
+    tcpRead, tcpReadBytes, tcpSetReadTimeout, tcpSetWriteTimeout, tcpTryAccept,
+    tcpListenerSetNonBlocking, tcpWrite, tcpWriteBytes
+}
+use sys.io.{Ready, WouldBlock, IoErr}
+use sys.time.{sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use net.ws.{wsAcceptKey, wsDecodeHeader2, wsEncodeFrameHeader}
+use loom_wire.{valInt, valStr}
+use transport.cf_auth.{nativeStreamOpen, nativeSseRead, nativeSseClose}
+use transport.preview_apple.{appleSupportsLocalhostPreview}
+use transport.preview_tunnel.{
+    PreviewTunnelTransport,
+    b64DecodeToBytes, b64EncodeBytes, closePreviewTunnel, parseHttpRequestHead,
+    parseTunnelPathFromUrl, previewCookieName, previewQueryTokenName,
+    rewriteTunnelHeaderOrigin, startPreviewTunnel, stripInternalPreviewCookie,
+    stripInternalPreviewQueryToken
+}
+
+def makeZeroBuf(sz: Int): Bytes = {
+    let b = bytesWithCap(sz);
+    let i = cell 0;
+    while (@i < sz) { bytesPushByte(b, 0); i <- @i + 1 };
+    b
+}
+
+def readAllText(port: Int, rawReq: String): String =
+    match tcpConnectTimeout("127.0.0.1", port, 2000) {
+        Err(e) -> "CONNECT_ERR:" + e,
+        Ok(conn) -> {
+            let _ = tcpSetReadTimeout(conn, 3000);
+            let _ = tcpSetWriteTimeout(conn, 3000);
+            let _ = tcpWrite(conn, rawReq);
+            let out = bytesNew();
+            let scratch = makeZeroBuf(4096);
+            let done = cell false;
+            while (!@done) {
+                match tcpReadBytes(conn, scratch, 4096) {
+                    Ok(0) -> done <- true,
+                    Ok(n) -> { let _ = bytesPushBytes(out, bytesSlice(scratch, 0, n)); () },
+                    Err(_) -> done <- true,
+                }
+            };
+            tcpClose(conn);
+            bytesToString(out)
+        },
+    }
+
+def buildMaskedClientFrame(opcode: Int, payload: Bytes): Bytes = {
+    let n = bytesLen(payload);
+    let m0 = 0x12;
+    let m1 = 0x34;
+    let m2 = 0x56;
+    let m3 = 0x78;
+    let hdr = wsEncodeFrameHeader(opcode, n, true, m0, m1, m2, m3);
+    let hlen = arrayLen(hdr);
+    let out = bytesWithCap(hlen + n);
+    let hi = cell 0;
+    while (@hi < hlen) {
+        bytesPushByte(out, arrayGet(hdr, @hi) & 255);
+        hi <- @hi + 1
+    };
+    let i = cell 0;
+    while (@i < n) {
+        let lane = @i & 3;
+        let k = if (lane == 0) m0 else if (lane == 1) m1 else if (lane == 2) m2 else m3;
+        bytesPushByte(out, (bytesGet(payload, @i) & 255) ^ k);
+        i <- @i + 1
+    };
+    out
+}
+
+def testPureHelpers(): Void = {
+    // Cookie auth extraction & internal cookie stripping
+    let sec = "deadbeef0123456789abcdef01234567";
+    let (ok1, rem1) = stripInternalPreviewCookie("a=1; " + previewCookieName() + "=" + sec + "; theme=dark", sec);
+    assert(ok1);
+    assert(rem1 == "a=1; theme=dark");
+
+    let (ok2, rem2) = stripInternalPreviewCookie(previewCookieName() + "=wrong; a=1", sec);
+    assert(!ok2);
+    assert(rem2 == "a=1");
+
+    // Query token extraction & stripping
+    let (q1, p1) = stripInternalPreviewQueryToken("/ws?" + previewQueryTokenName() + "=" + sec, sec);
+    assert(q1);
+    assert(p1 == "/ws");
+
+    let (q2, p2) = stripInternalPreviewQueryToken("/ws?token=vite&" + previewQueryTokenName() + "=" + sec + "&v=2", sec);
+    assert(q2);
+    assert(p2 == "/ws?token=vite&v=2");
+
+    let (q3, p3) = stripInternalPreviewQueryToken("/ws?" + previewQueryTokenName() + "=bad&x=1", sec);
+    assert(!q3);
+    assert(p3 == "/ws?x=1");
+
+    // Origin / Referer rewrite
+    assert(rewriteTunnelHeaderOrigin("http://127.0.0.1:54321", 54321, 5173) == "http://localhost:5173");
+    assert(rewriteTunnelHeaderOrigin("http://127.0.0.1:54321/app?q=1", 54321, 5173) == "http://localhost:5173/app?q=1");
+    assert(rewriteTunnelHeaderOrigin("https://example.com/a", 54321, 5173) == "https://example.com/a");
+
+    // Tunnel URL -> clean display path mapping
+    assert(parseTunnelPathFromUrl("http://127.0.0.1:54321/docs?x=1#top", 54321) == Some("/docs?x=1#top"));
+    assert(parseTunnelPathFromUrl("http://127.0.0.1:54321", 54321) == Some("/"));
+    assert(parseTunnelPathFromUrl("http://127.0.0.1:99999/docs", 54321) == None);
+    assert(parseTunnelPathFromUrl("https://example.com/docs", 54321) == None);
+
+    // Binary-safe Base64 round-trip (NUL + high bytes)
+    let raw = bytesNew();
+    bytesPushByte(raw, 0);
+    bytesPushByte(raw, 1);
+    bytesPushByte(raw, 127);
+    bytesPushByte(raw, 128);
+    bytesPushByte(raw, 255);
+    let enc = b64EncodeBytes(raw);
+    let dec = b64DecodeToBytes(enc);
+    assert(bytesLen(dec) == 5);
+    assert((bytesGet(dec, 0) & 255) == 0);
+    assert((bytesGet(dec, 3) & 255) == 128);
+    assert((bytesGet(dec, 4) & 255) == 255);
+
+    // Request head parsing
+    match parseHttpRequestHead("POST /api/data HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nContent-Type: application/json\r\n") {
+        Ok(h) -> {
+            assert(h.method == "POST");
+            assert(h.target == "/api/data")
+        },
+        Err(e) -> panic("parseHttpRequestHead failed: " + e),
+    };
+
+    printLn("PASS: testPureHelpers")
+}
+
+def testLoopbackTunnelHttpAndWebSocket(): Void = {
+    let lastHttpJson: MVar String = mvarNew("");
+    let lastCancelJson: MVar String = mvarNew("");
+    let lastWsOpenJson: MVar String = mvarNew("");
+    let wsSendLog: MVar (List String) = mvarNew(Nil);
+    let wsClosedFlag = atomicNew(0);
+
+    let transport = PreviewTunnelTransport {
+        streamPost: (path, body, cancelled, onChunk) -> {
+            if (path == "/api/preview/http") {
+                let _ = mvarTake(lastHttpJson);
+                mvarPut(lastHttpJson, body);
+                let reqPath = match jsonParse(body) {
+                    Ok(v) -> valStr(v, "path", "/"),
+                    Err(_) -> "/",
+                };
+                if (reqPath == "/stream-cancel") {
+                    onChunk("{\"t\":\"head\",\"status\":200,\"headers\":[[\"content-type\",\"text/event-stream\"]]}\n");
+                    onChunk("{\"t\":\"chunk\",\"b64\":\"" + b64EncodeBytes(bytesFromString("data: first\n\n")) + "\"}\n");
+                    let loops = cell 0;
+                    while (!cancelled() && @loops < 80) {
+                        sleepMs(25);
+                        onChunk("{\"t\":\"ping\"}\n");
+                        loops <- @loops + 1
+                    };
+                    Ok(())
+                } else {
+                    onChunk("{\"t\":\"head\",\"status\":200,\"headers\":[[\"content-type\",\"text/plain\"],[\"x-frame-options\",\"DENY\"],[\"x-custom\",\"ok\"]]}\n");
+                    onChunk("{\"t\":\"chunk\",\"b64\":\"" + b64EncodeBytes(bytesFromString("hello ")) + "\"}\n");
+                    onChunk("{\"t\":\"chunk\",\"b64\":\"" + b64EncodeBytes(bytesFromString("apple-preview")) + "\"}\n");
+                    onChunk("{\"t\":\"end\"}\n");
+                    Ok(())
+                }
+            } else if (path == "/api/preview/ws/open") {
+                let _ = mvarTake(lastWsOpenJson);
+                mvarPut(lastWsOpenJson, body);
+                onChunk("{\"t\":\"open\",\"protocol\":\"vite-hmr\"}\n");
+                onChunk("{\"t\":\"text\",\"data\":\"welcome-ws\"}\n");
+                let binMsg = bytesNew();
+                bytesPushByte(binMsg, 0);
+                bytesPushByte(binMsg, 42);
+                bytesPushByte(binMsg, 255);
+                onChunk("{\"t\":\"bin\",\"b64\":\"" + b64EncodeBytes(binMsg) + "\"}\n");
+                let loops = cell 0;
+                while (!cancelled() && atomicLoad(wsClosedFlag) == 0 && @loops < 100) {
+                    sleepMs(20);
+                    loops <- @loops + 1
+                };
+                onChunk("{\"t\":\"close\",\"code\":1000,\"reason\":\"bye\"}\n");
+                Ok(())
+            } else {
+                Err((404, "unknown path"))
+            }
+        },
+        postJson: (path, body) -> {
+            if (path == "/api/preview/http/cancel") {
+                let _ = mvarTake(lastCancelJson);
+                mvarPut(lastCancelJson, body);
+                (200, "{\"ok\":true}")
+            } else if (path == "/api/preview/ws/send") {
+                let cur = mvarTake(wsSendLog);
+                mvarPut(wsSendLog, Cons(body, cur));
+                if (strContains(body, "\"kind\":\"close\"")) {
+                    atomicStore(wsClosedFlag, 1)
+                };
+                (200, "{\"ok\":true}")
+            } else {
+                (404, "{}")
+            }
+        },
+    };
+
+    let tunnel = match startPreviewTunnel(transport, 5173) {
+        Ok(t) -> t,
+        Err(e) -> panic("startPreviewTunnel failed: " + e),
+    };
+    assert(tunnel.listenPort >= 1024 && tunnel.listenPort <= 65535);
+    assert(strLen(tunnel.secret) == 32);
+
+    // 1. Unauthorized request MUST return 403 Forbidden
+    let unauthResp = readAllText(
+        tunnel.listenPort,
+        "GET /secret HTTP/1.1\r\nHost: 127.0.0.1:" + intToStr(tunnel.listenPort) + "\r\nConnection: close\r\n\r\n"
+    );
+    assert(strContains(unauthResp, "403 Forbidden"));
+
+    // 2. Authorized HTTP POST with Cookie auth, user cookie preservation, Origin rewrite, and body forwarding
+    let postBody = "{\"hello\":123}";
+    let authResp = readAllText(
+        tunnel.listenPort,
+        "POST /submit?x=1 HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:" + intToStr(tunnel.listenPort) + "\r\n"
+            + "Cookie: " + previewCookieName() + "=" + tunnel.secret + "; user_sid=abc\r\n"
+            + "Origin: http://127.0.0.1:" + intToStr(tunnel.listenPort) + "\r\n"
+            + "Content-Length: " + intToStr(strLen(postBody)) + "\r\n"
+            + "Connection: close\r\n\r\n"
+            + postBody
+    );
+    assert(strContains(authResp, "HTTP/1.1 200 OK"));
+    assert(strContains(authResp, "x-custom: ok"));
+    assert(!strContains(authResp, "x-frame-options"));
+    assert(strContains(authResp, "hello "));
+    assert(strContains(authResp, "apple-preview"));
+
+    let recordedHttp = mvarTake(lastHttpJson);
+    mvarPut(lastHttpJson, recordedHttp);
+    assert(strContains(recordedHttp, "\"port\":5173"));
+    assert(strContains(recordedHttp, "\"method\":\"POST\""));
+    assert(strContains(recordedHttp, "\"path\":\"/submit?x=1\""));
+    assert(strContains(recordedHttp, "user_sid=abc"));
+    assert(!strContains(recordedHttp, tunnel.secret));
+    assert(strContains(recordedHttp, "http://localhost:5173"));
+    assert(strContains(recordedHttp, b64EncodeBytes(bytesFromString(postBody))));
+
+    // 3. Streaming cancellation: client drops mid-SSE -> triggers `/api/preview/http/cancel`
+    match tcpConnectTimeout("127.0.0.1", tunnel.listenPort, 2000) {
+        Err(e) -> panic("connect for cancel test failed: " + e),
+        Ok(c) -> {
+            let _ = tcpSetReadTimeout(c, 2000);
+            let _ = tcpWrite(
+                c,
+                "GET /stream-cancel HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + intToStr(tunnel.listenPort) + "\r\n"
+                    + "Cookie: " + previewCookieName() + "=" + tunnel.secret + "\r\n"
+                    + "Connection: close\r\n\r\n"
+            );
+            let firstChunk = match tcpRead(c, 4096) { Ok(s) -> s, Err(_) -> "" };
+            assert(strContains(firstChunk, "200 OK"));
+            tcpClose(c)
+        },
+    };
+    let cancelTries = cell 0;
+    let sawCancel = cell false;
+    while (@cancelTries < 40 && !@sawCancel) {
+        let cj = mvarTake(lastCancelJson);
+        mvarPut(lastCancelJson, cj);
+        if (strContains(cj, "\"req_id\":\"ap-")) sawCancel <- true
+        else sleepMs(30);
+        cancelTries <- @cancelTries + 1
+    };
+    assert(@sawCancel);
+
+    // 4. Native RFC 6455 WebSocket upgrade with `_loom_t` query auth + subprotocol + text/binary/ping/close
+    match tcpConnectTimeout("127.0.0.1", tunnel.listenPort, 2000) {
+        Err(e) -> panic("connect for WS test failed: " + e),
+        Ok(ws) -> {
+            let _ = tcpSetReadTimeout(ws, 3000);
+            let _ = tcpSetWriteTimeout(ws, 3000);
+            let clientKey = "dGhlIHNhbXBsZSBub25jZQ==";
+            let req = "GET /hmr?v=1&" + previewQueryTokenName() + "=" + tunnel.secret + " HTTP/1.1\r\n"
+                + "Host: 127.0.0.1:" + intToStr(tunnel.listenPort) + "\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: " + clientKey + "\r\n"
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Sec-WebSocket-Protocol: vite-hmr\r\n\r\n";
+            let _ = tcpWrite(ws, req);
+
+            // Read 101 response + initial server text & binary frames
+            let buf = bytesNew();
+            let scratch = makeZeroBuf(4096);
+            let tries = cell 0;
+            while (@tries < 30 && !strContains(bytesToString(buf), "welcome-ws")) {
+                match tcpReadBytes(ws, scratch, 4096) {
+                    Ok(n) if (n > 0) -> { let _ = bytesPushBytes(buf, bytesSlice(scratch, 0, n)); () },
+                    _ -> sleepMs(20),
+                };
+                tries <- @tries + 1
+            };
+            let headAndData = bytesToString(buf);
+            assert(strContains(headAndData, "HTTP/1.1 101 Switching Protocols"));
+            assert(strContains(headAndData, "Sec-WebSocket-Accept: " + wsAcceptKey(clientKey)));
+            assert(strContains(headAndData, "Sec-WebSocket-Protocol: vite-hmr"));
+            assert(strContains(headAndData, "welcome-ws"));
+
+            // Verify `_loom_t` was stripped from `/api/preview/ws/open` path
+            let openJ = mvarTake(lastWsOpenJson);
+            mvarPut(lastWsOpenJson, openJ);
+            assert(strContains(openJ, "\"path\":\"/hmr?v=1\""));
+            assert(!strContains(openJ, tunnel.secret));
+
+            // Send masked text frame, binary frame, and close frame from client -> tunnel -> `/api/preview/ws/send`
+            let f1 = buildMaskedClientFrame(1, bytesFromString("ping-from-webview"));
+            let _ = tcpWriteBytes(ws, f1, bytesLen(f1));
+            let binUp = bytesNew();
+            bytesPushByte(binUp, 0);
+            bytesPushByte(binUp, 99);
+            let f2 = buildMaskedClientFrame(2, binUp);
+            let _ = tcpWriteBytes(ws, f2, bytesLen(f2));
+            let closePl = bytesNew();
+            bytesPushByte(closePl, 3);
+            bytesPushByte(closePl, 232); // 1000
+            let f3 = buildMaskedClientFrame(8, closePl);
+            let _ = tcpWriteBytes(ws, f3, bytesLen(f3));
+
+            let sendTries = cell 0;
+            let gotText = cell false;
+            let gotBin = cell false;
+            let gotClose = cell false;
+            while (@sendTries < 40 && !(@gotText && @gotBin && @gotClose)) {
+                let items = mvarTake(wsSendLog);
+                mvarPut(wsSendLog, items);
+                for s in items {
+                    if (strContains(s, "ping-from-webview")) gotText <- true;
+                    if (strContains(s, "\"kind\":\"bin\"") && strContains(s, b64EncodeBytes(binUp))) gotBin <- true;
+                    if (strContains(s, "\"kind\":\"close\"")) gotClose <- true
+                };
+                if (!(@gotText && @gotBin && @gotClose)) sleepMs(25);
+                sendTries <- @sendTries + 1
+            };
+            assert(@gotText);
+            assert(@gotBin);
+            assert(@gotClose);
+            tcpClose(ws)
+        },
+    };
+
+    closePreviewTunnel(tunnel);
+    sleepMs(80);
+    assert(match tcpConnectTimeout("127.0.0.1", tunnel.listenPort, 400) {
+        Err(_) -> true,
+        Ok(s) -> { tcpClose(s); false },
+    });
+    printLn("PASS: testLoopbackTunnelHttpAndWebSocket")
+}
+
+def testNativeStreamOpenAndAppleAvail(): Void = {
+    assert(appleSupportsLocalhostPreview());
+
+    // Start a tiny local HTTP server returning chunked NDJSON on POST /stream and 403 on POST /deny
+    let listener = match tcpListen("127.0.0.1", 0) {
+        Ok(l) -> l,
+        Err(e) -> panic("listen failed: " + e),
+    };
+    let port = tcpLocalPort(listener);
+    let _ = tcpListenerSetNonBlocking(listener, true);
+    let stopFlag = atomicNew(0);
+    let _ = spawn(() -> {
+        while (atomicLoad(stopFlag) == 0) {
+            match tcpTryAccept(listener) {
+                Ready(conn) -> {
+                    let _ = tcpSetReadTimeout(conn, 2000);
+                    let req = match tcpRead(conn, 4096) { Ok(s) -> s, Err(_) -> "" };
+                    if (strContains(req, "POST /deny ")) {
+                        let body = "{\"code\":\"FORBIDDEN\"}";
+                        let _ = tcpWrite(conn, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: " + intToStr(strLen(body)) + "\r\nConnection: close\r\n\r\n" + body);
+                        ()
+                    } else {
+                        let _ = tcpWrite(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                        let c1 = "{\"t\":\"head\"}\n";
+                        let _ = tcpWrite(conn, "d\r\n" + c1 + "\r\n");
+                        sleepMs(20);
+                        let c2 = "{\"t\":\"end\"}\n";
+                        let _ = tcpWrite(conn, "c\r\n" + c2 + "\r\n0\r\n\r\n");
+                        ()
+                    };
+                    tcpClose(conn)
+                },
+                WouldBlock -> sleepMs(10),
+                IoErr(_) -> atomicStore(stopFlag, 1),
+            }
+        };
+        tcpCloseListener(listener)
+    });
+
+    // 1. Streaming POST 200 NDJSON -> reads chunks and terminates cleanly with -3
+    let h1 = nativeStreamOpen("POST", "http://127.0.0.1:" + intToStr(port) + "/stream", "{\"Content-Type\":\"application/json\"}", "{\"a\":1}");
+    assert(h1 > 0);
+    let collected = cell "";
+    let sawEof = cell false;
+    let i = cell 0;
+    while (!@sawEof && @i < 40) {
+        let (rc, chunk) = nativeSseRead(h1, 200);
+        if (rc == 1) collected <- @collected + chunk
+        else if (rc == (-3)) sawEof <- true
+        else if (rc < 0) panic("unexpected stream rc=" + intToStr(rc));
+        i <- @i + 1
+    };
+    nativeSseClose(h1);
+    assert(@sawEof);
+    assert(strContains(@collected, "{\"t\":\"head\"}"));
+    assert(strContains(@collected, "{\"t\":\"end\"}"));
+
+    // 2. Non-2xx POST 403 -> returns -403 with JSON error body
+    let h2 = nativeStreamOpen("POST", "http://127.0.0.1:" + intToStr(port) + "/deny", "{\"Content-Type\":\"application/json\"}", "{}");
+    assert(h2 > 0);
+    let errRc = cell 0;
+    let errBody = cell "";
+    let j = cell 0;
+    while (@errRc == 0 && @j < 30) {
+        let (rc, chunk) = nativeSseRead(h2, 200);
+        if (rc != 0) { errRc <- rc; errBody <- chunk };
+        j <- @j + 1
+    };
+    nativeSseClose(h2);
+    assert(@errRc == (-403));
+    assert(strContains(@errBody, "FORBIDDEN"));
+
+    atomicStore(stopFlag, 1);
+    sleepMs(40);
+    printLn("PASS: testNativeStreamOpenAndAppleAvail")
+}
+
+pub def main(): Void = {
+    testPureHelpers();
+    testLoopbackTunnelHttpAndWebSocket();
+    testNativeStreamOpenAndAppleAvail();
+    printLn("ALL APPLE LOCALHOST PREVIEW TUNNEL SPECS PASSED")
+}

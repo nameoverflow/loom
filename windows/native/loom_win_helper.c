@@ -1047,6 +1047,34 @@ void loom_ios_sse_close(int64_t handle) {
     free(s);
 }
 
+int64_t loom_ios_stream_open(
+    const char *method_c,
+    const char *url_c,
+    const char *headers_json_c,
+    const uint8_t *body_buf,
+    int32_t body_len
+) {
+    (void)method_c; (void)url_c; (void)headers_json_c; (void)body_buf; (void)body_len;
+    return 0;
+}
+
+int32_t loom_apple_preview_available(void) { return 0; }
+int32_t loom_apple_preview_mount(
+    int32_t gen, int32_t tunnel_port, int32_t target_port,
+    const char *path_c, const char *secret_c,
+    float x, float y, float w, float h
+) {
+    (void)gen; (void)tunnel_port; (void)target_port; (void)path_c; (void)secret_c;
+    (void)x; (void)y; (void)w; (void)h;
+    return -1;
+}
+void loom_apple_preview_update_rect(int32_t gen, float x, float y, float w, float h) {
+    (void)gen; (void)x; (void)y; (void)w; (void)h;
+}
+void loom_apple_preview_navigate(int32_t gen, const char *path_c) { (void)gen; (void)path_c; }
+void loom_apple_preview_nav_action(int32_t gen, const char *action_c) { (void)gen; (void)action_c; }
+void loom_apple_preview_unmount(int32_t gen) { (void)gen; }
+
 // ============================================================================
 // Cloudflare Access Cookie Persistence & Navigation Helpers
 // ============================================================================

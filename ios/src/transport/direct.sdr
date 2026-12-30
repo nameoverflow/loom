@@ -7,12 +7,12 @@ use transport.session.{
     redialActiveWithHeadStartCancelable, hasCachedDirectRelay, currentActive, buildFallbackRequestHeadersJson,
     suspect, changed, invalidate, wakeNow, isSilentResuming, waitSilentResumeSettled
 }
-use loom_apple.relay.{relayExchangeEx, relaySseStream}
+use loom_apple.relay.{relayExchangeEx, relaySseStream, relayPostStream}
 use transport.network.{readInitialNetworkPathSnapshot}
 use loom_apple.session.Link
 use loom_apple.locale.tr
 use transport.state.pairsToHttpHeaders
-use transport.wire.{quicExchange,sseLoop,readFileSliceToByteString,download,gzipDecompress}
+use transport.wire.{quicExchange, quicStreamPost, sseLoop, readFileSliceToByteString, download, gzipDecompress}
 use std.conc.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, atomicAdd, mvarNew, mvarRead, mvarTake, mvarPut, spawn}
 use std.codec.{VObj, VArr, VBool, VInt, VStr}
 use std.str.{strSplitChar}
@@ -35,7 +35,7 @@ use loom_ui.quote_card_kernel.{
     qcHighlightPadX, qcHighlightRadius, qcHighlightInsetY, qcSelectedWeight,
     qcDistanceFadePermille, qcNormalizeScale, qcSerializeDocJson
 }
-use net.http.{parseUrl}
+use net.http.{HttpHeader, parseUrl}
 use carafe.{AsyncHost, HostBridge, Runtime, SseParser, runtimeOnHttpResponse, runtimeOnSseEvent, runtimeOnSseError, sseParserFeed, sseParserNew, uploadImage}
 use transport.state.{
     TransportCore, TransportState, ArtifactCacheCfg, HttpPayload, PayloadFileSlice, PayloadText, PayloadBytesStr,
@@ -46,6 +46,7 @@ use transport.state.{
 use transport.wire.{immCharsToByteString, base64EncodeStr}
 use transport.cf_auth.{
     nativeHttpRequest, nativeHttpAbort, resetNativeHttpPool, runNativeSseLoop, runNativeSseLoopWithResult,
+    nativeStreamOpen, nativeSseRead, nativeSseClose,
     cfChallengeSentinelStatus, cfAuthFailedHttpStatus, cfAuthFailedJsonBody,
     cfCookieClear, resolveCfAccessChallengeWithProfile
 }
@@ -969,6 +970,162 @@ def exportFile(rt: DirectRuntime, path: String, payload: String, host: HostBridg
         Err(_) -> false,
     }
 }
+
+pub def directPostJsonCore(core: TransportCore, session: Option Paired, alive: AtomicInt, path: String, body: String): (Int, String) = {
+    if (atomicLoad(alive) == 0 || !directPath(path)) {
+        (0, "OFFLINE")
+    } else {
+        let reqId = atomicAdd(resourceSeq, 1);
+        recordDispatchedToBase(core, reqId);
+        let res = submitResilient(
+            core, session, alive, reqId, "POST", path,
+            "{\"Content-Type\":\"application/json\"}",
+            PayloadText(body), ""
+        );
+        let _ = consumeDispatchedToBase(core, reqId);
+        res
+    }
+}
+
+pub def directPostJson(rt: DirectRuntime, path: String, body: String): (Int, String) =
+    directPostJsonCore(rt.core, rt.session, rt.alive, path, body)
+
+def pumpNativeStream(
+    handle: Int,
+    cancelled: () ->[Send] Bool,
+    onChunk: String -> Void
+): Result Void (Int, String) = {
+    if (handle <= 0) {
+        Err((0, "failed to open native HTTP stream"))
+    } else {
+        let done = cell false;
+        let errStatus = cell 0;
+        let errMsg = cell "";
+        let lastDataMs = cell monotonicMs();
+        while (!@done && !cancelled()) {
+            let (rc, chunk) = nativeSseRead(handle, 150);
+            if (rc == 1) {
+                lastDataMs <- monotonicMs();
+                if (strLen(chunk) > 0) onChunk(chunk)
+            } else if (rc == 0) {
+                if (monotonicMs() - @lastDataMs >= 40000) {
+                    errMsg <- "stream idle timeout";
+                    done <- true
+                }
+            } else if (rc == cfChallengeSentinelStatus()) {
+                errStatus <- cfChallengeSentinelStatus();
+                errMsg <- chunk;
+                done <- true
+            } else if (rc == (-3)) {
+                // Clean HTTP EOF
+                done <- true
+            } else if (rc <= (-100)) {
+                // Non-2xx HTTP status encoded as `-status` (e.g. -502, -403, -400)
+                errStatus <- 0 - rc;
+                errMsg <- chunk;
+                done <- true
+            } else {
+                errMsg <- if (strLen(chunk) > 0) chunk else "stream closed";
+                done <- true
+            }
+        };
+        nativeSseClose(handle);
+        if (cancelled()) Err((0, "cancelled"))
+        else if (@errStatus != 0) Err((@errStatus, @errMsg))
+        else if (strLen(@errMsg) > 0) Err((0, @errMsg))
+        else Ok(())
+    }
+}
+
+/// Stream a POST NDJSON endpoint (e.g. `/api/preview/http`, `/api/preview/ws/open`) over whichever
+/// transport is currently active on `(core, session, alive)` (Send-safe, zero `DirectRuntime` cell capture).
+pub def directStreamPostCore(
+    core: TransportCore,
+    session: Option Paired,
+    alive: AtomicInt,
+    path: String,
+    body: String,
+    cancelled: () ->[Send] Bool,
+    onChunk: String -> Void
+): Result Void (Int, String) = {
+    let effCancelled: () ->[Send] Bool = () -> atomicLoad(alive) == 0 || cancelled();
+    if (effCancelled() || !directPath(path)) {
+        Err((0, "OFFLINE"))
+    } else match session {
+        None -> {
+            let hdrs = directHeaders(core.cfg.apiToken, "{\"Content-Type\":\"application/json\",\"Accept\":\"application/x-ndjson\"}");
+            let handle = nativeStreamOpen("POST", core.cfg.apiBase + path, hdrs, body);
+            pumpNativeStream(handle, effCancelled, onChunk)
+        },
+        Some(p) -> {
+            waitSilentResumeSettled(p, effCancelled);
+            if (effCancelled()) Err((0, "OFFLINE"))
+            else {
+                let g = atomicLoad(p.epoch);
+                let linkCancelled: () ->[Send] Bool = () -> effCancelled() || atomicLoad(p.epoch) != g;
+                match currentActive(p) {
+                    None -> Err((0, "OFFLINE")),
+                    Some(QuicActive(link)) -> {
+                        let hs = [
+                            HttpHeader("Content-Type", "application/json"),
+                            HttpHeader("Accept", "application/x-ndjson"),
+                            HttpHeader("Accept-Encoding", "identity"),
+                        ];
+                        quicStreamPost(link.conn, "loom.local", path, hs, body, linkCancelled, onChunk)
+                    },
+                    Some(RelayActive(rl)) -> {
+                        let hs = [
+                            ("content-type", "application/json"),
+                            ("accept", "application/x-ndjson"),
+                        ];
+                        relayPostStream(rl, path, hs, body, linkCancelled, onChunk)
+                    },
+                    Some(FallbackActive(fb)) -> {
+                        let openFb = () -> match buildFallbackRequestHeadersJson(
+                            fb, "POST", path, body,
+                            "{\"Content-Type\":\"application/json\",\"Accept\":\"application/x-ndjson\"}"
+                        ) {
+                            Err(e) -> Err((0, e)),
+                            Ok(hdrJson) -> {
+                                let h = nativeStreamOpen("POST", fb.origin + path, hdrJson, body);
+                                pumpNativeStream(h, linkCancelled, onChunk)
+                            },
+                        };
+                        match openFb() {
+                            Err((st, loginUrl)) if (st == cfChallengeSentinelStatus() && !linkCancelled()) -> {
+                                cfCookieClear(fb.origin);
+                                let _ = mvarTake(fb.cfCookie);
+                                mvarPut(fb.cfCookie, "");
+                                match resolveCfAccessChallengeWithProfile(fb.origin, loginUrl, Some(fb.profile)) {
+                                    Ok(freshCookie) -> {
+                                        let _ = mvarTake(fb.cfCookie);
+                                        mvarPut(fb.cfCookie, freshCookie);
+                                        if (linkCancelled()) Err((0, "cancelled")) else openFb()
+                                    },
+                                    Err(_) -> Err((cfAuthFailedHttpStatus(), cfAuthFailedJsonBody())),
+                                }
+                            },
+                            Err((401, _)) if (!linkCancelled()) -> {
+                                invalidate(p, g, true);
+                                Err((0, "OFFLINE"))
+                            },
+                            other -> other,
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+pub def directStreamPost(
+    rt: DirectRuntime,
+    path: String,
+    body: String,
+    cancelled: () ->[Send] Bool,
+    onChunk: String -> Void
+): Result Void (Int, String) =
+    directStreamPostCore(rt.core, rt.session, rt.alive, path, body, cancelled, onChunk)
 
 pub def drainDirect(rt: DirectRuntime, ui: Runtime, host: HostBridge, logout: () -> Void, fail: () -> Void, pathChanged: (Bool, String, Bool, Bool, Bool) -> Void): Void = {
     for event in drainMainEventsAtomic(rt.core) {

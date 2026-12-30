@@ -1,0 +1,1269 @@
+/// Pure-Sidra Ephemeral Localhost Loopback HTTP/1.1 + RFC 6455 WebSocket Preview Tunnel
+/// (`transport.preview_tunnel`).
+///
+/// Architecture:
+/// - Binds strictly to IPv4 loopback `127.0.0.1:0` (ephemeral port, never `0.0.0.0`).
+/// - Authenticates every HTTP request & WebSocket upgrade with a per-session 128-bit
+///   secret delivered via HttpOnly cookie (`__loom_preview_auth`) or stripped query
+///   parameter (`_loom_t`), rejecting unauthorized local processes with HTTP 403.
+/// - Bridges HTTP/1.1 (including request bodies, chunked/SSE streaming, binary assets,
+///   and upstream cancellation) and native RFC 6455 WebSockets (text/binary/fragmented,
+///   subprotocols, Ping/Pong, clean close) transparently over Wave 1's `/api/preview/*`
+///   endpoints via `PreviewTunnelTransport` (Local HTTP / LAN / Paired QUIC / E2EE Relay /
+///   Fallback HTTPS).
+
+use std.bytes.{
+    Bytes, bytesFromString, bytesGet, bytesLen, bytesNew, bytesPushByte,
+    bytesPushBytes, bytesPushStr, bytesSet, bytesSlice, bytesToString, bytesWithCap
+}
+use std.codec.{Value, VArr, VInt, VObj, VStr}
+use std.conc.{
+    AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore,
+    mvarEmpty, mvarNew, mvarPut, mvarTake, spawn
+}
+use std.control.{filter}
+use std.list.{listRev}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, parseInt, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.io.{Ready, WouldBlock, IoErr}
+use sys.net.{
+    TcpListener, TcpShutdown, ShutdownBoth, TcpStream,
+    tcpClose, tcpCloseListener, tcpListen, tcpListenerSetNonBlocking, tcpLocalPort,
+    tcpReadBytes, tcpSetNoDelay, tcpSetNonBlocking, tcpSetReadTimeout, tcpSetWriteTimeout,
+    tcpShutdown, tcpTryAccept, tcpWriteBytes
+}
+use sys.time.{sleepMs}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify}
+use crypto_box.{randomBytes}
+use net.ws.{
+    wsAcceptKey, wsDecodeExtendedLen16, wsDecodeExtendedLen64, wsDecodeHeader2, wsEncodeFrameHeader
+}
+use loom_wire.{valArr, valInt, valStr}
+use loom_wire.localhost_preview_kernel.{
+    previewHeaderNameValid, previewHeaderValueValid, previewIsEmptyBodyStatus,
+    previewIsRequestStrippedHeader, previewIsResponseStrippedHeader,
+    previewMaxWsPayloadBytes, previewPortValid, previewSanitizeWsCloseCode
+}
+use transport.state.{asciiLowerStr}
+
+/// Pluggable transport backing a `PreviewTunnel` (production `DirectRuntime` or test mock).
+pub data PreviewTunnelTransport {
+    streamPost: (String, String, () ->[Send] Bool, String ->[Send] Void) ->[Send] Result Void (Int, String),
+    postJson: (String, String) ->[Send] (Int, String),
+}
+
+pub data PreviewTunnel {
+    listenPort: Int,
+    targetPort: AtomicInt,
+    secret: String,
+    closed: AtomicInt,
+    reqSeq: AtomicInt,
+    listener: TcpListener,
+    activeConns: MVar (List (Int, TcpStream)),
+}
+
+pub def previewCookieName(): String = "__loom_preview_auth"
+pub def previewQueryTokenName(): String = "_loom_t"
+
+// ---------------------------------------------------------------------------
+// Pure Helpers (Unit-Tested, Binary-Safe)
+// ---------------------------------------------------------------------------
+
+def hexDigits(): String = "0123456789abcdef"
+
+def intToHexLower(n: Int): String =
+    if (n <= 0) "0"
+    else {
+        let hex = hexDigits();
+        let cur = cell n;
+        let rev: Cell (List Int) = cell Nil;
+        while (@cur > 0) {
+            rev <- Cons(strByteAt(hex, @cur & 15), @rev);
+            cur <- @cur >>> 4
+        };
+        let out = bytesNew();
+        for b in @rev { bytesPushByte(out, b) };
+        bytesToString(out)
+    }
+
+def generateTunnelSecret(): String = match randomBytes(16) {
+    Ok(raw) if (strLen(raw) >= 16) -> {
+        let hex = hexDigits();
+        let out = bytesWithCap(32);
+        let i = cell 0;
+        while (@i < 16) {
+            let b = strByteAt(raw, @i) & 255;
+            bytesPushByte(out, strByteAt(hex, (b >>> 4) & 15));
+            bytesPushByte(out, strByteAt(hex, b & 15));
+            i <- @i + 1
+        };
+        bytesToString(out)
+    },
+    _ -> "loompreviewfallbacksecret0000000",
+}
+
+def constantTimeEq(a: String, b: String): Bool = {
+    let la = strLen(a);
+    let lb = strLen(b);
+    if (la != lb || la == 0) false
+    else {
+        let diff = cell 0;
+        let i = cell 0;
+        while (@i < la) {
+            diff <- @diff | ((strByteAt(a, @i) & 255) ^ (strByteAt(b, @i) & 255));
+            i <- @i + 1
+        };
+        @diff == 0
+    }
+}
+
+/// Binary-safe Standard Base64 encoder for `Bytes`.
+pub def b64EncodeBytes(bs: Bytes): String = {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let n = bytesLen(bs);
+    let out = bytesWithCap(((n + 2) / 3) * 4);
+    let i = cell 0;
+    while (@i < n) {
+        let b0 = bytesGet(bs, @i) & 255;
+        let has1 = (@i + 1) < n;
+        let has2 = (@i + 2) < n;
+        let b1 = if (has1) (bytesGet(bs, @i + 1) & 255) else 0;
+        let b2 = if (has2) (bytesGet(bs, @i + 2) & 255) else 0;
+        let tri = (b0 << 16) | (b1 << 8) | b2;
+        bytesPushByte(out, strByteAt(alpha, (tri >>> 18) & 63));
+        bytesPushByte(out, strByteAt(alpha, (tri >>> 12) & 63));
+        bytesPushByte(out, if (has1) strByteAt(alpha, (tri >>> 6) & 63) else 61);
+        bytesPushByte(out, if (has2) strByteAt(alpha, tri & 63) else 61);
+        i <- @i + 3
+    };
+    bytesToString(out)
+}
+
+def b64Val(c: Int): Int =
+    if (c >= 65 && c <= 90) c - 65
+    else if (c >= 97 && c <= 122) c - 71
+    else if (c >= 48 && c <= 57) c + 4
+    else if (c == 43 || c == 45) 62
+    else if (c == 47 || c == 95) 63
+    else -1
+
+/// Binary-safe Standard Base64 decoder to `Bytes`.
+pub def b64DecodeToBytes(input: String): Bytes = {
+    let n = strLen(input);
+    let out = bytesWithCap((n / 4) * 3 + 3);
+    let acc = cell 0;
+    let bits = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(input, @i) & 255;
+        if (c == 61) {
+            i <- n
+        } else {
+            let v = b64Val(c);
+            if (v >= 0) {
+                acc <- (@acc << 6) | v;
+                bits <- @bits + 6;
+                if (@bits >= 8) {
+                    bits <- @bits - 8;
+                    bytesPushByte(out, (@acc >>> @bits) & 255)
+                }
+            };
+            i <- @i + 1
+        }
+    };
+    out
+}
+
+/// Check & strip the internal `__loom_preview_auth=<secret>` cookie from a `Cookie` header.
+/// Returns `(authorized, remainingCookieHeader)`.
+pub def stripInternalPreviewCookie(cookieHeader: String, secret: String): (Bool, String) = {
+    let parts = strSplitChar(cookieHeader, ';');
+    let authOk = cell false;
+    let kept: Cell (List String) = cell Nil;
+    let name = previewCookieName();
+    for rawPart in parts {
+        let part = strTrim(rawPart);
+        if (strLen(part) > 0) {
+            match strIndexOfByte(part, 61, 0) {
+                Some(eq) if (eq > 0) -> {
+                    let k = strTrim(strSlice(part, 0, eq));
+                    let v = strTrim(strSlice(part, eq + 1, strLen(part)));
+                    if (k == name) {
+                        if (constantTimeEq(v, secret)) authOk <- true
+                    } else {
+                        kept <- Cons(part, @kept)
+                    }
+                },
+                _ -> kept <- Cons(part, @kept),
+            }
+        }
+    };
+    let out = cell "";
+    for item in listRev(@kept) {
+        out <- if (strLen(@out) == 0) item else @out + "; " + item
+    };
+    (@authOk, @out)
+}
+
+/// Check & strip the internal `_loom_t=<secret>` query parameter from a request path.
+/// Returns `(authorized, cleanedPath)`.
+pub def stripInternalPreviewQueryToken(path: String, secret: String): (Bool, String) =
+    match strIndexOfByte(path, 63, 0) {
+        None -> (false, path),
+        Some(qIdx) -> {
+            let base = strSlice(path, 0, qIdx);
+            let query = strSlice(path, qIdx + 1, strLen(path));
+            let parts = strSplitChar(query, '&');
+            let authOk = cell false;
+            let kept: Cell (List String) = cell Nil;
+            let tokName = previewQueryTokenName();
+            for item in parts {
+                if (strLen(item) > 0) {
+                    match strIndexOfByte(item, 61, 0) {
+                        Some(eq) if (eq > 0) -> {
+                            let k = strSlice(item, 0, eq);
+                            let v = strSlice(item, eq + 1, strLen(item));
+                            if (k == tokName) {
+                                if (constantTimeEq(v, secret)) authOk <- true
+                            } else {
+                                kept <- Cons(item, @kept)
+                            }
+                        },
+                        _ -> kept <- Cons(item, @kept),
+                    }
+                }
+            };
+            let rebuilt = cell "";
+            for item in listRev(@kept) {
+                rebuilt <- if (strLen(@rebuilt) == 0) item else @rebuilt + "&" + item
+            };
+            let cleanPath = if (strLen(@rebuilt) == 0) base else base + "?" + @rebuilt;
+            (@authOk, cleanPath)
+        },
+    }
+
+/// Rewrite `Origin` / `Referer` header values pointing to `http://127.0.0.1:<tunnelPort>`
+/// into `http://localhost:<targetPort>` so local dev server origin checks succeed.
+pub def rewriteTunnelHeaderOrigin(val: String, tunnelPort: Int, targetPort: Int): String = {
+    let pref = "http://127.0.0.1:" + intToStr(tunnelPort);
+    let lower = asciiLowerStr(val);
+    if (strStartsWith(lower, pref)) {
+        let pLen = strLen(pref);
+        let total = strLen(val);
+        if (total == pLen) {
+            "http://localhost:" + intToStr(targetPort)
+        } else {
+            let nextB = strByteAt(val, pLen) & 255;
+            if (nextB == 47 || nextB == 63 || nextB == 35) {
+                "http://localhost:" + intToStr(targetPort) + strSlice(val, pLen, total)
+            } else {
+                val
+            }
+        }
+    } else {
+        val
+    }
+}
+
+/// Extract clean relative path (including `?query` and `#hash`) from a WKWebView tunnel URL
+/// (`http://127.0.0.1:<tunnelPort>/foo?a=1#h` -> `Some("/foo?a=1#h")`).
+pub def parseTunnelPathFromUrl(url: String, tunnelPort: Int): Option String = {
+    let pref = "http://127.0.0.1:" + intToStr(tunnelPort);
+    let lower = asciiLowerStr(url);
+    if (!strStartsWith(lower, pref)) {
+        None
+    } else {
+        let pLen = strLen(pref);
+        let total = strLen(url);
+        if (total == pLen) {
+            Some("/")
+        } else {
+            let nextB = strByteAt(url, pLen) & 255;
+            if (nextB == 47) Some(strSlice(url, pLen, total))
+            else if (nextB == 63 || nextB == 35) Some("/" + strSlice(url, pLen, total))
+            else None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Request Head & Body Reader
+// ---------------------------------------------------------------------------
+
+pub data ParsedHttpHead {
+    method: String,
+    target: String,
+    headers: List (String, String),
+} : Eq
+
+def stripTrailingCr(s: String): String = {
+    let n = strLen(s);
+    if (n > 0 && (strByteAt(s, n - 1) & 255) == 13) strSlice(s, 0, n - 1) else s
+}
+
+/// Parse an HTTP/1.1 request head block (`METHOD /path HTTP/1.1\r\nHeader: Val\r\n...`).
+pub def parseHttpRequestHead(headText: String): Result ParsedHttpHead String =
+    match strSplitChar(headText, '\n') {
+        Nil -> Err("empty HTTP request"),
+        Cons(firstRaw, restLines) -> {
+            let first = stripTrailingCr(firstRaw);
+            match strIndexOfByte(first, 32, 0) {
+                None -> Err("malformed HTTP request line"),
+                Some(sp1) if (sp1 > 0) -> match strIndexOfByte(first, 32, sp1 + 1) {
+                    None -> Err("malformed HTTP request line"),
+                    Some(sp2) if (sp2 > sp1 + 1) -> {
+                        let method = strTrim(strSlice(first, 0, sp1));
+                        let target = strTrim(strSlice(first, sp1 + 1, sp2));
+                        if (!strStartsWith(target, "/")) {
+                            Err("request target must start with /")
+                        } else {
+                            let hs: Cell (List (String, String)) = cell Nil;
+                            for rawLine in restLines {
+                                let line = stripTrailingCr(rawLine);
+                                match strIndexOfByte(line, 58, 0) {
+                                    Some(c) if (c > 0) -> {
+                                        let k = strTrim(strSlice(line, 0, c));
+                                        let v = strTrim(strSlice(line, c + 1, strLen(line)));
+                                        if (strLen(k) > 0) hs <- Cons((k, v), @hs)
+                                    },
+                                    _ -> (),
+                                }
+                            };
+                            Ok(ParsedHttpHead { method: method, target: target, headers: listRev(@hs) })
+                        }
+                    },
+                    _ -> Err("malformed HTTP request line"),
+                },
+                _ -> Err("malformed HTTP request line"),
+            }
+        },
+    }
+
+def findCrlfCrlfInBytes(buf: Bytes): Int = {
+    let n = bytesLen(buf);
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i + 3 < n && @found < 0) {
+        if ((bytesGet(buf, @i) & 255) == 13
+            && (bytesGet(buf, @i + 1) & 255) == 10
+            && (bytesGet(buf, @i + 2) & 255) == 13
+            && (bytesGet(buf, @i + 3) & 255) == 10) {
+            found <- @i
+        } else {
+            i <- @i + 1
+        }
+    };
+    @found
+}
+
+def findCrlfInBytes(buf: Bytes, start: Int): Int = {
+    let n = bytesLen(buf);
+    let i = cell start;
+    let found = cell (-1);
+    while (@i + 1 < n && @found < 0) {
+        if ((bytesGet(buf, @i) & 255) == 13 && (bytesGet(buf, @i + 1) & 255) == 10) {
+            found <- @i
+        } else {
+            i <- @i + 1
+        }
+    };
+    @found
+}
+
+def parseHexLen(raw: String): Result Int String = {
+    let s = strTrim(raw);
+    let semi = match strIndexOfByte(s, 59, 0) { Some(i) -> i, None -> strLen(s) };
+    let t = strTrim(strSlice(s, 0, semi));
+    let n = strLen(t);
+    if (n == 0 || n > 12) Err("invalid chunk length")
+    else {
+        let acc = cell 0;
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let b = strByteAt(t, @i) & 255;
+            let d = if (b >= 48 && b <= 57) b - 48
+                else if (b >= 65 && b <= 70) b - 55
+                else if (b >= 97 && b <= 102) b - 87
+                else -1;
+            if (d < 0) ok <- false
+            else acc <- @acc * 16 + d;
+            i <- @i + 1
+        };
+        if (@ok) Ok(@acc) else Err("invalid hex chunk length")
+    }
+}
+
+def makeReadBuf(sz: Int): Bytes = {
+    let b = bytesWithCap(sz);
+    let i = cell 0;
+    while (@i < sz) {
+        bytesPushByte(b, 0);
+        i <- @i + 1
+    };
+    b
+}
+
+def isTimeoutErr(e: String): Bool = {
+    let low = asciiLowerStr(e);
+    strContains(low, "timed out") || strContains(low, "timeout") || strContains(low, "would block") || strContains(low, "again")
+}
+
+def readHttpRequestHeadBytes(conn: TcpStream): Result (String, Bytes) String = {
+    let acc = bytesWithCap(4096);
+    let scratch = makeReadBuf(4096);
+    let done = cell false;
+    let res: Cell (Option (Result (String, Bytes) String)) = cell None;
+    while (!@done) {
+        let boundary = findCrlfCrlfInBytes(acc);
+        if (boundary >= 0) {
+            let headStr = bytesToString(bytesSlice(acc, 0, boundary));
+            let leftover = bytesSlice(acc, boundary + 4, bytesLen(acc));
+            res <- Some(Ok((headStr, leftover)));
+            done <- true
+        } else if (bytesLen(acc) > 65536) {
+            res <- Some(Err("HTTP request header too large"));
+            done <- true
+        } else {
+            match tcpReadBytes(conn, scratch, 4096) {
+                Ok(0) -> { res <- Some(Err("unexpected EOF reading request header")); done <- true },
+                Ok(n) -> { let _ = bytesPushBytes(acc, bytesSlice(scratch, 0, n)); () },
+                Err(e) -> { res <- Some(Err(e)); done <- true },
+            }
+        }
+    };
+    match @res {
+        Some(r) -> r,
+        None -> Err("failed reading HTTP request header"),
+    }
+}
+
+def findHeaderCi(headers: List (String, String), lowerName: String): Option String = match headers {
+    Nil -> None,
+    Cons((k, v), rest) -> if (asciiLowerStr(k) == lowerName) Some(v) else findHeaderCi(rest, lowerName),
+}
+
+def readExactBodyBytes(conn: TcpStream, initial: Bytes, needLen: Int): Result Bytes String =
+    if (needLen <= 0) Ok(bytesNew())
+    else if (needLen > 16777216) Err("request body too large")
+    else {
+        let out = bytesWithCap(needLen);
+        let initN = bytesLen(initial);
+        if (initN >= needLen) {
+            let _ = bytesPushBytes(out, bytesSlice(initial, 0, needLen));
+            Ok(out)
+        } else {
+            if (initN > 0) { let _ = bytesPushBytes(out, initial); () };
+            let scratch = makeReadBuf(16384);
+            let errOpt: Cell (Option String) = cell None;
+            while (bytesLen(out) < needLen && match @errOpt { None -> true, Some(_) -> false }) {
+                let rem = needLen - bytesLen(out);
+                let ask = if (rem < 16384) rem else 16384;
+                match tcpReadBytes(conn, scratch, ask) {
+                    Ok(0) -> errOpt <- Some("unexpected EOF reading request body"),
+                    Ok(n) -> { let _ = bytesPushBytes(out, bytesSlice(scratch, 0, n)); () },
+                    Err(e) -> errOpt <- Some(e),
+                }
+            };
+            match @errOpt {
+                Some(e) -> Err(e),
+                None -> Ok(out),
+            }
+        }
+    }
+
+def readChunkedRequestBody(conn: TcpStream, initial: Bytes): Result Bytes String = {
+    let carry = cell initial;
+    let out = bytesNew();
+    let scratch = makeReadBuf(16384);
+    let done = cell false;
+    let errOpt: Cell (Option String) = cell None;
+    let fillMore = () -> match tcpReadBytes(conn, scratch, 16384) {
+        Ok(0) -> Err("unexpected EOF in chunked request body"),
+        Ok(n) -> { let _ = bytesPushBytes(@carry, bytesSlice(scratch, 0, n)); Ok(()) },
+        Err(e) -> Err(e),
+    };
+    while (!@done && match @errOpt { None -> true, Some(_) -> false }) {
+        let crlf = findCrlfInBytes(@carry, 0);
+        if (crlf < 0) {
+            if (bytesLen(@carry) > 4096) errOpt <- Some("chunk header too long")
+            else match fillMore() { Ok(()) -> (), Err(e) -> errOpt <- Some(e) }
+        } else {
+            let szStr = bytesToString(bytesSlice(@carry, 0, crlf));
+            carry <- bytesSlice(@carry, crlf + 2, bytesLen(@carry));
+            match parseHexLen(szStr) {
+                Err(e) -> errOpt <- Some(e),
+                Ok(0) -> done <- true,
+                Ok(sz) -> {
+                    if (bytesLen(out) + sz > 16777216) {
+                        errOpt <- Some("chunked request body too large")
+                    } else {
+                        while (bytesLen(@carry) < sz + 2 && match @errOpt { None -> true, Some(_) -> false }) {
+                            match fillMore() { Ok(()) -> (), Err(e) -> errOpt <- Some(e) }
+                        };
+                        if (match @errOpt { None -> true, Some(_) -> false }) {
+                            let _ = bytesPushBytes(out, bytesSlice(@carry, 0, sz));
+                            carry <- bytesSlice(@carry, sz + 2, bytesLen(@carry))
+                        }
+                    }
+                },
+            }
+        }
+    };
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> Ok(out),
+    }
+}
+
+def httpReasonPhrase(status: Int): String =
+    if (status == 101) "Switching Protocols"
+    else if (status == 200) "OK"
+    else if (status == 201) "Created"
+    else if (status == 204) "No Content"
+    else if (status == 206) "Partial Content"
+    else if (status == 301) "Moved Permanently"
+    else if (status == 302) "Found"
+    else if (status == 304) "Not Modified"
+    else if (status == 307) "Temporary Redirect"
+    else if (status == 308) "Permanent Redirect"
+    else if (status == 400) "Bad Request"
+    else if (status == 401) "Unauthorized"
+    else if (status == 403) "Forbidden"
+    else if (status == 404) "Not Found"
+    else if (status == 405) "Method Not Allowed"
+    else if (status == 500) "Internal Server Error"
+    else if (status == 502) "Bad Gateway"
+    else if (status == 503) "Service Unavailable"
+    else "OK"
+
+def writeAllBytes(conn: TcpStream, bs: Bytes): Result Void String =
+    if (bytesLen(bs) == 0) Ok(())
+    else tcpWriteBytes(conn, bs, bytesLen(bs))
+
+def writeSimpleHttpResponse(conn: TcpStream, status: Int, contentType: String, body: String): Void = {
+    let bodyBs = bytesFromString(body);
+    let out = bytesWithCap(256 + bytesLen(bodyBs));
+    let _ = bytesPushStr(out, "HTTP/1.1 " + intToStr(status) + " " + httpReasonPhrase(status) + "\r\n");
+    let _ = bytesPushStr(out, "Content-Type: " + contentType + "\r\n");
+    let _ = bytesPushStr(out, "Content-Length: " + intToStr(bytesLen(bodyBs)) + "\r\n");
+    let _ = bytesPushStr(out, "Cache-Control: no-store\r\n");
+    let _ = bytesPushStr(out, "Connection: close\r\n\r\n");
+    let _ = bytesPushBytes(out, bodyBs);
+    let _ = writeAllBytes(conn, out);
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Connection Registry for Immediate Shutdown
+// ---------------------------------------------------------------------------
+
+def registerConn(tunnel: PreviewTunnel, conn: TcpStream): Int = {
+    let cid = atomicAdd(tunnel.reqSeq, 1) + 1;
+    let cur = mvarTake(tunnel.activeConns);
+    mvarPut(tunnel.activeConns, Cons((cid, conn), cur));
+    cid
+}
+
+def unregisterConn(tunnel: PreviewTunnel, cid: Int): Void = {
+    let cur = mvarTake(tunnel.activeConns);
+    mvarPut(tunnel.activeConns, filter(cur, (item: (Int, TcpStream)) -> {
+        let (id, _) = item;
+        id != cid
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Streaming HTTP Proxy Handler (Loopback <-> `/api/preview/http`)
+// ---------------------------------------------------------------------------
+
+def writeHttpChunk(conn: TcpStream, chunkBytes: Bytes): Result Void String = {
+    let n = bytesLen(chunkBytes);
+    if (n == 0) Ok(())
+    else {
+        let frame = bytesWithCap(n + 16);
+        let _ = bytesPushStr(frame, intToHexLower(n) + "\r\n");
+        let _ = bytesPushBytes(frame, chunkBytes);
+        let _ = bytesPushStr(frame, "\r\n");
+        writeAllBytes(conn, frame)
+    }
+}
+
+data HttpPumpState {
+    headersSent: Bool,
+    useChunked: Bool,
+    ended: Bool,
+    lineBuf: String,
+}
+
+def handleHttpProxy(
+    tunnel: PreviewTunnel,
+    transport: PreviewTunnelTransport,
+    conn: TcpStream,
+    head: ParsedHttpHead,
+    cleanPath: String,
+    reqHeaders: List (String, String),
+    reqBody: Bytes
+): Void = {
+    let reqNum = atomicAdd(tunnel.reqSeq, 1) + 1;
+    let reqId = "ap-" + intToStr(reqNum);
+    let targetPort = atomicLoad(tunnel.targetPort);
+    let reqMethod = head.method;
+
+    let hdrArr: Cell (List Value) = cell Nil;
+    for (k, v) in reqHeaders {
+        hdrArr <- Cons(VArr([VStr(k), VStr(v)]), @hdrArr)
+    };
+    let payload = jsonStringify(VObj([
+        ("req_id", VStr(reqId)),
+        ("host", VStr("localhost")),
+        ("port", VInt(targetPort)),
+        ("method", VStr(reqMethod)),
+        ("path", VStr(cleanPath)),
+        ("headers", VArr(listRev(@hdrArr))),
+        ("body_b64", VStr(if (bytesLen(reqBody) > 0) b64EncodeBytes(reqBody) else "")),
+    ]));
+
+    let broken = atomicNew(0);
+    let stMv: MVar HttpPumpState = mvarNew(HttpPumpState {
+        headersSent: false,
+        useChunked: false,
+        ended: false,
+        lineBuf: "",
+    });
+    let postJsonFn = transport.postJson;
+    let streamPostFn = transport.streamPost;
+    let closedAtom = tunnel.closed;
+
+    let fireCancel = () -> {
+        let cancelBody = jsonStringify(VObj([("req_id", VStr(reqId))]));
+        let _ = spawn(() -> {
+            let _ = postJsonFn("/api/preview/http/cancel", cancelBody);
+            ()
+        });
+        ()
+    };
+
+    let markBroken = () -> {
+        if (atomicLoad(broken) == 0) {
+            atomicStore(broken, 1);
+            fireCancel()
+        }
+    };
+
+    let processLineLocked = (s0: HttpPumpState, line: String) -> {
+        let t = strTrim(line);
+        if (strLen(t) == 0 || atomicLoad(broken) != 0 || s0.ended) {
+            s0
+        } else match jsonParse(t) {
+            Err(_) -> s0,
+            Ok(v) -> {
+                let kind = valStr(v, "t", "");
+                if (kind == "head" && !s0.headersSent) {
+                    let status = valInt(v, "status", 200);
+                    let emptyBody = reqMethod == "HEAD" || previewIsEmptyBodyStatus(status);
+                    let out = bytesWithCap(512);
+                    let _ = bytesPushStr(out, "HTTP/1.1 " + intToStr(status) + " " + httpReasonPhrase(status) + "\r\n");
+                    for pair in valArr(v, "headers") {
+                        match pair {
+                            VArr(Cons(VStr(hk), Cons(VStr(hv), _))) -> {
+                                let low = asciiLowerStr(hk);
+                                if (previewHeaderNameValid(hk) && previewHeaderValueValid(hv) && !previewIsResponseStrippedHeader(low)) {
+                                    let _ = bytesPushStr(out, hk + ": " + hv + "\r\n");
+                                    ()
+                                }
+                            },
+                            _ -> (),
+                        }
+                    };
+                    if (emptyBody) {
+                        let _ = bytesPushStr(out, "Content-Length: 0\r\n");
+                        ()
+                    } else {
+                        let _ = bytesPushStr(out, "Transfer-Encoding: chunked\r\n");
+                        ()
+                    };
+                    let _ = bytesPushStr(out, "Connection: close\r\n\r\n");
+                    match writeAllBytes(conn, out) {
+                        Ok(()) -> (),
+                        Err(_) -> markBroken(),
+                    };
+                    HttpPumpState { ..s0, headersSent: true, useChunked: !emptyBody }
+                } else if (kind == "chunk" && s0.headersSent && s0.useChunked) {
+                    let b64 = valStr(v, "b64", "");
+                    if (strLen(b64) > 0) {
+                        let raw = b64DecodeToBytes(b64);
+                        match writeHttpChunk(conn, raw) {
+                            Ok(()) -> (),
+                            Err(_) -> markBroken(),
+                        }
+                    };
+                    s0
+                } else if (kind == "end") {
+                    if (s0.headersSent && s0.useChunked) {
+                        let _ = writeAllBytes(conn, bytesFromString("0\r\n\r\n"));
+                        ()
+                    };
+                    HttpPumpState { ..s0, ended: true }
+                } else if (kind == "err") {
+                    let st = valInt(v, "status", 502);
+                    let msg = valStr(v, "message", "upstream preview error");
+                    if (!s0.headersSent) {
+                        writeSimpleHttpResponse(conn, if (st >= 400 && st <= 599) st else 502, "text/plain; charset=utf-8", msg);
+                        HttpPumpState { ..s0, headersSent: true, ended: true }
+                    } else {
+                        HttpPumpState { ..s0, ended: true }
+                    }
+                } else if (kind == "ping") {
+                    let _ = tcpSetReadTimeout(conn, 1);
+                    let probe = makeReadBuf(1);
+                    match tcpReadBytes(conn, probe, 1) {
+                        Ok(0) -> markBroken(),
+                        Err(e) if (!isTimeoutErr(e)) -> markBroken(),
+                        _ -> (),
+                    };
+                    s0
+                } else {
+                    s0
+                }
+            },
+        }
+    };
+
+    let cancelled: () ->[Send] Bool = () -> atomicLoad(closedAtom) != 0 || atomicLoad(broken) != 0;
+    let streamRes = streamPostFn("/api/preview/http", payload, cancelled, chunk -> {
+        if (atomicLoad(broken) == 0) {
+            let s0 = mvarTake(stMv);
+            if (s0.ended) {
+                mvarPut(stMv, s0)
+            } else {
+                let curState = cell HttpPumpState { ..s0, lineBuf: s0.lineBuf + chunk };
+                let more = cell true;
+                while (@more) {
+                    let stNow = @curState;
+                    match strIndexOfByte(stNow.lineBuf, 10, 0) {
+                        Some(nl) -> {
+                            let line = strSlice(stNow.lineBuf, 0, nl);
+                            let rem = strSlice(stNow.lineBuf, nl + 1, strLen(stNow.lineBuf));
+                            curState <- processLineLocked(HttpPumpState { ..stNow, lineBuf: rem }, line)
+                        },
+                        None -> more <- false,
+                    }
+                };
+                mvarPut(stMv, @curState)
+            }
+        }
+    });
+
+    let sFinal0 = mvarTake(stMv);
+    let sFinal = if (strLen(strTrim(sFinal0.lineBuf)) > 0 && atomicLoad(broken) == 0 && !sFinal0.ended) {
+        processLineLocked(HttpPumpState { ..sFinal0, lineBuf: "" }, sFinal0.lineBuf)
+    } else sFinal0;
+    mvarPut(stMv, sFinal);
+
+    if (atomicLoad(closedAtom) != 0 && !sFinal.ended && atomicLoad(broken) == 0) {
+        fireCancel()
+    };
+    match streamRes {
+        Ok(()) -> {
+            if (!sFinal.headersSent && atomicLoad(broken) == 0) {
+                writeSimpleHttpResponse(conn, 502, "text/plain; charset=utf-8", "empty preview response from loomd")
+            } else if (sFinal.headersSent && sFinal.useChunked && !sFinal.ended && atomicLoad(broken) == 0) {
+                let _ = writeAllBytes(conn, bytesFromString("0\r\n\r\n"));
+                ()
+            }
+        },
+        Err((st, msg)) -> {
+            if (!sFinal.headersSent && atomicLoad(broken) == 0 && atomicLoad(closedAtom) == 0) {
+                let code = if (st >= 400 && st <= 599) st else 502;
+                writeSimpleHttpResponse(conn, code, "text/plain; charset=utf-8", msg)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional RFC 6455 WebSocket Tunnel (Loopback <-> `/api/preview/ws/*`)
+// ---------------------------------------------------------------------------
+
+def wsWriteServerFrameLocked(conn: TcpStream, writeLock: MVar Void, opcode: Int, payload: Bytes): Result Void String = {
+    let _ = mvarTake(writeLock);
+    let n = bytesLen(payload);
+    let hdrArr = wsEncodeFrameHeader(opcode, n, false, 0, 0, 0, 0);
+    let hdrLen = arrayLen(hdrArr);
+    let frame = bytesWithCap(hdrLen + n);
+    let i = cell 0;
+    while (@i < hdrLen) {
+        bytesPushByte(frame, arrayGet(hdrArr, @i) & 255);
+        i <- @i + 1
+    };
+    if (n > 0) {
+        let _ = bytesPushBytes(frame, payload);
+        ()
+    };
+    let res = writeAllBytes(conn, frame);
+    mvarPut(writeLock, ());
+    res
+}
+
+def wsSendCloseFrameLocked(conn: TcpStream, writeLock: MVar Void, code: Int, reason: String): Void = {
+    let safeCode = previewSanitizeWsCloseCode(code);
+    let rBs = bytesFromString(reason);
+    let rLen = if (bytesLen(rBs) > 123) 123 else bytesLen(rBs);
+    let pl = bytesWithCap(2 + rLen);
+    bytesPushByte(pl, (safeCode >>> 8) & 255);
+    bytesPushByte(pl, safeCode & 255);
+    if (rLen > 0) {
+        let _ = bytesPushBytes(pl, bytesSlice(rBs, 0, rLen));
+        ()
+    };
+    let _ = wsWriteServerFrameLocked(conn, writeLock, 8, pl);
+    ()
+}
+
+def parseWsProtocolsHeader(raw: String): List Value = {
+    let out: Cell (List Value) = cell Nil;
+    for part in strSplitChar(raw, ',') {
+        let p = strTrim(part);
+        if (strLen(p) > 0) out <- Cons(VStr(p), @out)
+    };
+    listRev(@out)
+}
+
+def handleWsUpgrade(
+    tunnel: PreviewTunnel,
+    transport: PreviewTunnelTransport,
+    conn: TcpStream,
+    head: ParsedHttpHead,
+    cleanPath: String,
+    initialLeftover: Bytes
+): Void = {
+    match findHeaderCi(head.headers, "sec-websocket-key") {
+        None -> writeSimpleHttpResponse(conn, 400, "text/plain; charset=utf-8", "missing Sec-WebSocket-Key"),
+        Some(clientKey) -> {
+            let sidNum = atomicAdd(tunnel.reqSeq, 1) + 1;
+            let sid = "aws-" + intToStr(sidNum);
+            let targetPort = atomicLoad(tunnel.targetPort);
+            let protos = match findHeaderCi(head.headers, "sec-websocket-protocol") {
+                Some(rawP) -> parseWsProtocolsHeader(rawP),
+                None -> Nil,
+            };
+            let openBody = jsonStringify(VObj([
+                ("sid", VStr(sid)),
+                ("host", VStr("localhost")),
+                ("port", VInt(targetPort)),
+                ("path", VStr(cleanPath)),
+                ("protocols", VArr(protos)),
+            ]));
+
+            let wsClosed = atomicNew(0);
+            // Start writeLock EMPTY (locked) until `HTTP/1.1 101 Switching Protocols` has been
+            // written to `conn`, guaranteeing server WS frames can never race ahead of 101 headers.
+            let writeLock: MVar Void = mvarEmpty();
+            let openLatch: MVar (Result String String) = mvarEmpty();
+            let openedFlag = atomicNew(0);
+            let latchFilled = atomicNew(0);
+
+            let resolveLatch = (r: Result String String) -> {
+                if (atomicAdd(latchFilled, 1) == 0) {
+                    mvarPut(openLatch, r)
+                }
+            };
+
+            let streamPostFn = transport.streamPost;
+            let closedAtom = tunnel.closed;
+            // Spawn downlink NDJSON pump from `POST /api/preview/ws/open`
+            let _ = spawn(() -> {
+                let lineBufMv: MVar String = mvarNew("");
+                let handleWsEv = (line: String) -> {
+                    let t = strTrim(line);
+                    if (strLen(t) > 0 && atomicLoad(wsClosed) == 0) {
+                        match jsonParse(t) {
+                            Err(_) -> (),
+                            Ok(v) -> {
+                                let kind = valStr(v, "t", "");
+                                if (kind == "open") {
+                                    let chosen = valStr(v, "protocol", "");
+                                    atomicStore(openedFlag, 1);
+                                    resolveLatch(Ok(chosen))
+                                } else if (kind == "text" && atomicLoad(openedFlag) != 0) {
+                                    let txt = valStr(v, "data", "");
+                                    match wsWriteServerFrameLocked(conn, writeLock, 1, bytesFromString(txt)) {
+                                        Ok(()) -> (),
+                                        Err(_) -> atomicStore(wsClosed, 1),
+                                    }
+                                } else if (kind == "bin" && atomicLoad(openedFlag) != 0) {
+                                    let b64 = valStr(v, "b64", "");
+                                    let raw = b64DecodeToBytes(b64);
+                                    match wsWriteServerFrameLocked(conn, writeLock, 2, raw) {
+                                        Ok(()) -> (),
+                                        Err(_) -> atomicStore(wsClosed, 1),
+                                    }
+                                } else if (kind == "close") {
+                                    let code = valInt(v, "code", 1000);
+                                    let reason = valStr(v, "reason", "");
+                                    if (atomicLoad(openedFlag) != 0) {
+                                        wsSendCloseFrameLocked(conn, writeLock, code, reason)
+                                    } else {
+                                        resolveLatch(Err("upstream WebSocket closed before open"))
+                                    };
+                                    atomicStore(wsClosed, 1);
+                                    let _ = tcpShutdown(conn, ShutdownBoth);
+                                    ()
+                                }
+                            },
+                        }
+                    }
+                };
+
+                let dlCancelled: () ->[Send] Bool = () -> atomicLoad(closedAtom) != 0 || atomicLoad(wsClosed) != 0;
+                let res = streamPostFn("/api/preview/ws/open", openBody, dlCancelled, chunk -> {
+                    if (atomicLoad(wsClosed) == 0) {
+                        let buf = cell (mvarTake(lineBufMv) + chunk);
+                        let more = cell true;
+                        while (@more) {
+                            match strIndexOfByte(@buf, 10, 0) {
+                                Some(nl) -> {
+                                    let line = strSlice(@buf, 0, nl);
+                                    buf <- strSlice(@buf, nl + 1, strLen(@buf));
+                                    handleWsEv(line)
+                                },
+                                None -> more <- false,
+                            }
+                        };
+                        mvarPut(lineBufMv, @buf)
+                    }
+                });
+                let tailLine = mvarTake(lineBufMv);
+                mvarPut(lineBufMv, "");
+                if (strLen(strTrim(tailLine)) > 0 && atomicLoad(wsClosed) == 0) {
+                    handleWsEv(tailLine)
+                };
+                match res {
+                    Err((_, msg)) -> resolveLatch(Err(msg)),
+                    Ok(()) -> resolveLatch(Err("WebSocket stream ended before open")),
+                };
+                atomicStore(wsClosed, 1);
+                let _ = tcpShutdown(conn, ShutdownBoth);
+                ()
+            });
+
+            match mvarTake(openLatch) {
+                Err(e) -> {
+                    atomicStore(wsClosed, 1);
+                    mvarPut(writeLock, ());
+                    writeSimpleHttpResponse(conn, 502, "text/plain; charset=utf-8", e)
+                },
+                Ok(chosenProto) -> {
+                    let accept = wsAcceptKey(clientKey);
+                    let resp = bytesWithCap(256);
+                    let _ = bytesPushStr(resp, "HTTP/1.1 101 Switching Protocols\r\n");
+                    let _ = bytesPushStr(resp, "Upgrade: websocket\r\n");
+                    let _ = bytesPushStr(resp, "Connection: Upgrade\r\n");
+                    let _ = bytesPushStr(resp, "Sec-WebSocket-Accept: " + accept + "\r\n");
+                    if (strLen(chosenProto) > 0 && previewHeaderValueValid(chosenProto)) {
+                        let _ = bytesPushStr(resp, "Sec-WebSocket-Protocol: " + chosenProto + "\r\n");
+                        ()
+                    };
+                    let _ = bytesPushStr(resp, "\r\n");
+                    match writeAllBytes(conn, resp) {
+                        Err(_) -> {
+                            atomicStore(wsClosed, 1);
+                            mvarPut(writeLock, ());
+                            let _ = (transport.postJson)("/api/preview/ws/send", jsonStringify(VObj([
+                                ("sid", VStr(sid)), ("kind", VStr("close")), ("code", VInt(1001)), ("reason", VStr("")),
+                            ])));
+                            ()
+                        },
+                        Ok(()) -> {
+                            // 101 handshake headers are flushed; unlock downlink frame writer!
+                            mvarPut(writeLock, ());
+                            // Pump uplink RFC 6455 client frames from WKWebView -> `/api/preview/ws/send`
+                            let _ = tcpSetReadTimeout(conn, 500);
+                            let carry = cell initialLeftover;
+                            let fragOp = cell 0;
+                            let fragBuf = cell bytesNew();
+                            let scratch = makeReadBuf(16384);
+
+                            let fillAtLeast = (need: Int) -> {
+                                let res: Cell (Option (Result Void String)) = cell None;
+                                while (bytesLen(@carry) < need && match @res { None -> true, Some(_) -> false }) {
+                                    if (atomicLoad(tunnel.closed) != 0 || atomicLoad(wsClosed) != 0) {
+                                        res <- Some(Err("closed"))
+                                    } else match tcpReadBytes(conn, scratch, 16384) {
+                                        Ok(0) -> res <- Some(Err("eof")),
+                                        Ok(n) -> { let _ = bytesPushBytes(@carry, bytesSlice(scratch, 0, n)); () },
+                                        Err(e) ->
+                                            if (isTimeoutErr(e)) ()
+                                            else res <- Some(Err(e)),
+                                    }
+                                };
+                                match @res { Some(r) -> r, None -> Ok(()) }
+                            };
+
+                            let closeSent = cell false;
+                            let sendUpstreamClose = (code: Int, reason: String) -> {
+                                if (!@closeSent) {
+                                    closeSent <- true;
+                                    let _ = (transport.postJson)("/api/preview/ws/send", jsonStringify(VObj([
+                                        ("sid", VStr(sid)),
+                                        ("kind", VStr("close")),
+                                        ("code", VInt(previewSanitizeWsCloseCode(code))),
+                                        ("reason", VStr(reason)),
+                                    ])));
+                                    ()
+                                }
+                            };
+
+                            let running = cell true;
+                            while (@running && atomicLoad(tunnel.closed) == 0 && atomicLoad(wsClosed) == 0) {
+                                match fillAtLeast(2) {
+                                    Err(_) -> running <- false,
+                                    Ok(()) -> {
+                                        let b0 = bytesGet(@carry, 0) & 255;
+                                        let b1 = bytesGet(@carry, 1) & 255;
+                                        let fin = (b0 & 128) != 0;
+                                        let (opcode, masked, len7) = wsDecodeHeader2(b0, b1);
+                                        let extNeed = if (len7 < 126) 0 else if (len7 == 126) 2 else 8;
+                                        let hdrNeed = 2 + extNeed + (if (masked) 4 else 0);
+                                        match fillAtLeast(hdrNeed) {
+                                            Err(_) -> running <- false,
+                                            Ok(()) -> {
+                                                let payloadLen = if (len7 < 126) len7
+                                                    else if (len7 == 126) wsDecodeExtendedLen16(bytesGet(@carry, 2), bytesGet(@carry, 3))
+                                                    else wsDecodeExtendedLen64(
+                                                        bytesGet(@carry, 2), bytesGet(@carry, 3),
+                                                        bytesGet(@carry, 4), bytesGet(@carry, 5),
+                                                        bytesGet(@carry, 6), bytesGet(@carry, 7),
+                                                        bytesGet(@carry, 8), bytesGet(@carry, 9)
+                                                    );
+                                                if (payloadLen < 0 || payloadLen > previewMaxWsPayloadBytes()) {
+                                                    sendUpstreamClose(1009, "message too large");
+                                                    running <- false
+                                                } else match fillAtLeast(hdrNeed + payloadLen) {
+                                                    Err(_) -> running <- false,
+                                                    Ok(()) -> {
+                                                        let pl = bytesSlice(@carry, hdrNeed, hdrNeed + payloadLen);
+                                                        if (masked && payloadLen > 0) {
+                                                            let mkBase = 2 + extNeed;
+                                                            let k0 = bytesGet(@carry, mkBase) & 255;
+                                                            let k1 = bytesGet(@carry, mkBase + 1) & 255;
+                                                            let k2 = bytesGet(@carry, mkBase + 2) & 255;
+                                                            let k3 = bytesGet(@carry, mkBase + 3) & 255;
+                                                            let mi = cell 0;
+                                                            while (@mi < payloadLen) {
+                                                                let lane = @mi & 3;
+                                                                let kv = if (lane == 0) k0 else if (lane == 1) k1 else if (lane == 2) k2 else k3;
+                                                                bytesSet(pl, @mi, (bytesGet(pl, @mi) & 255) ^ kv);
+                                                                mi <- @mi + 1
+                                                            }
+                                                        };
+                                                        carry <- bytesSlice(@carry, hdrNeed + payloadLen, bytesLen(@carry));
+
+                                                        if (opcode == 9) {
+                                                            let _ = wsWriteServerFrameLocked(conn, writeLock, 10, pl);
+                                                            ()
+                                                        } else if (opcode == 10) {
+                                                            ()
+                                                        } else if (opcode == 8) {
+                                                            let code = if (payloadLen >= 2) wsDecodeExtendedLen16(bytesGet(pl, 0), bytesGet(pl, 1)) else 1000;
+                                                            let reason = if (payloadLen > 2) bytesToString(bytesSlice(pl, 2, payloadLen)) else "";
+                                                            sendUpstreamClose(code, reason);
+                                                            wsSendCloseFrameLocked(conn, writeLock, code, reason);
+                                                            running <- false
+                                                        } else if (opcode == 1 || opcode == 2) {
+                                                            if (fin) {
+                                                                let sendBody = if (opcode == 1) {
+                                                                    jsonStringify(VObj([("sid", VStr(sid)), ("kind", VStr("text")), ("data", VStr(bytesToString(pl)))]))
+                                                                } else {
+                                                                    jsonStringify(VObj([("sid", VStr(sid)), ("kind", VStr("bin")), ("b64", VStr(b64EncodeBytes(pl)))]))
+                                                                };
+                                                                let (sc, _) = (transport.postJson)("/api/preview/ws/send", sendBody);
+                                                                if (sc < 200 || sc >= 300) running <- false
+                                                            } else {
+                                                                fragOp <- opcode;
+                                                                fragBuf <- pl
+                                                            }
+                                                        } else if (opcode == 0 && @fragOp != 0) {
+                                                            if (bytesLen(@fragBuf) + payloadLen > previewMaxWsPayloadBytes()) {
+                                                                sendUpstreamClose(1009, "message too large");
+                                                                running <- false
+                                                            } else {
+                                                                let _ = bytesPushBytes(@fragBuf, pl);
+                                                                if (fin) {
+                                                                    let op = @fragOp;
+                                                                    let full = @fragBuf;
+                                                                    fragOp <- 0;
+                                                                    fragBuf <- bytesNew();
+                                                                    let sendBody = if (op == 1) {
+                                                                        jsonStringify(VObj([("sid", VStr(sid)), ("kind", VStr("text")), ("data", VStr(bytesToString(full)))]))
+                                                                    } else {
+                                                                        jsonStringify(VObj([("sid", VStr(sid)), ("kind", VStr("bin")), ("b64", VStr(b64EncodeBytes(full)))]))
+                                                                    };
+                                                                    let (sc, _) = (transport.postJson)("/api/preview/ws/send", sendBody);
+                                                                    if (sc < 200 || sc >= 300) running <- false
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                }
+                                            },
+                                        }
+                                    },
+                                }
+                            };
+                            atomicStore(wsClosed, 1);
+                            sendUpstreamClose(1000, "")
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Connection Dispatcher
+// ---------------------------------------------------------------------------
+
+def handleLoopbackConnection(
+    tunnel: PreviewTunnel,
+    transport: PreviewTunnelTransport,
+    conn: TcpStream
+): Void = {
+    let cid = registerConn(tunnel, conn);
+    let _ = tcpSetNonBlocking(conn, false);
+    let _ = tcpSetNoDelay(conn, true);
+    let _ = tcpSetReadTimeout(conn, 10000);
+    let _ = tcpSetWriteTimeout(conn, 15000);
+
+    match readHttpRequestHeadBytes(conn) {
+        Err(_) -> (),
+        Ok((headText, leftover)) -> match parseHttpRequestHead(headText) {
+            Err(e) -> writeSimpleHttpResponse(conn, 400, "text/plain; charset=utf-8", e),
+            Ok(head) -> {
+                let (queryAuthOk, cleanPath) = stripInternalPreviewQueryToken(head.target, tunnel.secret);
+                let cookieAuthOk = cell false;
+                let targetPort = atomicLoad(tunnel.targetPort);
+                let fwdHdrs: Cell (List (String, String)) = cell Nil;
+                for (k, v) in head.headers {
+                    let low = asciiLowerStr(k);
+                    if (low == "cookie") {
+                        let (ok, remCookie) = stripInternalPreviewCookie(v, tunnel.secret);
+                        if (ok) cookieAuthOk <- true;
+                        if (strLen(remCookie) > 0) fwdHdrs <- Cons(("Cookie", remCookie), @fwdHdrs)
+                    } else if (low == "origin" || low == "referer") {
+                        let rw = rewriteTunnelHeaderOrigin(v, tunnel.listenPort, targetPort);
+                        fwdHdrs <- Cons((k, rw), @fwdHdrs)
+                    } else if (!previewIsRequestStrippedHeader(low)) {
+                        fwdHdrs <- Cons((k, v), @fwdHdrs)
+                    }
+                };
+                if (!@cookieAuthOk && !queryAuthOk) {
+                    writeSimpleHttpResponse(conn, 403, "text/plain; charset=utf-8", "Forbidden")
+                } else {
+                    let isWs = match findHeaderCi(head.headers, "upgrade") {
+                        Some(u) -> asciiLowerStr(strTrim(u)) == "websocket",
+                        None -> false,
+                    };
+                    if (isWs) {
+                        handleWsUpgrade(tunnel, transport, conn, head, cleanPath, leftover)
+                    } else {
+                        let isChunkedReq = match findHeaderCi(head.headers, "transfer-encoding") {
+                            Some(te) -> strContains(asciiLowerStr(te), "chunked"),
+                            None -> false,
+                        };
+                        let bodyRes = if (isChunkedReq) {
+                            readChunkedRequestBody(conn, leftover)
+                        } else match findHeaderCi(head.headers, "content-length") {
+                            Some(clStr) -> match parseInt(strTrim(clStr)) {
+                                Ok(cl) if (cl >= 0) -> readExactBodyBytes(conn, leftover, cl),
+                                _ -> Err("invalid Content-Length"),
+                            },
+                            None -> Ok(bytesNew()),
+                        };
+                        match bodyRes {
+                            Err(e) -> writeSimpleHttpResponse(conn, 400, "text/plain; charset=utf-8", e),
+                            Ok(bodyBytes) ->
+                                handleHttpProxy(tunnel, transport, conn, head, cleanPath, listRev(@fwdHdrs), bodyBytes),
+                        }
+                    }
+                }
+            },
+        },
+    };
+
+    unregisterConn(tunnel, cid);
+    let _ = tcpShutdown(conn, ShutdownBoth);
+    tcpClose(conn)
+}
+
+// ---------------------------------------------------------------------------
+// Public Tunnel Lifecycle API
+// ---------------------------------------------------------------------------
+
+/// Start a pure-Sidra ephemeral loopback preview tunnel on `127.0.0.1:0` targeting `targetPort`.
+pub def startPreviewTunnel(
+    transport: PreviewTunnelTransport,
+    targetPort: Int
+): Result PreviewTunnel String =
+    if (!previewPortValid(targetPort)) {
+        Err("invalid preview target port")
+    } else match tcpListen("127.0.0.1", 0) {
+        Err(e) -> Err("failed to bind loopback preview tunnel: " + e),
+        Ok(listener) -> {
+            let port = tcpLocalPort(listener);
+            if (!previewPortValid(port)) {
+                tcpCloseListener(listener);
+                Err("invalid ephemeral loopback port")
+            } else {
+                let _ = tcpListenerSetNonBlocking(listener, true);
+                let tunnel = PreviewTunnel {
+                    listenPort: port,
+                    targetPort: atomicNew(targetPort),
+                    secret: generateTunnelSecret(),
+                    closed: atomicNew(0),
+                    reqSeq: atomicNew(0),
+                    listener: listener,
+                    activeConns: mvarNew(Nil),
+                };
+                let _ = spawn(() -> {
+                    while (atomicLoad(tunnel.closed) == 0) {
+                        match tcpTryAccept(listener) {
+                            Ready(conn) -> {
+                                if (atomicLoad(tunnel.closed) != 0) {
+                                    tcpClose(conn)
+                                } else {
+                                    let _ = spawn(() -> handleLoopbackConnection(tunnel, transport, conn));
+                                    ()
+                                }
+                            },
+                            WouldBlock -> sleepMs(8),
+                            IoErr(_) -> atomicStore(tunnel.closed, 1),
+                        }
+                    };
+                    tcpCloseListener(listener)
+                });
+                Ok(tunnel)
+            }
+        },
+    }
+
+/// Update the upstream localhost target port served by a running tunnel.
+pub def setPreviewTunnelTargetPort(tunnel: PreviewTunnel, targetPort: Int): Void = {
+    if (previewPortValid(targetPort)) {
+        atomicStore(tunnel.targetPort, targetPort)
+    }
+}
+
+/// Immediately shut down the loopback listener and abort all active preview connections.
+pub def closePreviewTunnel(tunnel: PreviewTunnel): Void = {
+    atomicStore(tunnel.closed, 1);
+    let conns = mvarTake(tunnel.activeConns);
+    mvarPut(tunnel.activeConns, Nil);
+    for (_, c) in conns {
+        let _ = tcpShutdown(c, ShutdownBoth);
+        ()
+    }
+}

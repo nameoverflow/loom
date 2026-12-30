@@ -14,9 +14,10 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Network/Network.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <WebKit/WebKit.h>
+#import <QuartzCore/QuartzCore.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
-#import <WebKit/WebKit.h>
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <Security/Security.h>
 #import <Photos/Photos.h>
@@ -639,14 +640,23 @@ int32_t loom_ios_http_request(
     NSURLSession *_session;
     NSURLSessionDataTask *_task;
     NSMutableArray<NSData *> *_chunks;
+    NSMutableData *_errBody;
+    BOOL _isSse;
     BOOL _closed;
     BOOL _finished;
+    BOOL _cleanEof;
     BOOL _cfChallenge;
     BOOL _sawValidChunk;
+    int32_t _httpStatus;
     NSString *_cfLoginUrl;
     NSString *_errorMsg;
 }
 - (instancetype)initWithUrl:(NSURL *)url headersJson:(const char *)headersJson;
+- (instancetype)initWithMethod:(NSString *)method
+                           url:(NSURL *)url
+                   headersJson:(const char *)headersJson
+                      bodyData:(NSData * _Nullable)bodyData
+                         isSse:(BOOL)isSse;
 - (int32_t)readChunkWithTimeoutMs:(int32_t)timeoutMs outBuf:(uint8_t **)outBuf outLen:(int32_t *)outLen;
 - (void)close;
 @end
@@ -654,30 +664,43 @@ int32_t loom_ios_http_request(
 @implementation LoomNativeSseStream
 
 - (instancetype)initWithUrl:(NSURL *)url headersJson:(const char *)headersJson {
+    return [self initWithMethod:@"GET" url:url headersJson:headersJson bodyData:nil isSse:YES];
+}
+
+- (instancetype)initWithMethod:(NSString *)method
+                           url:(NSURL *)url
+                   headersJson:(const char *)headersJson
+                      bodyData:(NSData * _Nullable)bodyData
+                         isSse:(BOOL)isSse {
     self = [super init];
     if (!self) return nil;
     pthread_mutex_init(&_mu, NULL);
     pthread_cond_init(&_cond, NULL);
     _chunks = [[NSMutableArray alloc] init];
+    _errBody = [[NSMutableData alloc] init];
+    _isSse = isSse;
 
     NSURLSessionConfiguration *cfg = loom_ephemeral_config();
-    // Backend sends SSE heartbeats every 18s; a 45s per-chunk idle timeout detects
-    // silently half-open CF Tunnel / cellular sockets instead of hanging for 1 hour,
-    // while `timeoutIntervalForResource = 0` allows healthy streams to stay open indefinitely.
+    // Backend sends SSE heartbeats every 18s and preview NDJSON keepalives every 15s;
+    // a 45s per-chunk idle timeout detects silently half-open sockets while
+    // `timeoutIntervalForResource = 0` allows healthy streams to stay open indefinitely.
     cfg.timeoutIntervalForRequest = 45.0;
     cfg.timeoutIntervalForResource = 0;
     NSOperationQueue *q = [[NSOperationQueue alloc] init];
-    q.name = @"dev.loomd.sse";
+    q.name = isSse ? @"dev.loomd.sse" : @"dev.loomd.stream";
     q.maxConcurrentOperationCount = 1;
     _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:q];
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                                    timeoutInterval:45.0];
-    req.HTTPMethod = @"GET";
+    req.HTTPMethod = (method && method.length > 0) ? method : @"GET";
     req.HTTPShouldHandleCookies = NO;
     loom_apply_headers_json(req, headersJson);
-    if (![req valueForHTTPHeaderField:@"Accept"]) {
+    if (bodyData && bodyData.length > 0) {
+        req.HTTPBody = bodyData;
+    }
+    if (isSse && ![req valueForHTTPHeaderField:@"Accept"]) {
         [req setValue:@"text/event-stream" forHTTPHeaderField:@"Accept"];
     }
     if (![req valueForHTTPHeaderField:@"Cache-Control"]) {
@@ -765,12 +788,16 @@ didReceiveResponse:(NSURLResponse *)response
     if (httpResp.statusCode < 200 || httpResp.statusCode >= 300) {
         pthread_mutex_lock(&_mu);
         if (!_closed) {
-            _errorMsg = [NSString stringWithFormat:@"SSE HTTP %ld", (long)httpResp.statusCode];
-            _finished = YES;
-            pthread_cond_broadcast(&_cond);
+            _httpStatus = (int32_t)httpResp.statusCode;
+            if (_isSse) {
+                _errorMsg = [NSString stringWithFormat:@"SSE HTTP %ld", (long)httpResp.statusCode];
+                _finished = YES;
+                pthread_cond_broadcast(&_cond);
+            }
         }
+        BOOL cancelNow = _isSse;
         pthread_mutex_unlock(&_mu);
-        completionHandler(NSURLSessionResponseCancel);
+        completionHandler(cancelNow ? NSURLSessionResponseCancel : NSURLSessionResponseAllow);
         return;
     }
     completionHandler(NSURLSessionResponseAllow);
@@ -784,7 +811,11 @@ didReceiveResponse:(NSURLResponse *)response
     BOOL cancelForCf = NO;
     pthread_mutex_lock(&_mu);
     if (!_closed && !_finished) {
-        if (!_sawValidChunk && loom_body_is_cf_access_html(data)) {
+        if (!_isSse && _httpStatus >= 400) {
+            if (_errBody.length < 32768) {
+                [_errBody appendData:data];
+            }
+        } else if (!_sawValidChunk && loom_body_is_cf_access_html(data)) {
             _cfChallenge = YES;
             _cfLoginUrl = dataTask.currentRequest.URL.absoluteString ?: @"";
             _finished = YES;
@@ -808,6 +839,8 @@ didReceiveResponse:(NSURLResponse *)response
     if (!_closed && !_cfChallenge) {
         if (error && error.code != NSURLErrorCancelled) {
             _errorMsg = error.localizedDescription ?: @"sse closed";
+        } else if (!_isSse && _httpStatus == 0) {
+            _cleanEof = YES;
         } else if (!_errorMsg) {
             _errorMsg = @"sse closed";
         }
@@ -874,6 +907,19 @@ didReceiveResponse:(NSURLResponse *)response
     }
 
     if (_finished) {
+        if (!_isSse && _httpStatus >= 100) {
+            int32_t stCode = _httpStatus;
+            NSData *eb = [_errBody copy];
+            pthread_mutex_unlock(&_mu);
+            if (eb && eb.length > 0) {
+                loom_copy_bytes_out(eb.bytes, (size_t)eb.length, outBuf, outLen);
+            }
+            return -stCode;
+        }
+        if (!_isSse && _cleanEof) {
+            pthread_mutex_unlock(&_mu);
+            return -3;
+        }
         NSString *err = _errorMsg ?: @"sse closed";
         pthread_mutex_unlock(&_mu);
         loom_copy_nsstring_out(err, outBuf, outLen);
@@ -901,6 +947,48 @@ int64_t loom_ios_sse_open(const char *url_c, const char *headers_json_c) {
             return 0;
         }
         LoomNativeSseStream *st = [[LoomNativeSseStream alloc] initWithUrl:u headersJson:headers_json_c];
+        if (!st) {
+            return 0;
+        }
+        pthread_mutex_lock(&g_sse_mu);
+        if (!g_sse_streams) {
+            g_sse_streams = [[NSMutableDictionary alloc] init];
+        }
+        int64_t h = g_next_sse_handle++;
+        if (g_next_sse_handle <= 0) g_next_sse_handle = 1;
+        g_sse_streams[@(h)] = st;
+        pthread_mutex_unlock(&g_sse_mu);
+        return h;
+    }
+}
+
+int64_t loom_ios_stream_open(
+    const char *method_c,
+    const char *url_c,
+    const char *headers_json_c,
+    const uint8_t *body_buf,
+    int32_t body_len
+) {
+    if (!url_c || url_c[0] == '\0') {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *uStr = [NSString stringWithUTF8String:url_c];
+        NSURL *u = uStr ? [NSURL URLWithString:uStr] : nil;
+        if (!u) {
+            return 0;
+        }
+        NSString *mStr = (method_c && method_c[0] != '\0')
+            ? [NSString stringWithUTF8String:method_c]
+            : @"POST";
+        NSData *bodyData = (body_buf && body_len > 0)
+            ? [NSData dataWithBytes:body_buf length:(NSUInteger)body_len]
+            : nil;
+        LoomNativeSseStream *st = [[LoomNativeSseStream alloc] initWithMethod:mStr
+                                                                          url:u
+                                                                  headersJson:headers_json_c
+                                                                     bodyData:bodyData
+                                                                        isSse:NO];
         if (!st) {
             return 0;
         }
@@ -6534,4 +6622,599 @@ int32_t loom_win_spawn_detached(
     (void)workdir_c;
     (void)log_c;
     return -1;
+}
+
+// ---------------------------------------------------------------------------
+// 11. Minimal Apple WKWebView Localhost Preview Host Glue (iOS + macOS)
+//     Zero networking/protocol logic: mounts an ephemeral nonPersistentDataStore
+//     WKWebView pointing at the pure-Sidra loopback tunnel (`127.0.0.1:<port>`),
+//     syncs frame geometry to Carafe's measured stage rect, and relays KVO/nav
+//     status back to Sidra via `carafe_on_preview_status`.
+// ---------------------------------------------------------------------------
+
+typedef void (*loom_preview_status_cb_fn)(
+    int32_t gen,
+    int32_t loading,
+    int32_t connected,
+    const char *url_or_path,
+    const char *title,
+    int32_t can_back,
+    int32_t can_forward,
+    const char *err_msg,
+    void *fv
+);
+
+static void loom_notify_preview_status(
+    int32_t gen,
+    BOOL loading,
+    BOOL connected,
+    NSString *urlOrPath,
+    NSString *title,
+    BOOL canBack,
+    BOOL canForward,
+    NSString *errMsg
+) {
+    loom_preview_status_cb_fn fn = (loom_preview_status_cb_fn)dlsym(RTLD_DEFAULT, "carafe_on_preview_status");
+    if (!fn) return;
+    fn(
+        gen,
+        loading ? 1 : 0,
+        connected ? 1 : 0,
+        urlOrPath ? urlOrPath.UTF8String : "",
+        title ? title.UTF8String : "",
+        canBack ? 1 : 0,
+        canForward ? 1 : 0,
+        errMsg ? errMsg.UTF8String : "",
+        NULL
+    );
+}
+
+@interface LoomPreviewWeakScriptHandler : NSObject <WKScriptMessageHandler>
+@property (nonatomic, weak) id<WKScriptMessageHandler> target;
+@end
+
+@implementation LoomPreviewWeakScriptHandler
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    [self.target userContentController:userContentController didReceiveScriptMessage:message];
+}
+@end
+
+@interface LoomApplePreviewHost : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
+@property (nonatomic, assign) int32_t gen;
+@property (nonatomic, assign) int32_t tunnelPort;
+@property (nonatomic, assign) int32_t targetPort;
+@property (nonatomic, copy) NSString *secret;
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, assign) BOOL kvoRegistered;
+@property (nonatomic, assign) BOOL revealed;
+@property (nonatomic, assign) BOOL hasCommitted;
+@end
+
+static LoomApplePreviewHost *g_loom_preview_host = nil;
+
+#if TARGET_OS_IPHONE
+static UIView *loom_preview_parent_view(void) {
+    UIWindow *win = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            if (w.isKeyWindow && !w.hidden && w.rootViewController) {
+                win = w;
+                break;
+            }
+            if (!win && !w.hidden && w.rootViewController) {
+                win = w;
+            }
+        }
+        if (win) break;
+    }
+    UIView *rootV = win.rootViewController.view;
+    if (!rootV) return nil;
+    // CarafeIOSView lives at (0, 1, w, h) inside CarafeStatusBarScrollView with contentOffset=(0,1);
+    // mounting inside CarafeIOSView aligns (x, y, w, h) 1:1 with Carafe screen coordinates.
+    if ([rootV isKindOfClass:[UIScrollView class]] && rootV.subviews.firstObject) {
+        return rootV.subviews.firstObject;
+    }
+    return rootV;
+}
+#else
+static NSView *loom_preview_parent_view(void) {
+    NSWindow *win = NSApp.keyWindow ?: NSApp.mainWindow ?: NSApp.windows.firstObject;
+    return win ? win.contentView : nil;
+}
+#endif
+
+static NSString *loom_preview_escape_js(NSString *s) {
+    if (!s) return @"";
+    NSString *r = [s stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    r = [r stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+    r = [r stringByReplacingOccurrencesOfString:@"\n" withString:@""];
+    r = [r stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+    return r;
+}
+
+static NSString *loom_preview_bootstrap_js(int32_t tunnelPort, int32_t targetPort, NSString *secret) {
+    NSString *escSecret = loom_preview_escape_js(secret);
+    return [NSString stringWithFormat:
+        @"(function(){"
+        "var TP=%d,TARG=%d,TOK=\"%@\";"
+        "var OrigWS=window.WebSocket;"
+        "if(OrigWS){"
+        "  function rewriteWsUrl(u){"
+        "    try{"
+        "      var s=String(u||'');"
+        "      var p=new URL(s,window.location.href);"
+        "      var h=(p.hostname||'').toLowerCase();"
+        "      var isTarget=((h==='localhost'||h==='127.0.0.1'||h==='::1'||h==='[::1]')&&String(p.port||'')===String(TARG));"
+        "      var isTunnel=(h==='127.0.0.1'&&String(p.port||'')===String(TP));"
+        "      if(isTarget||isTunnel){"
+        "        p.protocol='ws:';p.hostname='127.0.0.1';p.port=String(TP);"
+        "        if(!p.searchParams.has('_loom_t')){p.searchParams.set('_loom_t',TOK);}"
+        "        return p.toString();"
+        "      }"
+        "      return s;"
+        "    }catch(_){return u;}"
+        "  }"
+        "  function LoomWS(url,protocols){"
+        "    var rw=rewriteWsUrl(url);"
+        "    return protocols!==undefined?new OrigWS(rw,protocols):new OrigWS(rw);"
+        "  }"
+        "  LoomWS.prototype=OrigWS.prototype;"
+        "  LoomWS.CONNECTING=OrigWS.CONNECTING;LoomWS.OPEN=OrigWS.OPEN;"
+        "  LoomWS.CLOSING=OrigWS.CLOSING;LoomWS.CLOSED=OrigWS.CLOSED;"
+        "  try{Object.defineProperty(window,'WebSocket',{value:LoomWS,configurable:true,writable:true});}catch(_){window.WebSocket=LoomWS;}"
+        "}"
+        "if(window===window.top){"
+        "  var notify=function(){try{if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.loomPreview){window.webkit.messageHandlers.loomPreview.postMessage({t:'nav',href:String(window.location.href||''),title:String(document.title||'')});}}catch(_){}};"
+        "  var op=history.pushState,or=history.replaceState;"
+        "  if(op){history.pushState=function(){var r=op.apply(this,arguments);notify();return r;};}"
+        "  if(or){history.replaceState=function(){var r=or.apply(this,arguments);notify();return r;};}"
+        "  window.addEventListener('popstate',notify);"
+        "  window.addEventListener('hashchange',notify);"
+        "}"
+        "})();",
+        tunnelPort, targetPort, escSecret
+    ];
+}
+
+@implementation LoomApplePreviewHost
+
+- (void)applyRectX:(float)x y:(float)y w:(float)w h:(float)h {
+    if (!self.webView) return;
+    CGFloat cw = MAX(1.0, (CGFloat)w);
+    CGFloat ch = MAX(1.0, (CGFloat)h);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+#if TARGET_OS_IPHONE
+    CGRect f = CGRectMake((CGFloat)x, (CGFloat)y, cw, ch);
+    if (!CGRectEqualToRect(self.webView.frame, f)) {
+        self.webView.frame = f;
+    }
+#else
+    NSView *parent = self.webView.superview;
+    CGFloat ny = (parent && !parent.isFlipped)
+        ? (NSHeight(parent.bounds) - (CGFloat)y - ch)
+        : (CGFloat)y;
+    NSRect f = NSMakeRect((CGFloat)x, ny, cw, ch);
+    if (!NSEqualRects(self.webView.frame, f)) {
+        self.webView.frame = f;
+    }
+#endif
+    [CATransaction commit];
+}
+
+- (void)setVisibleAlpha:(BOOL)visible {
+    if (!self.webView) return;
+    if (visible && !self.revealed) {
+        self.revealed = YES;
+#if TARGET_OS_IPHONE
+        self.webView.hidden = NO;
+        [UIView animateWithDuration:0.14 animations:^{
+            self.webView.alpha = 1.0;
+        }];
+#else
+        self.webView.hidden = NO;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.14;
+            self.webView.animator.alphaValue = 1.0;
+        } completionHandler:nil];
+#endif
+    } else if (!visible) {
+        self.revealed = NO;
+#if TARGET_OS_IPHONE
+        self.webView.alpha = 0.0;
+        self.webView.hidden = YES;
+#else
+        self.webView.alphaValue = 0.0;
+        self.webView.hidden = YES;
+#endif
+    }
+}
+
+- (void)emitStatusWithError:(NSString * _Nullable)errMsg {
+    if (!self.webView) return;
+    NSString *urlStr = self.webView.URL.absoluteString ?: @"";
+    NSString *title = self.webView.title ?: @"";
+    BOOL hasErr = (errMsg && errMsg.length > 0);
+    loom_notify_preview_status(
+        self.gen,
+        hasErr ? NO : self.webView.isLoading,
+        hasErr ? NO : self.hasCommitted,
+        urlStr,
+        title,
+        self.webView.canGoBack,
+        self.webView.canGoForward,
+        errMsg ?: @""
+    );
+}
+
+- (void)teardown {
+    WKWebView *wv = self.webView;
+    self.webView = nil;
+    if (!wv) return;
+    if (self.kvoRegistered) {
+        self.kvoRegistered = NO;
+        @try {
+            [wv removeObserver:self forKeyPath:@"title"];
+            [wv removeObserver:self forKeyPath:@"URL"];
+            [wv removeObserver:self forKeyPath:@"canGoBack"];
+            [wv removeObserver:self forKeyPath:@"canGoForward"];
+            [wv removeObserver:self forKeyPath:@"loading"];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    [wv.configuration.userContentController removeScriptMessageHandlerForName:@"loomPreview"];
+    [wv.configuration.userContentController removeAllUserScripts];
+    wv.navigationDelegate = nil;
+    wv.UIDelegate = nil;
+    [wv stopLoading];
+#if !TARGET_OS_IPHONE
+    NSWindow *win = wv.window;
+    NSView *contentV = win.contentView;
+    id fr = win.firstResponder;
+    BOOL wasFocused = [fr isKindOfClass:[NSView class]] && [(NSView *)fr isDescendantOf:wv];
+    [wv removeFromSuperview];
+    if (wasFocused && win && contentV) {
+        [win makeFirstResponder:contentV];
+    }
+#else
+    [wv removeFromSuperview];
+#endif
+}
+
+- (void)dealloc {
+    [self teardown];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey,id> *)change
+                       context:(void *)context {
+    (void)keyPath; (void)change; (void)context;
+    if (object != self.webView || self != g_loom_preview_host) return;
+    [self emitStatusWithError:nil];
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    if (self != g_loom_preview_host || !self.webView) return;
+    if ([message.body isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)message.body;
+        NSString *href = [d[@"href"] isKindOfClass:[NSString class]] ? d[@"href"] : (self.webView.URL.absoluteString ?: @"");
+        NSString *title = [d[@"title"] isKindOfClass:[NSString class]] ? d[@"title"] : (self.webView.title ?: @"");
+        loom_notify_preview_status(
+            self.gen,
+            self.webView.isLoading,
+            self.hasCommitted,
+            href,
+            title,
+            self.webView.canGoBack,
+            self.webView.canGoForward,
+            @""
+        );
+    }
+}
+
+- (NSURL * _Nullable)rewriteTargetLocalhostUrl:(NSURL *)url {
+    if (!url) return nil;
+    NSString *scheme = [url.scheme lowercaseString];
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return nil;
+    NSString *host = [url.host lowercaseString] ?: @"";
+    BOOL isLoopback = [host isEqualToString:@"localhost"] || [host isEqualToString:@"127.0.0.1"]
+        || [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"];
+    if (!isLoopback) return nil;
+    if (url.port && url.port.intValue == self.targetPort) {
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        comps.scheme = @"http";
+        comps.host = @"127.0.0.1";
+        comps.port = @(self.tunnelPort);
+        return comps.URL;
+    }
+    return nil;
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    NSURL *url = navigationAction.request.URL;
+    if (!url) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    NSString *scheme = [url.scheme lowercaseString] ?: @"";
+    if ([scheme isEqualToString:@"about"] || [scheme isEqualToString:@"blob"] || [scheme isEqualToString:@"data"]) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    NSString *host = [url.host lowercaseString] ?: @"";
+    if ([scheme isEqualToString:@"http"] && [host isEqualToString:@"127.0.0.1"]
+        && url.port && url.port.intValue == self.tunnelPort) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    NSURL *rewritten = [self rewriteTargetLocalhostUrl:url];
+    if (rewritten) {
+        decisionHandler(WKNavigationActionPolicyCancel);
+        [self.webView loadRequest:[NSURLRequest requestWithURL:rewritten]];
+        return;
+    }
+    if (navigationAction.navigationType == WKNavigationTypeLinkActivated
+        && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
+        decisionHandler(WKNavigationActionPolicyCancel);
+#if TARGET_OS_IPHONE
+        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+#else
+        [NSWorkspace.sharedWorkspace openURL:url];
+#endif
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if (self != g_loom_preview_host) return;
+    [self emitStatusWithError:nil];
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if (self != g_loom_preview_host) return;
+    self.hasCommitted = YES;
+    [self setVisibleAlpha:YES];
+    [self emitStatusWithError:nil];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    if (self != g_loom_preview_host) return;
+    self.hasCommitted = YES;
+    [self setVisibleAlpha:YES];
+    [self emitStatusWithError:nil];
+}
+
+- (void)webView:(WKWebView *)webView
+didFailProvisionalNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    (void)webView; (void)navigation;
+    if (self != g_loom_preview_host) return;
+    if (error && [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+        return;
+    }
+    if (!self.hasCommitted) {
+        [self setVisibleAlpha:NO];
+    }
+    [self emitStatusWithError:(error.localizedDescription ?: @"Failed to load localhost preview")];
+}
+
+- (void)webView:(WKWebView *)webView
+didFailNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    (void)webView; (void)navigation;
+    if (self != g_loom_preview_host) return;
+    if (error && [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+        return;
+    }
+    [self emitStatusWithError:(error.localizedDescription ?: @"Navigation failed")];
+}
+
+- (WKWebView * _Nullable)webView:(WKWebView *)webView
+createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+           forNavigationAction:(WKNavigationAction *)navigationAction
+                windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)configuration; (void)windowFeatures;
+    if (!navigationAction.targetFrame || !navigationAction.targetFrame.isMainFrame) {
+        NSURL *u = navigationAction.request.URL;
+        NSURL *rw = [self rewriteTargetLocalhostUrl:u];
+        [webView loadRequest:[NSURLRequest requestWithURL:(rw ?: u)]];
+    }
+    return nil;
+}
+
+@end
+
+int32_t loom_apple_preview_available(void) {
+    return 1;
+}
+
+int32_t loom_apple_preview_mount(
+    int32_t gen,
+    int32_t tunnel_port,
+    int32_t target_port,
+    const char *path_c,
+    const char *secret_c,
+    float x,
+    float y,
+    float w,
+    float h
+) {
+    if (tunnel_port <= 0 || tunnel_port > 65535 || target_port <= 0 || target_port > 65535) {
+        return -1;
+    }
+    NSString *pathStr = (path_c && path_c[0] != '\0')
+        ? [NSString stringWithUTF8String:path_c]
+        : @"/";
+    if (!pathStr || ![pathStr hasPrefix:@"/"]) {
+        pathStr = [@"/" stringByAppendingString:(pathStr ?: @"")];
+    }
+    NSString *secretStr = (secret_c && secret_c[0] != '\0')
+        ? [NSString stringWithUTF8String:secret_c]
+        : @"";
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_loom_preview_host) {
+            [g_loom_preview_host teardown];
+            g_loom_preview_host = nil;
+        }
+#if TARGET_OS_IPHONE
+        UIView *parent = loom_preview_parent_view();
+#else
+        NSView *parent = loom_preview_parent_view();
+#endif
+        if (!parent) {
+            loom_notify_preview_status(gen, NO, NO, pathStr, @"", NO, NO, @"Preview host view unavailable");
+            return;
+        }
+
+        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+        cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+#if TARGET_OS_IPHONE
+        cfg.allowsInlineMediaPlayback = YES;
+        cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+#else
+        cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+#endif
+        LoomApplePreviewHost *host = [[LoomApplePreviewHost alloc] init];
+        host.gen = gen;
+        host.tunnelPort = tunnel_port;
+        host.targetPort = target_port;
+        host.secret = secretStr;
+
+        LoomPreviewWeakScriptHandler *weakHandler = [[LoomPreviewWeakScriptHandler alloc] init];
+        weakHandler.target = host;
+        [cfg.userContentController addScriptMessageHandler:weakHandler name:@"loomPreview"];
+
+        NSString *js = loom_preview_bootstrap_js(tunnel_port, target_port, secretStr);
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:js
+                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                   forMainFrameOnly:NO];
+        [cfg.userContentController addUserScript:script];
+
+        WKWebView *wv = [[WKWebView alloc] initWithFrame:CGRectZero configuration:cfg];
+        wv.navigationDelegate = host;
+        wv.UIDelegate = host;
+        wv.allowsBackForwardNavigationGestures = YES;
+#if TARGET_OS_IPHONE
+        wv.autoresizingMask = UIViewAutoresizingNone;
+        wv.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+        wv.alpha = 0.0;
+        wv.hidden = YES;
+#else
+        wv.allowsMagnification = YES;
+        wv.alphaValue = 0.0;
+        wv.hidden = YES;
+#endif
+        if (@available(iOS 16.4, macOS 13.3, *)) {
+            wv.inspectable = YES;
+        }
+
+        host.webView = wv;
+        [parent addSubview:wv];
+        [host applyRectX:x y:y w:w h:h];
+
+        [wv addObserver:host forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:NULL];
+        [wv addObserver:host forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:NULL];
+        [wv addObserver:host forKeyPath:@"canGoBack" options:NSKeyValueObservingOptionNew context:NULL];
+        [wv addObserver:host forKeyPath:@"canGoForward" options:NSKeyValueObservingOptionNew context:NULL];
+        [wv addObserver:host forKeyPath:@"loading" options:NSKeyValueObservingOptionNew context:NULL];
+        host.kvoRegistered = YES;
+
+        g_loom_preview_host = host;
+
+        NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%d%@", tunnel_port, pathStr];
+        NSURL *targetUrl = [NSURL URLWithString:urlStr];
+        if (!targetUrl) {
+            loom_notify_preview_status(gen, NO, NO, pathStr, @"", NO, NO, @"Invalid preview URL");
+            return;
+        }
+
+        NSDictionary *cookieProps = @{
+            NSHTTPCookieName: @"__loom_preview_auth",
+            NSHTTPCookieValue: secretStr,
+            NSHTTPCookieDomain: @"127.0.0.1",
+            NSHTTPCookiePath: @"/",
+            @"HttpOnly": @"TRUE",
+        };
+        NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:cookieProps];
+        if (cookie) {
+            [cfg.websiteDataStore.httpCookieStore setCookie:cookie completionHandler:^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (g_loom_preview_host == host && host.webView) {
+                        [host.webView loadRequest:[NSURLRequest requestWithURL:targetUrl]];
+                    }
+                });
+            }];
+        } else {
+            [wv loadRequest:[NSURLRequest requestWithURL:targetUrl]];
+        }
+    });
+    return 0;
+}
+
+void loom_apple_preview_update_rect(int32_t gen, float x, float y, float w, float h) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_loom_preview_host && g_loom_preview_host.gen == gen) {
+            [g_loom_preview_host applyRectX:x y:y w:w h:h];
+        }
+    });
+}
+
+void loom_apple_preview_navigate(int32_t gen, const char *path_c) {
+    NSString *pathStr = (path_c && path_c[0] != '\0')
+        ? [NSString stringWithUTF8String:path_c]
+        : @"/";
+    if (!pathStr || ![pathStr hasPrefix:@"/"]) {
+        pathStr = [@"/" stringByAppendingString:(pathStr ?: @"")];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_loom_preview_host && g_loom_preview_host.gen == gen && g_loom_preview_host.webView) {
+            NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%d%@",
+                g_loom_preview_host.tunnelPort, pathStr];
+            NSURL *u = [NSURL URLWithString:urlStr];
+            if (u) {
+                [g_loom_preview_host.webView loadRequest:[NSURLRequest requestWithURL:u]];
+            }
+        }
+    });
+}
+
+void loom_apple_preview_nav_action(int32_t gen, const char *action_c) {
+    NSString *act = (action_c && action_c[0] != '\0')
+        ? [NSString stringWithUTF8String:action_c]
+        : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_loom_preview_host || g_loom_preview_host.gen != gen || !g_loom_preview_host.webView) return;
+        WKWebView *wv = g_loom_preview_host.webView;
+        if ([act isEqualToString:@"back"]) {
+            if (wv.canGoBack) [wv goBack];
+        } else if ([act isEqualToString:@"forward"]) {
+            if (wv.canGoForward) [wv goForward];
+        } else if ([act isEqualToString:@"reload"]) {
+            [wv reload];
+        }
+    });
+}
+
+void loom_apple_preview_unmount(int32_t gen) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_loom_preview_host && (gen <= 0 || g_loom_preview_host.gen == gen)) {
+            [g_loom_preview_host teardown];
+            g_loom_preview_host = nil;
+        }
+    });
 }
