@@ -6483,13 +6483,13 @@ void loom_desktop_activate_app(void) {
 //     forwards the boolean verification outcome back to Sidra on the main queue.
 // ---------------------------------------------------------------------------
 
-typedef void (*loom_biometric_cb_fn)(int32_t req_id, int32_t ok, const char *err_code, void *fv);
+__attribute__((weak))
+void carafe_on_biometric_auth(int32_t req_id, int32_t ok, const char *err_code, void *fv) {
+    (void)req_id; (void)ok; (void)err_code; (void)fv;
+}
 
 static void loom_notify_biometric_auth(int32_t req_id, int32_t ok, const char *err_code) {
-    loom_biometric_cb_fn fn = (loom_biometric_cb_fn)dlsym(RTLD_DEFAULT, "carafe_on_biometric_auth");
-    if (fn) {
-        fn(req_id, ok, err_code ? err_code : "", NULL);
-    }
+    carafe_on_biometric_auth(req_id, ok, err_code ? err_code : "", NULL);
 }
 
 int32_t loom_apple_biometric_available(void) {
@@ -6558,7 +6558,8 @@ int32_t loom_win_spawn_detached(
 //     status back to Sidra via `carafe_on_preview_status`.
 // ---------------------------------------------------------------------------
 
-typedef void (*loom_preview_status_cb_fn)(
+__attribute__((weak))
+void carafe_on_preview_status(
     int32_t gen,
     int32_t loading,
     int32_t connected,
@@ -6568,7 +6569,11 @@ typedef void (*loom_preview_status_cb_fn)(
     int32_t can_forward,
     const char *err_msg,
     void *fv
-);
+) {
+    (void)gen; (void)loading; (void)connected;
+    (void)url_or_path; (void)title; (void)can_back; (void)can_forward;
+    (void)err_msg; (void)fv;
+}
 
 static void loom_notify_preview_status(
     int32_t gen,
@@ -6580,9 +6585,7 @@ static void loom_notify_preview_status(
     BOOL canForward,
     NSString *errMsg
 ) {
-    loom_preview_status_cb_fn fn = (loom_preview_status_cb_fn)dlsym(RTLD_DEFAULT, "carafe_on_preview_status");
-    if (!fn) return;
-    fn(
+    carafe_on_preview_status(
         gen,
         loading ? 1 : 0,
         connected ? 1 : 0,
@@ -6611,6 +6614,7 @@ static void loom_notify_preview_status(
 @property (nonatomic, assign) int32_t tunnelPort;
 @property (nonatomic, assign) int32_t targetPort;
 @property (nonatomic, copy) NSString *secret;
+@property (nonatomic, strong) NSURL *lastTargetUrl;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, assign) BOOL kvoRegistered;
 @property (nonatomic, assign) BOOL revealed;
@@ -6640,8 +6644,15 @@ static UIView *loom_preview_parent_view(void) {
     if (!rootV) return nil;
     // CarafeIOSView lives at (0, 1, w, h) inside CarafeStatusBarScrollView with contentOffset=(0,1);
     // mounting inside CarafeIOSView aligns (x, y, w, h) 1:1 with Carafe screen coordinates.
-    if ([rootV isKindOfClass:[UIScrollView class]] && rootV.subviews.firstObject) {
-        return rootV.subviews.firstObject;
+    if ([rootV isKindOfClass:[UIScrollView class]]) {
+        for (UIView *sub in rootV.subviews) {
+            if ([NSStringFromClass(sub.class) isEqualToString:@"CarafeIOSView"]) {
+                return sub;
+            }
+        }
+        if (rootV.subviews.firstObject) {
+            return rootV.subviews.firstObject;
+        }
     }
     return rootV;
 }
@@ -6707,7 +6718,7 @@ static NSString *loom_preview_bootstrap_js(int32_t tunnelPort, int32_t targetPor
 
 @implementation LoomApplePreviewHost
 
-- (void)applyRectX:(float)x y:(float)y w:(float)w h:(float)h {
+- (void)applyRectX:(double)x y:(double)y w:(double)w h:(double)h {
     if (!self.webView) return;
     CGFloat cw = MAX(1.0, (CGFloat)w);
     CGFloat ch = MAX(1.0, (CGFloat)h);
@@ -6949,6 +6960,14 @@ didFailNavigation:(WKNavigation *)navigation
     [self emitStatusWithError:(error.localizedDescription ?: @"Navigation failed")];
 }
 
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    (void)webView;
+    if (self != g_loom_preview_host) return;
+    self.hasCommitted = NO;
+    [self setVisibleAlpha:NO];
+    [self emitStatusWithError:@"Preview web process terminated — tap reload to retry"];
+}
+
 - (WKWebView * _Nullable)webView:(WKWebView *)webView
 createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
            forNavigationAction:(WKNavigationAction *)navigationAction
@@ -6974,10 +6993,10 @@ int32_t loom_apple_preview_mount(
     int32_t target_port,
     const char *path_c,
     const char *secret_c,
-    float x,
-    float y,
-    float w,
-    float h
+    double x,
+    double y,
+    double w,
+    double h
 ) {
     if (tunnel_port <= 0 || tunnel_port > 65535 || target_port <= 0 || target_port > 65535) {
         return -1;
@@ -7068,6 +7087,7 @@ int32_t loom_apple_preview_mount(
             loom_notify_preview_status(gen, NO, NO, pathStr, @"", NO, NO, @"Invalid preview URL");
             return;
         }
+        host.lastTargetUrl = targetUrl;
 
         NSDictionary *cookieProps = @{
             NSHTTPCookieName: @"__loom_preview_auth",
@@ -7077,22 +7097,40 @@ int32_t loom_apple_preview_mount(
             @"HttpOnly": @"TRUE",
         };
         NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:cookieProps];
+        __block BOOL startedLoad = NO;
+        void (^startLoadWithFallback)(BOOL) = ^(BOOL useQueryToken) {
+            if (startedLoad) return;
+            startedLoad = YES;
+            if (g_loom_preview_host != host || !host.webView) return;
+            NSURL *loadUrl = targetUrl;
+            if (useQueryToken && secretStr.length > 0) {
+                NSURLComponents *comps = [NSURLComponents componentsWithURL:targetUrl resolvingAgainstBaseURL:NO];
+                NSMutableArray<NSURLQueryItem *> *qItems = comps.queryItems ? [comps.queryItems mutableCopy] : [NSMutableArray array];
+                [qItems addObject:[NSURLQueryItem queryItemWithName:@"_loom_t" value:secretStr]];
+                comps.queryItems = qItems;
+                if (comps.URL) loadUrl = comps.URL;
+            }
+            [host.webView loadRequest:[NSURLRequest requestWithURL:loadUrl]];
+        };
         if (cookie) {
-            [cfg.websiteDataStore.httpCookieStore setCookie:cookie completionHandler:^{
+            [wv.configuration.websiteDataStore.httpCookieStore setCookie:cookie completionHandler:^{
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (g_loom_preview_host == host && host.webView) {
-                        [host.webView loadRequest:[NSURLRequest requestWithURL:targetUrl]];
-                    }
+                    startLoadWithFallback(NO);
                 });
             }];
+            // Safety net: if WKHTTPCookieStore ever stalls on a cold nonPersistentDataStore,
+            // fall back to one-shot query token bootstrap (tunnel strips `_loom_t` and sets HttpOnly cookie).
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                startLoadWithFallback(YES);
+            });
         } else {
-            [wv loadRequest:[NSURLRequest requestWithURL:targetUrl]];
+            startLoadWithFallback(YES);
         }
     });
     return 0;
 }
 
-void loom_apple_preview_update_rect(int32_t gen, float x, float y, float w, float h) {
+void loom_apple_preview_update_rect(int32_t gen, double x, double y, double w, double h) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_loom_preview_host && g_loom_preview_host.gen == gen) {
             [g_loom_preview_host applyRectX:x y:y w:w h:h];
@@ -7113,6 +7151,7 @@ void loom_apple_preview_navigate(int32_t gen, const char *path_c) {
                 g_loom_preview_host.tunnelPort, pathStr];
             NSURL *u = [NSURL URLWithString:urlStr];
             if (u) {
+                g_loom_preview_host.lastTargetUrl = u;
                 [g_loom_preview_host.webView loadRequest:[NSURLRequest requestWithURL:u]];
             }
         }
@@ -7131,7 +7170,14 @@ void loom_apple_preview_nav_action(int32_t gen, const char *action_c) {
         } else if ([act isEqualToString:@"forward"]) {
             if (wv.canGoForward) [wv goForward];
         } else if ([act isEqualToString:@"reload"]) {
-            [wv reload];
+            NSURL *cur = wv.URL;
+            if (!cur || [cur.absoluteString isEqualToString:@"about:blank"]) {
+                if (g_loom_preview_host.lastTargetUrl) {
+                    [wv loadRequest:[NSURLRequest requestWithURL:g_loom_preview_host.lastTargetUrl]];
+                }
+            } else {
+                [wv reload];
+            }
         }
     });
 }

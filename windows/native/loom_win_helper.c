@@ -1062,13 +1062,13 @@ int32_t loom_apple_preview_available(void) { return 0; }
 int32_t loom_apple_preview_mount(
     int32_t gen, int32_t tunnel_port, int32_t target_port,
     const char *path_c, const char *secret_c,
-    float x, float y, float w, float h
+    double x, double y, double w, double h
 ) {
     (void)gen; (void)tunnel_port; (void)target_port; (void)path_c; (void)secret_c;
     (void)x; (void)y; (void)w; (void)h;
     return -1;
 }
-void loom_apple_preview_update_rect(int32_t gen, float x, float y, float w, float h) {
+void loom_apple_preview_update_rect(int32_t gen, double x, double y, double w, double h) {
     (void)gen; (void)x; (void)y; (void)w; (void)h;
 }
 void loom_apple_preview_navigate(int32_t gen, const char *path_c) { (void)gen; (void)path_c; }
