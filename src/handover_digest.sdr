@@ -1,40 +1,50 @@
-/// Asynchronous Post-Handover history digest coordinator (`handover_digest`):
+/// Post-Handover history digest coordinator (`handover_digest`):
 /// - Keeps `performHandover*` 100% Zero-LLM and zero-latency on the handover switch path.
 /// - Runs a single-flight background worker per `(dataDir, spaceId)` governed by the verified
 ///   `DigestFlight` state machine (`src/handover_digest_kernel.sdr`).
-/// - Reads only `[processedThrough + 1 .. activeTo]` (bounded & per-entry truncated), updates
-///   `HANDOVER.md` (warm ~2–3 KB state + hot latest K=3 digests) and cold-archives rolled-out
+/// - On the first turn of a new generation (before freezing `sessions/<sessId>.handover_snapshot.md`),
+///   joins/triggers the single-flight digest with a bounded synchronous wait (default 12s, configurable
+///   via `handover_digest_wait_ms`) so the new generation sees fresh handover state immediately instead
+///   of lagging by a full generation; gracefully degrades to existing `HANDOVER.md` on timeout/failure.
+/// - Once frozen for a generation, `sessions/<sessId>.handover_snapshot.md` stays 100% immutable for
+///   the entire generation to preserve prompt caches.
+/// - Reads only `[processedThrough + 1 .. activeTo]` using tiered high-SNR slicing (Tier 1 user &
+///   visible assistant replies prioritized over tightly capped Tier 2 worker/system logs), updates
+///   `HANDOVER.md` (warm ~2–3 KB durable state + hot latest K=3 digests) and cold-archives rolled-out
 ///   generations to `handovers/gen-NNNN.md`.
-/// - Never mutates the active generation's frozen `sessions/<sessId>.handover_snapshot.md`.
 /// - Fails quietly without advancing `processedThrough` so the next handover catches up cleanly.
 
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
-use std.conc.{Actor, MVar, actorAsk, actorSpawn, mvarNew, mvarPut, mvarTake, spawn}
+use std.conc.{Actor, Chan, MVar, actorAsk, actorSpawn, chanSend, chanTryRecv, chanUnbounded, mvarNew, mvarPut, mvarTake, spawn}
 use std.control.{forEach, filter, len}
 use std.list.listRev
 use std.map.{Map, mapGet, mapInsert, mapNew}
 use std.str.{intToStr, strContains, strSplitChar, strStartsWith, strTrim}
+use std.vec.{Vec, vecGet, vecLen, vecNew, vecPush, vecSet}
 use sys.io.{eprintLn}
-use sys.time.{nowMs}
+use sys.time.{monotonicMs, nowMs, sleepMs}
 use types.*
-use util.{compactText, utf8SafeCut}
+use util.{compactText, sortBy, utf8SafeCut}
 use handover_digest_kernel.{
     DigestFlight, DigestIdle, DigestRunning, DigestRunningWithPending,
-    flightFinishErr, flightFinishOk, flightSchedule,
-    handoverDigestEntryMaxBytes, handoverDigestInputMaxBytes, handoverWarmMaxBytes,
-    nextDigestRange,
+    digestShouldContinueWait, flightFinishErr, flightFinishOk, flightIsRunning, flightSchedule,
+    handoverDigestEntryMaxBytes, handoverDigestInputMaxBytes,
+    handoverDigestLowPriorityEntryMaxBytes, handoverDigestTopicsRefMaxBytes, handoverWarmMaxBytes,
+    nextDigestRange, resolveHandoverDigestWaitMs, shouldFreezeSnapshot, shouldWaitDigestBeforeFreeze,
 }
 use store.{
-    HandoverDoc, applyHandoverDigestResult, findSpace, loadHandoverDoc, loadSession,
+    HandoverDoc, applyHandoverDigestResult, findSpace, freezeHandoverSnapshotForGen,
+    listTopicsForSpace, loadHandoverDoc, loadOrFreezeHandoverSnapshot, loadSession,
+    readHandoverSnapshotGen, renderHandoverSnapshotBody,
 }
 use accounts.{boundAccountForSpace, resolveRouterTarget}
 use models.{previewBestRouteForModelForSpace}
 use provider.{LlmReply, ModelCallOutcome, callModelWithHubSessionWithPolicy}
 use cli_worker.{cliDigestTextWithHub, cliEngineForProvider}
-use runtime.{RuntimeHub, hubAccountPool}
+use runtime.{RuntimeHub, hubAccountPool, isSpaceRouterAborted, setSpaceRouterStatus}
 
 // ---------------------------------------------------------------------------
-// Bounded Transcript Slice Builder & Digest Prompt / Output Codec
+// Bounded Tiered High-SNR Transcript Slice Builder & Digest Prompt / Output Codec
 // ---------------------------------------------------------------------------
 
 def isDigestVisibleEntry(e: TranscriptEntry): Bool = match e.role {
@@ -47,95 +57,231 @@ def isDigestVisibleEntry(e: TranscriptEntry): Bool = match e.role {
     RoleToolResult -> false,
 }
 
+/// Tier 1 (high-priority) entries: user decisions and user-visible Router replies.
+/// Tier 2 (low-priority) entries: verbose worker progress reports and system notices.
+def isDigestTier1Entry(e: TranscriptEntry): Bool = match e.role {
+    RoleUser -> true,
+    RoleAssistant -> e.toolName == "" || e.toolName == "send_message",
+    _ -> false,
+}
+
 def formatDigestEntryLine(e: TranscriptEntry): String = {
-    let cap = handoverDigestEntryMaxBytes();
+    let cap = if (isDigestTier1Entry(e)) {
+        handoverDigestEntryMaxBytes()
+    } else {
+        handoverDigestLowPriorityEntryMaxBytes()
+    };
     let bodyRaw = strTrim(e.content);
     let body = if (strLen(bodyRaw) <= cap) {
         bodyRaw
     } else {
-        strTrim(strSlice(bodyRaw, 0, utf8SafeCut(bodyRaw, cap - 32))) + " ... [truncated " + intToStr(strLen(bodyRaw)) + "B]"
+        let cutTarget = if (cap > 32) cap - 32 else cap;
+        strTrim(strSlice(bodyRaw, 0, utf8SafeCut(bodyRaw, cutTarget))) + " ... [truncated " + intToStr(strLen(bodyRaw)) + "B]"
     };
     let tag = if (e.toolName != "") entryRoleLabel(e.role) + ":" + e.toolName else entryRoleLabel(e.role);
     "[#" + intToStr(e.seq) + " " + tag + "] " + body
 }
 
-/// Extract a bounded, per-entry-truncated incremental transcript slice strictly within
-/// `[fromSeq..toSeq]`. Oversized ranges keep recent tail entries plus an explicit omission marker
-/// so digest calls always have bounded prompt cost.
+/// Extract a bounded, tiered high-SNR incremental transcript slice strictly within `[fromSeq..toSeq]`.
+/// - Pass 1 reserves budget for Tier 1 (`RoleUser` + visible `RoleAssistant`) entries first (newest-first
+///   if Tier 1 alone exceeds the 24 KB budget), ensuring user decisions and key milestone reports are
+///   never evicted by bursts of verbose worker logs.
+/// - Pass 2 fills remaining budget with tightly capped Tier 2 (`RoleWorkerMessage` / `RoleSystem`)
+///   entries newest-first.
+/// - Emits selected entries in original chronological order with inline omission markers for any gaps.
 pub def buildDigestInputText(entries: List TranscriptEntry, fromSeq: Int, toSeq: Int): String = {
     if (fromSeq <= 0 || toSeq < fromSeq) {
         ""
     } else {
         let maxBytes = handoverDigestInputMaxBytes();
-        let filtered = filter(entries, (e: TranscriptEntry) ->
-            e.seq >= fromSeq && e.seq <= toSeq && isDigestVisibleEntry(e) && strTrim(e.content) != ""
-        );
-        // Walk newest-first so recent decisions survive if the slice exceeds `maxBytes`.
-        let keptRev: Cell (List String) = cell Nil;
-        let used = cell 0;
-        let omitted = cell 0;
-        let cur = cell listRev(filtered);
-        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-            match @cur {
-                Nil -> (),
-                Cons(e, rest) -> {
-                    let line = formatDigestEntryLine(e);
-                    let len = strLen(line) + 1;
-                    if (@used + len <= maxBytes || match @keptRev { Nil -> true, Cons(_, _) -> false }) {
-                        keptRev <- Cons(line, @keptRev);
-                        used <- @used + len
-                    } else {
-                        omitted <- @omitted + 1
-                    };
-                    cur <- rest
-                },
+        let linesVec: Vec String = vecNew();
+        let tier1Vec: Vec Bool = vecNew();
+        let keepVec: Vec Bool = vecNew();
+        forEach(entries, (e: TranscriptEntry) -> {
+            if (e.seq >= fromSeq && e.seq <= toSeq && isDigestVisibleEntry(e) && strTrim(e.content) != "") {
+                vecPush(linesVec, formatDigestEntryLine(e));
+                vecPush(tier1Vec, isDigestTier1Entry(e));
+                vecPush(keepVec, false)
             }
-        };
-        let b = bytesNew();
-        if (@omitted > 0) {
-            let _ = bytesPushStr(b, "[... ");
-            let _ = bytesPushStr(b, intToStr(@omitted));
-            let _ = bytesPushStr(b, " earlier entries in #");
-            let _ = bytesPushStr(b, intToStr(fromSeq));
-            let _ = bytesPushStr(b, "..#");
-            let _ = bytesPushStr(b, intToStr(toSeq));
-            let _ = bytesPushStr(b, " omitted for size ...]\n");
-            ()
-        };
-        forEach(listRev(@keptRev), (ln: String) -> {
-            let _ = bytesPushStr(b, ln);
-            let _ = bytesPushStr(b, "\n");
-            ()
         });
-        strTrim(bytesToString(b))
+        let n = vecLen(linesVec);
+        if (n == 0) {
+            ""
+        } else {
+            let used = cell 0;
+            let keptCount = cell 0;
+            // Pass 1: prioritize all Tier 1 (user + visible assistant) entries newest-first.
+            let i1 = cell (n - 1);
+            while (@i1 >= 0) {
+                let isT1 = match vecGet(tier1Vec, @i1) { Some(b) -> b, None -> false };
+                if (isT1) {
+                    let ln = match vecGet(linesVec, @i1) { Some(s) -> s, None -> "" };
+                    let lnBytes = strLen(ln) + 1;
+                    if (@used + lnBytes <= maxBytes || @keptCount == 0) {
+                        vecSet(keepVec, @i1, true);
+                        used <- @used + lnBytes;
+                        keptCount <- @keptCount + 1
+                    }
+                };
+                i1 <- @i1 - 1
+            };
+            // Pass 2: fill remaining budget with Tier 2 (worker/system) entries newest-first.
+            let i2 = cell (n - 1);
+            while (@i2 >= 0) {
+                let isT1 = match vecGet(tier1Vec, @i2) { Some(b) -> b, None -> false };
+                if (!isT1) {
+                    let ln = match vecGet(linesVec, @i2) { Some(s) -> s, None -> "" };
+                    let lnBytes = strLen(ln) + 1;
+                    if (@used + lnBytes <= maxBytes || @keptCount == 0) {
+                        vecSet(keepVec, @i2, true);
+                        used <- @used + lnBytes;
+                        keptCount <- @keptCount + 1
+                    }
+                };
+                i2 <- @i2 - 1
+            };
+            // Pass 3: emit selected entries in original chronological order with inline omission markers.
+            let b = bytesNew();
+            let omittedRun = cell 0;
+            let j = cell 0;
+            while (@j < n) {
+                let keep = match vecGet(keepVec, @j) { Some(k) -> k, None -> false };
+                if (!keep) {
+                    omittedRun <- @omittedRun + 1
+                } else {
+                    if (@omittedRun > 0) {
+                        let _ = bytesPushStr(b, "[... ");
+                        let _ = bytesPushStr(b, intToStr(@omittedRun));
+                        let _ = bytesPushStr(b, " earlier/low-priority entries in #");
+                        let _ = bytesPushStr(b, intToStr(fromSeq));
+                        let _ = bytesPushStr(b, "..#");
+                        let _ = bytesPushStr(b, intToStr(toSeq));
+                        let _ = bytesPushStr(b, " omitted for size ...]\n");
+                        omittedRun <- 0
+                    };
+                    let ln = match vecGet(linesVec, @j) { Some(s) -> s, None -> "" };
+                    let _ = bytesPushStr(b, ln);
+                    let _ = bytesPushStr(b, "\n");
+                    ()
+                };
+                j <- @j + 1
+            };
+            if (@omittedRun > 0) {
+                let _ = bytesPushStr(b, "[... ");
+                let _ = bytesPushStr(b, intToStr(@omittedRun));
+                let _ = bytesPushStr(b, " trailing low-priority entries omitted for size ...]\n");
+                ()
+            };
+            strTrim(bytesToString(b))
+        }
     }
 }
 
-/// Build the compact single-turn prompt sent to the lightweight digest model.
-pub def buildDigestPrompt(
+/// Build a strictly byte-bounded authoritative Space Topics reference block for digest reconciliation:
+/// lists active/dormant topics with their latest 1-line summary plus recently archived topics so the
+/// digest model can definitively prune merged, completed, superseded, or archived items from
+/// `Long-Term Router State`.
+pub def buildDigestTopicsReference(topics: List TopicRecord): String = match topics {
+    Nil -> "",
+    Cons(_, _) -> {
+        let maxBytes = handoverDigestTopicsRefMaxBytes();
+        let liveSorted = sortBy(
+            filter(topics, (t: TopicRecord) -> t.status != TopicArchived),
+            (a: TopicRecord, b: TopicRecord) -> a.updatedAtMs > b.updatedAtMs
+        );
+        let archivedSorted = sortBy(
+            filter(topics, (t: TopicRecord) -> t.status == TopicArchived),
+            (a: TopicRecord, b: TopicRecord) -> a.updatedAtMs > b.updatedAtMs
+        );
+        let b = bytesNew();
+        let used = cell 0;
+        let pushBounded = (line: String) -> {
+            let need = strLen(line) + 1;
+            if (@used + need <= maxBytes) {
+                let _ = bytesPushStr(b, line);
+                let _ = bytesPushStr(b, "\n");
+                used <- @used + need;
+                true
+            } else {
+                false
+            }
+        };
+        let formatLine = (t: TopicRecord, summaryCap: Int) -> {
+            let base = "- " + t.id + " [" + topicStatusLabel(t.status) + "] " + compactText(t.title, 60);
+            match listRev(t.summaries) {
+                Cons(lastSum, _) if (strTrim(lastSum.text) != "") ->
+                    base + " — " + compactText(lastSum.text, summaryCap),
+                _ -> base,
+            }
+        };
+        let liveShown = cell 0;
+        forEach(liveSorted, (t: TopicRecord) -> {
+            if (@liveShown < 12) {
+                if (pushBounded(formatLine(t, 120))) {
+                    liveShown <- @liveShown + 1
+                }
+            }
+        });
+        let archShown = cell 0;
+        forEach(archivedSorted, (t: TopicRecord) -> {
+            if (@archShown < 8) {
+                if (pushBounded(formatLine(t, 80))) {
+                    archShown <- @archShown + 1
+                }
+            }
+        });
+        strTrim(bytesToString(b))
+    },
+}
+
+/// Build the compact single-turn prompt sent to the lightweight digest model, embedding an optional
+/// authoritative Space Topics reference so stale/archived items are deterministically pruned.
+pub def buildDigestPromptWithContext(
     prevWarmState: String,
     transcriptSlice: String,
+    topicsReference: String,
     generation: Int,
     fromSeq: Int,
     toSeq: Int
 ): String = {
     let warmBudget = handoverWarmMaxBytes();
     let prevSection = if (strTrim(prevWarmState) != "") strTrim(prevWarmState) else "(empty)";
+    let cleanTopics = strTrim(topicsReference);
+    let topicsBlock = if (cleanTopics != "") {
+        "=== AUTHORITATIVE SPACE TOPICS REFERENCE (CURRENT STATE) ===\n"
+            + cleanTopics + "\n\n"
+    } else {
+        ""
+    };
     "You maintain Loom's rolling handover memory for a Router session.\n"
-        + "Update the two Markdown sections below using ONLY the new transcript segment "
-        + "[#" + intToStr(fromSeq) + "..#" + intToStr(toSeq) + "] (Generation " + intToStr(generation) + ").\n"
+        + "Update the two Markdown sections below using the new transcript segment "
+        + "[#" + intToStr(fromSeq) + "..#" + intToStr(toSeq) + "] (Generation " + intToStr(generation) + ")"
+        + (if (cleanTopics != "") " and the authoritative Space Topics reference.\n" else ".\n")
         + "Rules:\n"
         + "- Output ONLY the two sections `## Long-Term Router State` and `## Digest`.\n"
-        + "- `## Long-Term Router State` must stay under " + intToStr(warmBudget) + " bytes: keep active workstreams, "
-        + "unresolved decisions, and cross-topic links; deduplicate and prune completed items. "
-        + "Do NOT repeat permanent user rules (those live in WORKSPACE_MEMORY.md).\n"
-        + "- `## Digest` must be a concise factual summary (3-8 bullet lines) of what happened in this segment.\n"
+        + "- `## Long-Term Router State` must stay under " + intToStr(warmBudget) + " bytes and store ONLY durable cross-generation facts:\n"
+        + "  * KEEP: landed architectural baselines, long-term or cross-project unresolved user decisions, key external constraints, and explicit durable follow-ups not tracked as an active task.\n"
+        + "  * STRICTLY FORBIDDEN (ephemeral runtime state): NEVER write running/in-progress task status, ongoing wave/phase progress (e.g. \"Wave 1 running\"), PRs waiting on CI/review, or temporary execution blockers — those are injected live by Active Tasks / Active Topics boards.\n"
+        + "  * MANDATORY RECONCILIATION & PRUNING: Audit EVERY bullet in `PREVIOUS LONG-TERM ROUTER STATE` against the new transcript segment and the authoritative Space Topics reference. DELETE or rewrite any old item that has been merged, shipped, completed, superseded, contradicted by newer progress, or belongs to a Topic marked `[archived]`. Never blindly copy stale bullets forward.\n"
+        + "  * Do NOT repeat permanent user rules (those live in WORKSPACE_MEMORY.md).\n"
+        + "- `## Digest` must be a concise factual summary (3-8 bullet lines) of concrete outcomes, decisions, merged changes, and state transitions in this segment.\n"
         + "- Do not invoke any tools.\n\n"
         + "=== PREVIOUS LONG-TERM ROUTER STATE ===\n"
         + prevSection + "\n\n"
+        + topicsBlock
         + "=== NEW TRANSCRIPT SEGMENT (#" + intToStr(fromSeq) + "..#" + intToStr(toSeq) + ") ===\n"
         + transcriptSlice + "\n"
 }
+
+/// Backward-compatible single-turn digest prompt builder without an external Topics reference block.
+pub def buildDigestPrompt(
+    prevWarmState: String,
+    transcriptSlice: String,
+    generation: Int,
+    fromSeq: Int,
+    toSeq: Int
+): String =
+    buildDigestPromptWithContext(prevWarmState, transcriptSlice, "", generation, fromSeq, toSeq)
 
 /// Parse the digest model's Markdown response into `(nextWarmState, generationSummary)`.
 /// Falls back gracefully if headings are omitted (keeps `prevWarmState` and uses trimmed output as summary).
@@ -248,15 +394,17 @@ pub def defaultDigestModelRunner(
     } else {
         let sid = normalizeSpaceId(spaceId);
         let effCfg = resolveDigestConfigForSpace(cfg, hub, sid, nowMs());
+        let topicsRef = buildDigestTopicsReference(listTopicsForSpace(effCfg.dataDir, sid, true));
+        let prompt = buildDigestPromptWithContext(
+            prevWarmState, transcriptSlice, topicsRef, generation, fromSeq, toSeq
+        );
         match cliEngineForProvider(effCfg.providerKind) {
             Some(_) -> {
-                let prompt = buildDigestPrompt(prevWarmState, transcriptSlice, generation, fromSeq, toSeq);
                 let raw = cliDigestTextWithHub(effCfg, hub, sid, prompt, 120000)?;
                 let (warm, sum) = parseDigestModelOutput(raw, prevWarmState);
                 if (sum == "") Err("digest model returned empty summary") else Ok((warm, sum))
             },
             None -> {
-                let prompt = buildDigestPrompt(prevWarmState, transcriptSlice, generation, fromSeq, toSeq);
                 let msg = plainEntry(1, nowMs(), generation, RoleUser, prompt, "", "");
                 let outcome = callModelWithHubSessionWithPolicy(
                     effCfg, hub, "handover-digest:" + sid,
@@ -277,11 +425,21 @@ pub def defaultDigestModelRunner(
     }
 
 // ---------------------------------------------------------------------------
-// Per-Space Single-Flight Async Coordinator (Actor-owned `DigestFlight` Map)
+// Per-Space Single-Flight Async Coordinator + Bounded Pre-Freeze Waiter
 // ---------------------------------------------------------------------------
+
+/// Result of a bounded synchronous wait for an in-flight or newly scheduled handover digest.
+pub data DigestWaitOutcome {
+    DigestWaitAlreadyFresh,
+    DigestWaitFresh,
+    DigestWaitFailed,
+    DigestWaitTimedOut,
+} : Eq
 
 data DigestCoordState {
     flights: Map String DigestFlight,
+    waiters: Map String (List (Int, Chan Bool)),
+    nextWaiterId: Cell Int,
 }
 
 def digestCoordBox: MVar (Option (Actor DigestCoordState)) = mvarNew(None)
@@ -294,7 +452,11 @@ def getDigestCoordActor(): Actor DigestCoordState = {
             a
         },
         None -> {
-            let a = actorSpawn(() -> DigestCoordState { flights: mapNew() });
+            let a = actorSpawn(() -> DigestCoordState {
+                flights: mapNew(),
+                waiters: mapNew(),
+                nextWaiterId: cell 0,
+            });
             mvarPut(digestCoordBox, Some(a));
             a
         },
@@ -303,6 +465,82 @@ def getDigestCoordActor(): Actor DigestCoordState = {
 
 def digestCoordKey(dataDir: String, spaceId: String): String =
     dataDir + "::" + normalizeSpaceId(spaceId)
+
+def notifyKeyWaiters(st: DigestCoordState, key: String): Void =
+    match mapGet(st.waiters, key) {
+        None -> (),
+        Some(ws) -> forEach(ws, (pair: (Int, Chan Bool)) -> {
+            let (_, ch) = pair;
+            let _ = chanSend(ch, true);
+            ()
+        }),
+    }
+
+def removeKeyWaiter(st: DigestCoordState, key: String, wid: Int): Void =
+    match mapGet(st.waiters, key) {
+        None -> (),
+        Some(ws) -> {
+            let kept = filter(ws, (pair: (Int, Chan Bool)) -> {
+                let (id, _) = pair;
+                id != wid
+            });
+            mapInsert(st.waiters, key, kept)
+        },
+    }
+
+def spawnDigestWorkerLoop(
+    coord: Actor DigestCoordState,
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    sid: String,
+    key: String,
+    startGen: Int,
+    startTo: Int,
+    runner: DigestRunner
+): Void = {
+    let _ = spawn(() -> {
+        let keepGoing = cell true;
+        let curGen = cell startGen;
+        let curTo = cell startTo;
+        while (@keepGoing) {
+            match runDigestIteration(cfg, hub, sid, @curGen, @curTo, nowMs(), runner) {
+                Ok(_) -> {
+                    let latestDoc = loadHandoverDoc(cfg.dataDir, sid);
+                    let (cont, nextG, nextT) = actorAsk(coord, (st: DigestCoordState) -> {
+                        let curF = match mapGet(st.flights, key) { Some(f) -> f, None -> DigestIdle };
+                        let (nextF, _nextProc, shouldCont) = flightFinishOk(curF, latestDoc.processedThrough);
+                        mapInsert(st.flights, key, nextF);
+                        notifyKeyWaiters(st, key);
+                        match nextF {
+                            DigestRunning { activeFrom: _, activeTo, activeGen } if (shouldCont) ->
+                                (true, activeGen, activeTo),
+                            _ -> (false, 0, 0),
+                        }
+                    });
+                    if (cont) {
+                        curGen <- nextG;
+                        curTo <- nextT
+                    } else {
+                        keepGoing <- false
+                    }
+                },
+                Err(e) -> {
+                    eprintLn("[handover-digest] space=" + sid + " gen=" + intToStr(@curGen) + " to=" + intToStr(@curTo) + " failed: " + e);
+                    let latestDoc = loadHandoverDoc(cfg.dataDir, sid);
+                    let _ = actorAsk(coord, (st: DigestCoordState) -> {
+                        let curF = match mapGet(st.flights, key) { Some(f) -> f, None -> DigestIdle };
+                        let (nextF, _keepProc) = flightFinishErr(curF, latestDoc.processedThrough);
+                        mapInsert(st.flights, key, nextF);
+                        notifyKeyWaiters(st, key);
+                        ()
+                    });
+                    keepGoing <- false
+                },
+            }
+        }
+    });
+    ()
+}
 
 def runDigestIteration(
     cfg: LoomConfig,
@@ -386,44 +624,7 @@ pub def schedulePostHandoverDigestWithRunner(
     if (!shouldSpawn) {
         false
     } else {
-        let _ = spawn(() -> {
-            let keepGoing = cell true;
-            let curGen = cell startGen;
-            let curTo = cell startTo;
-            while (@keepGoing) {
-                match runDigestIteration(cfg, hub, sid, @curGen, @curTo, nowMs(), runner) {
-                    Ok(_) -> {
-                        let latestDoc = loadHandoverDoc(cfg.dataDir, sid);
-                        let (cont, nextG, nextT) = actorAsk(coord, (st: DigestCoordState) -> {
-                            let curF = match mapGet(st.flights, key) { Some(f) -> f, None -> DigestIdle };
-                            let (nextF, _nextProc, shouldCont) = flightFinishOk(curF, latestDoc.processedThrough);
-                            mapInsert(st.flights, key, nextF);
-                            match nextF {
-                                DigestRunning { activeFrom: _, activeTo, activeGen } if (shouldCont) ->
-                                    (true, activeGen, activeTo),
-                                _ -> (false, 0, 0),
-                            }
-                        });
-                        if (cont) {
-                            curGen <- nextG;
-                            curTo <- nextT
-                        } else {
-                            keepGoing <- false
-                        }
-                    },
-                    Err(e) -> {
-                        eprintLn("[handover-digest] space=" + sid + " gen=" + intToStr(@curGen) + " to=" + intToStr(@curTo) + " failed: " + e);
-                        let _ = actorAsk(coord, (st: DigestCoordState) -> {
-                            let curF = match mapGet(st.flights, key) { Some(f) -> f, None -> DigestIdle };
-                            let (nextF, _keepProc) = flightFinishErr(curF, doc0.processedThrough);
-                            mapInsert(st.flights, key, nextF);
-                            ()
-                        });
-                        keepGoing <- false
-                    },
-                }
-            }
-        });
+        spawnDigestWorkerLoop(coord, cfg, hub, sid, key, startGen, startTo, runner);
         true
     }
 }
@@ -437,3 +638,154 @@ pub def schedulePostHandoverDigest(
     compactedThrough: Int
 ): Bool =
     schedulePostHandoverDigestWithRunner(cfg, hub, spaceId, generation, compactedThrough, defaultDigestModelRunner)
+
+/// Trigger or join the single-flight post-handover digest covering `compactedThrough` and wait
+/// synchronously up to `waitTimeoutMs` for completion.
+/// - Returns `DigestWaitAlreadyFresh` immediately if `HANDOVER.md` already covers `compactedThrough`.
+/// - Returns `DigestWaitFresh` as soon as `processedThrough >= compactedThrough`.
+/// - Returns `DigestWaitFailed` immediately when the digest errors (never wastes the remaining timeout).
+/// - Returns `DigestWaitTimedOut` if `waitTimeoutMs` elapses (or the turn is aborted), leaving the
+///   background single-flight worker running cleanly to completion.
+pub def scheduleAndWaitHandoverDigestWithRunner(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    generation: Int,
+    compactedThrough: Int,
+    waitTimeoutMs: Int,
+    runner: DigestRunner
+): DigestWaitOutcome = {
+    let sid = normalizeSpaceId(spaceId);
+    let doc0 = loadHandoverDoc(cfg.dataDir, sid);
+    if (compactedThrough <= 0 || doc0.processedThrough >= compactedThrough) {
+        DigestWaitAlreadyFresh
+    } else {
+        let key = digestCoordKey(cfg.dataDir, sid);
+        let coord = getDigestCoordActor();
+        let wakeCh: Chan Bool = chanUnbounded();
+        let (shouldSpawn, needWait, wid, startGen, startTo) = actorAsk(coord, (st: DigestCoordState) -> {
+            let cur = match mapGet(st.flights, key) { Some(f) -> f, None -> DigestIdle };
+            let (next, spawnNow) = flightSchedule(cur, doc0.processedThrough, compactedThrough, generation);
+            mapInsert(st.flights, key, next);
+            let runningNow = flightIsRunning(next);
+            let register = runningNow && waitTimeoutMs > 0;
+            let assignedId = if (register) {
+                let id = @(st.nextWaiterId) + 1;
+                st.nextWaiterId <- id;
+                let prevWs = match mapGet(st.waiters, key) { Some(ws) -> ws, None -> Nil };
+                mapInsert(st.waiters, key, Cons((id, wakeCh), prevWs));
+                id
+            } else {
+                0
+            };
+            let (g, t) = match next {
+                DigestRunning { activeFrom: _, activeTo, activeGen } -> (activeGen, activeTo),
+                _ -> (generation, compactedThrough),
+            };
+            (spawnNow, register, assignedId, g, t)
+        });
+        if (shouldSpawn) {
+            spawnDigestWorkerLoop(coord, cfg, hub, sid, key, startGen, startTo, runner)
+        };
+        if (!needWait) {
+            let afterDoc = loadHandoverDoc(cfg.dataDir, sid);
+            if (afterDoc.processedThrough >= compactedThrough) DigestWaitAlreadyFresh else DigestWaitTimedOut
+        } else {
+            let deadlineMono = monotonicMs() + waitTimeoutMs;
+            let waiting = cell true;
+            let outcome = cell DigestWaitTimedOut;
+            while (@waiting) {
+                let curDoc = loadHandoverDoc(cfg.dataDir, sid);
+                let running = isHandoverDigestRunning(cfg.dataDir, sid);
+                if (!digestShouldContinueWait(curDoc.processedThrough, compactedThrough, running)) {
+                    outcome <- if (curDoc.processedThrough >= compactedThrough) DigestWaitFresh else DigestWaitFailed;
+                    waiting <- false
+                } else if (isSpaceRouterAborted(hub, sid) || monotonicMs() >= deadlineMono) {
+                    outcome <- DigestWaitTimedOut;
+                    waiting <- false
+                } else {
+                    match chanTryRecv(wakeCh) {
+                        Some(_) -> {
+                            // Drain any coalesced wake signals and immediately re-check state.
+                            let draining = cell true;
+                            while (@draining) {
+                                match chanTryRecv(wakeCh) {
+                                    Some(_) -> (),
+                                    None -> draining <- false,
+                                }
+                            }
+                        },
+                        None -> sleepMs(15),
+                    }
+                }
+            };
+            let _ = actorAsk(coord, (st: DigestCoordState) -> {
+                removeKeyWaiter(st, key, wid);
+                ()
+            });
+            @outcome
+        }
+    }
+}
+
+/// Load the immutable generation-pinned handover snapshot for `generation`, or — when entering a new
+/// generation whose snapshot is not yet frozen — first wait (up to `waitTimeoutMs`) for the
+/// single-flight digest covering `compactedThrough` before freezing `HANDOVER.md` for `generation`.
+///
+/// Invariants:
+/// - Within the same generation (`snapGen == generation`), returns the frozen snapshot verbatim with
+///   zero I/O wait so prompt cache prefixes never drift mid-generation.
+/// - On a new generation with undigested history (`processedThrough < compactedThrough`), joins or
+///   triggers the single-flight digest, waits up to `waitTimeoutMs`, and freezes the fresh `HANDOVER.md`.
+/// - On timeout or digest failure, degrades gracefully by freezing the existing `HANDOVER.md` while
+///   leaving any in-flight background worker undisturbed to finish asynchronously.
+pub def loadOrFreezeFreshHandoverSnapshotWithRunner(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    generation: Int,
+    compactedThrough: Int,
+    waitTimeoutMs: Int,
+    runner: DigestRunner
+): String = {
+    let sid = normalizeSpaceId(spaceId);
+    let snapGen = readHandoverSnapshotGen(cfg.dataDir, sid);
+    if (!shouldFreezeSnapshot(snapGen, generation)) {
+        loadOrFreezeHandoverSnapshot(cfg.dataDir, sid, generation)
+    } else {
+        let doc0 = loadHandoverDoc(cfg.dataDir, sid);
+        if (shouldWaitDigestBeforeFreeze(snapGen, generation, doc0.processedThrough, compactedThrough, waitTimeoutMs)) {
+            setSpaceRouterStatus(hub, sid, "Updating handover digest…");
+            let _ = scheduleAndWaitHandoverDigestWithRunner(
+                cfg, hub, sid, generation, compactedThrough, waitTimeoutMs, runner
+            );
+            setSpaceRouterStatus(hub, sid, "Thinking…")
+        } else if (compactedThrough > 0 && doc0.processedThrough < compactedThrough) {
+            let _ = schedulePostHandoverDigestWithRunner(cfg, hub, sid, generation, compactedThrough, runner);
+            ()
+        };
+        match freezeHandoverSnapshotForGen(cfg.dataDir, sid, generation) {
+            Ok(body) -> body,
+            Err(_) -> renderHandoverSnapshotBody(loadHandoverDoc(cfg.dataDir, sid)),
+        }
+    }
+}
+
+/// Production entry point: load or freeze a fresh handover snapshot using `cfg.handoverDigestWaitMs`
+/// (default 12s) and `defaultDigestModelRunner`.
+pub def loadOrFreezeFreshHandoverSnapshot(
+    cfg: LoomConfig,
+    hub: RuntimeHub,
+    spaceId: String,
+    generation: Int,
+    compactedThrough: Int
+): String =
+    loadOrFreezeFreshHandoverSnapshotWithRunner(
+        cfg,
+        hub,
+        spaceId,
+        generation,
+        compactedThrough,
+        resolveHandoverDigestWaitMs(cfg.handoverDigestWaitMs),
+        defaultDigestModelRunner
+    )
