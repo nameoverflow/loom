@@ -37,7 +37,11 @@
    - No `Mk*` constructor prefixes (use same-name shorthand `data Foo { ... }`).
    - Use `cell`/`@`/`<-` (never deprecated `cellNew`/`cellGet`/`cellSet`).
    - Never hand-edit auto-generated `src/ui_assets.sdr` or `src/builtin_skill_assets.sdr`.
-8. **Agent Migrations Ledger (`src/agent_migrations.sdr`)**:
+8. **Isolated `HOME` Anti-Blacklist Pass-Through & Worker Anti-Popup Guard**:
+   - `src/isolated_home_kernel.sdr` + `ensureIsolatedHomeHostLinks` (`src/accounts.sdr`) is the single source of truth for isolated-`HOME` backends (`agy`, `opencode`, `dsh`): AI CLI directories (`.gemini`, `.codex`, `.claude`, `.claude.json`, `.pi`, `.opencode`, `.dsh`, `.grok`, `.agents`, `.config/{opencode,claude,codex,gemini,agy,pi,dsh,grok,...}`, `account.json`) stay strictly isolated per account, while non-AI `$REAL_HOME/.config/*`, macOS `Library/Preferences/.wrangler` + `Library/Keychains`, and common top-level dev credentials (`.ssh`, `.gitconfig`, `.aws`, `.docker`, `.kube`, `.npmrc`, `.cargo`, `.gh`, etc.) are idempotently symlinked without touching existing AI dirs, real files, live symlinks, or `Library/{Caches,Application Support}`.
+   - Unattended CLI Workers automatically receive non-invasive anti-popup env defaults (`WRANGLER_SEND_METRICS=false`, `NO_OPEN=1`, `BROWSER=/usr/bin/false`, honoring explicit `acc.env` overrides and without injecting `CI=true`).
+   - Cloudflare Workers (`app.loomd.dev` / `signal.loomd.dev`) deploy exclusively via GitHub Actions (`.github/workflows/deploy-workers.yml`) on push to `main`; never run unauthenticated local `wrangler login` or `wrangler deploy`.
+9. **Agent Migrations Ledger (`src/agent_migrations.sdr`)**:
    - Whenever you modify any Router- or Worker-visible MCP tool, parameter, or core behavioral rule, append a new monotonically numbered entry (1–2 concise sentences, scoped `MigrationRouter` / `MigrationWorker` / `MigrationBoth`, never reusing or reordering IDs) to `agentMigrations()` in `src/agent_migrations.sdr` so already-running `--resume` sessions receive a one-shot delta notification without invalidating prompt caches.
 
 ## Concurrent Worktree & Main Merge Workflow
@@ -112,8 +116,10 @@ MACOSX_DEPLOYMENT_TARGET=14.0 python3 scripts/embed_ui.py --build
 # unstamped index.html over build/web or mix static files from separate builds.
 # app.loomd.dev (cf-shell) and signal.loomd.dev (cf-signal) auto-deploy via
 # .github/workflows/deploy-workers.yml on push to main (requires repo secrets
-# CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID). loomd.dev is served by
-# GitHub Pages (.github/workflows/pages.yml), not cf-site.
+# CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID). NEVER run unauthenticated
+# local `wrangler login` or `wrangler deploy` from Workers (which triggers
+# browser OAuth popups); push to main and let `deploy-workers.yml` deploy.
+# loomd.dev is served by GitHub Pages (.github/workflows/pages.yml), not cf-site.
 
 # After pushing UI, iOS or Carafe updates to main and hot-reloading the WebUI
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl list devices
