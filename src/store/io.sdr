@@ -4,17 +4,18 @@
 /// - Artifact spill for oversized tool outputs & daemon notification log
 
 use std.codec.{Value, VArr, VObj, VStr}
-use std.conc.{MVar, mvarNew, mvarPut, mvarTake}
-use std.control.{findMap, any, filter, map}
+use std.conc.{Actor, MVar, actorAsk, actorSpawn, mvarNew, mvarPut, mvarTake}
+use std.control.{findMap, forEach, any, filter, map}
 use std.list.listRev
+use std.map.{Map, mapEntries, mapGet, mapInsert, mapNew, mapRemove}
 use std.path.{pathJoin}
-use std.str.{intToStr, strSplitChar, strTrim}
-use sys.fs.{fileExists, fileSize, isDir, mkdirAll, mmapByteAt, mmapLen, readFile, withMmap, writeFileAtomic}
+use std.str.{intToStr, strEndsWith, strSplitChar, strTrim}
+use sys.fs.{fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, mmapByteAt, mmapLen, readDir, readFile, withMmap, writeFileAtomic}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify, stringifyPretty as jsonStringifyPretty}
 use codec.{fromVal, toVal}
 pub use loom_wire.{valBool, valField, valFloat, valInt, valStr, valStrList}
 use types.{NoticeRecord}
-use util.{listFilterMap, takeFirstN, utf8SafeCut}
+use util.{listFilterMap, listFilterSafe, listMapSafe, takeFirstN, utf8SafeCut}
 use vault.redact.{redactActiveSecrets}
 
 extern "sdr_sys_fopen" def c_io_fopen(path: String, mode: String): Option Ptr
@@ -201,6 +202,140 @@ pub def loadJsonArrayFile(path: String, decodeItem: (Value) -> Option a): List a
 pub def saveJsonPrettyFile(dataDir: String, path: String, v: Value): Result Void String = {
     let _ = ensureLayout(dataDir)?;
     writeFileAtomic(path, jsonStringifyPretty(v) + "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Incremental JSON Directory Cache (`tasks/`, `jobs/`, `topics/`)
+// ---------------------------------------------------------------------------
+
+pub data CachedJsonDir a {
+    dirMtimeMs: Cell Int,
+    files: Map String (Int, Int, a),
+    listCache: Cell (Option (List a)),
+}
+
+pub def dirMtimeOrNeg(dir: String): Int =
+    if (!fileExists(dir)) (-1)
+    else match fileMtimeMs(dir) { Ok(m) -> m, Err(_) -> 0 }
+
+pub def getOrSpawnJsonDirCacheActor(box: MVar (Option (Actor (Map String (CachedJsonDir a))))): Actor (Map String (CachedJsonDir a)) = {
+    let cur = mvarTake(box);
+    match cur {
+        Some(a) -> {
+            mvarPut(box, Some(a));
+            a
+        },
+        None -> {
+            let a = actorSpawn(() -> mapNew());
+            mvarPut(box, Some(a));
+            a
+        },
+    }
+}
+
+/// Incrementally load & cache all `*.json` records under `dir` keyed by `(fileSize, fileMtimeMs)`
+/// with a fast directory-mtime check on hot hits.
+pub def loadJsonDirIncremental(
+    dir: String,
+    actor: Actor (Map String (CachedJsonDir a)),
+    decode: (Value) -> Option a,
+    finalizeList: (List a) -> List a
+): List a = {
+    let dMt = dirMtimeOrNeg(dir);
+    if (dMt < 0) {
+        let _ = actorAsk(actor, (dirs: Map String (CachedJsonDir a)) -> { let _ = mapRemove(dirs, dir); () });
+        Nil
+    } else {
+        let hitState = actorAsk(actor, (dirs: Map String (CachedJsonDir a)) -> match mapGet(dirs, dir) {
+            Some(cd) if (@(cd.dirMtimeMs) == dMt) -> match @(cd.listCache) {
+                Some(xs) -> (true, Some(xs), Nil),
+                None -> {
+                    let acc: Cell (List a) = cell Nil;
+                    forEach(mapEntries(cd.files), (pair: (String, (Int, Int, a))) -> match pair {
+                        (_, (_, _, item)) -> acc <- Cons(item, @acc),
+                    });
+                    (true, None, @acc)
+                },
+            },
+            _ -> (false, None, Nil),
+        });
+        match hitState {
+            (true, Some(xs), _) -> xs,
+            (true, None, rawItems) -> {
+                let xs = finalizeList(rawItems);
+                let _ = actorAsk(actor, (dirs: Map String (CachedJsonDir a)) -> match mapGet(dirs, dir) {
+                    Some(cd) if (@(cd.dirMtimeMs) == dMt) -> cd.listCache <- Some(xs),
+                    _ -> (),
+                });
+                xs
+            },
+            _ -> match readDir(dir) {
+                Err(_) -> Nil,
+                Ok(names) -> {
+                    let jsonNames = listFilterSafe(names, (name: String) -> strEndsWith(name, ".json"));
+                    let stamps = listMapSafe(jsonNames, (name: String) -> {
+                        let p = pathJoin(dir, name);
+                        let sz = match fileSize(p) { Some(n) -> n, None -> -1 };
+                        let mt = match fileMtimeMs(p) { Ok(m) -> m, Err(_) -> 0 };
+                        (name, sz, mt)
+                    });
+                    let toRead = actorAsk(actor, (dirs: Map String (CachedJsonDir a)) -> match mapGet(dirs, dir) {
+                        None -> stamps,
+                        Some(cd) -> listFilterSafe(stamps, (tri: (String, Int, Int)) -> match tri {
+                            (nm, sz, mt) -> match mapGet(cd.files, nm) {
+                                Some((csz, cmt, _)) if (csz == sz && cmt == mt) -> false,
+                                _ -> true,
+                            },
+                        }),
+                    });
+                    let decoded = listFilterMap(toRead, (tri: (String, Int, Int)) -> match tri {
+                        (nm, sz, mt) -> match readFile(pathJoin(dir, nm)) {
+                            Ok(raw) -> match jsonParse(raw) {
+                                Ok(v) -> match decode(v) {
+                                    Some(item) -> Some((nm, sz, mt, item)),
+                                    None -> None,
+                                },
+                                Err(_) -> None,
+                            },
+                            Err(_) -> None,
+                        },
+                    });
+                    let rawItems = actorAsk(actor, (dirs: Map String (CachedJsonDir a)) -> {
+                        let existingMap = match mapGet(dirs, dir) {
+                            Some(cd) -> cd.files,
+                            None -> mapNew(),
+                        };
+                        let nextFiles: Map String (Int, Int, a) = mapNew();
+                        forEach(stamps, (tri: (String, Int, Int)) -> match tri {
+                            (nm, sz, mt) -> match mapGet(existingMap, nm) {
+                                Some((csz, cmt, item)) if (csz == sz && cmt == mt) -> mapInsert(nextFiles, nm, (csz, cmt, item)),
+                                _ -> (),
+                            },
+                        });
+                        forEach(decoded, (quad: (String, Int, Int, a)) -> match quad {
+                            (nm, sz, mt, item) -> mapInsert(nextFiles, nm, (sz, mt, item)),
+                        });
+                        let acc: Cell (List a) = cell Nil;
+                        forEach(mapEntries(nextFiles), (pair: (String, (Int, Int, a))) -> match pair {
+                            (_, (_, _, item)) -> acc <- Cons(item, @acc),
+                        });
+                        mapInsert(dirs, dir, CachedJsonDir {
+                            dirMtimeMs: cell dMt,
+                            files: nextFiles,
+                            listCache: cell None,
+                        });
+                        @acc
+                    });
+                    let xs = finalizeList(rawItems);
+                    let _ = actorAsk(actor, (dirs: Map String (CachedJsonDir a)) -> match mapGet(dirs, dir) {
+                        Some(cd) if (@(cd.dirMtimeMs) == dMt) -> cd.listCache <- Some(xs),
+                        _ -> (),
+                    });
+                    xs
+                },
+            },
+        }
+    }
 }
 
 

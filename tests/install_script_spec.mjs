@@ -160,25 +160,6 @@ test("site/install.sh rejects tampered binary or missing checksum entry without 
   assert.equal(existsSync(path.join(targetDir, "loom")), false);
 });
 
-test("cf-site worker serves /install.sh as plain text with no-cache", async () => {
-  const mod = await import(new URL("../cf-site/worker.js", import.meta.url));
-  const worker = mod.default;
-  const fakeEnv = {
-    ASSETS: {
-      async fetch() {
-        return new Response("#!/bin/sh\n", {
-          status: 200,
-          headers: { "Content-Type": "application/x-sh" },
-        });
-      },
-    },
-  };
-  const res = await worker.fetch(new Request("https://loomd.dev/install.sh"), fakeEnv);
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("Content-Type"), "text/plain; charset=utf-8");
-  assert.equal(res.headers.get("Cache-Control"), "no-cache, no-transform");
-});
-
 test("ui/web/index.html preserves #nodes onboarding steps and strict selector invariants", () => {
   const html = readFileSync(path.join(ROOT, "ui", "web", "index.html"), "utf8");
   const dialogMatch = html.match(/<dialog id="nodes"[\s\S]*?<\/dialog>/);

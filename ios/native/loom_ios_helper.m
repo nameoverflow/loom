@@ -936,29 +936,30 @@ static pthread_mutex_t g_sse_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSNumber *, LoomNativeSseStream *> *g_sse_streams = nil;
 static int64_t g_next_sse_handle = 1;
 
-int64_t loom_ios_sse_open(const char *url_c, const char *headers_json_c) {
-    if (!url_c || url_c[0] == '\0') {
-        return 0;
+static int64_t loom_register_sse_stream(LoomNativeSseStream *st) {
+    if (!st) return 0;
+    pthread_mutex_lock(&g_sse_mu);
+    if (!g_sse_streams) {
+        g_sse_streams = [[NSMutableDictionary alloc] init];
     }
+    int64_t h = g_next_sse_handle++;
+    if (g_next_sse_handle <= 0) g_next_sse_handle = 1;
+    g_sse_streams[@(h)] = st;
+    pthread_mutex_unlock(&g_sse_mu);
+    return h;
+}
+
+static NSURL *loom_parse_utf8_url(const char *url_c) {
+    if (!url_c || url_c[0] == '\0') return nil;
+    NSString *uStr = [NSString stringWithUTF8String:url_c];
+    return uStr ? [NSURL URLWithString:uStr] : nil;
+}
+
+int64_t loom_ios_sse_open(const char *url_c, const char *headers_json_c) {
     @autoreleasepool {
-        NSString *uStr = [NSString stringWithUTF8String:url_c];
-        NSURL *u = uStr ? [NSURL URLWithString:uStr] : nil;
-        if (!u) {
-            return 0;
-        }
-        LoomNativeSseStream *st = [[LoomNativeSseStream alloc] initWithUrl:u headersJson:headers_json_c];
-        if (!st) {
-            return 0;
-        }
-        pthread_mutex_lock(&g_sse_mu);
-        if (!g_sse_streams) {
-            g_sse_streams = [[NSMutableDictionary alloc] init];
-        }
-        int64_t h = g_next_sse_handle++;
-        if (g_next_sse_handle <= 0) g_next_sse_handle = 1;
-        g_sse_streams[@(h)] = st;
-        pthread_mutex_unlock(&g_sse_mu);
-        return h;
+        NSURL *u = loom_parse_utf8_url(url_c);
+        if (!u) return 0;
+        return loom_register_sse_stream([[LoomNativeSseStream alloc] initWithUrl:u headersJson:headers_json_c]);
     }
 }
 
@@ -969,38 +970,20 @@ int64_t loom_ios_stream_open(
     const uint8_t *body_buf,
     int32_t body_len
 ) {
-    if (!url_c || url_c[0] == '\0') {
-        return 0;
-    }
     @autoreleasepool {
-        NSString *uStr = [NSString stringWithUTF8String:url_c];
-        NSURL *u = uStr ? [NSURL URLWithString:uStr] : nil;
-        if (!u) {
-            return 0;
-        }
+        NSURL *u = loom_parse_utf8_url(url_c);
+        if (!u) return 0;
         NSString *mStr = (method_c && method_c[0] != '\0')
             ? [NSString stringWithUTF8String:method_c]
             : @"POST";
         NSData *bodyData = (body_buf && body_len > 0)
             ? [NSData dataWithBytes:body_buf length:(NSUInteger)body_len]
             : nil;
-        LoomNativeSseStream *st = [[LoomNativeSseStream alloc] initWithMethod:mStr
-                                                                          url:u
-                                                                  headersJson:headers_json_c
-                                                                     bodyData:bodyData
-                                                                        isSse:NO];
-        if (!st) {
-            return 0;
-        }
-        pthread_mutex_lock(&g_sse_mu);
-        if (!g_sse_streams) {
-            g_sse_streams = [[NSMutableDictionary alloc] init];
-        }
-        int64_t h = g_next_sse_handle++;
-        if (g_next_sse_handle <= 0) g_next_sse_handle = 1;
-        g_sse_streams[@(h)] = st;
-        pthread_mutex_unlock(&g_sse_mu);
-        return h;
+        return loom_register_sse_stream([[LoomNativeSseStream alloc] initWithMethod:mStr
+                                                                              url:u
+                                                                      headersJson:headers_json_c
+                                                                         bodyData:bodyData
+                                                                            isSse:NO]);
     }
 }
 
@@ -2083,15 +2066,6 @@ int32_t loom_ios_cf_auth_present_v2(
 #endif
 }
 
-int32_t loom_ios_cf_auth_present(
-    const char *api_base_c,
-    const char *login_url_c,
-    uint8_t **out_buf,
-    int32_t *out_len
-) {
-    return loom_ios_cf_auth_present_v2(api_base_c, login_url_c, NULL, NULL, out_buf, out_len);
-}
-
 // ---------------------------------------------------------------------------
 // 6. Thread-Safe Network.framework Path Monitor (`loom_net_monitor_*`)
 // ---------------------------------------------------------------------------
@@ -2866,6 +2840,21 @@ int32_t loom_device_delete(const char *account) {
 - (void)abortAndClose;
 @end
 
+static NSURLSession *loom_ephemeral_ws_session(
+    id<NSURLSessionDelegate> delegate,
+    NSTimeInterval reqTimeout,
+    NSTimeInterval resTimeout
+) {
+    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.HTTPCookieStorage = nil;
+    cfg.HTTPShouldSetCookies = NO;
+    cfg.URLCredentialStorage = nil;
+    cfg.URLCache = nil;
+    cfg.timeoutIntervalForRequest = reqTimeout;
+    cfg.timeoutIntervalForResource = resTimeout;
+    return [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
+}
+
 @implementation LoomRendezvous
 
 - (instancetype)initWithUrl:(NSURL *)url {
@@ -2873,14 +2862,7 @@ int32_t loom_device_delete(const char *account) {
     if (!self) return nil;
     pthread_mutex_init(&_mu, NULL);
     pthread_cond_init(&_cond, NULL);
-    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    cfg.HTTPCookieStorage = nil;
-    cfg.HTTPShouldSetCookies = NO;
-    cfg.URLCredentialStorage = nil;
-    cfg.URLCache = nil;
-    cfg.timeoutIntervalForRequest = 6;
-    cfg.timeoutIntervalForResource = 10;
-    _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    _session = loom_ephemeral_ws_session(self, 6, 10);
     _socket = [_session webSocketTaskWithURL:url];
     _socket.maximumMessageSize = 32768;
     [_socket resume];
@@ -3123,14 +3105,7 @@ void loom_rendezvous_close(int64_t handle) {
     _url = url;
     _lastCloseCode = NSURLSessionWebSocketCloseCodeInvalid;
     _rxQueue = [[NSMutableArray alloc] init];
-    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    cfg.HTTPCookieStorage = nil;
-    cfg.HTTPShouldSetCookies = NO;
-    cfg.URLCredentialStorage = nil;
-    cfg.URLCache = nil;
-    cfg.timeoutIntervalForRequest = 15;
-    cfg.timeoutIntervalForResource = 0;
-    _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    _session = loom_ephemeral_ws_session(self, 15, 0);
     _socket = [_session webSocketTaskWithURL:url];
     _socket.maximumMessageSize = 131072;
     [_socket resume];
@@ -3465,10 +3440,6 @@ int64_t loom_relay_ws_open_ex(const char *raw_url, int32_t timeout_ms, uint8_t *
         pthread_mutex_unlock(&g_relay_ws_mu);
         return h;
     }
-}
-
-int64_t loom_relay_ws_open(const char *raw_url, int32_t timeout_ms) {
-    return loom_relay_ws_open_ex(raw_url, timeout_ms, NULL, NULL);
 }
 
 int32_t loom_relay_ws_send(int64_t handle, int32_t is_binary, const uint8_t *buf, int32_t len) {
@@ -4167,6 +4138,41 @@ static NSMutableArray<LoomMacVideoWindowController *> *g_mac_video_controllers =
 @end
 #endif
 
+static void loom_run_on_main_sync(void (^block)(void)) {
+    if (NSThread.isMainThread) {
+        block();
+    } else {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            block();
+            dispatch_semaphore_signal(sem);
+        });
+        (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+    }
+}
+
+static NSURL *loom_prepare_local_file_url(
+    const char *file_path_c,
+    const char *cleanup_dir_c,
+    NSString **outCleanupDir
+) {
+    NSString *cleanupDir = (cleanup_dir_c && cleanup_dir_c[0] != '\0')
+        ? [NSString stringWithUTF8String:cleanup_dir_c]
+        : @"";
+    if (outCleanupDir) *outCleanupDir = cleanupDir;
+    if (!file_path_c || file_path_c[0] == '\0') {
+        if (cleanupDir.length > 0) [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
+        return nil;
+    }
+    NSString *path = [NSString stringWithUTF8String:file_path_c];
+    BOOL isDir = NO;
+    if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+        if (cleanupDir.length > 0) [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
+        return nil;
+    }
+    return [NSURL fileURLWithPath:path isDirectory:NO];
+}
+
 int32_t loom_ios_play_video(
     const char *file_path_c,
     const char *title_c,
@@ -4177,23 +4183,13 @@ int32_t loom_ios_play_video(
     if (out_err) *out_err = NULL;
     if (out_err_len) *out_err_len = 0;
     @autoreleasepool {
-        if (!file_path_c || file_path_c[0] == '\0') {
+        NSString *cleanupDir = @"";
+        NSURL *fileURL = loom_prepare_local_file_url(file_path_c, cleanup_dir_c, &cleanupDir);
+        if (!fileURL) {
             loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
             return -1;
         }
-        NSString *path = [NSString stringWithUTF8String:file_path_c];
         NSString *title = (title_c && title_c[0] != '\0') ? [NSString stringWithUTF8String:title_c] : @"Video";
-        NSString *cleanupDir = (cleanup_dir_c && cleanup_dir_c[0] != '\0') ? [NSString stringWithUTF8String:cleanup_dir_c] : @"";
-        BOOL isDir = NO;
-        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
-            if (cleanupDir.length > 0) {
-                [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
-            }
-            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
-            return -1;
-        }
-
-        NSURL *fileURL = [NSURL fileURLWithPath:path isDirectory:NO];
         __block BOOL presented = NO;
 
         void (^presentBlock)(void) = ^{
@@ -4274,16 +4270,7 @@ int32_t loom_ios_play_video(
 #endif
         };
 
-        if (NSThread.isMainThread) {
-            presentBlock();
-        } else {
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                presentBlock();
-                dispatch_semaphore_signal(sem);
-            });
-            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
-        }
+        loom_run_on_main_sync(presentBlock);
 
         if (!presented) {
             loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
@@ -4533,34 +4520,28 @@ int32_t loom_ios_share_file(
 ) {
     if (out_err) *out_err = NULL;
     if (out_err_len) *out_err_len = 0;
-#if TARGET_OS_IPHONE
     @autoreleasepool {
-        if (!file_path_c || file_path_c[0] == '\0') {
+        NSString *cleanupDir = @"";
+#if !TARGET_OS_IPHONE
+        if (!NSApp) {
+            (void)loom_prepare_local_file_url(NULL, cleanup_dir_c, &cleanupDir);
             loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
             return -1;
         }
-        NSString *path = [NSString stringWithUTF8String:file_path_c];
-        NSString *title = (title_c && title_c[0] != '\0') ? [NSString stringWithUTF8String:title_c] : @"";
-        NSString *cleanupDir = (cleanup_dir_c && cleanup_dir_c[0] != '\0') ? [NSString stringWithUTF8String:cleanup_dir_c] : @"";
-        BOOL isDir = NO;
-        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
-            if (cleanupDir.length > 0) {
-                [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
-            }
+#endif
+        NSURL *fileURL = loom_prepare_local_file_url(file_path_c, cleanup_dir_c, &cleanupDir);
+        if (!fileURL) {
             loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
             return -1;
         }
-
-        NSURL *fileURL = [NSURL fileURLWithPath:path isDirectory:NO];
-        LoomShareFileItem *item = [[LoomShareFileItem alloc] initWithFileURL:fileURL title:title];
-
         __block BOOL presented = NO;
+#if TARGET_OS_IPHONE
+        NSString *title = (title_c && title_c[0] != '\0') ? [NSString stringWithUTF8String:title_c] : @"";
+        LoomShareFileItem *item = [[LoomShareFileItem alloc] initWithFileURL:fileURL title:title];
         void (^presentBlock)(void) = ^{
             UIViewController *vc = loom_top_presenting_vc();
             if (!vc) {
-                if (cleanupDir.length > 0) {
-                    [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
-                }
+                if (cleanupDir.length > 0) [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
                 return;
             }
             UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[item]
@@ -4574,71 +4555,25 @@ int32_t loom_ios_share_file(
             }
             NSString *cleanupCopy = (cleanupDir.length > 0) ? [cleanupDir copy] : nil;
             avc.completionWithItemsHandler = ^(UIActivityType activityType, BOOL completed, NSArray *returnedItems, NSError *activityError) {
-                (void)activityType;
-                (void)completed;
-                (void)returnedItems;
-                (void)activityError;
+                (void)activityType; (void)completed; (void)returnedItems; (void)activityError;
                 if (cleanupCopy.length > 0) {
                     dispatch_after(
                         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                        ^{
-                            [[NSFileManager defaultManager] removeItemAtPath:cleanupCopy error:nil];
-                        }
+                        ^{ [[NSFileManager defaultManager] removeItemAtPath:cleanupCopy error:nil]; }
                     );
                 }
             };
             [vc presentViewController:avc animated:YES completion:nil];
             presented = YES;
         };
-
-        if (NSThread.isMainThread) {
-            presentBlock();
-        } else {
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                presentBlock();
-                dispatch_semaphore_signal(sem);
-            });
-            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
-        }
-
-        if (!presented) {
-            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
-            return -1;
-        }
-        return 0;
-    }
 #else
-    @autoreleasepool {
-        if (!NSApp || !file_path_c || file_path_c[0] == '\0') {
-            if (cleanup_dir_c && cleanup_dir_c[0] != '\0') {
-                NSString *cd = [NSString stringWithUTF8String:cleanup_dir_c];
-                if (cd.length > 0) [[NSFileManager defaultManager] removeItemAtPath:cd error:nil];
-            }
-            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
-            return -1;
-        }
-        NSString *path = [NSString stringWithUTF8String:file_path_c];
-        NSString *cleanupDir = (cleanup_dir_c && cleanup_dir_c[0] != '\0') ? [NSString stringWithUTF8String:cleanup_dir_c] : @"";
         (void)title_c;
-        BOOL isDir = NO;
-        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
-            if (cleanupDir.length > 0) {
-                [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
-            }
-            loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
-            return -1;
-        }
-        NSURL *fileURL = [NSURL fileURLWithPath:path isDirectory:NO];
-        __block BOOL presented = NO;
         void (^presentBlock)(void) = ^{
             NSWindow *win = NSApp.keyWindow ?: NSApp.mainWindow ?: NSApp.windows.firstObject;
             NSView *anchorView = win.contentView;
             if (!anchorView) {
-                if (cleanupDir.length > 0) {
-                    [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
-                }
+                if (cleanupDir.length > 0) [[NSFileManager defaultManager] removeItemAtPath:cleanupDir error:nil];
                 return;
             }
             NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:@[fileURL]];
@@ -4655,23 +4590,14 @@ int32_t loom_ios_share_file(
                 );
             }
         };
-        if (NSThread.isMainThread) {
-            presentBlock();
-        } else {
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                presentBlock();
-                dispatch_semaphore_signal(sem);
-            });
-            (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
-        }
+#endif
+        loom_run_on_main_sync(presentBlock);
         if (!presented) {
             loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
             return -1;
         }
         return 0;
     }
-#endif
 }
 
 #if TARGET_OS_IPHONE
