@@ -2796,20 +2796,39 @@ static NSMutableDictionary *loom_device_query(const char *account) {
 }
 int32_t loom_device_save(const char *account, const char *record) {
     @autoreleasepool {
+        if (!account || !record) return errSecParam;
+        NSData *val = [NSData dataWithBytes:record length:strlen(record)];
         NSMutableDictionary *q = loom_device_query(account);
-        q[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
-        q[(__bridge id)kSecValueData] = [NSData dataWithBytes:record length:strlen(record)];
-        return SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+        // Atomic upsert (never delete-then-add) with AfterFirstUnlockThisDeviceOnly so iOS
+        // App Prewarming and locked-screen wakes never fail with errSecInteractionNotAllowed.
+        NSDictionary *upd = @{
+            (__bridge id)kSecValueData: val,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        };
+        OSStatus rc = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)upd);
+        if (rc == errSecItemNotFound) {
+            q[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+            q[(__bridge id)kSecValueData] = val;
+            rc = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+        }
+        return rc;
     }
 }
 int32_t loom_device_read(const char *account, uint8_t **out, int32_t *len) {
     @autoreleasepool {
+        if (!account) return errSecParam;
         NSMutableDictionary *q = loom_device_query(account);
         q[(__bridge id)kSecReturnData] = @YES;
         CFTypeRef value = NULL;
         OSStatus rc = SecItemCopyMatching((__bridge CFDictionaryRef)q, &value);
         if (rc != errSecSuccess) return rc;
         NSData *data = CFBridgingRelease(value);
+        // Silently migrate existing WhenUnlocked items in place to AfterFirstUnlockThisDeviceOnly
+        // on successful read so already-signed-in devices become prewarm-safe immediately.
+        NSDictionary *migUpd = @{
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        };
+        (void)SecItemUpdate((__bridge CFDictionaryRef)loom_device_query(account), (__bridge CFDictionaryRef)migUpd);
         return loom_copy_bytes_out(data.bytes, data.length, out, len);
     }
 }
