@@ -101,7 +101,7 @@ int64_t sdr_ps_sink_open(const char *path) {
     HANDLE h = CreateFileW(
         wpath,
         GENERIC_WRITE,
-        0,
+        FILE_SHARE_READ,
         NULL,
         CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL,
@@ -175,6 +175,7 @@ int32_t sdr_ps_publish_no_clobber(const char *tmp_path, const char *dest_path, c
 int64_t sdr_ps_sink_open(const char *path) {
     if (!path || !*path) return 0;
     FILE *f = fopen(path, "wbx");
+    if (f) setvbuf(f, NULL, _IONBF, 0);
     return (int64_t)(intptr_t)f;
 }
 

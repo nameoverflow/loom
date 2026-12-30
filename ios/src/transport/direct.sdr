@@ -40,7 +40,7 @@ use carafe.{AsyncHost, HostBridge, Runtime, SseParser, runtimeOnHttpResponse, ru
 use transport.state.{
     TransportCore, TransportState, ArtifactCacheCfg, HttpPayload, PayloadFileSlice, PayloadText, PayloadBytesStr,
     LoomIosConfig, loadLoomIosConfig, newTransportCore, readState, updateState, readEnvTrim, asciiLowerStr,
-    MtNetworkPathChanged, MtHttpResp, MtSseError, MtSseEvent, MtImageUpload, MtMediaActionDone, enqueueMainEvent, drainMainEventsAtomic,
+    MtNetworkPathChanged, MtHttpResp, MtSseError, MtSseEvent, MtImageUpload, MtMediaProgress, MtMediaActionDone, enqueueMainEvent, drainMainEventsAtomic,
     registerSseCancel, cancelSseEntry, sseCancelled, recordDispatchedToBase, consumeDispatchedToBase, NetCellular, netPathFromSnapshot,
 }
 use transport.wire.{immCharsToByteString, base64EncodeStr}
@@ -57,6 +57,11 @@ use transport.media.{
     mediaStageRoot, normalizeArtifactOriginalPath, sanitizeMediaFileName,
     sweepStaleMediaStage, writeBinaryFileAtomic0600
 }
+use transport.media_proxy.{
+    MediaTransferHub, newMediaTransferHub, lookupMediaDiskCache,
+    attachOrStartMediaTransfer, waitMediaTransferReady, cancelMediaTransferWaiter,
+    cancelAllMediaTransfers, startMediaRangeProxy
+}
 
 pub data DirectRuntime {
     session: Option Paired,
@@ -65,6 +70,9 @@ pub data DirectRuntime {
     alive: AtomicInt,
     downloads: Cell (List (Int, String)),
     mediaCallbacks: Cell (List (Int, (Result Void String) -> Void)),
+    mediaProgressCallbacks: Cell (List (Int, (Int, Int) -> Void)),
+    activeMediaReqs: Cell (List (String, Int)),
+    mediaHub: MediaTransferHub,
     textures: Cell (List String),
     pickRequests: Cell (List Int),
     inFlightImages: MVar (List (String, List String)),
@@ -126,7 +134,9 @@ pub def mountedDirect(profile: NodeProfile, token: String, epoch: Int, cache: St
     updateState(core, s -> TransportState { ..s, artifactCache: ArtifactCacheCfg { cacheDir: cache, maxBytes: 134217728 } });
     DirectRuntime {
         session: None, scope: NodeScope { nodeId: profile.nodeId, deviceId: profile.deviceId, alias: profile.alias, epoch: epoch, embedded: false },
-        core: core, alive: atomicNew(if (directAddress(profile.origin)) 1 else 0), downloads: cell Nil, mediaCallbacks: cell Nil, textures: cell Nil, pickRequests: cell Nil,
+        core: core, alive: atomicNew(if (directAddress(profile.origin)) 1 else 0), downloads: cell Nil,
+        mediaCallbacks: cell Nil, mediaProgressCallbacks: cell Nil, activeMediaReqs: cell Nil, mediaHub: newMediaTransferHub(),
+        textures: cell Nil, pickRequests: cell Nil,
         inFlightImages: mvarNew(Nil),
     }
 }
@@ -199,6 +209,7 @@ pub def mountedPairedOffline(profile:NodeProfile,epoch:Int,cache:String):DirectR
 
 pub def closeDirect(rt: DirectRuntime): Void = {
     atomicStore(rt.alive, 0);
+    cancelAllMediaTransfers(rt.mediaHub);
     resetNativeHttpPool(true);
     let st = readState(rt.core);
     match rt.session {
@@ -638,7 +649,7 @@ pub def directHost(rt: DirectRuntime, base: HostBridge, picker: Bool -> Void): H
             }
             else if (strStartsWith(path,"/api/artifacts/") && directPath(path)) {
                 if (iosSupportsMediaActions()) {
-                    directShareMediaFile(rt, path, "", _ -> ())
+                    directShareMediaFile(rt, path, "", (_, _) -> (), _ -> ())
                 } else {
                     let id = atomicAdd(resourceSeq,1);
                     rt.downloads <- Cons((id,path), @rt.downloads);
@@ -793,19 +804,61 @@ pub def directSaveImageToPhotos(rt: DirectRuntime, rawUrl: String, title: String
     ()
 }
 
-pub def directShareMediaFile(rt: DirectRuntime, rawUrl: String, title: String, onDone: (Result Void String) -> Void): Void = {
+pub def directCancelMediaLoad(rt: DirectRuntime, rawUrl: String): Void = {
+    let key = normalizeArtifactOriginalPath(rawUrl);
+    let kept = cell Nil;
+    for (u, rid) in @rt.activeMediaReqs {
+        if (u == key || u == strTrim(rawUrl)) {
+            cancelMediaTransferWaiter(rt.mediaHub, rid);
+            let _ = consumeDispatchedToBase(rt.core, rid);
+            nativeHttpAbort(rid);
+            rt.mediaCallbacks <- filter(@rt.mediaCallbacks, pair -> { let (id, _) = pair; id != rid });
+            rt.mediaProgressCallbacks <- filter(@rt.mediaProgressCallbacks, pair -> { let (id, _) = pair; id != rid })
+        } else {
+            kept <- Cons((u, rid), @kept)
+        }
+    };
+    rt.activeMediaReqs <- @kept
+}
+
+pub def directShareMediaFile(
+    rt: DirectRuntime,
+    rawUrl: String,
+    title: String,
+    onProgress: (Int, Int) -> Void,
+    onDone: (Result Void String) -> Void
+): Void = {
     let reqId = atomicAdd(resourceSeq, 1);
+    let cleanPath = normalizeArtifactOriginalPath(rawUrl);
+    let trackKey = if (strLen(cleanPath) > 0) cleanPath else strTrim(rawUrl);
     rt.mediaCallbacks <- Cons((reqId, onDone), @rt.mediaCallbacks);
+    rt.mediaProgressCallbacks <- Cons((reqId, onProgress), @rt.mediaProgressCallbacks);
+    rt.activeMediaReqs <- Cons((trackKey, reqId), @rt.activeMediaReqs);
     let core = rt.core;
     let session = rt.session;
     let alive = rt.alive;
+    let hub = rt.mediaHub;
     let g = generation(session);
     let root = mediaStageRoot();
     let _ = spawn(() -> {
         sweepStaleMediaStage(root, nowMs(), 3600000);
-        let outcome = match stageMediaFileForAction(core, session, alive, g, reqId, rawUrl, title, false, root) {
-            Err(e) -> Err(e),
-            Ok((stageDir, stagePath)) -> iosShareFileNative(stagePath, title, stageDir),
+        let outcome = if (strStartsWith(cleanPath, "/api/artifacts/") && directPath(cleanPath)) {
+            match lookupMediaDiskCache(core, cleanPath, title) {
+                Some(cachedPath) -> iosShareFileNative(cachedPath, title, ""),
+                None -> {
+                    let (job, waiter) = attachOrStartMediaTransfer(hub, core, session, alive, cleanPath, title, reqId, true);
+                    match waitMediaTransferReady(job, waiter, alive) {
+                        Err(e) -> Err(e),
+                        Ok(Some(finalPath)) -> iosShareFileNative(finalPath, title, ""),
+                        Ok(None) -> Err("unavailable"),
+                    }
+                },
+            }
+        } else {
+            match stageMediaFileForAction(core, session, alive, g, reqId, rawUrl, title, false, root) {
+                Err(e) -> Err(e),
+                Ok((stageDir, stagePath)) -> iosShareFileNative(stagePath, title, stageDir),
+            }
         };
         if (atomicLoad(alive) != 0) {
             match outcome {
@@ -817,19 +870,47 @@ pub def directShareMediaFile(rt: DirectRuntime, rawUrl: String, title: String, o
     ()
 }
 
-pub def directPlayVideo(rt: DirectRuntime, rawUrl: String, title: String, onDone: (Result Void String) -> Void): Void = {
+pub def directPlayVideo(
+    rt: DirectRuntime,
+    rawUrl: String,
+    title: String,
+    onProgress: (Int, Int) -> Void,
+    onDone: (Result Void String) -> Void
+): Void = {
     let reqId = atomicAdd(resourceSeq, 1);
+    let cleanPath = normalizeArtifactOriginalPath(rawUrl);
+    let trackKey = if (strLen(cleanPath) > 0) cleanPath else strTrim(rawUrl);
     rt.mediaCallbacks <- Cons((reqId, onDone), @rt.mediaCallbacks);
+    rt.mediaProgressCallbacks <- Cons((reqId, onProgress), @rt.mediaProgressCallbacks);
+    rt.activeMediaReqs <- Cons((trackKey, reqId), @rt.activeMediaReqs);
     let core = rt.core;
     let session = rt.session;
     let alive = rt.alive;
+    let hub = rt.mediaHub;
     let g = generation(session);
     let root = mediaStageRoot();
     let _ = spawn(() -> {
         sweepStaleMediaStage(root, nowMs(), 3600000);
-        let outcome = match stageMediaFileForAction(core, session, alive, g, reqId, rawUrl, title, false, root) {
-            Err(e) -> Err(e),
-            Ok((stageDir, stagePath)) -> iosPlayVideoNative(stagePath, title, stageDir),
+        let outcome = if (strStartsWith(cleanPath, "/api/artifacts/") && directPath(cleanPath)) {
+            match lookupMediaDiskCache(core, cleanPath, title) {
+                Some(cachedPath) -> iosPlayVideoNative(cachedPath, title, ""),
+                None -> {
+                    let (job, waiter) = attachOrStartMediaTransfer(hub, core, session, alive, cleanPath, title, reqId, false);
+                    match waitMediaTransferReady(job, waiter, alive) {
+                        Err(e) -> Err(e),
+                        Ok(Some(finalPath)) -> iosPlayVideoNative(finalPath, title, ""),
+                        Ok(None) -> match startMediaRangeProxy(core, session, alive, job, title) {
+                            Ok(playUrl) -> iosPlayVideoNative(playUrl, title, ""),
+                            Err(e) -> Err(e),
+                        },
+                    }
+                },
+            }
+        } else {
+            match stageMediaFileForAction(core, session, alive, g, reqId, rawUrl, title, false, root) {
+                Err(e) -> Err(e),
+                Ok((stageDir, stagePath)) -> iosPlayVideoNative(stagePath, title, stageDir),
+            }
         };
         if (atomicLoad(alive) != 0) {
             match outcome {
@@ -1144,13 +1225,20 @@ pub def drainDirect(rt: DirectRuntime, ui: Runtime, host: HostBridge, logout: ()
                 MtImageUpload { url, b64 } -> uploadImage(url,b64),
                 MtSseEvent { subId, evType, payload } -> runtimeOnSseEvent(ui,subId,evType,payload),
                 MtSseError { subId, err } -> runtimeOnSseError(ui,subId,err),
+                MtMediaProgress { reqId, loadedBytes, totalBytes } -> {
+                    for (id, pcb) in @rt.mediaProgressCallbacks {
+                        if (id == reqId) pcb(loadedBytes, totalBytes)
+                    }
+                },
                 MtMediaActionDone { reqId, ok, err } -> {
                     for (id, cb) in @rt.mediaCallbacks {
                         if (id == reqId) {
                             cb(if (ok) Ok(()) else Err(err))
                         }
                     };
-                    rt.mediaCallbacks <- filter(@rt.mediaCallbacks, pair -> { let (id, _) = pair; id != reqId })
+                    rt.mediaCallbacks <- filter(@rt.mediaCallbacks, pair -> { let (id, _) = pair; id != reqId });
+                    rt.mediaProgressCallbacks <- filter(@rt.mediaProgressCallbacks, pair -> { let (id, _) = pair; id != reqId });
+                    rt.activeMediaReqs <- filter(@rt.activeMediaReqs, pair -> { let (_, id) = pair; id != reqId })
                 },
                 _ -> (),
             }

@@ -83,12 +83,77 @@ pub def dcSink(dc: DataChannel): RpcSink = RpcSink {
     relayMaxBytes: 0,
 }
 
+pub def rpcLegacyStreamWindow(): Int = 65536
+pub def rpcMaxStreamWindow(): Int = 524288
+pub def rpcLegacyConnWindow(): Int = 262144
+pub def rpcMaxConnWindow(): Int = 2097152
+
+/// Pure verified flow-control window negotiation for `loom-rpc/1`.
+/// Legacy clients omit `"win"` (`requested <= 0`) and receive the original 64 KiB stream cap;
+/// upgraded clients negotiate up to 512 KiB per stream so high-BDP LAN/Relay transfers saturate the link.
+pub verified def rpcNegotiateStreamWindow(requested: Int): Int
+    ensures win -> win >= 65536 && win <= 524288
+        && (requested <= 65536 ==> win == 65536)
+        && (requested > 65536 && requested <= 524288 ==> win == requested)
+        && (requested > 524288 ==> win == 524288)
+=
+    if (requested <= 65536) 65536
+    else if (requested > 524288) 524288
+    else requested
+
+/// Pure verified connection-window target matching the negotiated stream window.
+pub verified def rpcTargetConnWindow(streamWin: Int): Int
+    requires streamWin >= 65536 && streamWin <= 524288
+    ensures cap -> (streamWin <= 65536 ==> cap == 262144) && (streamWin > 65536 ==> cap == 2097152)
+=
+    if (streamWin <= 65536) 262144 else 2097152
+
+/// Pure verified credit increment validation against the active stream/connection cap.
+pub verified def rpcWindowIncrementValid(credit: Int, cap: Int): Bool
+    requires cap >= 65536 && cap <= 2097152
+    ensures ok -> ok <==> (credit > 0 && credit <= cap)
+=
+    credit > 0 && credit <= cap
+
 pub data Stream {
     id: Int, meta: String, blob: Bool, length: Int, offset: Int, chunks: List String,
-    cancel: AtomicInt, credit: AtomicInt, updated: AtomicInt, running: Bool, large: Bool, events: Bool, busy: Bool,
+    cancel: AtomicInt, credit: AtomicInt, windowMax: Int, updated: AtomicInt, running: Bool, large: Bool, events: Bool, busy: Bool,
 }
 pub data Peer {
-    auth: Session, web: WebState, dcId: AtomicInt, last: AtomicInt, streams: MVar (List Stream), credit: AtomicInt,
+    auth: Session, web: WebState, dcId: AtomicInt, last: AtomicInt, streams: MVar (List Stream),
+    credit: AtomicInt, connWinMax: AtomicInt, creditWaiters: MVar (List (Chan Void)),
+}
+pub def newPeer(auth: Session, web: WebState, dcIdInit: Int): Peer = Peer {
+    auth: auth,
+    web: web,
+    dcId: atomicNew(dcIdInit),
+    last: atomicNew(0),
+    streams: mvarNew(Nil),
+    credit: atomicNew(rpcLegacyConnWindow()),
+    connWinMax: atomicNew(rpcLegacyConnWindow()),
+    creditWaiters: mvarNew(Nil),
+}
+/// Wake any `emit()` fibers blocked waiting for stream/connection credit or cancellation.
+pub def wakePeerCredit(b: Peer): Void = {
+    let ws = mvarTake(b.creditWaiters);
+    mvarPut(b.creditWaiters, Nil);
+    for ch in ws {
+        let _ = chanSend(ch, ());
+        chanClose(ch)
+    }
+}
+def waitPeerCreditChange(b: Peer, x: Stream, size: Int, untilMs: Int): Void = {
+    let ch: Chan Void = chanNew(1);
+    let cur = mvarTake(b.creditWaiters);
+    mvarPut(b.creditWaiters, Cons(ch, cur));
+    // Re-check after registering so a concurrent `window` frame can never cause a lost wakeup.
+    if (!alive(b, x) || (atomicLoad(x.credit) >= size && atomicLoad(b.credit) >= size) || monotonicMs() >= untilMs) {
+        let _ = chanSend(ch, ());
+        chanClose(ch)
+    } else {
+        let _ = chanRecv(ch);
+        ()
+    }
 }
 pub def forget(b: Peer, id: Int): Void = {
     let xs = mvarTake(b.streams);
@@ -109,7 +174,9 @@ def emit(b: Peer, sink: RpcSink, x: Stream, off: AtomicInt, blob: Bool, content:
     while (@pos < strLen(content)) {
         let size = if (strLen(content) - @pos > 12288) 12288 else strLen(content) - @pos;
         let until = monotonicMs() + 45000;
-        while (alive(b, x) && (atomicLoad(x.credit) < size || atomicLoad(b.credit) < size) && monotonicMs() < until) { sleepMs(3) };
+        while (alive(b, x) && (atomicLoad(x.credit) < size || atomicLoad(b.credit) < size) && monotonicMs() < until) {
+            waitPeerCreditChange(b, x, size, until)
+        };
         require(alive(b, x) && monotonicMs() < until, "consumer stalled")?;
         let budget = atomicLoad(b.credit);
         if (budget >= size && atomicCas(b.credit, budget, budget - size)) {
@@ -130,7 +197,8 @@ def respond(b: Peer, sink: RpcSink, x: Stream, r: Response): Result Void String 
             hs <- Cons((k, VStr(v)), @hs)
     };
     require(alive(b, x), "cancelled")?;
-    let fields = [("status", VInt(r.status)), ("headers", VObj(@hs))];
+    let baseFields = [("status", VInt(r.status)), ("headers", VObj(@hs))];
+    let fields = if (x.windowMax > rpcLegacyStreamWindow()) Cons(("win", VInt(x.windowMax)), baseFields) else baseFields;
     let meta = match r.body {
         BodyFile { path: _, offset: _, length } -> frame(x, "res", Cons(("body", VStr("blob")), Cons(("len", VInt(length)), fields))),
         _ -> frame(x, "res", fields),
@@ -197,7 +265,8 @@ pub def runStream(Job { peer: b, sink, stream: x }: Job): Void = {
 
 pub def stopPeer(b: Peer): Void = {
     atomicStore(b.auth.stopped, 1);
-    for x in mvarRead(b.streams) { atomicStore(x.cancel, 1) }
+    for x in mvarRead(b.streams) { atomicStore(x.cancel, 1) };
+    wakePeerCredit(b)
 }
 
 def startJob(b: Peer, sink: RpcSink, x: Stream): Void = {
@@ -213,16 +282,31 @@ pub def processRpcFrame(b: Peer, sink: RpcSink, m: Value, payload: String): Resu
     if (tag == "ping" && id == 0 && payloadLen == 0) sendSink(sink, b.auth.stopped, VObj([("t", VStr("pong")), ("id", VInt(0)), ("ts", VInt(number(m, "ts")))]), "")
     else if (tag == "window") {
         let n = number(m, "credit");
-        require(n > 0 && n <= 65536, "invalid credit")?;
         let streams = mvarRead(b.streams);
-        let target = if (id == 0) Some(b.credit) else findMap(streams, (x: Stream) -> if (x.id == id) Some(x.credit) else None);
-        match target {
-            Some(c) -> { let _ = atomicAdd(c, n); require(atomicLoad(c) <= (if (id == 0) 262144 else 65536), "invalid window") },
-            None -> Ok(()),
+        let targetOpt = if (id == 0) {
+            let cap = atomicLoad(b.connWinMax);
+            Some((b.credit, cap))
+        } else {
+            findMap(streams, (x: Stream) -> if (x.id == id) Some((x.credit, x.windowMax)) else None)
+        };
+        match targetOpt {
+            Some((c, cap)) -> {
+                let effCap = if (cap < 65536) 65536 else if (cap > 2097152) 2097152 else cap;
+                require(rpcWindowIncrementValid(n, effCap), "invalid credit")?;
+                let _ = atomicAdd(c, n);
+                require(atomicLoad(c) <= effCap, "invalid window")?;
+                wakePeerCredit(b);
+                Ok(())
+            },
+            None -> {
+                require(n > 0 && n <= rpcMaxStreamWindow(), "invalid credit")?;
+                Ok(())
+            },
         }
     } else if (tag == "abort") {
         for x in mvarRead(b.streams) { if (x.id == id) atomicStore(x.cancel, 1) };
         forget(b, id);
+        wakePeerCredit(b);
         Ok(())
     } else {
         require(id > 0 && id <= 2147483647, "invalid id")?;
@@ -233,13 +317,20 @@ pub def processRpcFrame(b: Peer, sink: RpcSink, m: Value, payload: String): Resu
             let large = isLargeArtifactRequest(path, length);
             let events = strStartsWith(path, "/api/events");
             let preview = strStartsWith(path, "/api/preview/");
+            let reqWin = number(m, "win");
+            let streamWin = rpcNegotiateStreamWindow(reqWin);
+            let targetConnWin = rpcTargetConnWindow(streamWin);
+            if (targetConnWin > rpcLegacyConnWindow() && atomicCas(b.connWinMax, rpcLegacyConnWindow(), targetConnWin)) {
+                let _ = atomicAdd(b.credit, targetConnWin - rpcLegacyConnWindow());
+                wakePeerCredit(b)
+            };
             require(id > atomicLoad(b.last) && length >= payloadLen && length <= 2097152, "invalid request")?;
             atomicStore(b.last, id);
             require(len(current) < 64, "too many pending bodies")?;
             let busy = len(current) >= (if (preview) 48 else 24) || (large && len(filter(current, (s: Stream) -> s.large)) >= 4) ||
                 (events && any(current, (s: Stream) -> s.events));
-            Stream { id: id, meta: jsonStringify(m), blob: field(m, "body") == "blob", length: length, offset: 0, chunks: Nil, cancel: atomicNew(0), credit: atomicNew(65536),
-                updated: atomicNew(monotonicMs()), running: false, large: large, events: events, busy: busy }
+            Stream { id: id, meta: jsonStringify(m), blob: field(m, "body") == "blob", length: length, offset: 0, chunks: Nil, cancel: atomicNew(0), credit: atomicNew(streamWin),
+                windowMax: streamWin, updated: atomicNew(monotonicMs()), running: false, large: large, events: events, busy: busy }
         } else {
             let found = findMap(current, (s: Stream) -> if (s.id == id) Some(s) else None);
             match found {

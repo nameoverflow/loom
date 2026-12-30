@@ -4,6 +4,7 @@ const STATIC_CONTENT_TYPES = {
   "/index.html": "text/html; charset=utf-8",
   "/host.js": "text/javascript; charset=utf-8",
   "/js_bridge.mjs": "text/javascript; charset=utf-8",
+  "/media-sw.js": "text/javascript; charset=utf-8",
   "/loom_ui.mjs": "text/javascript; charset=utf-8",
   "/loom_ui.wasm": "application/wasm",
   "/ui-version.json": "application/json; charset=utf-8",
@@ -37,9 +38,12 @@ export default {
       headers.set("Referrer-Policy", "no-referrer");
       headers.set(
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; connect-src 'self' https: http: wss:; frame-src 'self' https://preview.loomd.dev http://localhost:* http://127.0.0.1:* https:; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; connect-src 'self' https: http: wss:; frame-src 'self' https://preview.loomd.dev http://localhost:* http://127.0.0.1:* https:; img-src 'self' blob: data:; media-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
       );
       headers.set("X-Loom-Shell", "cf-edge");
+      if (url.pathname === "/media-sw.js") {
+        headers.set("Service-Worker-Allowed", "/");
+      }
       if (url.pathname === "/" || url.pathname === "/index.html") {
         // Keep the stamped shell byte-identical and prevent analytics script injection.
         headers.set("Cache-Control", "no-store, no-transform");

@@ -3919,6 +3919,21 @@ int32_t loom_ios_supports_video_player(void) {
     return 1;
 }
 
+static void loom_notify_loopback_proxy_close(NSURL *mediaURL) {
+    if (!mediaURL || mediaURL.isFileURL) return;
+    if (![mediaURL.scheme isEqualToString:@"http"] || ![mediaURL.host isEqualToString:@"127.0.0.1"]) return;
+    NSURL *baseDir = [mediaURL URLByDeletingLastPathComponent];
+    NSURL *closeURL = [baseDir URLByAppendingPathComponent:@"close"];
+    if (!closeURL) return;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:closeURL];
+    req.HTTPMethod = @"DELETE";
+    req.timeoutInterval = 3.0;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        (void)d; (void)r; (void)e;
+    }];
+    [task resume];
+}
+
 #if TARGET_OS_IPHONE
 @interface LoomShareFileItem : NSObject <UIActivityItemSource>
 @property(nonatomic, strong) NSURL *fileURL;
@@ -4051,12 +4066,13 @@ int32_t loom_ios_supports_video_player(void) {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
-- (void)onShareTapped {
-    if (!self.fileURL) return;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:self.fileURL.path]) return;
-
+- (void)presentShareForLocalURL:(NSURL *)localURL tempDir:(NSString *)tempDir {
+    if (!localURL || ![[NSFileManager defaultManager] fileExistsAtPath:localURL.path]) {
+        if (tempDir.length > 0) [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+        return;
+    }
     self.activeShareCount += 1;
-    LoomShareFileItem *item = [[LoomShareFileItem alloc] initWithFileURL:self.fileURL title:self.displayTitle];
+    LoomShareFileItem *item = [[LoomShareFileItem alloc] initWithFileURL:localURL title:self.displayTitle];
     UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[item]
                                                                       applicationActivities:nil];
     UIPopoverPresentationController *pop = avc.popoverPresentationController;
@@ -4072,6 +4088,9 @@ int32_t loom_ios_supports_video_player(void) {
         (void)returnedItems;
         (void)activityError;
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (tempDir.length > 0) {
+                [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+            }
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             if (strongSelf.activeShareCount > 0) strongSelf.activeShareCount -= 1;
@@ -4081,8 +4100,58 @@ int32_t loom_ios_supports_video_player(void) {
     [self presentViewController:avc animated:YES completion:nil];
 }
 
+- (void)onShareTapped {
+    if (!self.fileURL) return;
+    if (self.fileURL.isFileURL) {
+        [self presentShareForLocalURL:self.fileURL tempDir:nil];
+        return;
+    }
+    // Loopback streaming URL: materialize cleanly via loopback proxy (zero duplicate upstream fetch!)
+    self.shareButton.enabled = NO;
+    __weak typeof(self) weakSelf = self;
+    NSURL *srcURL = self.fileURL;
+    NSString *title = self.displayTitle.length > 0 ? self.displayTitle : @"video.mp4";
+    NSURLSessionDownloadTask *task = [[NSURLSession sharedSession] downloadTaskWithURL:srcURL completionHandler:^(NSURL *loc, NSURLResponse *resp, NSError *err) {
+        (void)resp;
+        NSString *tmpDir = nil;
+        NSURL *staged = nil;
+        if (!err && loc) {
+            NSString *base = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+            if ([[NSFileManager defaultManager] createDirectoryAtPath:base withIntermediateDirectories:YES attributes:nil error:nil]) {
+                NSString *leaf = title.lastPathComponent;
+                if (leaf.length == 0) leaf = @"video.mp4";
+                if (leaf.pathExtension.length == 0 && srcURL.pathExtension.length > 0) {
+                    leaf = [leaf stringByAppendingPathExtension:srcURL.pathExtension];
+                }
+                NSURL *dst = [NSURL fileURLWithPath:[base stringByAppendingPathComponent:leaf]];
+                if ([[NSFileManager defaultManager] moveItemAtURL:loc toURL:dst error:nil]) {
+                    tmpDir = base;
+                    staged = dst;
+                } else {
+                    [[NSFileManager defaultManager] removeItemAtPath:base error:nil];
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) {
+                if (tmpDir.length > 0) [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+                return;
+            }
+            strongSelf.shareButton.enabled = YES;
+            if (staged && !strongSelf.playerDismissed) {
+                [strongSelf presentShareForLocalURL:staged tempDir:tmpDir];
+            } else if (tmpDir.length > 0) {
+                [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+            }
+        });
+    }];
+    [task resume];
+}
+
 - (void)maybeCleanupDir {
     if (!self.playerDismissed || self.activeShareCount > 0) return;
+    loom_notify_loopback_proxy_close(self.fileURL);
     NSString *dir = self.cleanupDir;
     self.cleanupDir = nil;
     if (dir.length > 0) {
@@ -4108,6 +4177,7 @@ int32_t loom_ios_supports_video_player(void) {
 #else
 @interface LoomMacVideoWindowController : NSWindowController <NSWindowDelegate>
 @property(nonatomic, strong) AVPlayerView *playerView;
+@property(nonatomic, strong) NSURL *mediaURL;
 @property(nonatomic, copy) NSString *cleanupDir;
 @end
 
@@ -4124,6 +4194,8 @@ static NSMutableArray<LoomMacVideoWindowController *> *g_mac_video_controllers =
         [self.playerView.player pause];
         self.playerView.player = nil;
     }
+    loom_notify_loopback_proxy_close(self.mediaURL);
+    self.mediaURL = nil;
     NSString *dir = self.cleanupDir;
     self.cleanupDir = nil;
     if (dir.length > 0) {
@@ -4183,8 +4255,16 @@ int32_t loom_ios_play_video(
     if (out_err) *out_err = NULL;
     if (out_err_len) *out_err_len = 0;
     @autoreleasepool {
-        NSString *cleanupDir = @"";
-        NSURL *fileURL = loom_prepare_local_file_url(file_path_c, cleanup_dir_c, &cleanupDir);
+        NSString *cleanupDir = (cleanup_dir_c && cleanup_dir_c[0] != '\0')
+            ? [NSString stringWithUTF8String:cleanup_dir_c]
+            : @"";
+        NSURL *fileURL = nil;
+        if (file_path_c && strncmp(file_path_c, "http://127.0.0.1:", 17) == 0) {
+            NSString *uStr = [NSString stringWithUTF8String:file_path_c];
+            fileURL = uStr ? [NSURL URLWithString:uStr] : nil;
+        } else {
+            fileURL = loom_prepare_local_file_url(file_path_c, cleanup_dir_c, &cleanupDir);
+        }
         if (!fileURL) {
             loom_copy_nsstring_out(@"unavailable", out_err, out_err_len);
             return -1;
@@ -4260,6 +4340,7 @@ int32_t loom_ios_play_video(
 
             LoomMacVideoWindowController *wc = [[LoomMacVideoWindowController alloc] initWithWindow:win];
             wc.playerView = pv;
+            wc.mediaURL = fileURL;
             wc.cleanupDir = cleanupDir;
             win.delegate = wc;
             [g_mac_video_controllers addObject:wc];

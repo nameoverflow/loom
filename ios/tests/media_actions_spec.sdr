@@ -11,17 +11,23 @@ use transport.direct.{
     mountedDirect, closeDirect, drainDirect, stageMediaFileForAction,
     directSaveImageToPhotos, directShareMediaFile
 }
+use transport.media_proxy.{
+    parseMediaByteRange, parseContentRangeTotalBytes, mediaReadyToStartPlayback,
+    mediaRangeCoveredByPrefix, mediaRangeWaitForSequential,
+    lookupMediaDiskCache, attachOrStartMediaTransfer, waitMediaTransferReady,
+    cancelMediaTransferWaiter, startMediaRangeProxy
+}
 use transport.cache.{writeArtifactToDiskCache}
 use loom_wire.node_protocol.{NodeProfile}
 use carafe.{emptyBox, headlessHost, runtimeCreate}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{bytesNew, bytesPushByte, bytesToString}
-use std.conc.{atomicLoad, atomicStore, spawn}
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.conc.{atomicAdd, atomicLoad, atomicNew, atomicStore, spawn}
 use std.path.{pathJoin}
-use std.str.{intToStr, strContains, strEndsWith}
+use std.str.{intToStr, strContains, strEndsWith, strIndexOfByte, strStartsWith}
 use sys.fs.{fileExists, mkdirAll, readFileBytes, removeDirAll}
-use sys.net.{tcpAccept, tcpClose, tcpCloseListener, tcpListen, tcpLocalPort, tcpRead, tcpWrite}
+use sys.net.{tcpAccept, tcpClose, tcpCloseListener, tcpConnectTimeout, tcpListen, tcpLocalPort, tcpRead, tcpWrite}
 use sys.time.{monotonicMs, nowMs, sleepMs}
 
 def bytesFromIntList(xs: List Int): String = {
@@ -241,7 +247,7 @@ def testStageFromAuthenticatedHttpAndDrainCallback(): Void = {
     assert(@gotErr == "unavailable");
 
     let gotShareErr = cell "";
-    directShareMediaFile(rt, "data:image/svg+xml;charset=utf-8,%3Csvg/%3E", "chart.svg", res -> match res {
+    directShareMediaFile(rt, "data:image/svg+xml;charset=utf-8,%3Csvg/%3E", "chart.svg", (_, _) -> (), res -> match res {
         Ok(()) -> gotShareErr <- "unexpected_ok",
         Err(e) -> gotShareErr <- e,
     });
@@ -257,10 +263,176 @@ def testStageFromAuthenticatedHttpAndDrainCallback(): Void = {
     ()
 }
 
+def httpLoopbackRawReq(port: Int, rawReq: String): String = {
+    let conn = match tcpConnectTimeout("127.0.0.1", port, 3000) {
+        Ok(c) -> c,
+        Err(e) -> panic("proxy connect failed: " + e),
+    };
+    let _ = tcpWrite(conn, rawReq);
+    let out = bytesNew();
+    let done = cell false;
+    while (!@done) {
+        match tcpRead(conn, 65536) {
+            Ok(chunk) if (strLen(chunk) > 0) -> bytesPushStr(out, chunk),
+            _ -> done <- true,
+        }
+    };
+    tcpClose(conn);
+    bytesToString(out)
+}
+
+def testUnifiedMediaCacheSingleflightAndLoopbackRangeProxy(): Void = {
+    // 1. Verified Range & streaming threshold kernels
+    assert(parseMediaByteRange("bytes=0-1", 1000) == Some((0, 2)));
+    assert(parseMediaByteRange("bytes=100-", 1000) == Some((100, 900)));
+    assert(parseMediaByteRange("bytes=-256", 1000) == Some((744, 256)));
+    assert(parseMediaByteRange("bytes=2000-3000", 1000) == None);
+    assert(parseMediaByteRange("bytes=0-1,2-3", 1000) == None);
+    assert(parseContentRangeTotalBytes("bytes 0-1/17282979") == 17282979);
+    assert(!mediaReadyToStartPlayback(65536, 17282979, false));
+    assert(mediaReadyToStartPlayback(262144, 17282979, false));
+    assert(mediaReadyToStartPlayback(1024, 1024, false));
+    assert(mediaRangeCoveredByPrefix(0, 65536, 262144));
+    assert(!mediaRangeCoveredByPrefix(200000, 100000, 262144));
+    assert(mediaRangeWaitForSequential(300000, 262144, true));
+    assert(!mediaRangeWaitForSequential(2000000, 262144, true));
+
+    // 2. Build a 512 KiB synthetic MP4 payload & Range-capable loopback upstream server
+    let totalLen = 524288;
+    let mp4Buf = bytesNew();
+    let bi = cell 0;
+    while (@bi < totalLen) {
+        bytesPushByte(mp4Buf, (@bi * 31 + 17) & 255);
+        bi <- @bi + 1
+    };
+    let mp4Data = bytesToString(mp4Buf);
+    let upstreamHits = atomicNew(0);
+
+    let listener = match tcpListen("127.0.0.1", 0) {
+        Ok(l) -> l,
+        Err(e) -> panic("upstream tcpListen failed: " + e),
+    };
+    let upPort = tcpLocalPort(listener);
+    let _ = spawn(() -> {
+        let handled = cell 0;
+        while (@handled < 3) {
+            match tcpAccept(listener) {
+                Err(_) -> handled <- 99,
+                Ok(conn) -> {
+                    handled <- @handled + 1;
+                    let req = match tcpRead(conn, 8192) { Ok(s) -> s, Err(_) -> "" };
+                    let _ = atomicAdd(upstreamHits, 1);
+                    if (strContains(req, "GET /api/artifacts/demo_clip.mp4 ")) {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: "
+                            + intToStr(totalLen) + "\r\nConnection: close\r\n\r\n";
+                        let _ = tcpWrite(conn, head);
+                        // Drip in 64 KiB slices with tiny pacing so singleflight coalescing & proxy streaming are exercised
+                        let off = cell 0;
+                        while (@off < totalLen) {
+                            let end = if (@off + 65536 > totalLen) totalLen else @off + 65536;
+                            let _ = tcpWrite(conn, strSlice(mp4Data, @off, end));
+                            off <- end;
+                            sleepMs(8)
+                        }
+                    } else {
+                        let _ = tcpWrite(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        ()
+                    };
+                    tcpClose(conn)
+                },
+            }
+        };
+        tcpCloseListener(listener)
+    });
+
+    let tmpBase = "/tmp/loom-media-proxy-test-" + intToStr(nowMs());
+    let cacheDir = pathJoin(tmpBase, "cache");
+    let _ = mkdirAll(cacheDir);
+    let prof = NodeProfile {
+        nodeId: "n-mp", deviceId: "d-mp", alias: "LocalProxy",
+        origin: "http://127.0.0.1:" + intToStr(upPort),
+        fallbackUrl: None,
+    };
+    let rt = mountedDirect(prof, "", 1, cacheDir);
+
+    // 3. Concurrent Play (`needFullFile=false`) + Share (`needFullFile=true`) MUST coalesce to 1 upstream request!
+    let (jobPlay, wPlay) = attachOrStartMediaTransfer(rt.mediaHub, rt.core, rt.session, rt.alive, "/api/artifacts/demo_clip.mp4", "demo_clip.mp4", 9001, false);
+    let (jobShare, wShare) = attachOrStartMediaTransfer(rt.mediaHub, rt.core, rt.session, rt.alive, "/api/artifacts/demo_clip.mp4", "demo_clip.mp4", 9002, true);
+    assert(jobPlay.partPath == jobShare.partPath);
+
+    // Play becomes ready at 256 KiB (before or at full completion) and starts loopback Range proxy
+    let playReady = waitMediaTransferReady(jobPlay, wPlay, rt.alive);
+    match playReady {
+        Err(e) -> panic("play wait failed: " + e),
+        Ok(_) -> (),
+    };
+    let playUrl = match startMediaRangeProxy(rt.core, rt.session, rt.alive, jobPlay, "demo_clip.mp4") {
+        Ok(u) -> u,
+        Err(e) -> panic("startMediaRangeProxy failed: " + e),
+    };
+    assert(strStartsWith(playUrl, "http://127.0.0.1:"));
+    let restUrl = strSlice(playUrl, strLen("http://127.0.0.1:"), strLen(playUrl));
+    let slashIdx = match strIndexOfByte(restUrl, 47, 0) { Some(i) -> i, None -> panic("missing slash") };
+    let proxyPort = match std.str.parseInt(strSlice(restUrl, 0, slashIdx)) { Ok(p) -> p, Err(_) -> panic("bad proxy port") };
+    let proxyPath = strSlice(restUrl, slashIdx, strLen(restUrl));
+
+    // Proxy HEAD returns 200 + Accept-Ranges + exact Content-Length
+    let headResp = httpLoopbackRawReq(proxyPort, "HEAD " + proxyPath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert(strStartsWith(headResp, "HTTP/1.1 200 OK\r\n"));
+    assert(strContains(headResp, "Accept-Ranges: bytes"));
+    assert(strContains(headResp, "Content-Length: " + intToStr(totalLen)));
+
+    // Proxy GET Range: bytes=0-1 (AVPlayer initial probe) returns exact 206 + 2 bytes!
+    let r2 = httpLoopbackRawReq(proxyPort, "GET " + proxyPath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n");
+    assert(strStartsWith(r2, "HTTP/1.1 206 Partial Content\r\n"));
+    assert(strContains(r2, "Content-Range: bytes 0-1/" + intToStr(totalLen)));
+    assert(strEndsWith(r2, strSlice(mp4Data, 0, 2)));
+
+    // Proxy GET Range: bytes=65536-131071 returns exact 64 KiB slice!
+    let r64 = httpLoopbackRawReq(proxyPort, "GET " + proxyPath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=65536-131071\r\nConnection: close\r\n\r\n");
+    assert(strStartsWith(r64, "HTTP/1.1 206 Partial Content\r\n"));
+    assert(strContains(r64, "Content-Range: bytes 65536-131071/" + intToStr(totalLen)));
+    assert(strEndsWith(r64, strSlice(mp4Data, 65536, 131072)));
+
+    // Wrong token -> 403 Forbidden
+    let badResp = httpLoopbackRawReq(proxyPort, "GET /m/wrongtoken/media.mp4 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert(strStartsWith(badResp, "HTTP/1.1 403 Forbidden"));
+
+    // Coalesced Share waiter completes with the committed shared disk cache file!
+    match waitMediaTransferReady(jobShare, wShare, rt.alive) {
+        Ok(Some(finalPath)) -> {
+            match readFileBytes(finalPath) {
+                Ok(bs) -> assert(bytesToString(bs) == mp4Data),
+                Err(e) -> panic("read committed cache failed: " + e),
+            }
+        },
+        Ok(None) -> panic("expected full file for share waiter"),
+        Err(e) -> panic("share wait failed: " + e),
+    };
+
+    // Close loopback proxy cleanly via DELETE .../close
+    let lastSlash = match strIndexOfByte(proxyPath, 47, 3) { Some(i) -> i, None -> panic("missing token slash") };
+    let closePath = strSlice(proxyPath, 0, lastSlash + 1) + "close";
+    let closeResp = httpLoopbackRawReq(proxyPort, "DELETE " + closePath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert(strStartsWith(closeResp, "HTTP/1.1 204 No Content"));
+
+    // Subsequent cache lookup hits disk with ZERO extra upstream requests!
+    match lookupMediaDiskCache(rt.core, "/api/artifacts/demo_clip.mp4", "demo_clip.mp4") {
+        Some(hitPath) -> assert(fileExists(hitPath)),
+        None -> panic("expected shared disk cache hit after download"),
+    };
+    assert(atomicLoad(upstreamHits) == 1);
+
+    closeDirect(rt);
+    let _ = removeDirAll(tmpBase);
+    ()
+}
+
 pub def main(): Void = {
     testNormalizeAndDataUrlDecoding();
     testExtensionAndFilenameSanitization();
     testStageFromDiskCacheAndDataUrl();
     testStageFromAuthenticatedHttpAndDrainCallback();
-    printLn("[PASS] iOS media staging, auth fetch, data URL decode, sanitization & main-thread callback delivery")
+    testUnifiedMediaCacheSingleflightAndLoopbackRangeProxy();
+    printLn("[PASS] iOS media staging, unified LRU cache, singleflight coalescing, loopback Range proxy & callback delivery")
 }

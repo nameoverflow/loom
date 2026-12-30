@@ -75,6 +75,7 @@ def write_stub() -> None:
     if marker in html:
         html = html.replace(marker, marker.replace("{}", stub_manifest))
     js_bridge = (WEB_DIR / "js_bridge.mjs").read_text(encoding="utf-8")
+    media_sw = (WEB_DIR / "media_sw.js").read_text(encoding="utf-8")
     manifest_json = (WEB_DIR / "manifest.json").read_text(encoding="utf-8")
     apple_icon_b64 = base64.b64encode((WEB_DIR / "apple-touch-icon.png").read_bytes()).decode("ascii")
     icon_192_b64 = base64.b64encode((WEB_DIR / "icon-192.png").read_bytes()).decode("ascii")
@@ -102,6 +103,8 @@ def write_stub() -> None:
         emit_str_fn("uiHostJsBrotliBase64", ""),
         "",
         emit_str_fn("uiJsBridgeMjs", js_bridge),
+        "",
+        emit_str_fn("uiMediaSwJs", media_sw),
         "",
         emit_str_fn("uiGlueMjs", ""),
         "",
@@ -190,6 +193,8 @@ def publish_shell(build: bool) -> tuple[str, str]:
         files = ["index.html", "js_bridge.mjs", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
         for name in files:
             shutil.copyfile(WEB_DIR / name, stage / name)
+        shutil.copyfile(WEB_DIR / "media_sw.js", stage / "media-sw.js")
+        files.append("media-sw.js")
 
         # Hash the unstamped template to avoid a self-referential version.
         digest = hashlib.sha256()
@@ -338,6 +343,8 @@ def main() -> None:
         emit_str_fn("uiHostJsBrotliBase64", host_js_br_b64, chunk_size=2048),
         "",
         emit_str_fn("uiJsBridgeMjs", (BUILD_DIR / "js_bridge.mjs").read_text(encoding="utf-8")),
+        "",
+        emit_str_fn("uiMediaSwJs", (BUILD_DIR / "media-sw.js").read_text(encoding="utf-8")),
         "",
         emit_str_fn("uiGlueMjs", glue_mjs, chunk_size=2048),
         "",
