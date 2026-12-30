@@ -75,9 +75,6 @@ def write_stub() -> None:
     if marker in html:
         html = html.replace(marker, marker.replace("{}", stub_manifest))
     js_bridge = (WEB_DIR / "js_bridge.mjs").read_text(encoding="utf-8")
-    pair_mjs = (WEB_DIR / "pair.mjs").read_text(encoding="utf-8")
-    nodes_mjs = (WEB_DIR / "nodes.mjs").read_text(encoding="utf-8")
-    p2p_js = (WEB_DIR / "p2p.js").read_text(encoding="utf-8")
     manifest_json = (WEB_DIR / "manifest.json").read_text(encoding="utf-8")
     apple_icon_b64 = base64.b64encode((WEB_DIR / "apple-touch-icon.png").read_bytes()).decode("ascii")
     icon_192_b64 = base64.b64encode((WEB_DIR / "icon-192.png").read_bytes()).decode("ascii")
@@ -105,14 +102,6 @@ def write_stub() -> None:
         emit_str_fn("uiHostJsBrotliBase64", ""),
         "",
         emit_str_fn("uiJsBridgeMjs", js_bridge),
-        emit_str_fn("uiPairMjs", pair_mjs),
-        emit_str_fn("uiNodesMjs", nodes_mjs),
-        "",
-        emit_str_fn("uiP2pJs", p2p_js, chunk_size=2048),
-        "",
-        emit_str_fn("uiP2pJsGzipBase64", ""),
-        "",
-        emit_str_fn("uiP2pJsBrotliBase64", ""),
         "",
         emit_str_fn("uiGlueMjs", ""),
         "",
@@ -198,7 +187,7 @@ def publish_shell(build: bool) -> tuple[str, str]:
         if "opts?.fetchImpl" not in host.read_text(encoding="utf-8"):
             raise SystemExit(f"Update Carafe first ({host}): mount IO hooks required")
         shutil.copyfile(host, stage / "host.js")
-        files = ["index.html", "js_bridge.mjs", "nodes.mjs", "pair.mjs", "p2p.js", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
+        files = ["index.html", "js_bridge.mjs", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png"]
         for name in files:
             shutil.copyfile(WEB_DIR / name, stage / name)
 
@@ -222,6 +211,10 @@ def publish_shell(build: bool) -> tuple[str, str]:
         (stage / "ui-version.json").write_text(manifest, encoding="utf-8")
         for name in [*files[1:], "index.html", "ui-version.json"]:
             (stage / name).replace(BUILD_DIR / name)
+        for stale in ("pair.mjs", "nodes.mjs", "p2p.js"):
+            p_stale = BUILD_DIR / stale
+            if p_stale.exists():
+                p_stale.unlink()
         return version, manifest
 
 
@@ -294,9 +287,7 @@ def main() -> None:
     # Both delivery modes use exactly the same manifest. Only the node's
     # embedded document grants permission to bootstrap its own origin.
     html = html.replace('name="loom-mode" content="standalone"', 'name="loom-mode" content="embedded"')
-    nodes = (BUILD_DIR / "nodes.mjs").read_text(encoding="utf-8")
     host_js = (BUILD_DIR / "host.js").read_text(encoding="utf-8")
-    p2p_js = (BUILD_DIR / "p2p.js").read_text(encoding="utf-8")
     glue_mjs = (BUILD_DIR / "loom_ui.mjs").read_text(encoding="utf-8")
     manifest_json = (BUILD_DIR / "manifest.json").read_text(encoding="utf-8")
     apple_icon_b64 = base64.b64encode((BUILD_DIR / "apple-touch-icon.png").read_bytes()).decode("ascii")
@@ -306,24 +297,20 @@ def main() -> None:
     wasm_b64 = base64.b64encode(wasm_bytes).decode("ascii")
     html_gz = gzip.compress(html.encode("utf-8"), compresslevel=9, mtime=0)
     host_js_gz = gzip.compress(host_js.encode("utf-8"), compresslevel=9, mtime=0)
-    p2p_js_gz = gzip.compress(p2p_js.encode("utf-8"), compresslevel=9, mtime=0)
     glue_mjs_gz = gzip.compress(glue_mjs.encode("utf-8"), compresslevel=9, mtime=0)
     wasm_gz = gzip.compress(wasm_bytes, compresslevel=9, mtime=0)
     br_map, br_backend = compress_brotli_map({
         "html": html.encode("utf-8"),
         "host_js": host_js.encode("utf-8"),
-        "p2p_js": p2p_js.encode("utf-8"),
         "glue_mjs": glue_mjs.encode("utf-8"),
         "wasm": wasm_bytes,
     })
     html_gz_b64 = base64.b64encode(html_gz).decode("ascii")
     host_js_gz_b64 = base64.b64encode(host_js_gz).decode("ascii")
-    p2p_js_gz_b64 = base64.b64encode(p2p_js_gz).decode("ascii")
     glue_mjs_gz_b64 = base64.b64encode(glue_mjs_gz).decode("ascii")
     wasm_gz_b64 = base64.b64encode(wasm_gz).decode("ascii")
     html_br_b64 = base64.b64encode(br_map["html"]).decode("ascii")
     host_js_br_b64 = base64.b64encode(br_map["host_js"]).decode("ascii")
-    p2p_js_br_b64 = base64.b64encode(br_map["p2p_js"]).decode("ascii")
     glue_mjs_br_b64 = base64.b64encode(br_map["glue_mjs"]).decode("ascii")
     wasm_br_b64 = base64.b64encode(br_map["wasm"]).decode("ascii")
     assets_etag = f'"{version}"'
@@ -351,14 +338,6 @@ def main() -> None:
         emit_str_fn("uiHostJsBrotliBase64", host_js_br_b64, chunk_size=2048),
         "",
         emit_str_fn("uiJsBridgeMjs", (BUILD_DIR / "js_bridge.mjs").read_text(encoding="utf-8")),
-        emit_str_fn("uiPairMjs", (BUILD_DIR / "pair.mjs").read_text(encoding="utf-8")),
-        emit_str_fn("uiNodesMjs", nodes),
-        "",
-        emit_str_fn("uiP2pJs", p2p_js, chunk_size=2048),
-        "",
-        emit_str_fn("uiP2pJsGzipBase64", p2p_js_gz_b64, chunk_size=2048),
-        "",
-        emit_str_fn("uiP2pJsBrotliBase64", p2p_js_br_b64, chunk_size=2048),
         "",
         emit_str_fn("uiGlueMjs", glue_mjs, chunk_size=2048),
         "",

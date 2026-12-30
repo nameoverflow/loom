@@ -62,8 +62,8 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
       stream.getTracks().forEach((track) => track.stop());
     });
   const path = await page.evaluate(async (code) => {
-    const { deviceKeys, invitation, connectPeer } = await import("/pair.mjs");
-    const { createDataChannelTransport } = await import("/p2p.js");
+    const { loadLoomWeb } = await import("/js_bridge.mjs");
+    const { deviceKeys, invitation, connectPeer, createDataChannelTransport } = await loadLoomWeb();
     const keys = await deviceKeys();
     const peer = await connectPeer({
       keys,
@@ -86,8 +86,8 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
   assert.equal(JSON.parse(await cli("devices")).length, 1);
   const device = JSON.parse(await cli("devices"))[0].device_id;
   const devices = await page.evaluate(async () => {
-    const { connectPeer } = await import("/pair.mjs");
-    const { createDataChannelTransport } = await import("/p2p.js");
+    const { loadLoomWeb } = await import("/js_bridge.mjs");
+    const { connectPeer, createDataChannelTransport } = await loadLoomWeb();
     window.redial = async () => {
       const peer = await connectPeer({ ...state, signal: new AbortController().signal });
       window.peer = peer;
@@ -108,7 +108,8 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
   assert.equal(devices[0].device_id, device);
   const beforeDirect = frames.length;
   await page.evaluate(async () => {
-    const { NodeRuntime } = await import("/nodes.mjs");
+    const { loadLoomWeb } = await import("/js_bridge.mjs");
+    const { NodeRuntime } = await loadLoomWeb();
     const cached = peer.auth.caps.direct_url;
     if (!cached) throw Error("missing signed local signaling endpoint");
     const rt = new NodeRuntime({ ...state.profile, direct_url: cached }, 1, {shell: location.origin});
@@ -275,7 +276,8 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
     const ctl = async (...a) => (await exec(bin, ["--data", directHome, ...a], { env })).stdout;
     const ticket = (await ctl("pair")).trim().split("\n").at(-1);
     const out = await page.evaluate(async (ticket) => {
-      const { connectPeer, invitation, deviceKeys } = await import("/pair.mjs");
+      const { loadLoomWeb } = await import("/js_bridge.mjs");
+      const { connectPeer, invitation, deviceKeys } = await loadLoomWeb();
       const keys = await deviceKeys();
       const signal = new AbortController().signal;
       const pair = await connectPeer({
@@ -453,8 +455,8 @@ test("paired direct DC", { timeout: process.env.LOOM_SOAK ? 1050000 : 360000 }, 
     console.log("browser refused altered DTLS fingerprint");
   }
   const refused = await page.evaluate(async () => {
-    const { connectPeer } = await import("/pair.mjs");
-    const { deviceKeys } = await import("/pair.mjs");
+    const { loadLoomWeb } = await import("/js_bridge.mjs");
+    const { connectPeer, deviceKeys } = await loadLoomWeb();
     const wrong = await deviceKeys();
     const proto = RTCPeerConnection.prototype,
       original = proto.setRemoteDescription;

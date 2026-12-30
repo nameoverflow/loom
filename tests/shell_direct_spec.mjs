@@ -40,10 +40,13 @@ test("shell rejects unknown paths, business requests, upgrades and writes withou
     );
   }
   assert.deepEqual(calls, []);
-  for (const path of ["/", "/nodes.mjs", "/loom_ui.wasm", "/ui-version.json"]) {
+  for (const path of ["/", "/js_bridge.mjs", "/loom_ui.wasm", "/ui-version.json"]) {
     assert.equal((await worker.fetch(new Request("https://shell.invalid" + path), env)).status, 200);
   }
-  assert.deepEqual(calls, ["/", "/nodes.mjs", "/loom_ui.wasm", "/ui-version.json"]);
+  assert.deepEqual(calls, ["/", "/js_bridge.mjs", "/loom_ui.wasm", "/ui-version.json"]);
+  for (const legacy of ["/pair.mjs", "/nodes.mjs", "/p2p.js"]) {
+    assert.equal((await worker.fetch(new Request("https://shell.invalid" + legacy), env)).status, 404);
+  }
 });
 
 async function server(t, serve) {
@@ -116,7 +119,8 @@ async function fakeNode(t, name, shell) {
 }
 
 test("A → B → A binds streams, blobs, uploads and credentials to a single mount", async (t) => {
-  const { NodeRuntime, directProfile } = await import("../ui/web/nodes.mjs");
+  const { loadLoomWeb } = await import("../ui/web/js_bridge.mjs");
+  const { NodeRuntime, directProfile } = await loadLoomWeb();
   let leaks = 0;
   const shell = await server(t, (_, res) => {
     leaks++;
@@ -314,7 +318,8 @@ if (process.env.LOOM_BROWSER_TEST)
   });
 
 test("version errors, HTML and missing authentication never unlock a bookmark", async () => {
-  const { NodeRuntime, directProfile } = await import("../ui/web/nodes.mjs");
+  const { loadLoomWeb } = await import("../ui/web/js_bridge.mjs");
+  const { NodeRuntime, directProfile } = await loadLoomWeb();
   const shell = "https://shell.invalid";
   const profile = directProfile("https://node.invalid", "node", shell);
   for (const [caps, auth, state] of [
@@ -349,7 +354,8 @@ test("version errors, HTML and missing authentication never unlock a bookmark", 
 });
 
 test("late upload acknowledgement cannot enter the next generation of A", async () => {
-  const { NodeRuntime, directProfile } = await import("../ui/web/nodes.mjs");
+  const { loadLoomWeb } = await import("../ui/web/js_bridge.mjs");
+  const { NodeRuntime, directProfile } = await loadLoomWeb();
   const shell = "https://shell.invalid";
   const p = directProfile("https://node.invalid", "A", shell);
   let respond;
@@ -374,7 +380,8 @@ test("late upload acknowledgement cannot enter the next generation of A", async 
 });
 
 test("interrupted embedded requests recover without logout, a real 401 still locks the node", async () => {
-  const { NodeRuntime, directProfile } = await import("../ui/web/nodes.mjs");
+  const { loadLoomWeb } = await import("../ui/web/js_bridge.mjs");
+  const { NodeRuntime, directProfile } = await loadLoomWeb();
   const shell = "http://192.168.1.2:7420";
   let reply;
   const runtime = new NodeRuntime(directProfile(shell, "local", shell, true), 1, {
@@ -406,7 +413,8 @@ test("interrupted embedded requests recover without logout, a real 401 still loc
 });
 
 test("connectOffline enables cache-only offline mount and connectSignal cancels pending dial", async () => {
-  const { NodeRuntime, directProfile } = await import("../ui/web/nodes.mjs");
+  const { loadLoomWeb } = await import("../ui/web/js_bridge.mjs");
+  const { NodeRuntime, directProfile } = await loadLoomWeb();
   const shell = "https://shell.invalid";
   const profile = directProfile("https://node.invalid", "Offline Node", shell);
   const offlineRt = new NodeRuntime(profile, 1, { shell });
@@ -636,7 +644,8 @@ if (process.env.LOOM_BROWSER_TEST)
       policy: "direct_only", stun_urls: [],
     };
     await page.evaluate(async p => {
-      const { LocalStore } = await import("/nodes.mjs");
+      const { loadLoomWeb } = await import("/js_bridge.mjs");
+      const { LocalStore } = await loadLoomWeb();
       const db = new LocalStore("loom_profiles_v2");
       await db.write(p.node_id, p);
       db.close();
@@ -668,7 +677,8 @@ if (process.env.LOOM_BROWSER_TEST)
     await page.waitForFunction(() => window.__loomNodes?.getState?.()?.rows?.length === 1);
     await edit(null, "");
     const saved = await page.evaluate(async ({ id, url }) => {
-      const { LocalStore, effectiveFallbackUrl } = await import("/nodes.mjs");
+      const { loadLoomWeb } = await import("/js_bridge.mjs");
+      const { LocalStore, effectiveFallbackUrl } = await loadLoomWeb();
       const db = new LocalStore("loom_profiles_v2");
       const profile = await db.read(id);
       db.close();

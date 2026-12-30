@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 const session = randomUUID();
 const assets = new Map([
   ...(await Promise.all(
-    ["js_bridge.mjs", "pair.mjs", "nodes.mjs", "p2p.js"].map(async (name) => [
+    ["js_bridge.mjs"].map(async (name) => [
       "/" + name,
       { type: "text/javascript", body: await readFile(new URL("../ui/web/" + name, import.meta.url)) },
     ]),
@@ -22,7 +22,8 @@ const assets = new Map([
 const page =
   '<!doctype html><meta charset="utf-8"><title>Loom · 本机配对存储测试</title><p>正在检查此浏览器的设备密钥存储…</p><script type=module>' +
   String.raw`
-import {storedKeys,sign,verify,sealBox,openBox} from "/pair.mjs"
+import { loadLoomWeb } from "/js_bridge.mjs"
+const { storedKeys, sign, verify, sealBox, openBox } = await loadLoomWeb()
 let phase="open"
 function done(ok,e){
  indexedDB.deleteDatabase("probe")

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
+import { loadLoomWeb } from "../ui/web/js_bridge.mjs";
+const {
   canonical,
   invitation,
   fingerprint,
@@ -13,7 +14,8 @@ import {
   mac,
   encode,
   keyId,
-} from "../ui/web/pair.mjs";
+  installAnswer,
+} = await loadLoomWeb();
 const bytes = (h) => new Uint8Array(Buffer.from(h, "hex"));
 const utf = (s) => new TextEncoder().encode(s);
 test("JCS, CRLF, roles, versions and public-key binding", async () => {
@@ -83,7 +85,7 @@ test("Crockford code, checksum, invite ID and domain-separated MAC match Sidra",
   await assert.rejects(invitation(code.replace("QS", "Q0") + "@" + r));
 });
 test("stage LAN, global IPv6 and STUN in that order from one authenticated answer", async () => {
-  const { installAnswer } = await import("../ui/web/pair.mjs");
+  // installAnswer loaded from shared loadLoomWeb()
   const lines = [
     "v=0",
     "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",

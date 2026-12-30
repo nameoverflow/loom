@@ -17,7 +17,7 @@ for (const browser of [chromium, webkit])
     async (t) => {
       const assets = new Map([
         ...(await Promise.all(
-          ["js_bridge.mjs", "pair.mjs", "nodes.mjs", "p2p.js"].map(async (name) => [
+          ["js_bridge.mjs"].map(async (name) => [
             "/" + name,
             { type: "text/javascript", body: await readFile(new URL("../ui/web/" + name, import.meta.url)) },
           ]),
@@ -54,8 +54,8 @@ for (const browser of [chromium, webkit])
       p.on("pageerror", (e) => console.error(e.message));
       await p.goto("http://127.0.0.1:" + server.address().port);
       const outcome = await p.evaluate(async () => {
-        const { storedKeys } = await import("/pair.mjs");
-        const { LocalStore } = await import("/nodes.mjs");
+        const { loadLoomWeb } = await import("/js_bridge.mjs");
+        const { storedKeys, LocalStore } = await loadLoomWeb();
         const db = new LocalStore("probe");
         let writing = false;
         try {
@@ -77,8 +77,8 @@ for (const browser of [chromium, webkit])
       }
       await p.reload();
       const ok = await p.evaluate(async () => {
-        const { sign, verify, sealBox, openBox } = await import("/pair.mjs");
-        const { LocalStore } = await import("/nodes.mjs");
+        const { loadLoomWeb } = await import("/js_bridge.mjs");
+        const { sign, verify, sealBox, openBox, LocalStore } = await loadLoomWeb();
         const db = new LocalStore("probe");
         const keys = await db.read("device");
         db.close();

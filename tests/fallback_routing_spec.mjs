@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
+import { loadLoomWeb } from "../ui/web/js_bridge.mjs";
+const {
   canonical,
   deviceKeys,
   encode,
@@ -19,7 +20,7 @@ import {
   sealBox,
   sign,
   verify,
-} from "../ui/web/pair.mjs";
+} = await loadLoomWeb();
 
 const utf = (s) => new TextEncoder().encode(s);
 const sha256B64Url = async (s) =>

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { NodeRuntime, selectColdStartNode, directProfile, effectiveFallbackUrl } from "../ui/web/nodes.mjs";
+import { loadLoomWeb } from "../ui/web/js_bridge.mjs";
+const { NodeRuntime, selectColdStartNode, directProfile, effectiveFallbackUrl } = await loadLoomWeb();
 
 const profile = { mode: "paired", node_id: "ln1_" + "a".repeat(52),
   device_id: "ld1_" + "b".repeat(52), policy: "direct_only" };

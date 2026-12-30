@@ -4,14 +4,14 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { resolveWebLang, webTr, invitation, fallbackHttpsPeer } from "../ui/web/pair.mjs";
-import * as nodesMod from "../ui/web/nodes.mjs";
+import { loadLoomWeb } from "../ui/web/js_bridge.mjs";
 
-const { serializeNodeProfileRow, directProfile, NodeRuntime } = nodesMod;
+const loomWeb = await loadLoomWeb();
+const { resolveWebLang, webTr, invitation, fallbackHttpsPeer, serializeNodeProfileRow, directProfile, NodeRuntime } = loomWeb;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INDEX_HTML = readFileSync(path.join(ROOT, "ui", "web", "index.html"), "utf8");
-const NODES_MJS = readFileSync(path.join(ROOT, "ui", "web", "nodes.mjs"), "utf8");
+const JS_BRIDGE_MJS = readFileSync(path.join(ROOT, "ui", "web", "js_bridge.mjs"), "utf8");
 const CJK_RE = /[\u4e00-\u9fff]/;
 
 function withLangEnv(env, fn) {
@@ -36,7 +36,7 @@ function withLangEnv(env, fn) {
   }
 }
 
-test("ui/web/index.html and nodes.mjs contain zero legacy DOM node dialog or duplicate SHELL_I18N", () => {
+test("ui/web/index.html and js_bridge.mjs contain zero legacy DOM node dialog or duplicate SHELL_I18N", () => {
   const bootMatch = INDEX_HTML.match(/<div id="boot-loader"[\s\S]*?<\/div>\s*<\/div>/);
   assert(bootMatch, "Expected #boot-loader");
   assert.equal(CJK_RE.test(bootMatch[0]), false, "Default #boot-loader HTML must not contain CJK");
@@ -47,11 +47,11 @@ test("ui/web/index.html and nodes.mjs contain zero legacy DOM node dialog or dup
   assert.equal(INDEX_HTML.includes("mountStandalone"), true, "Expected Carafe standalone node manager mount");
   assert.equal(INDEX_HTML.includes("loom://node-action:"), true, "Expected Carafe node-action bridge");
 
-  assert.equal("SHELL_I18N" in nodesMod, false, "Duplicate SHELL_I18N must be removed from nodes.mjs");
-  assert.equal("applyNodesDialogLocale" in nodesMod, false, "Legacy applyNodesDialogLocale must be removed");
-  assert.equal("formatNodeSubtitle" in nodesMod, false, "Duplicate formatNodeSubtitle must be removed");
-  assert.equal(NODES_MJS.includes("PATH_LABELS"), false, "Duplicate PATH_LABELS must be removed from nodes.mjs");
-  assert.equal(NODES_MJS.includes("showModal"), false, "Legacy dialog.showModal must be removed from nodes.mjs");
+  assert.equal("SHELL_I18N" in loomWeb, false, "Duplicate SHELL_I18N must be removed");
+  assert.equal("applyNodesDialogLocale" in loomWeb, false, "Legacy applyNodesDialogLocale must be removed");
+  assert.equal("formatNodeSubtitle" in loomWeb, false, "Duplicate formatNodeSubtitle must be removed");
+  assert.equal(JS_BRIDGE_MJS.includes("PATH_LABELS"), false, "Duplicate PATH_LABELS must be removed");
+  assert.equal(JS_BRIDGE_MJS.includes("showModal"), false, "Legacy dialog.showModal must be removed");
 });
 
 test("serializeNodeProfileRow preserves paired fallback opt-out vs discovery semantics", () => {

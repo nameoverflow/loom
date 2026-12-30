@@ -208,3 +208,160 @@ export function createJsBridge(globalObj = globalThis) {
     liveCount() { return table.size - 2; },
   };
 }
+
+const _coreCache = new Map();
+
+/**
+ * Single-entry Web loader directly binding `loom_ui.mjs` + `js_bridge.mjs`.
+ * Zero forwarding shell files; caches one shared core instance per URL.
+ */
+export async function loadLoomWeb(mjsUrl) {
+  const isNode = typeof process !== "undefined" && Boolean(process.versions?.node);
+  const key = mjsUrl || (isNode ? "default:node" : "default:web");
+  if (_coreCache.has(key)) return _coreCache.get(key);
+
+  const pending = (async () => {
+    const _bridge = createJsBridge();
+    const candidates = mjsUrl
+      ? [new URL(mjsUrl, import.meta.url)]
+      : isNode
+        ? [new URL("./loom_ui.mjs?core=1", import.meta.url), new URL("../build/web/loom_ui.mjs?core=1", import.meta.url)]
+        : [new URL("./loom_ui.mjs?core=1", import.meta.url)];
+    let mod;
+    let lastErr;
+    for (const url of candidates) {
+      try {
+        mod = await import(url.href);
+        const inst = await mod.instantiate(undefined, _bridge.imports);
+        _bridge.attach(inst.exports);
+        lastErr = undefined;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr !== undefined) throw lastErr;
+
+    const _invoke = (op, ...args) => {
+      const h = _bridge.put(args);
+      const r = mod.loom_web_invoke(op, h);
+      _bridge.take(h);
+      if (r < 0n) throw _bridge.take(-r);
+      return _bridge.take(r);
+    };
+
+    const callCore = (op, payload = {}) => {
+      const res = JSON.parse(mod.loom_web_call(op, JSON.stringify(payload)));
+      if (!res.ok) throw Object.assign(Error(res.msg || "protocol error"), { code: res.code || "IDENTITY" });
+      return res.val;
+    };
+
+    class DirectError extends Error {
+      constructor(code, message) { super(message); this.code = code; }
+    }
+    class P2pTransport {
+      constructor(peer, notify) { _invoke("nodes.p2pTransport.init", this, peer, notify); }
+      send(path, init, signal) { return _invoke("nodes.p2pTransport.send", this, path, init, signal); }
+      clear() { return _invoke("nodes.p2pTransport.clear", this); }
+    }
+    class HttpTransport {
+      constructor(origin, token, fetchImpl, embedded = false) { _invoke("nodes.httpTransport.init", this, origin, token, fetchImpl, embedded); }
+      send(path, init, signal) { return _invoke("nodes.httpTransport.send", this, path, init, signal); }
+      clear() { return _invoke("nodes.httpTransport.clear", this); }
+    }
+    class NodeRuntime {
+      constructor(profile, epoch, opts) { _invoke("nodes.rt.init", this, profile, epoch, opts); }
+      get signal() { return _invoke("nodes.rt.getSignal", this); }
+      get frozen() { return _invoke("nodes.rt.getFrozen", this); }
+      set frozen(v) { _invoke("nodes.rt.setFrozen", this, v); }
+      get resetCursor() { return _invoke("nodes.rt.getResetCursor", this); }
+      set resetCursor(v) { _invoke("nodes.rt.setResetCursor", this, v); }
+      check() { return _invoke("nodes.rt.check", this); }
+      setStatus(status) { return _invoke("nodes.rt.setStatus", this, status); }
+      setFallbackUrl(raw) { return _invoke("nodes.rt.setFallbackUrl", this, raw); }
+      attach(keys, initial) { return _invoke("nodes.rt.attach", this, keys, initial); }
+      retryNow() { return _invoke("nodes.rt.retryNow", this); }
+      recovering() { return _invoke("nodes.rt.recovering", this); }
+      reconnect(keys, immediate = false) { return _invoke("nodes.rt.reconnect", this, keys, immediate); }
+      connectBackground(keys) { return _invoke("nodes.rt.connectBackground", this, keys); }
+      connectBackgroundHttp(token = "") { return _invoke("nodes.rt.connectBackgroundHttp", this, token); }
+      connectOffline(keys = "") { return _invoke("nodes.rt.connectOffline", this, keys); }
+      connect(token = "", initial, connectSignal, background = false) { return _invoke("nodes.rt.connect", this, token, initial, connectSignal, background); }
+      request(path, init = {}) { return _invoke("nodes.rt.request", this, path, init); }
+      subscribe(path, init = {}) { return _invoke("nodes.rt.subscribe", this, path, init); }
+      resource(path) { return _invoke("nodes.rt.resource", this, path); }
+      objectUrl(path) { return _invoke("nodes.rt.objectUrl", this, path); }
+      release(url) { return _invoke("nodes.rt.release", this, url); }
+      close() { return _invoke("nodes.rt.close", this); }
+    }
+    class LocalStore {
+      constructor(name, onVersionChange) { _invoke("nodes.store.init", this, name, onVersionChange); }
+      close() { return _invoke("nodes.store.close", this); }
+      run(fn, mode = "readwrite", prepare) { return _invoke("nodes.store.run", this, fn, mode, prepare); }
+      updateProfile(p, edit) { return _invoke("nodes.store.updateProfile", this, p, edit); }
+      read(key) { return _invoke("nodes.store.read", this, key); }
+      write(key, value) { return _invoke("nodes.store.write", this, key, value); }
+    }
+
+    _invoke("nodes.registerCtors", DirectError, NodeRuntime, LocalStore);
+
+    return {
+      _bridge,
+      _core: mod,
+      _invoke,
+      callCore,
+      DirectError,
+      P2pTransport,
+      HttpTransport,
+      NodeRuntime,
+      LocalStore,
+      createDataChannelTransport: (channel) => _invoke("p2p.createTransport", channel),
+      directProfile: (address, alias, shell, embedded = false) => _invoke("nodes.directProfile", address, alias, shell, embedded),
+      effectiveFallbackUrl: (profile, caps) => _invoke("nodes.effectiveFallbackUrl", profile, caps),
+      serializeNodeProfileRow: (p) => _invoke("nodes.serializeNodeProfileRow", p),
+      selectColdStartNode: (opts) => _invoke("nodes.selectColdStartNode", opts) ?? null,
+      hostBridge: (runtime, command, report, beforeSend) => _invoke("nodes.hostBridge", runtime, command, report, beforeSend),
+      startNodes: (mountHooks) => _invoke("nodes.startNodes", mountHooks),
+      encode: (b) => _invoke("pair.encode", b),
+      resolveWebLang: () => _invoke("pair.resolveWebLang"),
+      webTr: (en, zh) => _invoke("pair.webTr", en, zh),
+      msg: (key, extra = "") => _invoke("pair.msg", key, extra),
+      canonical: (v) => _invoke("pair.canonical", v),
+      keyId: (prefix, ed) => _invoke("pair.keyId", prefix, ed),
+      normalizeFallbackUrl: (raw) => _invoke("pair.normalizeFallbackUrl", raw),
+      normalizeRelayUrl: (raw) => _invoke("pair.normalizeRelayUrl", raw),
+      relayUrlValid: (raw) => _invoke("pair.relayUrlValid", raw),
+      normalizeRelayUrls: (list) => _invoke("pair.normalizeRelayUrls", list),
+      pairProofFresh: (proofRaw, nodeId, deviceId) => _invoke("pair.pairProofFresh", proofRaw, nodeId, deviceId),
+      fallbackUrlValid: (raw) => _invoke("pair.fallbackUrlValid", raw),
+      fingerprint: (sdp) => _invoke("pair.fingerprint", sdp),
+      trimOfferSdp: (sdp) => _invoke("pair.trimOfferSdp", sdp),
+      invitation: (input) => _invoke("pair.invitation", input),
+      deviceKeys: () => _invoke("pair.deviceKeys"),
+      sign: (keys, domain, m) => _invoke("pair.sign", keys, domain, m),
+      verify: (ed, domain, signed) => _invoke("pair.verify", ed, domain, signed),
+      mac: (inv, domain, m) => _invoke("pair.mac", inv, domain, m),
+      sealBox: (x, info, aad, input) => _invoke("pair.sealBox", x, info, aad, input),
+      openBox: (keys, info, aad, enc, ct) => _invoke("pair.openBox", keys, info, aad, enc, ct),
+      installAnswer: (pc, sdp, signal) => _invoke("pair.installAnswer", pc, sdp, signal),
+      selectedPath: (pc) => _invoke("pair.selectedPath", pc),
+      routeThreeTierWeb: (opts) => _invoke("pair.routeThreeTierWeb", opts),
+      probeDirectPeer: (opts) => _invoke("pair.probeDirectPeer", opts),
+      pairWithRelayFallback: (opts) => _invoke("pair.pairWithRelayFallback", opts),
+      connectPeer: (opts) => _invoke("pair.connectPeer", opts),
+      relayDirectPeer: (opts, relayUrl, timeoutMs = 8000) => _invoke("pair.relayDirectPeer", opts, relayUrl, timeoutMs),
+      relayMultiDirectPeer: (opts, relayUrls, timeoutMs = 8000) => _invoke("pair.relayMultiDirectPeer", opts, relayUrls, timeoutMs),
+      relayPeer: (opts, timeoutMs = 10000) => _invoke("pair.relayPeer", opts, timeoutMs),
+      fallbackHttpsPeer: (profile, keys, fbOrigin, signal, fetchImpl) => _invoke("pair.fallbackHttpsPeer", profile, keys, fbOrigin, signal, fetchImpl),
+      storedKeys: () => _invoke("pair.storedKeys"),
+    };
+  })();
+
+  _coreCache.set(key, pending);
+  try {
+    return await pending;
+  } catch (err) {
+    _coreCache.delete(key);
+    throw err;
+  }
+}
