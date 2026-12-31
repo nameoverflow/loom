@@ -55,13 +55,13 @@ for (const browser of [chromium, webkit])
       await p.goto("http://127.0.0.1:" + server.address().port);
       const outcome = await p.evaluate(async () => {
         const { loadLoomWeb } = await import("/js_bridge.mjs");
-        const { storedKeys, LocalStore } = await loadLoomWeb();
+        const { storedKeys, persistableDeviceKeys, LocalStore } = await loadLoomWeb();
         const db = new LocalStore("probe");
         let writing = false;
         try {
           const keys = await storedKeys();
           writing = true;
-          await db.write("device", keys);
+          await db.write("device", persistableDeviceKeys(keys));
           return "stored";
         } catch (e) {
           if (e.code !== "PLATFORM" || writing) throw e;
@@ -78,10 +78,11 @@ for (const browser of [chromium, webkit])
       await p.reload();
       const ok = await p.evaluate(async () => {
         const { loadLoomWeb } = await import("/js_bridge.mjs");
-        const { sign, verify, sealBox, openBox, LocalStore } = await loadLoomWeb();
+        const { sign, verify, sealBox, openBox, restoreDeviceKeys, LocalStore } = await loadLoomWeb();
         const db = new LocalStore("probe");
-        const keys = await db.read("device");
+        const raw = await db.read("device");
         db.close();
+        const keys = await restoreDeviceKeys(raw);
         await verify(keys.ed, "test", await sign(keys, "test", { v: 1 }));
         const { enc, ct } = await sealBox(keys.x, "test", "", new Uint8Array([1, 2]));
         const result = await openBox(keys, "test", "", enc, ct);

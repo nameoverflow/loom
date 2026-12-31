@@ -354,6 +354,8 @@ export async function loadLoomWeb(mjsUrl) {
       relayPeer: (opts, timeoutMs = 10000) => _invoke("pair.relayPeer", opts, timeoutMs),
       fallbackHttpsPeer: (profile, keys, fbOrigin, signal, fetchImpl) => _invoke("pair.fallbackHttpsPeer", profile, keys, fbOrigin, signal, fetchImpl),
       storedKeys: () => _invoke("pair.storedKeys"),
+      persistableDeviceKeys: (keys) => _invoke("pair.persistableDeviceKeys", keys),
+      restoreDeviceKeys: (record) => _invoke("pair.restoreDeviceKeys", record),
     };
   })();
 
