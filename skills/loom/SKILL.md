@@ -18,7 +18,7 @@ description: 当用户询问 Loom 的使用、配置（loom.toml）、部署、C
 ## `~/.loom` 目录
 
 - 记忆/交接：`WORKSPACE_MEMORY.md`, `HANDOVER.md`, `handovers/gen-*.md`, `spaces.json`, `spaces/<id>/{MEMORY,HANDOVER}.md`, `sessions/router*.handover_snapshot.md`。
-- 数据/运行：`topics/<id>.json`, `tasks/<id>.json`, `sessions/*.jsonl`（含 `router*.meta.json`）, `cards.json`, `im_bindings.json`, `jobs/`, `workspaces/`, `artifacts/`, `usage/`, `notifications.jsonl`, `skills/<id>/SKILL.md`, `homes/<id>/`, `runners/`, `runtime/pair.sock`, `logs/loom.stderr.log`, `dev_reload.json`。
+- 数据/运行：`topics/<id>.json`, `spaces/<id>/todos.json`, `tasks/<id>.json`, `sessions/*.jsonl`（含 `router*.meta.json`）, `cards.json`, `im_bindings.json`, `jobs/`, `workspaces/`, `artifacts/`, `usage/`, `notifications.jsonl`, `skills/<id>/SKILL.md`, `homes/<id>/`, `runners/`, `runtime/pair.sock`, `logs/loom.stderr.log`, `dev_reload.json`。
 - 身份/凭证：`identity/{node.key,node.pq.key,node.json}`+`devices.json`（一并备份，勿拷他机在线运行）, `cloud_cli.json`, `vault/{local.enc,grants.json,policy.json}`（`0600`）, `browser/profile/`。
 
 ## CLI 与 IM 命令
