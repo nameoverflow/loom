@@ -1,11 +1,21 @@
 /// Pure-Sidra Cloud Control-Plane Relay Ticket Acquisition for Native Clients (`ios` / `macos` / `windows`).
 ///
-/// Maintains a thread-safe snapshot of `(cloudUrl, sessionToken)` synced from host Keychain/prefs
-/// and fetches short-lived dual Ed25519 tickets (`POST <cloudUrl>/v1/relay/ticket`) on demand
-/// when P2P hole-punching fails on 5G / symmetric NAT.
+/// Maintains:
+/// 1. A thread-safe snapshot of `(cloudUrl, sessionToken)` synced from host Keychain/prefs.
+/// 2. A thread-safe in-memory cache of pre-warmed, UNCONSUMED single-use Ed25519 ticket pairs
+///    (`POST <cloudUrl>/v1/relay/ticket`) popped atomically before dialing so foreground reconnects
+///    incur 0ms ticket latency without ever replaying a `jti`.
+/// 3. Parallel Happy Eyeballs racing between zero-signaling direct standby relay (`cachedRelayUrls` +
+///    `pair_proof`) and Cloud Ticket Relay so self-hosted standby relays connect in ~400ms while
+///    official `--ticket-pubkey` relays never block behind a slow/timed-out 8.5s ticket request.
 
 use std.codec.{Value, VObj, VStr}
-use std.conc.{AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use std.conc.{
+  AtomicInt, Chan, MVar, atomicAdd, atomicCas, atomicLoad, atomicNew, atomicStore,
+  chanClose, chanNew, chanRecv, chanSend, chanTryRecv, mvarNew, mvarPut, mvarRead, mvarTake, spawn,
+}
+use std.control.{any, filter, len}
+use std.list.{listRev}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, strContains, strTrim}
@@ -16,16 +26,20 @@ use loom_wire.control_plane.{
   CloudTicketPair, buildCloudRelayTicketReqValue, cloudUrlValid, normalizeCloudUrl,
   parseCloudErrorValue, parseCloudRelayTicketValueOpt,
 }
-use loom_apple.identity.{nonce}
+use loom_apple.identity.{nonce, seconds}
 use loom_apple.pair.{Profile}
 use loom_apple.signal.{Open}
 use loom_apple.relay.{
-  RelayLink, RelaySocketOpen, connectRelayBestCancelable, connectRelayWithSocketCancelable,
+  RelayLink, RelaySocketOpen, closeRelay, connectRelayBestCancelable,
+  connectRelayMultiDirectCancelable, connectRelayWithSocketCancelable,
   connectRelayWithSuppliedTicketCancelable,
 }
 use transport.cf_auth.{nativeHttpAbort, nativeHttpRequest}
 use transport.state.{PayloadText}
 use transport.diag_store.{iosDiagRecord}
+use transport.reconnect_kernel.{
+  isCachedRelayTicketUsable, resolveCloudRelayTicketTimeoutMs, shouldPrefetchCloudRelayTicket,
+}
 
 pub data CloudRelayCreds {
   cloudUrl: String,
@@ -34,17 +48,36 @@ pub data CloudRelayCreds {
 
 pub type SyncCloudHttpFn = (String, String, String, String, Int) ->[Send](Int, String)
 
+data CachedCloudTicket {
+  cloudUrl: String,
+  sessionToken: String,
+  srcDeviceId: String,
+  dstNodeId: String,
+  ticket: CloudTicketPair,
+}
+
 def cloudCredsBox: MVar CloudRelayCreds = mvarNew(CloudRelayCreds { cloudUrl: "", sessionToken: "" })
 def cloudTicketReqSeq: AtomicInt = atomicNew(900000000)
+def cloudTicketCacheBox: MVar (List CachedCloudTicket) = mvarNew(Nil)
+def cloudTicketPrefetchInFlight: AtomicInt = atomicNew(0)
+def cloudTicketPrefetchLastFailMs: AtomicInt = atomicNew(0)
+
+pub def clearCloudRelayTicketCache(): Void = {
+  let _ = mvarTake(cloudTicketCacheBox);
+  mvarPut(cloudTicketCacheBox, Nil);
+  atomicStore(cloudTicketPrefetchLastFailMs, 0)
+}
 
 pub def setCloudRelayCreds(cloudUrl: String, sessionToken: String): Void = {
   let norm = normalizeCloudUrl(cloudUrl);
   let tok = strTrim(sessionToken);
-  let _ = mvarTake(cloudCredsBox);
-  mvarPut(cloudCredsBox, CloudRelayCreds {
+  let next = CloudRelayCreds {
     cloudUrl: if (cloudUrlValid(norm)) norm else "",
     sessionToken: tok,
-  })
+  };
+  let prev = mvarTake(cloudCredsBox);
+  mvarPut(cloudCredsBox, next);
+  if (prev != next) clearCloudRelayTicketCache()
 }
 
 pub def clearCloudRelayCreds(): Void = setCloudRelayCreds("", "")
@@ -55,6 +88,104 @@ pub def cloudRelayCredsActive(creds: CloudRelayCreds): Bool =
   cloudUrlValid(creds.cloudUrl) && strLen(strTrim(creds.sessionToken)) > 0
 
 pub def hasCloudRelayCreds(): Bool = cloudRelayCredsActive(readCloudRelayCreds())
+
+/// Store one freshly minted, UNCONSUMED `CloudTicketPair` in the in-memory cache.
+/// Replaces any previous entry for the same `(cloudUrl, srcDeviceId, dstNodeId)`.
+pub def storeCachedCloudRelayTicketAt(
+  creds: CloudRelayCreds,
+  srcDeviceId: String,
+  dstNodeId: String,
+  tkt: CloudTicketPair,
+  nowSec: Int
+): Void = {
+  let baseUrl = normalizeCloudUrl(creds.cloudUrl);
+  let tok = strTrim(creds.sessionToken);
+  let safeNow = if (nowSec > 0) nowSec else 0;
+  if (cloudUrlValid(baseUrl)
+    && strLen(tok) > 0
+    && strLen(srcDeviceId) > 0
+    && strLen(dstNodeId) > 0
+    && isCachedRelayTicketUsable(tkt.expiresAt, safeNow, 60)) {
+    let cur = mvarTake(cloudTicketCacheBox);
+    let kept = filter(cur, (e: CachedCloudTicket) ->
+      !(e.cloudUrl == baseUrl && e.srcDeviceId == srcDeviceId && e.dstNodeId == dstNodeId)
+      && isCachedRelayTicketUsable(e.ticket.expiresAt, safeNow, 60)
+    );
+    let entry = CachedCloudTicket {
+      cloudUrl: baseUrl,
+      sessionToken: tok,
+      srcDeviceId: srcDeviceId,
+      dstNodeId: dstNodeId,
+      ticket: tkt,
+    };
+    let next = if (len(kept) >= 4) Cons(entry, filter(kept, (e: CachedCloudTicket) -> e.dstNodeId == dstNodeId))
+      else Cons(entry, kept);
+    mvarPut(cloudTicketCacheBox, next)
+  }
+}
+
+pub def storeCachedCloudRelayTicket(
+  creds: CloudRelayCreds,
+  srcDeviceId: String,
+  dstNodeId: String,
+  tkt: CloudTicketPair
+): Void =
+  storeCachedCloudRelayTicketAt(creds, srcDeviceId, dstNodeId, tkt, seconds())
+
+/// Atomically pop one unexpired, unconsumed `CloudTicketPair` for `(creds, srcDeviceId, dstNodeId)`.
+/// Popping guarantees single-use `jti` safety (a cached ticket is never presented twice).
+pub def takeCachedCloudRelayTicketAt(
+  creds: CloudRelayCreds,
+  srcDeviceId: String,
+  dstNodeId: String,
+  nowSec: Int
+): Option CloudTicketPair = {
+  let baseUrl = normalizeCloudUrl(creds.cloudUrl);
+  let tok = strTrim(creds.sessionToken);
+  let safeNow = if (nowSec > 0) nowSec else 0;
+  if (!cloudUrlValid(baseUrl) || strLen(tok) == 0) None
+  else {
+    let cur = mvarTake(cloudTicketCacheBox);
+    let found: Cell (Option CloudTicketPair) = cell None;
+    let kept: Cell (List CachedCloudTicket) = cell Nil;
+    for e in cur {
+      let usable = isCachedRelayTicketUsable(e.ticket.expiresAt, safeNow, 60);
+      let matches = usable
+        && e.cloudUrl == baseUrl
+        && e.sessionToken == tok
+        && e.srcDeviceId == srcDeviceId
+        && e.dstNodeId == dstNodeId;
+      if (matches && match @found { None -> true, Some(_) -> false }) {
+        found <- Some(e.ticket)
+      } else if (usable) {
+        kept <- Cons(e, @kept)
+      }
+    };
+    mvarPut(cloudTicketCacheBox, listRev(@kept));
+    @found
+  }
+}
+
+pub def hasUsableCachedCloudRelayTicketAt(
+  creds: CloudRelayCreds,
+  srcDeviceId: String,
+  dstNodeId: String,
+  nowSec: Int,
+  minRemainingSec: Int
+): Bool = {
+  let baseUrl = normalizeCloudUrl(creds.cloudUrl);
+  let tok = strTrim(creds.sessionToken);
+  let safeNow = if (nowSec > 0) nowSec else 0;
+  let safeMin = if (minRemainingSec < 0) 0 else if (minRemainingSec > 3600) 3600 else minRemainingSec;
+  if (!cloudUrlValid(baseUrl) || strLen(tok) == 0) false
+  else any(mvarRead(cloudTicketCacheBox), (e: CachedCloudTicket) ->
+    e.cloudUrl == baseUrl
+    && e.sessionToken == tok
+    && e.srcDeviceId == srcDeviceId
+    && e.dstNodeId == dstNodeId
+    && isCachedRelayTicketUsable(e.ticket.expiresAt, safeNow, safeMin)
+  )
+}
 
 def cloudClientHeaderVal(): String =
   if (hostOs() == "ios") "ios" else "desktop"
@@ -104,7 +235,7 @@ pub def fetchCloudRelayTicketWithHttp(
           ("X-Loom-Client", VStr(cloudClientHeaderVal())),
         ]));
         let bodyJson = jsonStringify(buildCloudRelayTicketReqValue(srcDeviceId, dstNodeId, sid, proofVal, ttlSec));
-        let effTimeout = if (timeoutMs > 500) timeoutMs else 4500;
+        let effTimeout = if (timeoutMs > 500) timeoutMs else 2200;
         let t0 = monotonicMs();
         let (status, respBody) = httpFn("POST", baseUrl + "/v1/relay/ticket", hdrs, bodyJson, effTimeout);
         let dt = monotonicMs() - t0;
@@ -141,6 +272,60 @@ pub def fetchCloudRelayTicketWithHttp(
   }
 }
 
+/// Non-blocking background pre-warm of one unused `CloudTicketPair` (TTL 480s, refreshed when <90s left).
+/// Never blocks foreground reconnects and enforces a 30s cooldown on failures.
+pub def prefetchCloudRelayTicketAsyncWithHttp(
+  creds: CloudRelayCreds,
+  srcDeviceId: String,
+  dstNodeId: String,
+  pairProofJson: String,
+  allowLoopbackWs: Bool,
+  httpFn: SyncCloudHttpFn
+): Bool = {
+  let active = cloudRelayCredsActive(creds);
+  let hasProof = strLen(strTrim(pairProofJson)) > 0;
+  let hasUsable = hasUsableCachedCloudRelayTicketAt(creds, srcDeviceId, dstNodeId, seconds(), 90);
+  let lastFail = atomicLoad(cloudTicketPrefetchLastFailMs);
+  let lastFailAge = if (lastFail <= 0) -1 else monotonicMs() - lastFail;
+  let inFlight = atomicLoad(cloudTicketPrefetchInFlight) != 0;
+  if (!shouldPrefetchCloudRelayTicket(active, hasProof, hasUsable, inFlight, lastFailAge, 30000)) {
+    false
+  } else if (!atomicCas(cloudTicketPrefetchInFlight, 0, 1)) {
+    false
+  } else {
+    let _ = spawn(() -> {
+      let res = match nonce() {
+        Err(e) -> Err(e),
+        Ok(sid) -> fetchCloudRelayTicketWithHttp(
+          creds, srcDeviceId, dstNodeId, sid, pairProofJson, 480, allowLoopbackWs, 2600, httpFn
+        ),
+      };
+      match res {
+        Ok(tkt) -> {
+          atomicStore(cloudTicketPrefetchLastFailMs, 0);
+          storeCachedCloudRelayTicket(creds, srcDeviceId, dstNodeId, tkt)
+        },
+        Err(_) -> atomicStore(cloudTicketPrefetchLastFailMs, monotonicMs()),
+      };
+      atomicStore(cloudTicketPrefetchInFlight, 0)
+    });
+    true
+  }
+}
+
+pub def prefetchCloudRelayTicketAsync(keys: Profile, pairProofJson: String): Void = {
+  let creds = readCloudRelayCreds();
+  let _ = prefetchCloudRelayTicketAsyncWithHttp(
+    creds,
+    keys.device.id,
+    keys.node,
+    pairProofJson,
+    false,
+    defaultSyncCloudHttpCancelable(() -> false)
+  );
+  ()
+}
+
 def isUnconfiguredLegacyRelayError(raw: String): Bool =
   strContains(raw, "RELAY_TICKETS_MOVED")
   || strContains(raw, "RELAY_AUTH_REQUIRED")
@@ -148,13 +333,78 @@ def isUnconfiguredLegacyRelayError(raw: String): Bool =
   || strContains(raw, "CLOUD_NOT_SIGNED_IN")
   || strContains(raw, "relay_secret")
 
+def dialCloudTicketBranchCancelable(
+  open: Open,
+  openSock: RelaySocketOpen,
+  httpFn: SyncCloudHttpFn,
+  keys: Profile,
+  cachedPairProof: String,
+  creds: CloudRelayCreds,
+  hasDirectStandby: Bool,
+  allowLoopbackWs: Bool,
+  cancelled: () ->[Send] Bool,
+  effBudget: Int,
+  started: Int
+): Result RelayLink String = {
+  if (cancelled()) Err("cancelled")
+  else {
+    let cachedOpt = takeCachedCloudRelayTicketAt(creds, keys.device.id, keys.node, seconds());
+    let ticketRes = match cachedOpt {
+      Some(tkt) -> {
+        let remSec = tkt.expiresAt - seconds();
+        iosDiagRecord("AUTH", "relay_ticket_cache", [
+          ("hit", "true"),
+          ("rem_sec", intToStr(if (remSec > 0) remSec else 0)),
+        ]);
+        Ok(tkt)
+      },
+      None -> match nonce() {
+        Err(e) -> Err(e),
+        Ok(sid) -> {
+          let clampedBudget = if (effBudget < 1000) 1000 else if (effBudget > 60000) 60000 else effBudget;
+          let ticketBudget = resolveCloudRelayTicketTimeoutMs(clampedBudget, hasDirectStandby);
+          fetchCloudRelayTicketWithHttp(
+            creds, keys.device.id, keys.node, sid, cachedPairProof, 480, allowLoopbackWs, ticketBudget, httpFn
+          )
+        },
+      },
+    };
+    match ticketRes {
+      Err(e) -> Err(e),
+      Ok(tkt) -> {
+        if (cancelled()) {
+          // Direct standby or outer race already won before we presented this ticket to the relay;
+          // preserve the unconsumed ticket in RAM so the next reconnect hits 0ms cache!
+          storeCachedCloudRelayTicket(creds, keys.device.id, keys.node, tkt);
+          Err("cancelled")
+        } else {
+          let elapsed = monotonicMs() - started;
+          let rem = effBudget - (if (elapsed > 0) elapsed else 0);
+          let dialBudget = if (rem > 6000) rem else 6000;
+          match connectRelayWithSuppliedTicketCancelable(
+            open, openSock, keys, tkt.sid, tkt.clientTicket, tkt.nodeTicket, tkt.relayUrl,
+            cancelled, dialBudget, true, allowLoopbackWs
+          ) {
+            Ok(rl) -> Ok(rl),
+            Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
+            Err(e) -> Err("CLOUD_RELAY_FAILED: " + e),
+          }
+        }
+      },
+    }
+  }
+}
+
 /// Establish an encrypted relay tunnel with full control-plane ticket support:
 /// - Signed in + fresh `pair_proof`:
-///     1. Mint `{ client_ticket, node_ticket, relay_url }` from `POST <cloudUrl>/v1/relay/ticket`.
-///     2. Dial via `connectRelayWithSuppliedTicketCancelable` (E2EE offer carrying `{ relay_url, node_ticket }`).
-///     3. If ticket acquisition fails (e.g. cloud unreachable/quota) and the node may have a self-hosted
-///        relay, attempt legacy/direct fallback; if that also fails, surface the real cloud error
-///        rather than a misleading `RELAY_AUTH_REQUIRED` login prompt.
+///     - If cached direct standby `relay_urls` exist: races zero-signaling `connectRelayMultiDirectCancelable`
+///       at t=0 IN PARALLEL with Cloud Ticket Relay (which pops any pre-warmed unused ticket in 0ms or
+///       fetches with a short 2.2s timeout). Self-hosted standby relays win in ~400ms with zero cloud wait;
+///       official `--ticket-pubkey` relays reject `direct_dial` fast while Cloud Ticket Relay wins cleanly.
+///       Never masks real cloud errors (`CLOUD_SESSION_EXPIRED`, `CLOUD_UNREACHABLE`, etc.) behind
+///       `RELAY_AUTH_REQUIRED`.
+///     - If no cached `relay_urls`: runs Cloud Ticket Relay directly, falling back to legacy signaling
+///       only on ticket fetch failure while still surfacing the real cloud error if legacy also fails.
 /// - Signed in + missing/expired `pair_proof`:
 ///     Try legacy signaling (works for self-hosted relay); if rejected as official/unconfigured,
 ///     return `RELAY_PAIR_PROOF_MISSING` so UI tells the user to refresh `pair_proof` instead of "sign in".
@@ -179,48 +429,108 @@ pub def connectRelayWithCloudCancelable(
     let effBudget = if (timeoutMs > 2000) timeoutMs else 10000;
     let active = cloudRelayCredsActive(creds);
     let hasProof = strLen(strTrim(cachedPairProof)) > 0;
+    let hasDirectStandby = hasProof && match cachedRelayUrls { Cons(_, _) -> true, Nil -> false };
     if (active && hasProof) {
-      match nonce() {
-        Err(e) -> Err(e),
-        Ok(sid) -> {
-          let ticketBudget = if (effBudget > 9000) 6500 else if (effBudget > 5000) 4500 else effBudget / 2;
-          match fetchCloudRelayTicketWithHttp(
-            creds, keys.device.id, keys.node, sid, cachedPairProof, 480, allowLoopbackWs, ticketBudget, httpFn
-          ) {
-            Ok(tkt) -> {
-              if (cancelled()) Err("cancelled")
-              else {
-                let elapsed = monotonicMs() - started;
-                let rem = effBudget - (if (elapsed > 0) elapsed else 0);
-                let dialBudget = if (rem > 6000) rem else 6000;
-                match connectRelayWithSuppliedTicketCancelable(
-                  open, openSock, keys, tkt.sid, tkt.clientTicket, tkt.nodeTicket, tkt.relayUrl,
-                  cancelled, dialBudget, true, allowLoopbackWs
-                ) {
-                  Ok(rl) -> Ok(rl),
-                  Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
-                  Err(e) -> Err("CLOUD_RELAY_FAILED: " + e),
-                }
-              }
-            },
-            Err(e) if (e == "cancelled") -> Err("cancelled"),
-            Err(cloudErr) -> {
-              // Allow self-hosted relay fallback if the node runs one, while never
-              // masking the real cloud error behind `RELAY_AUTH_REQUIRED`.
-              if (cancelled()) Err("cancelled")
-              else {
-                let elapsed = monotonicMs() - started;
-                let rem = effBudget - (if (elapsed > 0) elapsed else 0);
-                let fbBudget = if (rem > 5000) rem else 5000;
-                match connectRelayBestCancelable(open, openSock, keys, cachedRelayUrls, cachedPairProof, cancelled, fbBudget) {
-                  Ok(rl) -> Ok(rl),
-                  Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
-                  Err(_) -> Err(cloudErr),
-                }
-              }
-            },
+      if (hasDirectStandby) {
+        let out: Chan (Int, Result RelayLink String) = chanNew(4);
+        let won = atomicNew(0);
+        let branchCancelled = () -> cancelled() || atomicLoad(won) != 0;
+        let directBudget = if (effBudget > 6000) 4500 else effBudget;
+
+        // Branch 0: zero-signaling direct standby relay (t=0, ~400ms on self-hosted standby)
+        let _ = spawn(() -> {
+          let res = connectRelayMultiDirectCancelable(
+            openSock, keys, cachedRelayUrls, cachedPairProof, branchCancelled, directBudget
+          );
+          if (!chanSend(out, (0, res))) {
+            match res { Ok(rl) -> closeRelay(rl), Err(_) -> () }
           }
-        },
+        });
+
+        // Branch 1: Cloud Ticket Relay (0ms on cached unused ticket, <=2.2s on cold fetch)
+        let _ = spawn(() -> {
+          let res = dialCloudTicketBranchCancelable(
+            open, openSock, httpFn, keys, cachedPairProof, creds, true,
+            allowLoopbackWs, branchCancelled, effBudget, started
+          );
+          if (!chanSend(out, (1, res))) {
+            match res { Ok(rl) -> closeRelay(rl), Err(_) -> () }
+          }
+        });
+
+        let result: Cell (Result RelayLink String) = cell Err("relay failed");
+        let directErr = cell "";
+        let cloudErr = cell "";
+        let seen = cell 0;
+        let done = cell false;
+        while (!@done && @seen < 2) {
+          match chanRecv(out) {
+            Some((_, Ok(rl))) -> {
+              if (atomicCas(won, 0, 1)) {
+                result <- Ok(rl);
+                done <- true
+              } else {
+                closeRelay(rl)
+              }
+            },
+            Some((src, Err(e))) -> {
+              seen <- @seen + 1;
+              if (e == "REVOKED") {
+                let _ = atomicCas(won, 0, 1);
+                result <- Err("REVOKED");
+                done <- true
+              } else if (e == "cancelled" && cancelled()) {
+                let _ = atomicCas(won, 0, 1);
+                result <- Err("cancelled");
+                done <- true
+              } else if (src == 0) {
+                directErr <- e
+              } else {
+                cloudErr <- e
+              }
+            },
+            None -> done <- true,
+          }
+        };
+        let _ = atomicCas(won, 0, 1);
+        chanClose(out);
+        while (true) {
+          match chanTryRecv(out) {
+            Some((_, Ok(extra))) -> closeRelay(extra),
+            Some((_, Err(_))) -> (),
+            None -> break,
+          }
+        };
+        match @result {
+          Ok(rl) -> Ok(rl),
+          Err(e) if (e == "REVOKED" || (e == "cancelled" && cancelled())) -> Err(e),
+          Err(_) ->
+            if (cancelled()) Err("cancelled")
+            else if (@cloudErr != "" && @cloudErr != "cancelled") Err(@cloudErr)
+            else if (@directErr != "" && !isUnconfiguredLegacyRelayError(@directErr)) Err(@directErr)
+            else Err("CLOUD_UNREACHABLE"),
+        }
+      } else {
+        match dialCloudTicketBranchCancelable(
+          open, openSock, httpFn, keys, cachedPairProof, creds, false,
+          allowLoopbackWs, cancelled, effBudget, started
+        ) {
+          Ok(rl) -> Ok(rl),
+          Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
+          Err(cloudErr) -> {
+            if (cancelled()) Err("cancelled")
+            else {
+              let elapsed = monotonicMs() - started;
+              let rem = effBudget - (if (elapsed > 0) elapsed else 0);
+              let fbBudget = if (rem > 5000) rem else 5000;
+              match connectRelayWithSocketCancelable(open, openSock, keys, cancelled, fbBudget) {
+                Ok(rl) -> Ok(rl),
+                Err(e) if (e == "REVOKED" || e == "cancelled") -> Err(e),
+                Err(_) -> Err(cloudErr),
+              }
+            }
+          },
+        }
       }
     } else if (active && !hasProof) {
       match connectRelayWithSocketCancelable(open, openSock, keys, cancelled, effBudget) {

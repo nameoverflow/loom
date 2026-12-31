@@ -46,7 +46,8 @@ use transport.cf_auth.{
   nativeHttpRequest, resetNativeHttpPool, cfChallengeSentinelStatus,
   cfCookieLoad, cfCookieClear, resolveCfAccessChallengeWithProfile, resetCfAuthCooldown
 }
-use transport.cloud_relay.{connectRelayNativeWithCloudCancelable, hasCloudRelayCreds}
+use transport.cloud_relay.{connectRelayNativeWithCloudCancelable, hasCloudRelayCreds, prefetchCloudRelayTicketAsync}
+use transport.reconnect_kernel.{defaultOfflineGraceMsForDialTimeout, shouldDeferOfflineGraceForInitialDial}
 use transport.state.{
   TransportCore, TransportState, NetCellular, defaultNetPathState, netPathFromSnapshot, readState, updateState,
   HttpPayload, PayloadText, asciiLowerStr,
@@ -136,6 +137,7 @@ pub data Paired {
   online: AtomicInt,
   revoked: AtomicInt,
   foreground: AtomicInt,
+  manualDialPaused: AtomicInt,
   backgroundedAtMs: AtomicInt,
   probe: AtomicInt,
   probeFast: AtomicInt,
@@ -207,18 +209,21 @@ pub def waitSilentResumeSettled(p: Paired, cancelled: () -> Bool): Void = {
   }
 }
 
-def clearSilentResumeNoWake(p: Paired): Bool = {
+def clearSilentResumeNoWake(p: Paired, bumpSeq: Bool): Bool = {
   let _ = atomicAdd(p.silentGraceSeq, 1);
   atomicStore(p.silentGraceUntilMs, 0);
   atomicStore(p.resumeMode, resumeModeNone());
   if (atomicCas(p.resuming, 1, 0)) {
-    let _ = atomicAdd(p.resumeSeq, 1);
+    if (bumpSeq) {
+      let _ = atomicAdd(p.resumeSeq, 1);
+      ()
+    };
     true
   } else false
 }
 
 def clearSilentResume(p: Paired): Void = {
-  if (clearSilentResumeNoWake(p)) {
+  if (clearSilentResumeNoWake(p, true)) {
     enqueueMainEvent(p.core, MtQuicConnected)
   }
 }
@@ -306,23 +311,43 @@ def resetBackoffForEpoch(p: Paired, g: Int): Void = {
 def armOfflineGrace(p: Paired, g: Int, graceMs: Int): Void = {
   let effGrace = if (graceMs < 50) 50 else graceMs;
   let _ = spawn(() -> {
-    let deadline = monotonicMs() + effGrace;
+    let startedAt = monotonicMs();
+    let deadline = startedAt + effGrace;
     while (atomicLoad(p.epoch) == g
       && atomicLoad(p.alive) == 1
       && atomicLoad(p.revoked) == 0
       && atomicLoad(p.foreground) == 1
+      && atomicLoad(p.manualDialPaused) == 0
       && monotonicMs() < deadline) {
       let rem = deadline - monotonicMs();
       sleepMs(if (rem > 50) 50 else if (rem < 5) 5 else rem)
     };
-    // Never flip status to "offline" while suspended in background; returning to foreground
-    // bumps the epoch and arms a fresh foreground grace timer.
+    // Never prematurely flip "connecting" -> "offline" while the initial dial attempt
+    // for epoch `g` is still actively running within `dialTimeoutMs`.
+    while (atomicLoad(p.epoch) == g
+      && atomicLoad(p.alive) == 1
+      && atomicLoad(p.revoked) == 0
+      && atomicLoad(p.foreground) == 1
+      && atomicLoad(p.manualDialPaused) == 0) {
+      let (bg, bf, _) = mvarRead(p.retryState);
+      let initInFlight = atomicLoad(p.dialEpoch) == g && (bg != g || bf == 0);
+      let elapsed = monotonicMs() - startedAt;
+      let safeElapsed = if (elapsed > 0) elapsed else 0;
+      if (!shouldDeferOfflineGraceForInitialDial(initInFlight, safeElapsed, p.dialTimeoutMs)) break;
+      sleepMs(50)
+    };
+    // Never flip status to "offline" while suspended in background or paused for manual dial;
+    // returning to foreground bumps the epoch and arms a fresh foreground grace timer.
     if (atomicLoad(p.epoch) == g
       && atomicLoad(p.alive) == 1
       && atomicLoad(p.revoked) == 0
-      && atomicLoad(p.foreground) == 1) {
+      && atomicLoad(p.foreground) == 1
+      && atomicLoad(p.manualDialPaused) == 0) {
       let link = mvarTake(p.link);
-      if (atomicLoad(p.epoch) == g && atomicLoad(p.foreground) == 1 && match link { None -> true, _ -> false }) {
+      if (atomicLoad(p.epoch) == g
+        && atomicLoad(p.foreground) == 1
+        && atomicLoad(p.manualDialPaused) == 0
+        && match link { None -> true, _ -> false }) {
         publish(p, g, "offline", "", -1, "")
       };
       mvarPut(p.link, link)
@@ -424,7 +449,7 @@ def invalidateLocked(p: Paired, old: Option ActiveLink, g: Int, online: Bool, ar
     atomicStore(p.online, if (online) 1 else 0);
     atomicStore(p.probe, 0);
     atomicStore(p.probeFast, 0);
-    let _ = clearSilentResumeNoWake(p);
+    let _ = clearSilentResumeNoWake(p, false);
     resetBackoffForEpoch(p, nextG);
     wakeSupervisor(p);
     publish(p, nextG, if (online) "connecting" else "offline", "", -1, "");
@@ -1670,13 +1695,53 @@ pub def redialWhen(profile: NodeProfile, cellular: Bool, allowed: () ->[Send] Bo
 pub def redial(profile: NodeProfile): Result Link String = redialWhen(profile, isCellularPath(), () -> true)
 
 pub def suspect(p: Paired, g: Int): Void = {
-  if (atomicLoad(p.epoch) == g) {
+  if (atomicLoad(p.epoch) == g && atomicLoad(p.foreground) == 1 && atomicLoad(p.manualDialPaused) == 0) {
     iosDiagRecord("CONN", "trigger", [
       ("src", "suspect"),
       ("epoch", std.str.intToStr(g)),
       ("node", diagRedactNodeId(pairedProfile(p).nodeId)),
     ]);
     atomicStore(p.probe, 1);
+    wakeSupervisor(p)
+  }
+}
+
+/// Pause background auto-reconnect on `p` while an explicit manual Node Picker dial is in flight,
+/// advancing `p.epoch` to cancel any in-flight auto-dial cleanly so the two never race.
+pub def pauseForManualDial(p: Paired): Void = {
+  if (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
+    let firstPause = atomicCas(p.manualDialPaused, 0, 1);
+    let prevG = atomicAdd(p.epoch, 1);
+    let nextG = prevG + 1;
+    let _ = clearSilentResumeNoWake(p, false);
+    atomicStore(p.probe, 0);
+    atomicStore(p.probeFast, 0);
+    resetBackoffForEpoch(p, nextG);
+    if (firstPause) {
+      iosDiagRecord("CONN", "manual_pause", [
+        ("from_epoch", std.str.intToStr(prevG)),
+        ("to_epoch", std.str.intToStr(nextG)),
+        ("node", diagRedactNodeId(pairedProfile(p).nodeId)),
+      ])
+    };
+    wakeSupervisor(p)
+  }
+}
+
+/// Resume background auto-reconnect on `p` after a cancelled or failed manual Node Picker dial.
+/// Idempotent: no-op if `p` was not paused.
+pub def resumeFromManualDial(p: Paired): Void = {
+  if (atomicCas(p.manualDialPaused, 1, 0) && atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
+    let g = atomicLoad(p.epoch);
+    resetBackoffForEpoch(p, g);
+    iosDiagRecord("CONN", "manual_resume", [
+      ("epoch", std.str.intToStr(g)),
+      ("node", diagRedactNodeId(pairedProfile(p).nodeId)),
+    ]);
+    if (atomicLoad(p.foreground) == 1 && atomicLoad(p.online) == 1 && match mvarRead(p.link) { None -> true, _ -> false }) {
+      publish(p, g, "connecting", "", -1, "");
+      armOfflineGrace(p, g, p.graceMs)
+    };
     wakeSupervisor(p)
   }
 }
@@ -1695,14 +1760,15 @@ pub def simulateBackgroundAgeMsForTest(p: Paired, awayMs: Int): Void = {
   }
 }
 
-pub def foreground(p: Paired, visible: Bool): Void = {
+pub def foregroundTransition(p: Paired, visible: Bool): Bool = {
   if (!visible) {
     if (atomicCas(p.foreground, 1, 0) || atomicCas(p.foreground, 2, 0)) {
       atomicStore(p.backgroundedAtMs, nowMs());
-      let _ = clearSilentResumeNoWake(p);
+      let _ = clearSilentResumeNoWake(p, false);
       pauseMdnsBrowser();
-      wakeSupervisor(p)
-    }
+      wakeSupervisor(p);
+      true
+    } else false
   } else if (atomicCas(p.foreground, 0, 2)) {
     // Hold `p.foreground == 2` (waking) while refreshing OS path/mDNS/HTTP pools and
     // staging silent-resume state so `superviseCancelable` cannot race ahead and call
@@ -1731,7 +1797,7 @@ pub def foreground(p: Paired, visible: Bool): Void = {
     let armKind = cell 0; // 0 = none, 1 = silent grace escalator, 2 = offline grace
     let armArg = cell 0;
     let armDeadline = cell 0;
-    if (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0) {
+    if (atomicLoad(p.alive) == 1 && atomicLoad(p.revoked) == 0 && atomicLoad(p.manualDialPaused) == 0) {
       let g = atomicLoad(p.epoch);
       // Hard invariant: every foreground wake unconditionally clears accumulated
       // background reconnect backoff to 0ms so the first dial fires immediately.
@@ -1795,8 +1861,14 @@ pub def foreground(p: Paired, visible: Bool): Void = {
         armOfflineGrace(p, @armArg, p.graceMs)
       };
       wakeSupervisor(p)
-    }
-  }
+    };
+    true
+  } else false
+}
+
+pub def foreground(p: Paired, visible: Bool): Void = {
+  let _ = foregroundTransition(p, visible);
+  ()
 }
 
 def spawnLanUpgradeProbe(p: Paired, g: Int): Void = {
@@ -1954,7 +2026,8 @@ pub def wakeNow(p: Paired): Void = {
     atomicStore(p.relayUpgradeFails, 0);
     atomicStore(p.renewingEpoch, 0);
     updateState(p.core, s -> TransportState { ..s, foreground: true });
-    let _ = clearSilentResumeNoWake(p);
+    let _ = clearSilentResumeNoWake(p, false);
+    atomicStore(p.manualDialPaused, 0);
     atomicStore(p.online, 1);
     atomicStore(p.foreground, 1);
     atomicStore(p.backgroundedAtMs, 0);
@@ -2080,7 +2153,20 @@ pub def interfaceSwitched(p: Paired, online: Bool, cellular: Bool): Void = {
 }
 
 def active(p: Paired, g: Int): Bool = atomicLoad(p.alive) == 1 && atomicLoad(p.online) == 1 &&
-  atomicLoad(p.foreground) == 1 && atomicLoad(p.revoked) == 0 && atomicLoad(p.epoch) == g
+  atomicLoad(p.foreground) == 1 && atomicLoad(p.manualDialPaused) == 0 &&
+  atomicLoad(p.revoked) == 0 && atomicLoad(p.epoch) == g
+
+def maybePrefetchCloudRelayTicketForProfile(profile: NodeProfile): Void = {
+  if (hasCloudRelayCreds()) {
+    let (proof, _) = loadRelayCache(profile);
+    if (proof != "") {
+      match loadDevice(profile.nodeId, profile.deviceId) {
+        Ok(keys) -> prefetchCloudRelayTicketAsync(keys, proof),
+        Err(_) -> (),
+      }
+    }
+  }
+}
 
 def syncAdvertisedFallbackFromLink(p: Paired, al: ActiveLink): NodeProfile = {
   let advFb = linkFallbackUrl(al);
@@ -2105,7 +2191,7 @@ def install(p: Paired, g: Int, al: ActiveLink): Void = {
     resetBackoffForEpoch(p, g);
     let prof = syncAdvertisedFallbackFromLink(p, al);
     publish(p, g, linkPath(al), linkBoot(al), linkRtt(al), "");
-    let _ = clearSilentResumeNoWake(p);
+    let _ = clearSilentResumeNoWake(p, false);
     match al {
       QuicActive(l) -> remember(prof, l),
       RelayActive(_) -> (),
@@ -2113,6 +2199,7 @@ def install(p: Paired, g: Int, al: ActiveLink): Void = {
     };
     rememberRelayFromActive(prof, al);
     rememberTailscaleFromActive(prof, al);
+    maybePrefetchCloudRelayTicketForProfile(prof);
     match old { Some(prev) -> closeActiveLink(prev), None -> () }
   }
 }
@@ -2135,7 +2222,7 @@ def installHotSwap(p: Paired, g: Int, al: ActiveLink): Bool = {
     resetBackoffForEpoch(p, nextG);
     let prof = syncAdvertisedFallbackFromLink(p, al);
     publish(p, nextG, linkPath(al), linkBoot(al), linkRtt(al), "");
-    let _ = clearSilentResumeNoWake(p);
+    let _ = clearSilentResumeNoWake(p, false);
     wakeSupervisor(p);
     match al {
       QuicActive(l) -> remember(prof, l),
@@ -2144,6 +2231,7 @@ def installHotSwap(p: Paired, g: Int, al: ActiveLink): Bool = {
     };
     rememberRelayFromActive(prof, al);
     rememberTailscaleFromActive(prof, al);
+    maybePrefetchCloudRelayTicketForProfile(prof);
     match old { Some(prev) -> closeActiveLink(prev), None -> () };
     true
   }
@@ -2194,99 +2282,104 @@ def isSyntheticCancelError(e: String, timedOut: Bool): Bool =
 
 def launchDialForEpoch(p: Paired, g: Int, dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result ActiveLink String): Void = {
   let _ = spawn(() -> {
-    let startedAt = monotonicMs();
-    let attemptDeadline = startedAt + p.dialTimeoutMs;
-    let timedOut = atomicNew(0);
-    iosDiagRecord("CONN", "dial_start", [
-      ("epoch", std.str.intToStr(g)),
-      ("timeout_ms", std.str.intToStr(p.dialTimeoutMs)),
-      ("node", diagRedactNodeId(pairedProfile(p).nodeId)),
-    ]);
-    let cancelled = () -> {
-      if (!active(p, g)) true
-      else if (monotonicMs() >= attemptDeadline) {
-        atomicStore(timedOut, 1);
-        true
-      } else false
-    };
-    let res = dial(pairedProfile(p), cancelled);
-    // Only clear dialEpoch if we are still the active epoch's worker.
-    let _ = atomicCas(p.dialEpoch, g, 0);
-    let elapsedMs = monotonicMs() - startedAt;
-    match res {
-      Ok(al) -> {
-        iosDiagRecord("CONN", "dial_ok", [
-          ("epoch", std.str.intToStr(g)),
-          ("path", linkPath(al)),
-          ("rtt_ms", std.str.intToStr(linkRtt(al))),
-          ("elapsed_ms", std.str.intToStr(elapsedMs)),
-        ]);
-        install(p, g, al)
-      },
-      Err(e) -> if (active(p, g)) {
-        let didTimeout = atomicLoad(timedOut) != 0;
-        if (e == "REVOKED") {
-          iosDiagRecord("CONN", "dial_fail", [
+    if (!active(p, g)) {
+      let _ = atomicCas(p.dialEpoch, g, 0);
+      ()
+    } else {
+      let startedAt = monotonicMs();
+      let attemptDeadline = startedAt + p.dialTimeoutMs;
+      let timedOut = atomicNew(0);
+      iosDiagRecord("CONN", "dial_start", [
+        ("epoch", std.str.intToStr(g)),
+        ("timeout_ms", std.str.intToStr(p.dialTimeoutMs)),
+        ("node", diagRedactNodeId(pairedProfile(p).nodeId)),
+      ]);
+      let cancelled = () -> {
+        if (!active(p, g)) true
+        else if (monotonicMs() >= attemptDeadline) {
+          atomicStore(timedOut, 1);
+          true
+        } else false
+      };
+      let res = dial(pairedProfile(p), cancelled);
+      // Only clear dialEpoch if we are still the active epoch's worker.
+      let _ = atomicCas(p.dialEpoch, g, 0);
+      let elapsedMs = monotonicMs() - startedAt;
+      match res {
+        Ok(al) -> {
+          iosDiagRecord("CONN", "dial_ok", [
             ("epoch", std.str.intToStr(g)),
+            ("path", linkPath(al)),
+            ("rtt_ms", std.str.intToStr(linkRtt(al))),
             ("elapsed_ms", std.str.intToStr(elapsedMs)),
-            ("err", "REVOKED"),
           ]);
-          let old = mvarTake(p.link);
-          publish(p, g, "offline", "", -1, tr("This device was revoked. Drafts are preserved locally; please pair again.", "此设备已被撤销。草稿保留在本机，请重新配对。"));
-          let _ = clearSilentResumeNoWake(p);
-          atomicStore(p.revoked, 1);
-          mvarPut(p.link, None);
-          match old { Some(prev) -> closeActiveLink(prev), None -> () }
-        } else if (isSyntheticCancelError(e, didTimeout)) {
-          iosDiagRecord("CONN", "dial_cancelled", [
-            ("epoch", std.str.intToStr(g)),
-            ("elapsed_ms", std.str.intToStr(elapsedMs)),
-            ("reason", e),
-          ]);
-          // Never penalize synthetic pause/cancel with exponential backoff.
-          wakeSupervisor(p)
-        } else if (e == "CF_AUTH_REQUIRED" || e == "FALLBACK_FORBIDDEN") {
-          // Fallback HTTPS already has per-origin 60s `cfAuthCooldowns` anti-loop protection.
-          // Surface the auth hint once without freezing P2P/Relay automatic retries for 60s.
-          let (recorded, failCount) = recordEpochFailure(p, g);
-          let (_, _, untilMs) = mvarRead(p.retryState);
-          let backoffRem = if (untilMs > monotonicMs()) untilMs - monotonicMs() else 0;
-          iosDiagRecord("CONN", "dial_fail", [
-            ("epoch", std.str.intToStr(g)),
-            ("attempt", std.str.intToStr(failCount)),
-            ("backoff_ms", std.str.intToStr(backoffRem)),
-            ("elapsed_ms", std.str.intToStr(elapsedMs)),
-            ("err", e),
-          ]);
-          if (recorded && (failCount == 1 || failCount == 4)) {
-            let msg = if (e == "CF_AUTH_REQUIRED") tr("Fallback HTTPS requires Cloudflare Access sign-in", "备用 HTTPS 需要完成 Cloudflare Access 登录")
-              else tr("Fallback HTTPS access denied (403); check access policy", "备用 HTTPS 鉴权被拒绝（403），请检查访问策略");
-            publish(p, g, "offline", "", -1, msg);
-            let _ = clearSilentResumeNoWake(p);
-            ()
-          };
-          wakeSupervisor(p)
-        } else {
-          let effErr = if (didTimeout) tr("P2P negotiation timed out", "P2P 协商超时") else e;
-          let (recorded, failCount) = recordEpochFailure(p, g);
-          let (_, _, untilMs) = mvarRead(p.retryState);
-          let backoffRem = if (untilMs > monotonicMs()) untilMs - monotonicMs() else 0;
-          iosDiagRecord("CONN", "dial_fail", [
-            ("epoch", std.str.intToStr(g)),
-            ("attempt", std.str.intToStr(failCount)),
-            ("backoff_ms", std.str.intToStr(backoffRem)),
-            ("elapsed_ms", std.str.intToStr(elapsedMs)),
-            ("timed_out", if (didTimeout) "true" else "false"),
-            ("err", effErr),
-          ]);
-          if (recorded && failCount == 4) {
-            publish(p, g, "offline", "", -1, tr("Connection failed; drafts are preserved locally. " + effErr, "连接失败，草稿已保留。" + effErr));
-            let _ = clearSilentResumeNoWake(p);
-            ()
-          };
-          wakeSupervisor(p)
-        }
-      },
+          install(p, g, al)
+        },
+        Err(e) -> if (active(p, g)) {
+          let didTimeout = atomicLoad(timedOut) != 0;
+          if (e == "REVOKED") {
+            iosDiagRecord("CONN", "dial_fail", [
+              ("epoch", std.str.intToStr(g)),
+              ("elapsed_ms", std.str.intToStr(elapsedMs)),
+              ("err", "REVOKED"),
+            ]);
+            let old = mvarTake(p.link);
+            publish(p, g, "offline", "", -1, tr("This device was revoked. Drafts are preserved locally; please pair again.", "此设备已被撤销。草稿保留在本机，请重新配对。"));
+            let _ = clearSilentResumeNoWake(p, false);
+            atomicStore(p.revoked, 1);
+            mvarPut(p.link, None);
+            match old { Some(prev) -> closeActiveLink(prev), None -> () }
+          } else if (isSyntheticCancelError(e, didTimeout)) {
+            iosDiagRecord("CONN", "dial_cancelled", [
+              ("epoch", std.str.intToStr(g)),
+              ("elapsed_ms", std.str.intToStr(elapsedMs)),
+              ("reason", e),
+            ]);
+            // Never penalize synthetic pause/cancel with exponential backoff.
+            wakeSupervisor(p)
+          } else if (e == "CF_AUTH_REQUIRED" || e == "FALLBACK_FORBIDDEN") {
+            // Fallback HTTPS already has per-origin 60s `cfAuthCooldowns` anti-loop protection.
+            // Surface the auth hint once without freezing P2P/Relay automatic retries for 60s.
+            let (recorded, failCount) = recordEpochFailure(p, g);
+            let (_, _, untilMs) = mvarRead(p.retryState);
+            let backoffRem = if (untilMs > monotonicMs()) untilMs - monotonicMs() else 0;
+            iosDiagRecord("CONN", "dial_fail", [
+              ("epoch", std.str.intToStr(g)),
+              ("attempt", std.str.intToStr(failCount)),
+              ("backoff_ms", std.str.intToStr(backoffRem)),
+              ("elapsed_ms", std.str.intToStr(elapsedMs)),
+              ("err", e),
+            ]);
+            if (recorded && (failCount == 1 || failCount == 4)) {
+              let msg = if (e == "CF_AUTH_REQUIRED") tr("Fallback HTTPS requires Cloudflare Access sign-in", "备用 HTTPS 需要完成 Cloudflare Access 登录")
+                else tr("Fallback HTTPS access denied (403); check access policy", "备用 HTTPS 鉴权被拒绝（403），请检查访问策略");
+              publish(p, g, "offline", "", -1, msg);
+              let _ = clearSilentResumeNoWake(p, false);
+              ()
+            };
+            wakeSupervisor(p)
+          } else {
+            let effErr = if (didTimeout) tr("P2P negotiation timed out", "P2P 协商超时") else e;
+            let (recorded, failCount) = recordEpochFailure(p, g);
+            let (_, _, untilMs) = mvarRead(p.retryState);
+            let backoffRem = if (untilMs > monotonicMs()) untilMs - monotonicMs() else 0;
+            iosDiagRecord("CONN", "dial_fail", [
+              ("epoch", std.str.intToStr(g)),
+              ("attempt", std.str.intToStr(failCount)),
+              ("backoff_ms", std.str.intToStr(backoffRem)),
+              ("elapsed_ms", std.str.intToStr(elapsedMs)),
+              ("timed_out", if (didTimeout) "true" else "false"),
+              ("err", effErr),
+            ]);
+            if (recorded && failCount == 4) {
+              publish(p, g, "offline", "", -1, tr("Connection failed; drafts are preserved locally. " + effErr, "连接失败，草稿已保留。" + effErr));
+              let _ = clearSilentResumeNoWake(p, false);
+              ()
+            };
+            wakeSupervisor(p)
+          }
+        },
+      }
     }
   });
   ()
@@ -2390,7 +2483,7 @@ def launchSilentResumeRace(
               let _ = atomicCas(p.dialEpoch, g, 0);
               let old = mvarTake(p.link);
               publish(p, g, "offline", "", -1, tr("This device was revoked. Drafts are preserved locally; please pair again.", "此设备已被撤销。草稿保留在本机，请重新配对。"));
-              let _ = clearSilentResumeNoWake(p);
+              let _ = clearSilentResumeNoWake(p, false);
               atomicStore(p.revoked, 1);
               mvarPut(p.link, None);
               match old { Some(prev) -> closeActiveLink(prev), None -> () }
@@ -2405,7 +2498,7 @@ def launchSilentResumeRace(
                   else tr("Fallback HTTPS access denied (403); check access policy", "备用 HTTPS 鉴权被拒绝（403），请检查访问策略");
                 let old = mvarTake(p.link);
                 publish(p, g, "offline", "", -1, msg);
-                let _ = clearSilentResumeNoWake(p);
+                let _ = clearSilentResumeNoWake(p, false);
                 mvarPut(p.link, None);
                 match old { Some(prev) -> closeActiveLink(prev), None -> () };
                 wakeSupervisor(p)
@@ -2422,7 +2515,7 @@ def launchSilentResumeRace(
                   let (recorded, failCount) = recordEpochFailure(p, g);
                   if (recorded && failCount == 4) {
                     publish(p, g, "offline", "", -1, tr("Connection failed; drafts are preserved locally. " + effErr, "连接失败，草稿已保留。" + effErr));
-                    let _ = clearSilentResumeNoWake(p);
+                    let _ = clearSilentResumeNoWake(p, false);
                     ()
                   }
                 };
@@ -2446,11 +2539,11 @@ def superviseCancelable(p: Paired, dial: (NodeProfile, () ->[Send] Bool) ->[Send
     let w = atomicLoad(p.wake);
     let g = atomicLoad(p.epoch);
     if (!active(p, g)) {
-      if (atomicLoad(p.foreground) == 0
+      if ((atomicLoad(p.foreground) == 0 || atomicLoad(p.manualDialPaused) != 0)
         && atomicLoad(p.alive) == 1
         && atomicLoad(p.revoked) == 0
         && atomicLoad(p.wake) == w) {
-        // Zero-CPU background park; unblocks in <1ms when `wakeSupervisor` fires.
+        // Zero-CPU background / manual-dial park; unblocks in <1ms when `wakeSupervisor` fires.
         let _ = mvarTake(p.wakeBox);
         atomicStore(p.wakeGate, 0)
       } else {
@@ -2622,6 +2715,7 @@ def startPairedActiveWithTimingAndNetGen(
     online: atomicNew(1),
     revoked: atomicNew(0),
     foreground: atomicNew(1),
+    manualDialPaused: atomicNew(0),
     backgroundedAtMs: atomicNew(0),
     probe: atomicNew(0),
     probeFast: atomicNew(0),
@@ -2653,6 +2747,7 @@ def startPairedActiveWithTimingAndNetGen(
     match initial { QuicActive(l) -> remember(profile, l), RelayActive(_) -> (), FallbackActive(_) -> () };
     rememberRelayFromActive(profile, initial);
     rememberTailscaleFromActive(profile, initial);
+    maybePrefetchCloudRelayTicketForProfile(profile);
     superviseCancelable(p, dial)
   });
   p
@@ -2665,7 +2760,7 @@ pub def startPairedActiveCancelable(
   alive: AtomicInt,
   dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result ActiveLink String
 ): Paired =
-  startPairedActiveWithTiming(profile, initial, core, alive, 10000, 15000, defaultSilentResumeMs(), dial)
+  startPairedActiveWithTiming(profile, initial, core, alive, defaultOfflineGraceMsForDialTimeout(15000), 15000, defaultSilentResumeMs(), dial)
 
 pub def startPairedCancelable(
   profile: NodeProfile,
@@ -2690,7 +2785,7 @@ pub def startPairedActiveLive(
   let cfId = core.cfg.cfClientId;
   let cfSec = core.cfg.cfClientSecret;
   startPairedActiveWithTimingAndNetGen(
-    profile, initial, core, alive, p2pFailNetGen, 10000, 15000, defaultSilentResumeMs(),
+    profile, initial, core, alive, p2pFailNetGen, defaultOfflineGraceMsForDialTimeout(15000), 15000, defaultSilentResumeMs(),
     (prof, cancelled) -> redialPairedLiveCancelable(prof, Some(core), Some(p2pFailNetGen), cfId, cfSec, cancelled)
   )
 }
@@ -2723,6 +2818,7 @@ def startPairedActiveOfflineWithTimingAndNetGen(
     online: atomicNew(if (initialOnline) 1 else 0),
     revoked: atomicNew(0),
     foreground: atomicNew(1),
+    manualDialPaused: atomicNew(0),
     backgroundedAtMs: atomicNew(0),
     probe: atomicNew(0),
     probeFast: atomicNew(0),
@@ -2765,7 +2861,7 @@ pub def startPairedActiveOfflineLive(
   let cfId = core.cfg.cfClientId;
   let cfSec = core.cfg.cfClientSecret;
   startPairedActiveOfflineWithTimingAndNetGen(
-    profile, core, alive, initialOnline, p2pFailNetGen, 10000, 15000,
+    profile, core, alive, initialOnline, p2pFailNetGen, defaultOfflineGraceMsForDialTimeout(15000), 15000,
     (prof, cancelled) -> redialPairedLiveCancelable(prof, Some(core), Some(p2pFailNetGen), cfId, cfSec, cancelled)
   )
 }
@@ -2777,7 +2873,7 @@ pub def startPairedActiveOfflineCancelable(
   initialOnline: Bool,
   dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result ActiveLink String
 ): Paired =
-  startPairedActiveOfflineWithTiming(profile, core, alive, initialOnline, 10000, 15000, dial)
+  startPairedActiveOfflineWithTiming(profile, core, alive, initialOnline, defaultOfflineGraceMsForDialTimeout(15000), 15000, dial)
 
 /// Start a paired session without an initial live link so the UI can immediately
 /// display local snapshot cache while `superviseCancelable` reconnects silently in the background.
@@ -2800,7 +2896,7 @@ pub def startPairedOfflineCancelable(
   initialOnline: Bool,
   dial: (NodeProfile, () ->[Send] Bool) ->[Send] Result Link String
 ): Paired =
-  startPairedOfflineWithTiming(profile, core, alive, initialOnline, 10000, 15000, dial)
+  startPairedOfflineWithTiming(profile, core, alive, initialOnline, defaultOfflineGraceMsForDialTimeout(15000), 15000, dial)
 
 pub def startPairedOffline(profile: NodeProfile, core: TransportCore, alive: AtomicInt, dial: NodeProfile ->[Send] Result Link String): Paired =
   startPairedOfflineCancelable(profile, core, alive, true, (prof, _) -> dial(prof))
