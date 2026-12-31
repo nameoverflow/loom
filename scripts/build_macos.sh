@@ -97,11 +97,119 @@ if [[ -f "$ICON_SRC" ]]; then
   echo "==> Generating macOS AppIcon.icns into $OUT_APP/Contents/Resources/AppIcon.icns..."
   ICON_TMP="$(mktemp -d)"
   ICONSET_DIR="$ICON_TMP/AppIcon.iconset"
+  MAC_MASTER="$ICON_TMP/AppIcon-macOS-1024.png"
   mkdir -p "$ICONSET_DIR" "$OUT_APP/Contents/Resources"
+  # iOS AppIcon-Default.png is a full-bleed opaque 1024x1024 square. On macOS, a legacy .icns
+  # referenced by CFBundleIconFile is NOT auto-masked by the OS, so mask it to the standard
+  # Apple HIG 824x824 continuous-curvature squircle centered on a transparent 1024x1024 canvas
+  # with a subtle drop shadow inside the 100px margin.
+  swift - "$ICON_SRC" "$MAC_MASTER" <<'SWIFT'
+import AppKit
+import CoreGraphics
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count == 3 else {
+    fputs("Usage: icon_mask <src.png> <dst.png>\n", stderr)
+    exit(2)
+}
+let srcURL = URL(fileURLWithPath: args[1])
+let dstURL = URL(fileURLWithPath: args[2])
+
+guard let srcData = try? Data(contentsOf: srcURL),
+      let srcRep = NSBitmapImageRep(data: srcData),
+      let srcCG = srcRep.cgImage else {
+    fputs("ERROR: Failed to load icon source: \(srcURL.path)\n", stderr)
+    exit(1)
+}
+
+let canvas: CGFloat = 1024.0
+let iconSize: CGFloat = 824.0
+let inset: CGFloat = (canvas - iconSize) / 2.0
+let half: CGFloat = iconSize / 2.0
+let cx: CGFloat = canvas / 2.0
+let cy: CGFloat = canvas / 2.0
+
+// Continuous-curvature squircle (superellipse n = 5.0) closely matching Apple's macOS HIG grid.
+func makeSquirclePath(cx: CGFloat, cy: CGFloat, half: CGFloat, exponent n: CGFloat = 5.0, steps: Int = 512) -> CGPath {
+    let path = CGMutablePath()
+    let invN = 2.0 / Double(n)
+    for i in 0..<steps {
+        let theta = 2.0 * Double.pi * Double(i) / Double(steps)
+        let cosT = cos(theta)
+        let sinT = sin(theta)
+        let x = cx + half * CGFloat(copysign(pow(abs(cosT), invN), cosT))
+        let y = cy + half * CGFloat(copysign(pow(abs(sinT), invN), sinT))
+        if i == 0 {
+            path.move(to: CGPoint(x: x, y: y))
+        } else {
+            path.addLine(to: CGPoint(x: x, y: y))
+        }
+    }
+    path.closeSubpath()
+    return path
+}
+
+guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+      let ctx = CGContext(
+          data: nil,
+          width: Int(canvas),
+          height: Int(canvas),
+          bitsPerComponent: 8,
+          bytesPerRow: 0,
+          space: colorSpace,
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+      ) else {
+    fputs("ERROR: Failed to create CGContext\n", stderr)
+    exit(1)
+}
+
+ctx.clear(CGRect(x: 0, y: 0, width: canvas, height: canvas))
+ctx.interpolationQuality = .high
+ctx.setAllowsAntialiasing(true)
+ctx.setShouldAntialias(true)
+
+let squircle = makeSquirclePath(cx: cx, cy: cy, half: half)
+
+// Subtle HIG-compatible drop shadow inside the 100px margin (CG y-axis points up).
+ctx.saveGState()
+ctx.setShadow(
+    offset: CGSize(width: 0, height: -10),
+    blur: 20,
+    color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.28)
+)
+ctx.addPath(squircle)
+ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1.0))
+ctx.fillPath()
+ctx.restoreGState()
+
+// Clip to squircle and draw the full-bleed source scaled to 824x824.
+ctx.saveGState()
+ctx.addPath(squircle)
+ctx.clip()
+ctx.draw(srcCG, in: CGRect(x: inset, y: inset, width: iconSize, height: iconSize))
+// Faint inner hairline for crisp separation on dark Docks/wallpapers.
+ctx.addPath(squircle)
+ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.10))
+ctx.setLineWidth(2.0)
+ctx.strokePath()
+ctx.restoreGState()
+
+guard let outCG = ctx.makeImage() else {
+    fputs("ERROR: Failed to render output CGImage\n", stderr)
+    exit(1)
+}
+let outRep = NSBitmapImageRep(cgImage: outCG)
+guard let pngData = outRep.representation(using: .png, properties: [:]) else {
+    fputs("ERROR: Failed to encode PNG\n", stderr)
+    exit(1)
+}
+try pngData.write(to: dstURL)
+SWIFT
   for sz in 16 32 128 256 512; do
-    sips -z "$sz" "$sz" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+    sips -z "$sz" "$sz" "$MAC_MASTER" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
     sz2=$((sz * 2))
-    sips -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+    sips -z "$sz2" "$sz2" "$MAC_MASTER" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
   done
   iconutil -c icns "$ICONSET_DIR" -o "$OUT_APP/Contents/Resources/AppIcon.icns"
   rm -rf "$ICON_TMP"
