@@ -70,9 +70,15 @@ relay_secret = "<shared-secret-matching-/etc/loom-relay/ticket.secret>"
 relay_max_transfer_bytes = 5242880 # applied on public relay; waived on self-hosted relay
 ```
 
-## 4. Hard Cost & Anti-Abuse Gates
+## 4. Tiered Cloud Quotas & Anti-Abuse Gates
 
-All per-account (`ownerId`) and per-IP (`clientIp`) anti-abuse limits exempt `TierOwner` tickets and automatically evict idle token buckets after 10 minutes of inactivity.
+`loom-relay` enforces verified tiered rate, concurrency, transfer, and monthly quota profiles by ticket tier (`standard`, `pro`, `owner` / `self_hosted`). All `owner`, `self_hosted`, and `--unlimited-owners` allowlisted accounts bypass per-account/IP rate limits, concurrency caps, per-transfer caps, and monthly cutoff. Idle token buckets are evicted after 10 minutes of inactivity.
+
+| Tier | Account rate | IP rate | Concurrent (acct / IP) | Single-transfer cap | Monthly breaker |
+| --- | --- | --- | --- | --- | --- |
+| `standard` (`free`) | `200 KiB/s` | `400 KiB/s` | `8` / `16` | `5 MiB` | Cuts off at `95%` |
+| `pro` | `2 MiB/s` (`4 MiB/s` node) | `4 MiB/s` | `32` / `64` | `50 MiB` | Hard stop at `100%` |
+| `owner` / `self_hosted` | Unlimited | Unlimited | Unlimited | Unlimited (`0`) | Exempt |
 
 | Gate | Default | Flag / Env |
 | --- | --- | --- |

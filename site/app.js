@@ -839,8 +839,9 @@
   /* ---------------------------------------- OS-Aware Downloads & Hero CTA */
   (function initPlatformDownloads() {
     var RELEASES_LATEST = 'https://github.com/nameoverflow/loom/releases/latest';
+    var MACOS_DMG_URL = 'https://github.com/nameoverflow/loom/releases/latest/download/Loom-macos-arm64.dmg';
     var WIN_EXE_URL = 'https://github.com/nameoverflow/loom/releases/latest/download/Loom-windows-x86_64.exe';
-    var TESTFLIGHT_URL = 'mailto:support@loomd.dev?subject=Loom%20iOS%20TestFlight%20Invite';
+    var TESTFLIGHT_URL = 'https://testflight.apple.com/join/wK3v6jbJ';
     var WEB_APP_URL = 'https://app.loomd.dev/';
 
     var primaryBtn = $('#hero-primary-cta');
@@ -857,12 +858,12 @@
         label: 'macOS (Apple Silicon)',
         primaryText: 'Download for macOS',
         primaryArrow: '↓',
-        primaryHref: RELEASES_LATEST,
+        primaryHref: MACOS_DMG_URL,
         secondaryText: 'Open Web App',
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected macOS (Apple Silicon) · v0.1.0 CLI in Releases (.dmg in next tag)'
+        note: 'Detected macOS (Apple Silicon) · v0.2.0 · 20 MB .dmg'
       },
       'macos-intel': {
         card: 'web',
@@ -886,19 +887,19 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected Windows (x86_64) · v0.1.0 · 15 MB standalone app'
+        note: 'Detected Windows (x86_64) · v0.2.0 · 22 MB standalone app'
       },
       ios: {
         card: 'ios',
         label: 'iPhone / iPad',
-        primaryText: 'Get iOS on TestFlight',
+        primaryText: 'Join iOS TestFlight',
         primaryArrow: '↗',
         primaryHref: TESTFLIGHT_URL,
         secondaryText: 'Open Web App',
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected iOS · TestFlight private beta (request invite by email)'
+        note: 'Detected iOS · Public TestFlight beta is live'
       },
       linux: {
         card: 'linux',
@@ -910,7 +911,7 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected Linux · One-line installer for x86_64 & arm64 (v0.1.0)'
+        note: 'Detected Linux · One-line installer for x86_64 & arm64 (v0.2.0)'
       },
       web: {
         card: 'web',

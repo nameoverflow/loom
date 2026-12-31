@@ -2,7 +2,7 @@
 
 Loom ships as a **single native binary** with zero Docker, zero Node.js runtime, and zero Electron. The WebUI is embedded directly inside the binary.
 
-> **Release status**: The release workflow (`.github/workflows/release.yml`) publishes static binaries for `darwin-arm64`, `linux-x86_64`, `linux-arm64`, and `Loom-windows-x86_64.exe` with `SHA256SUMS`. If no tagged release has been published yet at [github.com/nameoverflow/loom/releases](https://github.com/nameoverflow/loom/releases), use [Build from source](#build-from-source) below.
+> **Latest release (`v0.2.0`)**: Prebuilt binaries and desktop apps are published at [github.com/nameoverflow/loom/releases/tag/v0.2.0](https://github.com/nameoverflow/loom/releases/tag/v0.2.0) — `Loom-macos-arm64.dmg` / `.zip`, `loom-darwin-arm64`, `loom-linux-x86_64`, `loom-linux-arm64`, and `Loom-windows-x86_64.exe` with `SHA256SUMS`. The iOS app is available on **[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**.
 
 ---
 
@@ -28,7 +28,7 @@ You can also use the mirrored URL: `curl -fsSL https://loomd.dev/install.sh | sh
 | --- | --- | --- |
 | `--dry-run` / `-n` | off | Print detected OS/arch, asset URL, checksum URL, and target path without downloading |
 | `--dir <path>` / `LOOM_INSTALL_DIR` | `~/.local/bin` | Installation directory |
-| `--version <tag>` / `LOOM_VERSION` | `latest` | Pin a release tag (e.g. `v0.1.0`) |
+| `--version <tag>` / `LOOM_VERSION` | `latest` | Pin a release tag (e.g. `v0.2.0`) |
 | `LOOM_REPO` | `nameoverflow/loom` | Override GitHub repository slug |
 | `LOOM_RELEASE_BASE_URL` | GitHub Releases | Mirror or local HTTP base URL for air-gapped / CI testing |
 
@@ -143,7 +143,7 @@ Keep Loom bound to `127.0.0.1` — you do **not** need to expose ports to the in
    loom pair
    ```
 
-3. Scan the QR code or paste the invite code in [app.loomd.dev](https://app.loomd.dev) or the native iOS/macOS app. Traffic flows end-to-end encrypted over WebRTC/QUIC directly between your device and your machine.
+3. Scan the QR code or paste the invite code in [app.loomd.dev](https://app.loomd.dev), the native macOS app (`Loom-macos-arm64.dmg`), or the native iOS app (**[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**). Traffic flows end-to-end encrypted over WebRTC/QUIC directly between your device and your machine.
 
 4. Manage paired devices at any time:
 
@@ -154,10 +154,17 @@ Keep Loom bound to `127.0.0.1` — you do **not** need to expose ports to the in
 
 > Every paired device has full control over your Loom node (can start workers, change settings, and manage devices). Only pair devices you trust. Back up `~/.loom/identity/` and `~/.loom/devices.json` together, and never copy the node private key to a second online machine.
 
-### Self-hosting signaling and encrypted relay
+### Tailscale zero-config direct connect
 
-- Signaling worker (Cloudflare Worker, optional): see [`cf-signal/README.md`](cf-signal/README.md).
-- Encrypted dumb relay (`loom relay serve`, optional): see [`deploy/loom-relay/`](deploy/loom-relay/).
+If both your computer and your phone/client run Tailscale, Loom requires no extra setup (pure Sidra, zero Go/`tsnet` dependency):
+- `loomd` automatically discovers local Tailscale IPv4 (`100.64.0.0/10`), IPv6 (`fd7a:115c:a1e0::/48`), and `*.ts.net` MagicDNS addresses and shares them over node metadata and QUIC `endpointAnswer`.
+- iOS/Apple clients race a direct QUIC connection over Tailscale using Happy Eyeballs (400 ms probe cap, labeled **Tailscale QUIC Direct** / `ts-quic`) and seamlessly fall back to LAN/P2P/Relay if Tailscale is not running.
+
+### Tiered Cloud Relay & self-hosting
+
+- **Official signaling worker** (Cloudflare Worker, optional): see [`cf-signal/README.md`](cf-signal/README.md).
+- **Tiered Cloud Relay (`cloud.loomd.dev`)**: issues short-lived Ed25519 tickets across three tiers — `standard` (200 KiB/s account rate, 5 MiB transfer cap), `pro` (2 MiB/s account rate, 50 MiB transfer cap), and `owner` / allowlist (exempt via `--unlimited-owners` / `LOOM_RELAY_UNLIMITED_OWNERS`).
+- **Self-hosted encrypted dumb relay (`loom relay serve`, accountless)**: run your own private relay with `[remote] relay_url` + `relay_secret` (`TierSelfHosted`, completely isolated from cloud quotas and 5 MiB transfer caps). See [`deploy/loom-relay/README.md`](deploy/loom-relay/README.md).
 
 ---
 

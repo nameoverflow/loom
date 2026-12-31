@@ -4,9 +4,10 @@
 
 Stop juggling ten terminal tabs for Claude Code, Codex, and Gemini. Loom runs them in parallel from a single binary, keeps secrets out of model context, and lets you steer everything from your browser, iPhone, or chat apps over end-to-end encrypted connections.
 
-[![Release v0.1.0](https://img.shields.io/github/v/release/nameoverflow/loom?style=flat-square&color=111111)](https://github.com/nameoverflow/loom/releases/tag/v0.1.0)
+[![Release v0.2.0](https://img.shields.io/github/v/release/nameoverflow/loom?style=flat-square&color=111111)](https://github.com/nameoverflow/loom/releases/tag/v0.2.0)
+[![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight_Public_Beta-111111?style=flat-square)](https://testflight.apple.com/join/wK3v6jbJ)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111111?style=flat-square)](LICENSE)
-![Binary: ~14–25 MB](https://img.shields.io/badge/binary-14--25_MB-111111?style=flat-square)
+![Binary: ~20–25 MB](https://img.shields.io/badge/binary-20--25_MB-111111?style=flat-square)
 ![Telemetry: none](https://img.shields.io/badge/telemetry-none-111111?style=flat-square)
 
 ```sh
@@ -14,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/nameoverflow/loom/main/install.sh |
 loom init && loom serve
 ```
 
-<sub>macOS Apple Silicon (22 MB) · Linux x86_64 / arm64 (25 MB) · Windows desktop (14 MB) · SHA-256 verified · <a href="INSTALL.md">INSTALL.md</a> · <a href="llms.txt">llms.txt</a></sub>
+<sub>macOS Apple Silicon (`.dmg` 20 MB / CLI 22 MB) · Linux x86_64 / arm64 (25 MB) · Windows desktop (22 MB) · <a href="https://testflight.apple.com/join/wK3v6jbJ">iOS TestFlight</a> · SHA-256 verified · <a href="INSTALL.md">INSTALL.md</a> · <a href="llms.txt">llms.txt</a></sub>
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Loom running parallel coding agents with inline approval and blind-fill vault cards" width="100%">
@@ -31,12 +32,12 @@ loom init && loom serve
 
 | | Loom | Raw terminal tabs | Heavy / cloud agent stacks (e.g. OpenClaw) |
 | --- | --- | --- | --- |
-| **Footprint** | Single binary (`14–25 MB`), no Docker or Node | Many tabs, no coordination | Containers, Node/Python sidecars, DBs |
+| **Footprint** | Single binary (`20–25 MB`), no Docker or Node | Many tabs, no coordination | Containers, Node/Python sidecars, DBs |
 | **Secrets in context** | **Blind-fill Vault** (host-side injection, zero plaintext to LLMs) | Easy to leak in prompts or logs | Env vars / plaintext configs exposed to tools |
 | **Account isolation** | **Isolated per-account `HOME` & Keychain** by default | Shared host logins | Often scrapes host CLI auth files |
 | **Telemetry** | **None** | Varies by CLI | Frequently opt-out analytics |
 | **Remote access** | **E2EE WebRTC/QUIC**, zero open ports (Web, iOS, IM cards) | SSH / tmux only | Public ports, tunnels, or cloud relays |
-| **Correctness** | **Z3-verified** core state machines (146 obligations) | — | Runtime hope |
+| **Correctness** | **Z3-verified** core state machines (399+ obligations) | — | Runtime hope |
 | **Data format** | Plain Markdown / JSON / JSONL under `~/.loom` | Ephemeral scrollback | Opaque database state |
 
 ---
@@ -44,7 +45,7 @@ loom init && loom serve
 ## Four things Loom gets right
 
 ### 1. One thread, every coding CLI in parallel
-Drop a bug fix, a refactor, and a PR review into the same running conversation. Loom dispatches isolated background workers across the CLIs you already pay for (`claude`, `codex`, `agy`, `pi`, `grok`, `opencode`, `dsh`, plus optional `anthropic` / `openai` API fallback), groups related work into Topics and Tasks, and only interrupts you with an inline card when a call actually needs a human. Have Claude write the patch and Codex review it.
+Drop a bug fix, a refactor, and a PR review into the same running conversation. Loom dispatches isolated background workers across the CLIs you already pay for (`claude`, `codex`, `agy`, `pi`, `grok`, `opencode`, `dsh`, plus optional `anthropic` / `openai` API fallback), groups related work into Topics and Tasks, and only interrupts you with an inline card when a call actually needs a human. Have Claude write the patch and Codex review it. Open follow-ups are tracked as first-class **Space-level Todos** (`spaces/<id>/todos.json`, `todo_manage`) that auto-resolve when linked tasks or cards finish, surface `[stale]` reminders after 14 days instead of silently expiring, and can be launched with one click (**Do now**).
 
 ### 2. Blind-fill Vault and real account isolation
 Most wrappers read your host logins silently and dump tokens into agent environments. Loom flips that:
@@ -53,10 +54,10 @@ Most wrappers read your host logins silently and dump tokens into agent environm
 - **Secrets agents cannot read.** Store tokens in the built-in encrypted local vault (`AES-256-GCM`), Bitwarden, or a custom command provider. Agents see metadata only; the host injects values strictly when the target domain matches `allowed_hosts`.
 
 ### 3. Single binary, plain files, E2EE from your pocket
-No Docker Compose, no Electron, no database to migrate. Everything lives under `~/.loom` as human-readable files you can grep, back up, or version control. Leave `loom serve` bound to `127.0.0.1` and run `loom pair` for a 5-minute single-use invite that connects [app.loomd.dev](https://app.loomd.dev) or the native iOS/macOS app over end-to-end encrypted WebRTC/QUIC. Prefer chat? Pair personal WeChat (`loom wechat-login`, QR scan, no public IP), Telegram, Slack, Feishu/Lark, or WeCom and approve cards on the move. Common commands (`/status`, `/tasks`, `/cancel`, `/bind`) run with zero tokens.
+No Docker Compose, no Electron, no database to migrate. Everything lives under `~/.loom` as human-readable files you can grep, back up, or version control. Leave `loom serve` bound to `127.0.0.1` and run `loom pair` for a 5-minute single-use invite that connects [app.loomd.dev](https://app.loomd.dev) or the native iOS app (**[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**) / macOS app over end-to-end encrypted WebRTC/QUIC. When both devices run **Tailscale**, Loom discovers `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, and `*.ts.net` MagicDNS in pure Sidra and races a direct QUIC path (400 ms probe cap) with automatic fallback to LAN/P2P or encrypted **tiered Cloud Relay** (`standard` / `pro` / `owner` allowlist — or your own isolated accountless `loom-relay`). Prefer chat? Pair personal WeChat (`loom wechat-login`, QR scan, no public IP), Telegram, Slack, Feishu/Lark, or WeCom and approve cards on the move. Common commands (`/status`, `/tasks`, `/cancel`, `/bind`) run with zero tokens.
 
 ### 4. Engineered for reliability, not vibes
-Loom is written in [Sidra](https://github.com/sidra-lang/sidra.sdr) with an embedded 120Hz [Carafe](https://github.com/sidra-lang/carafe) WasmGC UI. Its core state machines (task lifecycle, queues, handshakes, vault access, recovery) are formally verified with Z3 via `sidra verify` — 69 backend functions / 105 obligations, 42 UI functions / 41 obligations, plus 11 bounded model-checking protocol specs.
+Loom is written in [Sidra](https://github.com/sidra-lang/sidra.sdr) with an embedded 120Hz [Carafe](https://github.com/sidra-lang/carafe) WasmGC UI. Its core state machines (task lifecycle, queues, handshakes, vault access, recovery, todos, Tailscale discovery, relay rate limits) are formally verified with Z3 via `sidra verify` — 169 backend functions / 228 obligations, `wire/` 106 / 157, `relay/` 14 / 14, plus 13 bounded model-checking protocol specs.
 
 ---
 
@@ -121,9 +122,10 @@ home = "homes/codex-review"
 ├── loom.toml              # Config
 ├── WORKSPACE_MEMORY.md    # Shared persistent memory
 ├── spaces.json            # Optional Spaces registry
+├── spaces/<id>/todos.json # First-class Space-level structured Todos
 ├── sessions/*.jsonl       # Conversation & task transcripts
 ├── tasks/*.json           # Task records & schedules
-├── topics/*.json          # Topic threads & open items
+├── topics/*.json          # Topic threads
 ├── cards.json             # Pending approval & vault cards
 ├── skills/<id>/SKILL.md   # Local Markdown skills
 ├── homes/                 # Isolated per-account profiles
