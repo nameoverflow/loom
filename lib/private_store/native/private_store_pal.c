@@ -12,6 +12,18 @@ int32_t sdr_ps_last_errno(void) {
 }
 
 #if defined(_WIN32)
+int32_t sdr_ps_set_cloexec(int32_t fd) {
+    (void)fd;
+    return 0;
+}
+
+int32_t sdr_ps_get_cloexec(int32_t fd) {
+    (void)fd;
+    return 1;
+}
+#endif
+
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -141,6 +153,20 @@ int32_t sdr_ps_sink_close(int64_t handle) {
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+
+int32_t sdr_ps_set_cloexec(int32_t fd) {
+    if (fd < 0) return -1;
+    int flags = fcntl((int)fd, F_GETFD);
+    if (flags < 0) return -1;
+    return fcntl((int)fd, F_SETFD, flags | FD_CLOEXEC) == 0 ? 0 : -1;
+}
+
+int32_t sdr_ps_get_cloexec(int32_t fd) {
+    if (fd < 0) return -1;
+    int flags = fcntl((int)fd, F_GETFD);
+    if (flags < 0) return -1;
+    return (flags & FD_CLOEXEC) ? 1 : 0;
+}
 
 int64_t sdr_ps_lock_dir(const char *dir) {
     if (!dir || !*dir) return 0;
