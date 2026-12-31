@@ -1,0 +1,669 @@
+/// Pure-Sidra Connection Diagnostic Log Core (`diag_log`):
+/// - Strictly redacted structured format:
+///   `YYYY-MM-DD HH:MM:SS.mmm (+<delta_ms>ms) [<TAG>] <event> k=v ...`
+/// - Bounded in-memory ring buffer (`800` lines / `256 KiB`) for instant UI preview
+///   and zero-overhead fast path when disabled (`@diagEnabledFast == false`).
+/// - Shared across WebUI (WasmGC) and Native Apple (iOS/macOS) via `LoomDiagOps`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev}
+use std.control.{len}
+use std.str.{intToStr, strContains, strJoin, strStartsWith, strTrim}
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use sys.time.{monotonicMs, nowMs}
+use carafe.{Signal, signal, peek, (:=), (~=)}
+use model.{localTzOffsetMin, pad2}
+use platform.{LoomDiagOps, noopDiagOps}
+
+// ============================================================================
+// Pure Redaction & Sanitization Helpers (Defense in Depth)
+// ============================================================================
+
+def isAsciiUpper(b: Int): Bool = b >= 65 && b <= 90
+def isAsciiLower(b: Int): Bool = b >= 97 && b <= 122
+def isAsciiDigit(b: Int): Bool = b >= 48 && b <= 57
+def toLowerByte(b: Int): Int = if (isAsciiUpper(b)) b + 32 else b
+
+def asciiLowerLocal(s: String): String = {
+  let n = strLen(s);
+  let out = bytesNew();
+  let i = cell 0;
+  while (@i < n) {
+    bytesPushByte(out, toLowerByte(strByteAt(s, @i)));
+    i <- @i + 1
+  };
+  bytesToString(out)
+}
+
+def isTokenCharByte(b: Int): Bool =
+  isAsciiUpper(b) || isAsciiLower(b) || isAsciiDigit(b) || b == 45 || b == 95 || b == 46 || b == 43 || b == 47 || b == 61
+
+def isSafeKeyByte(b: Int): Bool =
+  isAsciiUpper(b) || isAsciiLower(b) || isAsciiDigit(b) || b == 95 || b == 45 || b == 46
+
+/// Redact a node/device ID to prefix + `..` + last 6 chars (e.g. `ln1_..a1b2c3`).
+pub def diagRedactNodeId(raw: String): String = {
+  let s = strTrim(raw);
+  let n = strLen(s);
+  if (n == 0) "-"
+  else if (n <= 10) s
+  else {
+    let tail = strSlice(s, n - 6, n);
+    if (strStartsWith(s, "ln1_")) "ln1_.." + tail
+    else if (strStartsWith(s, "ld1_")) "ld1_.." + tail
+    else if (strStartsWith(s, "legacy_")) "legacy_.." + tail
+    else strSlice(s, 0, 4) + ".." + tail
+  }
+}
+
+/// Sanitize a structured key name to `[a-zA-Z0-9_.-]`.
+pub def diagSanitizeKey(raw: String): String = {
+  let n = strLen(raw);
+  let out = bytesNew();
+  let lim = if (n > 32) 32 else n;
+  let i = cell 0;
+  while (@i < lim) {
+    let b = strByteAt(raw, @i);
+    bytesPushByte(out, if (isSafeKeyByte(b)) b else 95);
+    i <- @i + 1
+  };
+  let s = bytesToString(out);
+  if (strLen(s) == 0) "k" else s
+}
+
+def isSensitiveKeyName(kLower: String): Bool =
+  strContains(kLower, "token")
+  || strContains(kLower, "secret")
+  || strContains(kLower, "passwd")
+  || strContains(kLower, "password")
+  || strContains(kLower, "cookie")
+  || strContains(kLower, "authorization")
+  || strContains(kLower, "private")
+  || strContains(kLower, "privkey")
+  || strContains(kLower, "signing")
+  || strContains(kLower, "decrypt")
+  || strContains(kLower, "ticket")
+  || strContains(kLower, "pair_proof")
+  || strContains(kLower, "jwt")
+  || strContains(kLower, "body")
+  || strContains(kLower, "message")
+  || strContains(kLower, "content")
+
+def looksLikeSecretWord(word: String): Bool = {
+  let n = strLen(word);
+  let low = asciiLowerLocal(word);
+  if (strStartsWith(low, "lrt1.")
+    || strStartsWith(low, "eyj")
+    || strStartsWith(low, "sk-")
+    || strStartsWith(low, "ghp_")
+    || strStartsWith(low, "gho_")
+    || strStartsWith(low, "cf_authorization=")) {
+    true
+  } else if (n >= 28) {
+    // Long contiguous high-entropy token/hex/base64/cookie string (ignore URLs with `://` or `/api/` paths)
+    if (strContains(low, "://") || strStartsWith(word, "/api/")) {
+      false
+    } else {
+      let allTok = cell true;
+      let digits = cell 0;
+      let letters = cell 0;
+      let i = cell 0;
+      while (@i < n && @allTok) {
+        let b = strByteAt(word, @i);
+        if (!isTokenCharByte(b)) {
+          allTok <- false
+        } else {
+          if (isAsciiDigit(b)) digits <- @digits + 1;
+          if (isAsciiUpper(b) || isAsciiLower(b)) letters <- @letters + 1
+        };
+        i <- @i + 1
+      };
+      @allTok && (@digits >= 4 || (@letters >= 16 && n >= 36))
+    }
+  } else false
+}
+
+def isSensitiveQueryKey(kLower: String): Bool =
+  isSensitiveKeyName(kLower)
+  || kLower == "code"
+  || kLower == "auth"
+  || kLower == "sig"
+  || kLower == "signature"
+  || kLower == "key"
+  || kLower == "api_key"
+  || kLower == "apikey"
+  || kLower == "session"
+
+def redactUrlQueryAndFragment(word: String): String = {
+  let n = strLen(word);
+  // Strip URL fragment (`#...`) first if present (OAuth callbacks often put tokens in `#fragment`).
+  let hashIdx = cell n;
+  let qIdx = cell n;
+  let i = cell 0;
+  while (@i < n) {
+    let b = strByteAt(word, @i);
+    if (b == 35 && @hashIdx == n) hashIdx <- @i
+    else if (b == 63 && @qIdx == n && @hashIdx == n) qIdx <- @i;
+    i <- @i + 1
+  };
+  let endNoHash = @hashIdx;
+  if (@qIdx >= endNoHash) {
+    if (endNoHash < n) strSlice(word, 0, endNoHash) else word
+  } else {
+    let out = bytesNew();
+    bytesPushStr(out, strSlice(word, 0, @qIdx + 1));
+    let p = cell (@qIdx + 1);
+    let first = cell true;
+    while (@p < endNoHash) {
+      let amp = cell @p;
+      while (@amp < endNoHash && strByteAt(word, @amp) != 38) { amp <- @amp + 1 };
+      let seg = strSlice(word, @p, @amp);
+      if (!@first) bytesPushByte(out, 38);
+      first <- false;
+      let eq = cell 0;
+      let sn = strLen(seg);
+      while (@eq < sn && strByteAt(seg, @eq) != 61) { eq <- @eq + 1 };
+      if (@eq < sn) {
+        let k = strSlice(seg, 0, @eq);
+        let v = strSlice(seg, @eq + 1, sn);
+        let kl = asciiLowerLocal(k);
+        if (isSensitiveQueryKey(kl) || looksLikeSecretWord(v)) {
+          bytesPushStr(out, k + "=[REDACTED]")
+        } else {
+          bytesPushStr(out, seg)
+        }
+      } else {
+        bytesPushStr(out, seg)
+      };
+      p <- @amp + 1
+    };
+    bytesToString(out)
+  }
+}
+
+def redactSensitiveInline(s: String): String = {
+  let n = strLen(s);
+  let out = bytesNew();
+  let i = cell 0;
+  let redactNextWord = cell false;
+  while (@i < n) {
+    let b = strByteAt(s, @i);
+    if (b == 32) {
+      bytesPushByte(out, 32);
+      i <- @i + 1
+    } else {
+      let start = @i;
+      while (@i < n && strByteAt(s, @i) != 32) {
+        i <- @i + 1
+      };
+      let word = strSlice(s, start, @i);
+      let low = asciiLowerLocal(word);
+      if (@redactNextWord) {
+        bytesPushStr(out, "[REDACTED]");
+        redactNextWord <- false
+      } else if (low == "bearer" || low == "authorization:" || low == "cookie:" || low == "set-cookie:") {
+        bytesPushStr(out, word);
+        redactNextWord <- true
+      } else if (strContains(word, "?") || strContains(word, "#")) {
+        bytesPushStr(out, redactUrlQueryAndFragment(word))
+      } else if (strStartsWith(low, "bearer=")
+        || strStartsWith(low, "token=")
+        || strStartsWith(low, "access_token=")
+        || strStartsWith(low, "session_token=")
+        || strStartsWith(low, "secret=")
+        || strStartsWith(low, "password=")
+        || strStartsWith(low, "cookie=")
+        || strStartsWith(low, "cf_authorization=")
+        || strStartsWith(low, "authorization=")) {
+        let eqIdx = cell 0;
+        let wn = strLen(word);
+        while (@eqIdx < wn && strByteAt(word, @eqIdx) != 61) { eqIdx <- @eqIdx + 1 };
+        if (@eqIdx < wn) {
+          bytesPushStr(out, strSlice(word, 0, @eqIdx + 1) + "[REDACTED]")
+        } else {
+          bytesPushStr(out, "[REDACTED]")
+        }
+      } else if (looksLikeSecretWord(word)) {
+        bytesPushStr(out, "[REDACTED]")
+      } else {
+        bytesPushStr(out, word)
+      }
+    }
+  };
+  bytesToString(out)
+}
+
+/// Sanitize and redact a field value:
+/// - Strips `\r`/`\n`/`\t` and control bytes
+/// - Redacts sensitive keys unconditionally and scrubs inline Bearer/JWT/cookie/ticket/high-entropy strings
+/// - Truncates values > 160 bytes so raw payloads/HTML can never bloat or leak into logs.
+pub def diagSanitizeField(key: String, rawVal: String): String = {
+  let kl = asciiLowerLocal(key);
+  if (isSensitiveKeyName(kl)) {
+    "[REDACTED]"
+  } else {
+    let n = strLen(rawVal);
+    let lim = if (n > 256) 256 else n;
+    let clean = bytesNew();
+    let i = cell 0;
+    let prevSpace = cell false;
+    while (@i < lim) {
+      let b = strByteAt(rawVal, @i);
+      if (b == 10 || b == 13 || b == 9 || b == 32) {
+        if (!@prevSpace) {
+          bytesPushByte(clean, 32);
+          prevSpace <- true
+        }
+      } else if (b >= 32 && b != 127) {
+        bytesPushByte(clean, b);
+        prevSpace <- false
+      };
+      i <- @i + 1
+    };
+    let scrubbed = redactSensitiveInline(strTrim(bytesToString(clean)));
+    let sn = strLen(scrubbed);
+    if (sn == 0) "-"
+    else if (sn > 160) strSlice(scrubbed, 0, 157) + "..."
+    else scrubbed
+  }
+}
+
+/// Sanitize a standalone string value without a key context.
+pub def diagSanitizeVal(rawVal: String): String = diagSanitizeField("val", rawVal)
+
+// ============================================================================
+// Pure Timestamp & Structured Log Line Formatting
+// ============================================================================
+
+def pad3(n: Int): String =
+  if (n < 10) "00" + intToStr(n)
+  else if (n < 100) "0" + intToStr(n)
+  else intToStr(n)
+
+def pad4(n: Int): String =
+  if (n < 10) "000" + intToStr(n)
+  else if (n < 100) "00" + intToStr(n)
+  else if (n < 1000) "0" + intToStr(n)
+  else intToStr(n)
+
+/// Pure civil date/time breakdown `(year, month, day, hour, min, sec, ms)` for a wall-clock
+/// epoch timestamp (`wallMs`) shifted by `tzOffsetMin` minutes east of UTC.
+pub def diagSplitDateTime(wallMs: Int, tzOffsetMin: Int): (Int, Int, Int, Int, Int, Int, Int) =
+  if (wallMs <= 0) {
+    (1970, 1, 1, 0, 0, 0, 0)
+  } else {
+    let msPart = wallMs % 1000;
+    let effMs = if (msPart < 0) msPart + 1000 else msPart;
+    let totalSec = (wallMs - effMs) / 1000 + tzOffsetMin * 60;
+    let dayIdx = if (totalSec >= 0) totalSec / 86400 else (totalSec - 86399) / 86400;
+    let sod = totalSec - dayIdx * 86400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    // Howard Hinnant's civil-from-days algorithm
+    let z = dayIdx + 719468;
+    let era = (if (z >= 0) z else z - 146096) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + (if (mp < 10) 3 else -9);
+    let y = y0 + (if (m <= 2) 1 else 0);
+    (y, m, d, hh, mm, ss, effMs)
+  }
+
+/// Format `YYYY-MM-DD HH:MM:SS.mmm` in the configured timezone.
+pub def diagFormatTimestampMs(wallMs: Int, tzOffsetMin: Int): String = {
+  let (y, m, d, hh, mm, ss, ms) = diagSplitDateTime(wallMs, tzOffsetMin);
+  pad4(y) + "-" + pad2(m) + "-" + pad2(d) + " "
+    + pad2(hh) + ":" + pad2(mm) + ":" + pad2(ss) + "." + pad3(ms)
+}
+
+/// Format a safe export filename: `loom-conn-debug-YYYYMMDD-HHMMSS.log`.
+pub def diagFormatExportFilename(wallMs: Int, tzOffsetMin: Int): String = {
+  let (y, m, d, hh, mm, ss, _) = diagSplitDateTime(wallMs, tzOffsetMin);
+  "loom-conn-debug-" + pad4(y) + pad2(m) + pad2(d) + "-" + pad2(hh) + pad2(mm) + pad2(ss) + ".log"
+}
+
+/// Format one structured diagnostic log line:
+/// `YYYY-MM-DD HH:MM:SS.mmm (+<delta_ms>ms) [<TAG>] <event> k1=v1 k2=v2`
+pub def diagFormatLine(
+  wallMs: Int,
+  deltaMs: Int,
+  tzOffsetMin: Int,
+  tag: String,
+  event: String,
+  fields: List (String, String)
+): String = {
+  let effDelta = if (deltaMs < 0) 0 else deltaMs;
+  let b = bytesNew();
+  bytesPushStr(b, diagFormatTimestampMs(wallMs, tzOffsetMin));
+  bytesPushStr(b, " (+");
+  bytesPushStr(b, intToStr(effDelta));
+  bytesPushStr(b, "ms) [");
+  bytesPushStr(b, diagSanitizeKey(tag));
+  bytesPushStr(b, "] ");
+  bytesPushStr(b, diagSanitizeKey(event));
+  for (k, v) in fields {
+    let sk = diagSanitizeKey(k);
+    let sv = diagSanitizeField(sk, v);
+    bytesPushByte(b, 32);
+    bytesPushStr(b, sk);
+    bytesPushByte(b, 61);
+    if (strContains(sv, " ")) {
+      bytesPushByte(b, 34);
+      bytesPushStr(b, sv);
+      bytesPushByte(b, 34)
+    } else {
+      bytesPushStr(b, sv)
+    }
+  };
+  bytesToString(b)
+}
+
+// ============================================================================
+// Pure Bounded In-Memory Ring Buffer
+// ============================================================================
+
+pub data DiagRing {
+  maxLines: Int,
+  maxBytes: Int,
+  linesRev: List String,
+  lineCount: Int,
+  totalBytes: Int,
+}
+
+pub def diagRingNew(maxLines: Int, maxBytes: Int): DiagRing = DiagRing {
+  maxLines: if (maxLines < 1) 1 else maxLines,
+  maxBytes: if (maxBytes < 256) 256 else maxBytes,
+  linesRev: Nil,
+  lineCount: 0,
+  totalBytes: 0,
+}
+
+def trimOldestFromChronological(
+  chron: List String,
+  curCount: Int,
+  curBytes: Int,
+  maxLines: Int,
+  maxBytes: Int
+): (List String, Int, Int) = {
+  let xs = cell chron;
+  let cnt = cell curCount;
+  let bts = cell curBytes;
+  while ((@cnt > maxLines || @bts > maxBytes) && match @xs { Cons(_, _) -> true, Nil -> false }) {
+    match @xs {
+      Cons(h, t) -> {
+        xs <- t;
+        cnt <- @cnt - 1;
+        let lineBytes = strLen(h) + 1;
+        bts <- if (@bts > lineBytes) @bts - lineBytes else 0
+      },
+      Nil -> (),
+    }
+  };
+  (@xs, @cnt, @bts)
+}
+
+pub def diagRingPush(ring: DiagRing, line: String): DiagRing = {
+  let addBytes = strLen(line) + 1;
+  let nextRev = Cons(line, ring.linesRev);
+  let nextCount = ring.lineCount + 1;
+  let nextBytes = ring.totalBytes + addBytes;
+  if (nextCount <= ring.maxLines && nextBytes <= ring.maxBytes) {
+    DiagRing {
+      ..ring,
+      linesRev: nextRev,
+      lineCount: nextCount,
+      totalBytes: nextBytes,
+    }
+  } else {
+    let chron = listRev(nextRev);
+    let (trimmedChron, finalCount, finalBytes) =
+      trimOldestFromChronological(chron, nextCount, nextBytes, ring.maxLines, ring.maxBytes);
+    DiagRing {
+      ..ring,
+      linesRev: listRev(trimmedChron),
+      lineCount: finalCount,
+      totalBytes: finalBytes,
+    }
+  }
+}
+
+pub def diagRingLines(ring: DiagRing): List String = listRev(ring.linesRev)
+
+def takeRevPrefix(xs: List String, n: Int): List String = {
+  let cur = cell xs;
+  let rem = cell n;
+  let out = cell Nil;
+  while (@rem > 0 && match @cur { Cons(_, _) -> true, Nil -> false }) {
+    match @cur {
+      Cons(h, t) -> {
+        out <- Cons(h, @out);
+        cur <- t;
+        rem <- @rem - 1
+      },
+      Nil -> (),
+    }
+  };
+  @out
+}
+
+/// Return up to the last `n` lines in chronological order.
+pub def diagRingTail(ring: DiagRing, n: Int): List String =
+  if (n <= 0) Nil else takeRevPrefix(ring.linesRev, n)
+
+pub def diagRingJoin(ring: DiagRing): String =
+  strJoin(diagRingLines(ring), "\n")
+
+pub def diagRingJoinTail(ring: DiagRing, n: Int): String =
+  strJoin(diagRingTail(ring, n), "\n")
+
+pub def diagRingStats(ring: DiagRing): (Int, Int) =
+  (ring.lineCount, ring.totalBytes)
+
+// ============================================================================
+// Shared UI Reactive State & Zero-Overhead Fast-Path Facade
+// ============================================================================
+
+pub data DiagLogUiState {
+  enabled: Signal Bool,
+  previewOpen: Signal Bool,
+  lineCount: Signal Int,
+  totalBytes: Signal Int,
+  previewText: Signal String,
+  exportBusy: Signal Bool,
+  copied: Signal Bool,
+  canShare: Signal Bool,
+  storageHint: Signal String,
+}
+
+def diagUiStateCell: Cell (Option DiagLogUiState) = cell None
+def diagEnabledFast: Cell Bool = cell false
+def diagRingCell: Cell DiagRing = cell diagRingNew(800, 262144)
+def diagLastMonoCell: Cell Int = cell 0
+def diagOpsCell: Cell LoomDiagOps = cell noopDiagOps()
+def diagLastTickMonoCell: Cell Int = cell 0
+def diagLastTickWallCell: Cell Int = cell 0
+
+pub def sharedDiagLogState(): DiagLogUiState = match @diagUiStateCell {
+  Some(st) -> st,
+  None -> {
+    let st = DiagLogUiState {
+      enabled: signal(false),
+      previewOpen: signal(false),
+      lineCount: signal(0),
+      totalBytes: signal(0),
+      previewText: signal(""),
+      exportBusy: signal(false),
+      copied: signal(false),
+      canShare: signal(false),
+      storageHint: signal(""),
+    };
+    diagUiStateCell <- Some(st);
+    st
+  },
+}
+
+/// O(1) fast check used at every instrumentation site; zero allocation & zero IO when disabled.
+pub def diagIsEnabled(): Bool = @diagEnabledFast
+
+/// Bind host-provided persistence / export ops (`ios/src/transport/diag_store.sdr` or Web `localStorage`).
+pub def bindDiagHostOps(ops: LoomDiagOps): Void = {
+  diagOpsCell <- ops;
+  let st = sharedDiagLogState();
+  st.canShare := ops.canShare;
+  st.storageHint := ops.storageHint;
+  let persisted = if (ops.available) (ops.loadEnabled)() else @diagEnabledFast;
+  diagEnabledFast <- persisted;
+  if (peek(st.enabled) != persisted) st.enabled := persisted;
+  diagRefreshUiStats()
+}
+
+/// Refresh reactive UI counters and preview text (reads native rolling disk store if bound).
+pub def diagRefreshUiStats(): Void = {
+  let st = sharedDiagLogState();
+  let ops = @diagOpsCell;
+  let (cnt, bytes) = if (ops.available) (ops.readStats)() else diagRingStats(@diagRingCell);
+  if (peek(st.lineCount) != cnt) st.lineCount := cnt;
+  if (peek(st.totalBytes) != bytes) st.totalBytes := bytes;
+  if (peek(st.previewOpen)) {
+    let pv = if (ops.available) (ops.readPreview)(80) else diagRingJoinTail(@diagRingCell, 80);
+    if (peek(st.previewText) != pv) st.previewText := pv
+  }
+}
+
+/// Toggle Debug Log Mode (persists preference and logs an anchor `[LIFE]` entry when turned on).
+pub def diagSetEnabled(enabled: Bool, persist: Bool): Void = {
+  let prev = @diagEnabledFast;
+  diagEnabledFast <- enabled;
+  let st = sharedDiagLogState();
+  if (peek(st.enabled) != enabled) st.enabled := enabled;
+  let ops = @diagOpsCell;
+  if (persist && ops.available) (ops.setEnabled)(enabled);
+  if (enabled && !prev) {
+    diagLastMonoCell <- monotonicMs();
+    diagLog("LIFE", "debug_log_enabled", [("tz_min", intToStr(localTzOffsetMin()))])
+  };
+  diagRefreshUiStats()
+}
+
+/// Record one structured diagnostic log line from the UI / main thread.
+/// Strictly zero allocation & zero IO when Debug Log Mode is disabled.
+pub def diagLog(tag: String, event: String, fields: List (String, String)): Void = {
+  if (@diagEnabledFast) {
+    let mono = monotonicMs();
+    let prev = @diagLastMonoCell;
+    let delta = if (prev > 0 && mono >= prev) mono - prev else 0;
+    diagLastMonoCell <- mono;
+    let line = diagFormatLine(nowMs(), delta, localTzOffsetMin(), tag, event, fields);
+    let ops = @diagOpsCell;
+    if (ops.available) {
+      (ops.onLine)(line)
+    } else {
+      diagRingCell <- diagRingPush(@diagRingCell, line)
+    };
+    let st = sharedDiagLogState();
+    if (peek(st.previewOpen)) {
+      diagRefreshUiStats()
+    } else {
+      let (cnt, bytes) = if (ops.available) (ops.readStats)() else diagRingStats(@diagRingCell);
+      if (peek(st.lineCount) != cnt) st.lineCount := cnt;
+      if (peek(st.totalBytes) != bytes) st.totalBytes := bytes
+    }
+  }
+}
+
+/// Detect abnormal timer / sleep gaps (e.g. OS freeze, screen lock, or CPU starvation)
+/// and log a `[LIFE] sleep_gap` event when the gap exceeds `expectedMs + 4000`.
+pub def diagCheckSleepGap(source: String, expectedMs: Int): Void = {
+  let mono = monotonicMs();
+  let wall = nowMs();
+  let prevMono = @diagLastTickMonoCell;
+  let prevWall = @diagLastTickWallCell;
+  diagLastTickMonoCell <- mono;
+  diagLastTickWallCell <- wall;
+  if (@diagEnabledFast && prevMono > 0 && prevWall > 0) {
+    let monoGap = mono - prevMono;
+    let wallGap = wall - prevWall;
+    let thresh = (if (expectedMs > 0) expectedMs else 1000) + 4000;
+    if (monoGap >= thresh || wallGap >= thresh) {
+      diagLog("LIFE", "sleep_gap", [
+        ("src", source),
+        ("mono_gap_ms", intToStr(monoGap)),
+        ("wall_gap_ms", intToStr(wallGap)),
+        ("expected_ms", intToStr(expectedMs)),
+      ])
+    }
+  }
+}
+
+/// Read the full log text (including rolled backup on native hosts) for Copy / Export.
+pub def diagReadFullLogText(): String = {
+  let ops = @diagOpsCell;
+  if (ops.available) (ops.readFullLog)() else diagRingJoin(@diagRingCell)
+}
+
+/// Read the tail preview text (`maxLines` latest lines).
+pub def diagReadPreviewText(maxLines: Int): String = {
+  let ops = @diagOpsCell;
+  if (ops.available) (ops.readPreview)(maxLines) else diagRingJoinTail(@diagRingCell, maxLines)
+}
+
+/// Clear all in-memory and persisted diagnostic logs.
+pub def diagClearAll(): Void = {
+  diagRingCell <- diagRingNew(800, 262144);
+  diagLastMonoCell <- 0;
+  let ops = @diagOpsCell;
+  if (ops.available) (ops.clearLog)();
+  let st = sharedDiagLogState();
+  st.lineCount := 0;
+  st.totalBytes := 0;
+  st.previewText := ""
+}
+
+/// Export or share the full diagnostic log via the active host platform.
+pub def diagExportLog(onDone: (Result Void String) -> Void): Void = {
+  let st = sharedDiagLogState();
+  let ops = @diagOpsCell;
+  let content = diagReadFullLogText();
+  if (strLen(content) == 0) {
+    onDone(Err("empty"))
+  } else if (!ops.available) {
+    onDone(Err("unavailable"))
+  } else {
+    let filename = diagFormatExportFilename(nowMs(), localTzOffsetMin());
+    st.exportBusy := true;
+    (ops.exportLog)(filename, content, res -> {
+      st.exportBusy := false;
+      onDone(res)
+    })
+  }
+}
+
+/// Reset module-local state for isolated unit tests.
+pub def diagResetForTest(): Void = {
+  diagEnabledFast <- false;
+  diagRingCell <- diagRingNew(800, 262144);
+  diagLastMonoCell <- 0;
+  diagLastTickMonoCell <- 0;
+  diagLastTickWallCell <- 0;
+  diagOpsCell <- noopDiagOps();
+  match @diagUiStateCell {
+    Some(st) -> {
+      st.enabled := false;
+      st.previewOpen := false;
+      st.lineCount := 0;
+      st.totalBytes := 0;
+      st.previewText := "";
+      st.exportBusy := false;
+      st.copied := false;
+      st.canShare := false;
+      st.storageHint := ""
+    },
+    None -> (),
+  }
+}

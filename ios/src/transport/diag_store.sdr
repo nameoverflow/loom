@@ -1,0 +1,363 @@
+/// Pure-Sidra Native Rolling Diagnostic Log Store for iOS & macOS (`transport.diag_store`).
+///
+/// - Zero-overhead fast path when disabled (`atomicLoad(iosDiagEnabledAtomic) == 0`: 0 locks, 0 allocs, 0 I/O).
+/// - Thread-safe `MVar`-serialized in-memory ring (800 lines) + O(1) `O_APPEND` dual-file rolling disk log:
+///   - iOS:   `<AppContainer>/Documents/loom-conn-debug.log` (+ `.1`, 1.5 MiB each = 3 MiB total cap)
+///            so macOS can pull directly via `xcrun devicectl device copy from --domain-type appDataContainer ...`
+///   - macOS: `~/.loom/logs/app-conn-debug.log` (+ `.1`, 1.5 MiB each = 3 MiB total cap)
+/// - Survives iOS background termination / crash and hydrates tail preview + stats on relaunch.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.conc.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.list.{listRev}
+use std.path.{pathDirname, pathJoin}
+use std.str.{intToStr, strSplitChar, strTrim}
+use sys.env.{hostOs}
+use sys.fs.{fileExists, fileSize, mkdirAll, readFile, removeDirAll, removeFile, renameFile}
+use sys.time.{monotonicMs, nowMs}
+use loom_ui.diag_log.{
+  DiagRing, diagFormatLine, diagRingJoin, diagRingJoinTail, diagRingNew, diagRingPush, diagRingStats
+}
+use loom_ui.model.{localTzOffsetMin}
+use loom_ui.platform.{LoomDiagOps}
+use transport.state.{readEnvTrim}
+use transport.media.{
+  appleSaveFileDialogNative, iosShareFileNative, iosSupportsMediaActions,
+  mediaStageRoot, writeBinaryFileAtomic0600
+}
+
+extern "sdr_sys_fopen" def c_diag_fopen(path: String, mode: String): Option Ptr
+extern "fileno" def c_diag_fileno(fp: Ptr): Int32
+extern "write" def c_diag_write(fd: Int32, buf: String, count: Int): Int
+extern "fclose" def c_diag_fclose(fp: Ptr): Int32
+extern "loom_apple_exclude_from_backup_path" def c_loom_apple_exclude_from_backup_path(path: String): Int32
+extern "loom_apple_is_excluded_from_backup_path" def c_loom_apple_is_excluded_from_backup_path(path: String): Int32
+
+def markExcludedFromBackup(path: String): Void = {
+  if (strLen(path) > 0) {
+    let _ = c_loom_apple_exclude_from_backup_path(path);
+    ()
+  }
+}
+
+pub def iosDiagIsExcludedFromBackup(path: String): Bool =
+  if (strLen(path) == 0) false else i32ToInt(c_loom_apple_is_excluded_from_backup_path(path)) == 1
+
+pub def defaultDiagMaxFileBytes(): Int = 1572864 // 1.5 MiB per file -> 3.0 MiB total across .log + .log.1
+
+pub data DiagDiskStore {
+  logPath: String,
+  backupPath: String,
+  maxFileBytes: Int,
+  ring: DiagRing,
+  lastMonoMs: Int,
+  curFileBytes: Int,
+  backupFileBytes: Int,
+  totalLineCount: Int,
+}
+
+def iosDiagEnabledAtomic: AtomicInt = atomicNew(0)
+def iosDiagTzOffsetMinAtomic: AtomicInt = atomicNew(480)
+
+def emptyDiagDiskStore(): DiagDiskStore = DiagDiskStore {
+  logPath: "",
+  backupPath: "",
+  maxFileBytes: defaultDiagMaxFileBytes(),
+  ring: diagRingNew(800, 262144),
+  lastMonoMs: 0,
+  curFileBytes: 0,
+  backupFileBytes: 0,
+  totalLineCount: 0,
+}
+
+def iosDiagBox: MVar DiagDiskStore = mvarNew(emptyDiagDiskStore())
+
+/// Resolve the default persistent diagnostic log path for the active Apple platform:
+/// - iOS:   `<HOME>/Documents/loom-conn-debug.log` (fixed path in App Data Container for `xcrun devicectl`)
+/// - macOS: `<HOME>/.loom/logs/app-conn-debug.log`
+pub def defaultNativeDiagLogPath(): String = {
+  let ov = readEnvTrim("LOOM_DIAG_LOG_PATH");
+  if (strLen(ov) > 0) {
+    ov
+  } else {
+    let home = readEnvTrim("HOME");
+    if (strLen(home) == 0) {
+      ""
+    } else if (hostOs() == "ios") {
+      pathJoin(pathJoin(home, "Documents"), "loom-conn-debug.log")
+    } else {
+      pathJoin(pathJoin(pathJoin(home, ".loom"), "logs"), "app-conn-debug.log")
+    }
+  }
+}
+
+pub def defaultNativeDiagStorageHint(): String =
+  if (hostOs() == "ios") "Documents/loom-conn-debug.log"
+  else "~/.loom/logs/app-conn-debug.log"
+
+def appendLineRawFile(path: String, payload: String): Bool = {
+  let total = strLen(payload);
+  if (strLen(path) == 0 || total == 0) false
+  else match c_diag_fopen(path, "ab") {
+    None -> false,
+    Some(fp) -> {
+      let fd = c_diag_fileno(fp);
+      let written = cell 0;
+      let ok = cell true;
+      while (@written < total && @ok) {
+        let chunk = if (@written == 0) payload else strSlice(payload, @written, total);
+        let w = c_diag_write(fd, chunk, strLen(chunk));
+        if (w <= 0) ok <- false else written <- @written + w
+      };
+      let _ = c_diag_fclose(fp);
+      @ok
+    },
+  }
+}
+
+def countNonEmptyLines(raw: String): Int = {
+  let n = strLen(raw);
+  if (n == 0) 0
+  else {
+    let cnt = cell 0;
+    let lineHasChar = cell false;
+    let i = cell 0;
+    while (@i < n) {
+      let b = strByteAt(raw, @i);
+      if (b == 10) {
+        if (@lineHasChar) cnt <- @cnt + 1;
+        lineHasChar <- false
+      } else if (b != 13) {
+        lineHasChar <- true
+      };
+      i <- @i + 1
+    };
+    if (@lineHasChar) cnt <- @cnt + 1;
+    @cnt
+  }
+}
+
+def hydrateTailIntoRing(ring0: DiagRing, raw: String): DiagRing = {
+  let n = strLen(raw);
+  if (n == 0) ring0
+  else {
+    // Slice at most the last 96 KiB for startup tail hydration so launch stays sub-millisecond.
+    let slice = if (n > 98304) strSlice(raw, n - 98304, n) else raw;
+    let parts = strSplitChar(slice, '\n');
+    let startParts = if (n > 98304) match parts { Cons(_, rest) -> rest, Nil -> Nil } else parts;
+    let r = cell ring0;
+    for ln in startParts {
+      let trimmed = strTrim(ln);
+      if (strLen(trimmed) > 0) r <- diagRingPush(@r, trimmed)
+    };
+    @r
+  }
+}
+
+def ensureParentDirectory(path: String): Void = {
+  let dir = pathDirname(path);
+  if (strLen(dir) > 0 && dir != "." && dir != "/") {
+    let _ = mkdirAll(dir);
+    ()
+  }
+}
+
+pub def iosDiagSetTzOffsetMin(offsetMin: Int): Void = {
+  if (offsetMin >= -720 && offsetMin <= 840) {
+    atomicStore(iosDiagTzOffsetMinAtomic, offsetMin)
+  }
+}
+
+/// Initialize the rolling disk store at an explicit `logPath` and per-file `maxFileBytes` cap,
+/// restoring existing stats and recent tail lines from disk without creating empty files when disabled.
+pub def iosDiagInitAt(logPath: String, maxFileBytes: Int, initialEnabled: Bool): Void = {
+  let effCap = if (maxFileBytes < 512) 512 else maxFileBytes;
+  let backupPath = if (strLen(logPath) > 0) logPath + ".1" else "";
+  let prevRaw = if (strLen(backupPath) > 0 && fileExists(backupPath)) {
+    markExcludedFromBackup(backupPath);
+    match readFile(backupPath) { Ok(s) -> s, Err(_) -> "" }
+  } else "";
+  let curRaw = if (strLen(logPath) > 0 && fileExists(logPath)) {
+    markExcludedFromBackup(logPath);
+    match readFile(logPath) { Ok(s) -> s, Err(_) -> "" }
+  } else "";
+  let prevBytes = strLen(prevRaw);
+  let curBytes = strLen(curRaw);
+  let totalLines = countNonEmptyLines(prevRaw) + countNonEmptyLines(curRaw);
+  let r0 = diagRingNew(800, 262144);
+  let r1 = if (curBytes < 65536 && prevBytes > 0) hydrateTailIntoRing(r0, prevRaw) else r0;
+  let r2 = hydrateTailIntoRing(r1, curRaw);
+  let _ = mvarTake(iosDiagBox);
+  mvarPut(iosDiagBox, DiagDiskStore {
+    logPath: logPath,
+    backupPath: backupPath,
+    maxFileBytes: effCap,
+    ring: r2,
+    lastMonoMs: 0,
+    curFileBytes: curBytes,
+    backupFileBytes: prevBytes,
+    totalLineCount: totalLines,
+  });
+  atomicStore(iosDiagEnabledAtomic, if (initialEnabled) 1 else 0)
+}
+
+/// Initialize the default iOS/macOS rolling log store.
+pub def iosDiagInit(initialEnabled: Bool): Void =
+  iosDiagInitAt(defaultNativeDiagLogPath(), defaultDiagMaxFileBytes(), initialEnabled)
+
+pub def iosDiagIsEnabled(): Bool = atomicLoad(iosDiagEnabledAtomic) != 0
+
+pub def iosDiagSetEnabled(enabled: Bool): Void =
+  atomicStore(iosDiagEnabledAtomic, if (enabled) 1 else 0)
+
+def writeLineLocked(st: DiagDiskStore, line: String, mono: Int): DiagDiskStore = {
+  let payload = line + "\n";
+  let addBytes = strLen(payload);
+  let nextRing = diagRingPush(st.ring, line);
+  if (strLen(st.logPath) == 0) {
+    DiagDiskStore {
+      ..st,
+      ring: nextRing,
+      lastMonoMs: mono,
+      totalLineCount: st.totalLineCount + 1,
+    }
+  } else {
+    ensureParentDirectory(st.logPath);
+    let (effCurBytes, effBackupBytes) = if (st.curFileBytes > 0 && st.curFileBytes + addBytes > st.maxFileBytes) {
+      if (fileExists(st.backupPath)) { let _ = removeFile(st.backupPath); () };
+      let rotated = if (fileExists(st.logPath)) {
+        match renameFile(st.logPath, st.backupPath) { Ok(_) -> true, Err(_) -> false }
+      } else false;
+      if (rotated) {
+        markExcludedFromBackup(st.backupPath);
+        (0, st.curFileBytes)
+      } else (0, st.backupFileBytes)
+    } else {
+      (st.curFileBytes, st.backupFileBytes)
+    };
+    let createdFresh = effCurBytes == 0 || !fileExists(st.logPath);
+    let wrote = appendLineRawFile(st.logPath, payload);
+    if (wrote && createdFresh) markExcludedFromBackup(st.logPath);
+    let nextCurBytes = if (wrote) effCurBytes + addBytes else effCurBytes;
+    DiagDiskStore {
+      ..st,
+      ring: nextRing,
+      lastMonoMs: mono,
+      curFileBytes: nextCurBytes,
+      backupFileBytes: effBackupBytes,
+      totalLineCount: st.totalLineCount + 1,
+    }
+  }
+}
+
+/// Thread-safe native instrumentation entrypoint (callable from any background transport fiber).
+/// Strictly zero-lock, zero-allocation, zero-I/O when Debug Log Mode is off.
+pub def iosDiagRecord(tag: String, event: String, fields: List (String, String)): Void = {
+  if (atomicLoad(iosDiagEnabledAtomic) != 0) {
+    let mono = monotonicMs();
+    let wall = nowMs();
+    let tz = atomicLoad(iosDiagTzOffsetMinAtomic);
+    let st = mvarTake(iosDiagBox);
+    let delta = if (st.lastMonoMs > 0 && mono >= st.lastMonoMs) mono - st.lastMonoMs else 0;
+    let line = diagFormatLine(wall, delta, tz, tag, event, fields);
+    let next = writeLineLocked(st, line, mono);
+    mvarPut(iosDiagBox, next)
+  }
+}
+
+/// Append an already-formatted line emitted by the shared UI layer (`loom_ui.diag_log`).
+pub def iosDiagAppendFormatted(line: String): Void = {
+  if (atomicLoad(iosDiagEnabledAtomic) != 0 && strLen(line) > 0) {
+    let mono = monotonicMs();
+    let st = mvarTake(iosDiagBox);
+    let next = writeLineLocked(st, line, mono);
+    mvarPut(iosDiagBox, next)
+  }
+}
+
+pub def iosDiagReadStats(): (Int, Int) = {
+  let st = mvarRead(iosDiagBox);
+  if (strLen(st.logPath) == 0) diagRingStats(st.ring)
+  else (st.totalLineCount, st.curFileBytes + st.backupFileBytes)
+}
+
+pub def iosDiagReadPreview(maxLines: Int): String = {
+  let st = mvarRead(iosDiagBox);
+  diagRingJoinTail(st.ring, maxLines)
+}
+
+/// Read the complete persisted log (rolled `.1` archive + current `.log`), falling back to memory ring.
+pub def iosDiagReadFullLog(): String = {
+  let st = mvarRead(iosDiagBox);
+  if (strLen(st.logPath) == 0) {
+    diagRingJoin(st.ring)
+  } else {
+    let prevRaw = if (fileExists(st.backupPath)) match readFile(st.backupPath) { Ok(s) -> s, Err(_) -> "" } else "";
+    let curRaw = if (fileExists(st.logPath)) match readFile(st.logPath) { Ok(s) -> s, Err(_) -> "" } else "";
+    if (strLen(prevRaw) > 0 && strLen(curRaw) > 0) prevRaw + curRaw
+    else if (strLen(curRaw) > 0) curRaw
+    else if (strLen(prevRaw) > 0) prevRaw
+    else diagRingJoin(st.ring)
+  }
+}
+
+pub def iosDiagClear(): Void = {
+  let st = mvarTake(iosDiagBox);
+  if (strLen(st.logPath) > 0 && fileExists(st.logPath)) { let _ = removeFile(st.logPath); () };
+  if (strLen(st.backupPath) > 0 && fileExists(st.backupPath)) { let _ = removeFile(st.backupPath); () };
+  mvarPut(iosDiagBox, DiagDiskStore {
+    ..st,
+    ring: diagRingNew(800, 262144),
+    lastMonoMs: 0,
+    curFileBytes: 0,
+    backupFileBytes: 0,
+    totalLineCount: 0,
+  })
+}
+
+/// Export/share the diagnostic log file using native iOS Share Sheet or macOS Save Panel.
+pub def iosDiagExportFile(filename: String, content: String): Result Void String = {
+  let stageDir = pathJoin(mediaStageRoot(), "diag-" + intToStr(nowMs()));
+  match mkdirAll(stageDir) {
+    Err(_) -> Err("stage_dir_failed"),
+    Ok(_) -> {
+      let safeName = if (strLen(strTrim(filename)) > 0) strTrim(filename) else "loom-conn-debug.log";
+      let dest = pathJoin(stageDir, safeName);
+      match writeBinaryFileAtomic0600(dest, content) {
+        Err(e) -> { let _ = removeDirAll(stageDir); Err(e) },
+        Ok(_) ->
+          if (iosSupportsMediaActions()) {
+            // `iosShareFileNative` owns deferred `stageDir` cleanup after Share Sheet dismisses.
+            iosShareFileNative(dest, safeName, stageDir)
+          } else {
+            let res = appleSaveFileDialogNative(dest, safeName);
+            let _ = removeDirAll(stageDir);
+            res
+          },
+      }
+    },
+  }
+}
+
+/// Build the `LoomDiagOps` L1 capability record for native iOS / macOS hosts.
+pub def appleDiagOps(loadPref: () -> Bool, savePref: Bool -> Void): LoomDiagOps = LoomDiagOps {
+  available: true,
+  canShare: iosSupportsMediaActions(),
+  storageHint: defaultNativeDiagStorageHint(),
+  loadEnabled: () -> {
+    let on = loadPref();
+    iosDiagSetEnabled(on);
+    on
+  },
+  setEnabled: on -> {
+    iosDiagSetEnabled(on);
+    savePref(on)
+  },
+  onLine: line -> iosDiagAppendFormatted(line),
+  readPreview: maxLines -> iosDiagReadPreview(maxLines),
+  readFullLog: () -> iosDiagReadFullLog(),
+  readStats: () -> iosDiagReadStats(),
+  clearLog: () -> iosDiagClear(),
+  exportLog: (filename, content, cb) -> cb(iosDiagExportFile(filename, content)),
+}

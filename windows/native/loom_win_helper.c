@@ -589,6 +589,9 @@ int32_t loom_apple_tz_offset_min(void) {
     return (int32_t)(-bias);
 }
 
+int32_t loom_apple_exclude_from_backup_path(const char *path) { (void)path; return 0; }
+int32_t loom_apple_is_excluded_from_backup_path(const char *path) { (void)path; return 0; }
+
 void loom_ios_install_lifecycle_observers(void) {}
 void loom_ios_begin_background_flush(int32_t maxMs) { (void)maxMs; }
 void loom_ios_end_background_flush(void) {}

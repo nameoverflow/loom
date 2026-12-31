@@ -1,0 +1,222 @@
+/// Deterministic regression tests for Connection Debug Log Mode (`diag_log_spec`):
+/// - Strict redaction of node IDs, sensitive keys, inline Bearer/JWT/CF_Authorization/lrt1/high-entropy tokens
+/// - Structured timestamp + delta formatting and bounded ring buffer eviction
+/// - Zero-allocation / zero-callback fast path when disabled
+/// - Settings UI toggle, smooth enter/exit panel & preview transitions, copy, export, and clear
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.control.{len}
+use std.str.{intToStr, strContains, strJoin, strStartsWith}
+use carafe.{
+  Tester, testerNew, testerStep, testerFindTag, testerClickTag,
+  testerAdvanceMs, testerSettleAnims, testerActiveAnimCount,
+  peek, (:=)
+}
+use carafe.tree.{nodeEffectiveInteractive}
+use loom_wire.node_protocol.{NodeScope}
+use diag_log.{
+  diagRedactNodeId, diagSanitizeField, diagFormatTimestampMs, diagFormatExportFilename,
+  diagFormatLine, diagRingNew, diagRingPush, diagRingLines, diagRingTail, diagRingStats,
+  sharedDiagLogState, diagIsEnabled, diagSetEnabled, diagLog, diagReadFullLogText,
+  diagReadPreviewText, diagClearAll, diagExportLog, bindDiagHostOps, diagResetForTest
+}
+use platform.{LoomDiagOps}
+use state.{ViewGeneral, setView}
+use state.actions.{storeForNode}
+use views.{buildLoomApp}
+use test_helpers.{resetTestGlobals}
+
+def step(ts: Tester): Void = { let _ = testerStep(ts); () }
+
+def testRedactionAndFormatting(): Void = {
+  // Node / device ID redaction
+  assert(diagRedactNodeId("ln1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst") == "ln1_..opqrst");
+  assert(diagRedactNodeId("ld1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst") == "ld1_..opqrst");
+  assert(diagRedactNodeId("legacy_0123456789abcdef0123456789abcdef") == "legacy_..abcdef");
+  assert(diagRedactNodeId("") == "-");
+
+  // Sensitive keys unconditionally redacted
+  assert(diagSanitizeField("token", "my_secret_value") == "[REDACTED]");
+  assert(diagSanitizeField("Authorization", "Bearer abc123") == "[REDACTED]");
+  assert(diagSanitizeField("cookie", "CF_Authorization=xyz") == "[REDACTED]");
+  assert(diagSanitizeField("ticket", "lrt1.foo.bar") == "[REDACTED]");
+  assert(diagSanitizeField("message", "private user chat content") == "[REDACTED]");
+  assert(diagSanitizeField("body", "raw payload") == "[REDACTED]");
+
+  // Inline secret scrubbing in non-sensitive `err` field
+  let scrubbedBearer = diagSanitizeField("err", "HTTP 401 Bearer superSecretToken1234567890abcd failed");
+  assert(strContains(scrubbedBearer, "[REDACTED]") && !strContains(scrubbedBearer, "superSecretToken"));
+  let scrubbedJwt = diagSanitizeField("err", "bad jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig");
+  assert(strContains(scrubbedJwt, "[REDACTED]") && !strContains(scrubbedJwt, "eyJhbGci"));
+  let scrubbedCf = diagSanitizeField("err", "CF_Authorization=secret_cookie_val_999");
+  assert(strContains(scrubbedCf, "[REDACTED]") && !strContains(scrubbedCf, "secret_cookie_val"));
+  let scrubbedRelayTkt = diagSanitizeField("err", "reject lrt1.abcdef123456.ghijkl789012");
+  assert(strContains(scrubbedRelayTkt, "[REDACTED]") && !strContains(scrubbedRelayTkt, "abcdef123456"));
+  let scrubbedLongHex = diagSanitizeField("err", "key 0123456789abcdef0123456789abcdef0123456789abcdef");
+  assert(strContains(scrubbedLongHex, "[REDACTED]") && !strContains(scrubbedLongHex, "0123456789abcdef"));
+
+  // Safe paths & URLs preserved intact, while sensitive query params & fragments are scrubbed
+  assert(diagSanitizeField("path", "/api/state?space=main") == "/api/state?space=main");
+  assert(diagSanitizeField("path", "/api/events?space=main&token=secret123#session_token=frag456") == "/api/events?space=main&token=[REDACTED]");
+  assert(diagSanitizeField("origin", "https://loom.example.com") == "https://loom.example.com");
+
+  // Control characters stripped & multiline flattened
+  assert(diagSanitizeField("err", "line1\r\nline2\tline3") == "line1 line2 line3");
+
+  // Timestamp & structured line formatting (2026-12-31 00:00:00.123 UTC -> +480m = 08:00:00.123)
+  // 2026-12-31T00:00:00Z = 1798675200s
+  let tsMs = 1798675200123;
+  assert(diagFormatTimestampMs(tsMs, 480) == "2026-12-31 08:00:00.123");
+  assert(diagFormatExportFilename(tsMs, 480) == "loom-conn-debug-20261231-080000.log");
+  let line = diagFormatLine(tsMs, 185, 480, "CONN", "state_change", [
+    ("from", "relay"),
+    ("to", "connecting"),
+    ("node", diagRedactNodeId("ln1_abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst")),
+    ("token", "must_never_appear"),
+  ]);
+  assert(strStartsWith(line, "2026-12-31 08:00:00.123 (+185ms) [CONN] state_change "));
+  assert(strContains(line, "from=relay to=connecting node=ln1_..opqrst token=[REDACTED]"));
+  assert(!strContains(line, "must_never_appear"))
+}
+
+def testRingBufferAndDisabledFastPath(): Void = {
+  diagResetForTest();
+
+  // Bounded ring buffer eviction (maxLines = 3)
+  let r0 = diagRingNew(3, 4096);
+  let r1 = diagRingPush(r0, "l1");
+  let r2 = diagRingPush(r1, "l2");
+  let r3 = diagRingPush(r2, "l3");
+  let r4 = diagRingPush(r3, "l4");
+  assert(diagRingLines(r4) == ["l2", "l3", "l4"]);
+  assert(diagRingTail(r4, 2) == ["l3", "l4"]);
+  let (cnt, bts) = diagRingStats(r4);
+  assert(cnt == 3 && bts == 9); // "l2\n" + "l3\n" + "l4\n"
+
+  // Disabled fast path produces zero host writes
+  let hostWrites = cell 0;
+  let hostCleared = cell 0;
+  let hostExported = cell "";
+  let hostEnabled = cell false;
+  let hostRing = cell diagRingNew(100, 32768);
+  bindDiagHostOps(LoomDiagOps {
+    available: true,
+    canShare: true,
+    storageHint: "Documents/loom-conn-debug.log",
+    loadEnabled: () -> @hostEnabled,
+    setEnabled: on -> { hostEnabled <- on },
+    onLine: ln -> {
+      hostWrites <- @hostWrites + 1;
+      hostRing <- diagRingPush(@hostRing, ln)
+    },
+    readPreview: n -> strJoin(diagRingTail(@hostRing, n), "\n"),
+    readFullLog: () -> strJoin(diagRingLines(@hostRing), "\n"),
+    readStats: () -> diagRingStats(@hostRing),
+    clearLog: () -> {
+      hostCleared <- @hostCleared + 1;
+      hostRing <- diagRingNew(100, 32768)
+    },
+    exportLog: (fname, content, cb) -> {
+      hostExported <- fname + ":" + intToStr(strLen(content));
+      cb(Ok(()))
+    },
+  });
+  assert(!diagIsEnabled());
+  diagLog("CONN", "ignored_when_off", [("a", "b")]);
+  assert(@hostWrites == 0);
+
+  // Enable persists preference and logs initial anchor line
+  diagSetEnabled(true, true);
+  assert(diagIsEnabled() && @hostEnabled);
+  assert(@hostWrites == 1);
+  diagLog("NET", "path_change", [("kind", "cellular")]);
+  assert(@hostWrites == 2);
+  let full = diagReadFullLogText();
+  assert(strContains(full, "[LIFE] debug_log_enabled"));
+  assert(strContains(full, "[NET] path_change kind=cellular"));
+
+  // Export invokes host bridge with formatted filename & non-empty content
+  let exportOk = cell false;
+  diagExportLog(res -> match res { Ok(()) -> exportOk <- true, Err(_) -> () });
+  assert(@exportOk && strStartsWith(@hostExported, "loom-conn-debug-"));
+
+  // Clear resets host & reactive counters
+  diagClearAll();
+  assert(@hostCleared == 1);
+  assert(peek(sharedDiagLogState().lineCount) == 0);
+  assert(diagReadPreviewText(10) == "");
+  diagResetForTest()
+}
+
+def testSettingsUiDiagLogFlow(): Void = {
+  resetTestGlobals();
+  let scope = NodeScope { nodeId: "ln1_test", deviceId: "ld1_test", epoch: 1, alias: "Local", embedded: true };
+  let st = storeForNode(scope);
+  let ts = testerNew(1024.0, 1400.0, () -> buildLoomApp(st));
+  st.viewportW := 1024.0;
+  st.viewportH := 1400.0;
+  setView(st, ViewGeneral);
+  step(ts);
+  let _ = testerSettleAnims(ts);
+
+  // Toggle exists and is off by default; controls panel is hidden until enabled
+  assert(!diagIsEnabled());
+  assert(match testerFindTag(ts, "btn-toggle-diag-log") { Some(_) -> true, None -> false });
+  assert(match testerFindTag(ts, "btn-diag-preview") { None -> true, Some(_) -> false });
+
+  // Click toggle -> turns on, runs smooth enter transition, expands controls & logs anchor entry
+  assert(testerClickTag(ts, "btn-toggle-diag-log"));
+  step(ts);
+  assert(testerActiveAnimCount(ts) > 0);
+  let _ = testerSettleAnims(ts);
+  assert(diagIsEnabled());
+  assert(peek(sharedDiagLogState().lineCount) >= 1);
+  assert(match testerFindTag(ts, "btn-diag-preview") { Some(_) -> true, None -> false });
+
+  // Emit a connection log event, open preview -> smooth enter & preview text populated
+  diagLog("CONN", "state_change", [("from", "wifi"), ("to", "cellular")]);
+  assert(testerClickTag(ts, "btn-diag-preview"));
+  step(ts);
+  assert(testerActiveAnimCount(ts) > 0);
+  let _ = testerSettleAnims(ts);
+  assert(peek(sharedDiagLogState().previewOpen));
+  assert(match testerFindTag(ts, "diag-log-preview-text") { Some(_) -> true, None -> false });
+  assert(strContains(peek(sharedDiagLogState().previewText), "[CONN] state_change from=wifi to=cellular"));
+
+  // Close preview -> smooth exit transition & pointerEvents isolated during exit
+  assert(testerClickTag(ts, "btn-diag-preview"));
+  step(ts);
+  assert(testerActiveAnimCount(ts) > 0);
+  testerAdvanceMs(ts, 40);
+  step(ts);
+  match testerFindTag(ts, "diag-log-preview") {
+    Some(n) -> assert(!(nodeEffectiveInteractive(ts.rt.tree, n))),
+    None -> panic("expected diag-log-preview mounted during exit transition"),
+  };
+  let _ = testerSettleAnims(ts);
+
+  // Clear logs via button, then toggle off -> smooth exit transition & pointerEvents isolated
+  assert(testerClickTag(ts, "btn-diag-clear"));
+  step(ts);
+  assert(peek(sharedDiagLogState().lineCount) == 0);
+  assert(testerClickTag(ts, "btn-toggle-diag-log"));
+  step(ts);
+  assert(testerActiveAnimCount(ts) > 0);
+  testerAdvanceMs(ts, 40);
+  step(ts);
+  match testerFindTag(ts, "settings-diag-log-panel") {
+    Some(n) -> assert(!(nodeEffectiveInteractive(ts.rt.tree, n))),
+    None -> panic("expected settings-diag-log-panel mounted during exit transition"),
+  };
+  let _ = testerSettleAnims(ts);
+  assert(match testerFindTag(ts, "btn-diag-preview") { None -> true, Some(_) -> false });
+  diagResetForTest()
+}
+
+pub def main(): Void = {
+  testRedactionAndFormatting();
+  testRingBufferAndDisabledFastPath();
+  testSettingsUiDiagLogFlow();
+  printLn("PASS: diag_log_spec (redaction, ring buffer, zero-IO off path & Settings UI)")
+}

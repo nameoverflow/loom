@@ -3736,6 +3736,35 @@ static void loom_apple_mark_excluded_from_backup(NSURL *url) {
     [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL];
 }
 
+int32_t loom_apple_exclude_from_backup_path(const char *path) {
+    if (!path || path[0] == '\0') return -1;
+    @autoreleasepool {
+        NSString *ns = [NSString stringWithUTF8String:path];
+        if (!ns || ns.length == 0) return -1;
+        NSURL *url = [NSURL fileURLWithPath:ns];
+        if (!url) return -1;
+        NSError *err = nil;
+        BOOL ok = [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&err];
+        return ok ? 0 : -1;
+    }
+}
+
+int32_t loom_apple_is_excluded_from_backup_path(const char *path) {
+    if (!path || path[0] == '\0') return 0;
+    @autoreleasepool {
+        NSString *ns = [NSString stringWithUTF8String:path];
+        if (!ns || ns.length == 0) return 0;
+        NSURL *url = [NSURL fileURLWithPath:ns];
+        if (!url) return 0;
+        NSNumber *val = nil;
+        NSError *err = nil;
+        if (![url getResourceValue:&val forKey:NSURLIsExcludedFromBackupKey error:&err]) {
+            return 0;
+        }
+        return [val boolValue] ? 1 : 0;
+    }
+}
+
 int32_t loom_apple_font_cache_dir(uint8_t **out_buf, int32_t *out_len) {
     if (out_buf) *out_buf = NULL;
     if (out_len) *out_len = 0;
