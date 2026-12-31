@@ -19,6 +19,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#define LOOM_ANDROID_API __attribute__((visibility("default"), used))
+
 // Thin accessors exported by `carafe/host/android/carafe_android.c`.
 extern JavaVM *carafe_android_jvm(void);
 extern jobject carafe_android_activity(void);
@@ -175,7 +177,7 @@ static int loom_ensure_bridge(JNIEnv *env) {
 // Owned Buffer Helpers & NDK System Zlib Gunzip
 // ============================================================================
 
-void loom_zlib_free(void *ptr) {
+LOOM_ANDROID_API void loom_zlib_free(void *ptr) {
     free(ptr);
 }
 
@@ -223,7 +225,7 @@ static jstring and_jstr(JNIEnv *env, const char *s) {
     return (*env)->NewStringUTF(env, s ? s : "");
 }
 
-int32_t loom_zlib_gunzip(
+LOOM_ANDROID_API int32_t loom_zlib_gunzip(
     const uint8_t *in_buf, int32_t in_len, int32_t max_out_len,
     uint8_t **out_buf, int32_t *out_len
 ) {
@@ -321,21 +323,21 @@ static int32_t and_secret_delete(const char *kind, const char *key) {
     return (int32_t)rc;
 }
 
-int32_t loom_device_save(const char *account, const char *record) {
+LOOM_ANDROID_API int32_t loom_device_save(const char *account, const char *record) {
     return and_secret_save("dev", account, record);
 }
-int32_t loom_device_read(const char *account, uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_device_read(const char *account, uint8_t **out, int32_t *len) {
     return and_secret_read("dev", account, out, len);
 }
-int32_t loom_device_delete(const char *account) {
+LOOM_ANDROID_API int32_t loom_device_delete(const char *account) {
     return and_secret_delete("dev", account);
 }
-int32_t loom_scan_invite(uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_scan_invite(uint8_t **out, int32_t *len) {
     if (out) *out = NULL;
     if (len) *len = 0;
     return -1;
 }
-int32_t loom_protect_directory(const char *path) {
+LOOM_ANDROID_API int32_t loom_protect_directory(const char *path) {
     if (!path || !*path) return -1;
     (void)mkdir(path, 0700);
     (void)chmod(path, 0700);
@@ -346,7 +348,7 @@ int32_t loom_protect_directory(const char *path) {
 // Preferences, Locale, Timezone, Lifecycle, OAuth & Capabilities
 // ============================================================================
 
-void loom_apple_pref_set(const char *key, const char *val) {
+LOOM_ANDROID_API void loom_apple_pref_set(const char *key, const char *val) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_prefSet) return;
     jstring jk = and_jstr(env, key);
@@ -356,7 +358,7 @@ void loom_apple_pref_set(const char *key, const char *val) {
     (*env)->DeleteLocalRef(env, jv);
 }
 
-int32_t loom_apple_pref_get(const char *key, uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_apple_pref_get(const char *key, uint8_t **out, int32_t *len) {
     if (out) *out = NULL;
     if (len) *len = 0;
     JNIEnv *env = loom_jni_env();
@@ -370,7 +372,7 @@ int32_t loom_apple_pref_get(const char *key, uint8_t **out, int32_t *len) {
     return 0;
 }
 
-int32_t loom_apple_system_lang(uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_apple_system_lang(uint8_t **out, int32_t *len) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_systemLang) {
         and_set_out_str("en-US", out, len);
@@ -386,20 +388,20 @@ int32_t loom_apple_system_lang(uint8_t **out, int32_t *len) {
     return 0;
 }
 
-int32_t loom_apple_tz_offset_min(void) {
+LOOM_ANDROID_API int32_t loom_apple_tz_offset_min(void) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_tzOffsetMin) return 0;
     return (int32_t)(*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_tzOffsetMin);
 }
 
-void loom_ios_install_lifecycle_observers(void) {
+LOOM_ANDROID_API void loom_ios_install_lifecycle_observers(void) {
     JNIEnv *env = loom_jni_env();
     (void)loom_ensure_bridge(env);
 }
-void loom_ios_begin_background_flush(int32_t maxMs) { (void)maxMs; }
-void loom_ios_end_background_flush(void) {}
+LOOM_ANDROID_API void loom_ios_begin_background_flush(int32_t maxMs) { (void)maxMs; }
+LOOM_ANDROID_API void loom_ios_end_background_flush(void) {}
 
-int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) {
+LOOM_ANDROID_API int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) {
     (void)scheme_c;
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_openOAuthUrl) return -1;
@@ -409,35 +411,35 @@ int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) {
     return (int32_t)rc;
 }
 
-int32_t loom_ios_apple_signin_available(void) { return 0; }
-int32_t loom_ios_apple_signin_start(void) { return -1; }
-int32_t loom_apple_biometric_available(void) { return 0; }
-int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
+LOOM_ANDROID_API int32_t loom_ios_apple_signin_available(void) { return 0; }
+LOOM_ANDROID_API int32_t loom_ios_apple_signin_start(void) { return -1; }
+LOOM_ANDROID_API int32_t loom_apple_biometric_available(void) { return 0; }
+LOOM_ANDROID_API int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
     (void)req_id; (void)reason_c; return -1;
 }
-void loom_desktop_activate_app(void) {}
+LOOM_ANDROID_API void loom_desktop_activate_app(void) {}
 
-int32_t loom_ios_touch_file(const char *path) {
+LOOM_ANDROID_API int32_t loom_ios_touch_file(const char *path) {
     if (!path || !*path) return -1;
     return utimensat(AT_FDCWD, path, NULL, 0) == 0 ? 0 : -1;
 }
 
-int32_t loom_is_desktop(void) { return 0; }
-int32_t loom_ios_supports_media_actions(void) { return 0; }
-int32_t loom_ios_supports_video_player(void) { return 0; }
-int32_t loom_ios_play_video(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_is_desktop(void) { return 0; }
+LOOM_ANDROID_API int32_t loom_ios_supports_media_actions(void) { return 0; }
+LOOM_ANDROID_API int32_t loom_ios_supports_video_player(void) { return 0; }
+LOOM_ANDROID_API int32_t loom_ios_play_video(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
     (void)path; (void)title; (void)cleanup; and_set_out_str("unavailable", out, len); return -1;
 }
-int32_t loom_ios_save_image_to_photos(const char *path, uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_ios_save_image_to_photos(const char *path, uint8_t **out, int32_t *len) {
     (void)path; and_set_out_str("unavailable", out, len); return -1;
 }
-int32_t loom_ios_share_file(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_ios_share_file(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
     (void)path; (void)title; (void)cleanup; and_set_out_str("unavailable", out, len); return -1;
 }
-int32_t loom_ios_copy_image_to_pasteboard(const char *path, uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_ios_copy_image_to_pasteboard(const char *path, uint8_t **out, int32_t *len) {
     (void)path; and_set_out_str("unavailable", out, len); return -1;
 }
-int32_t loom_ios_render_quote_card_png(
+LOOM_ANDROID_API int32_t loom_ios_render_quote_card_png(
     const char *docJson, const char *brandLabel, const char *sloganLabel,
     const char *domainLabel, const char *dateLabel,
     int32_t cardWidth, int32_t padX, int32_t padTop, int32_t padBot,
@@ -473,10 +475,10 @@ int32_t loom_ios_render_quote_card_png(
     return -1;
 }
 
-int32_t loom_win_autostart_set(const char *name_c, const char *cmd_c) {
+LOOM_ANDROID_API int32_t loom_win_autostart_set(const char *name_c, const char *cmd_c) {
     (void)name_c; (void)cmd_c; return -1;
 }
-int32_t loom_win_spawn_detached(const char *exe_c, const char *args_c, const char *wd_c, const char *log_c) {
+LOOM_ANDROID_API int32_t loom_win_spawn_detached(const char *exe_c, const char *args_c, const char *wd_c, const char *log_c) {
     (void)exe_c; (void)args_c; (void)wd_c; (void)log_c; return -1;
 }
 
@@ -484,13 +486,13 @@ int32_t loom_win_spawn_detached(const char *exe_c, const char *args_c, const cha
 // Font Cache & OpenSSL SHA-256
 // ============================================================================
 
-int32_t loom_apple_register_bundled_fonts(void) {
+LOOM_ANDROID_API int32_t loom_apple_register_bundled_fonts(void) {
     JNIEnv *env = loom_jni_env();
     (void)loom_ensure_bridge(env);
     return 0;
 }
 
-int32_t loom_apple_font_cache_dir(uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_apple_font_cache_dir(uint8_t **out, int32_t *len) {
     const char *fdir = carafe_android_files_dir();
     if (!fdir || !fdir[0]) { and_set_out_str("", out, len); return -1; }
     char dir[1120];
@@ -502,29 +504,29 @@ int32_t loom_apple_font_cache_dir(uint8_t **out, int32_t *len) {
     return 0;
 }
 
-int32_t loom_apple_register_font_file(const char *path) {
+LOOM_ANDROID_API int32_t loom_apple_register_font_file(const char *path) {
     (void)path;
     return 0;
 }
 
-int32_t loom_apple_unregister_font_file(const char *path) {
+LOOM_ANDROID_API int32_t loom_apple_unregister_font_file(const char *path) {
     (void)path;
     return 0;
 }
 
-int64_t loom_apple_file_size(const char *path) {
+LOOM_ANDROID_API int64_t loom_apple_file_size(const char *path) {
     if (!path || !*path) return -1;
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
     return (int64_t)st.st_size;
 }
 
-int32_t loom_apple_remove_file(const char *path) {
+LOOM_ANDROID_API int32_t loom_apple_remove_file(const char *path) {
     if (!path || !*path) return -1;
     return unlink(path) == 0 ? 0 : -1;
 }
 
-int32_t loom_apple_sha256_file(const char *path, uint8_t **out, int32_t *len) {
+LOOM_ANDROID_API int32_t loom_apple_sha256_file(const char *path, uint8_t **out, int32_t *len) {
     if (out) *out = NULL;
     if (len) *len = 0;
     if (!path || !*path) return -1;
@@ -559,7 +561,7 @@ int32_t loom_apple_sha256_file(const char *path, uint8_t **out, int32_t *len) {
     return rc;
 }
 
-int32_t loom_apple_download_font_file(const char *url, const char *dest, const char *sha) {
+LOOM_ANDROID_API int32_t loom_apple_download_font_file(const char *url, const char *dest, const char *sha) {
     if (!url || !dest) return -1;
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_downloadToFile) return -1;
@@ -586,7 +588,7 @@ int32_t loom_apple_download_font_file(const char *url, const char *dest, const c
 // Redirect-Safe HTTP & Streaming SSE (`cf_auth.sdr`)
 // ============================================================================
 
-int32_t loom_ios_http_request(
+LOOM_ANDROID_API int32_t loom_ios_http_request(
     int32_t reqId, const char *method, const char *url, const char *headersJson,
     const uint8_t *bodyBuf, int32_t bodyLen,
     const char *filePath, int64_t fileOffset, int32_t fileLen,
@@ -628,19 +630,19 @@ int32_t loom_ios_http_request(
     return status;
 }
 
-void loom_ios_http_abort(int32_t reqId) {
+LOOM_ANDROID_API void loom_ios_http_abort(int32_t reqId) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_httpAbort) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_httpAbort, (jint)reqId);
 }
 
-void loom_ios_http_reset_pool(int32_t cancelInFlight) {
+LOOM_ANDROID_API void loom_ios_http_reset_pool(int32_t cancelInFlight) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_httpResetPool) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_httpResetPool, (jboolean)(cancelInFlight ? JNI_TRUE : JNI_FALSE));
 }
 
-int64_t loom_ios_sse_open(const char *url, const char *headersJson) {
+LOOM_ANDROID_API int64_t loom_ios_sse_open(const char *url, const char *headersJson) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_sseOpen) return 0;
     jstring ju = and_jstr(env, url);
@@ -651,7 +653,7 @@ int64_t loom_ios_sse_open(const char *url, const char *headersJson) {
     return (int64_t)h;
 }
 
-int32_t loom_ios_sse_read(int64_t handle, int32_t timeoutMs, uint8_t **outBuf, int32_t *outLen) {
+LOOM_ANDROID_API int32_t loom_ios_sse_read(int64_t handle, int32_t timeoutMs, uint8_t **outBuf, int32_t *outLen) {
     if (outBuf) *outBuf = NULL;
     if (outLen) *outLen = 0;
     JNIEnv *env = loom_jni_env();
@@ -668,7 +670,7 @@ int32_t loom_ios_sse_read(int64_t handle, int32_t timeoutMs, uint8_t **outBuf, i
     return rc;
 }
 
-void loom_ios_sse_close(int64_t handle) {
+LOOM_ANDROID_API void loom_ios_sse_close(int64_t handle) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_sseClose) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_sseClose, (jlong)handle);
@@ -678,16 +680,16 @@ void loom_ios_sse_close(int64_t handle) {
 // Cloudflare Access Cookie Persistence & Navigation Helpers
 // ============================================================================
 
-int32_t loom_ios_cf_cookie_load(const char *apiBase, uint8_t **outBuf, int32_t *outLen) {
+LOOM_ANDROID_API int32_t loom_ios_cf_cookie_load(const char *apiBase, uint8_t **outBuf, int32_t *outLen) {
     return and_secret_read("cf", apiBase, outBuf, outLen) == 0 ? 1 : 0;
 }
-int32_t loom_ios_cf_cookie_save(const char *apiBase, const char *cookieValue) {
+LOOM_ANDROID_API int32_t loom_ios_cf_cookie_save(const char *apiBase, const char *cookieValue) {
     return and_secret_save("cf", apiBase, cookieValue);
 }
-void loom_ios_cf_cookie_clear(const char *apiBase) {
+LOOM_ANDROID_API void loom_ios_cf_cookie_clear(const char *apiBase) {
     (void)and_secret_delete("cf", apiBase);
 }
-int32_t loom_ios_cf_auth_present_v2(
+LOOM_ANDROID_API int32_t loom_ios_cf_auth_present_v2(
     const char *apiBase, const char *loginUrl, const char *safariHandoffUrl, const char *callbackScheme,
     uint8_t **outBuf, int32_t *outLen
 ) {
@@ -697,12 +699,12 @@ int32_t loom_ios_cf_auth_present_v2(
     and_set_out_str("cf_auth_browser_opened", outBuf, outLen);
     return -1;
 }
-int32_t loom_ios_cf_classify_nav_url(const char *url) {
+LOOM_ANDROID_API int32_t loom_ios_cf_classify_nav_url(const char *url) {
     if (!url) return 0;
     if (strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0) return 1;
     return 0;
 }
-int32_t loom_ios_cf_build_safari_ua_suffix(const char *sysVer, uint8_t **outBuf, int32_t *outLen) {
+LOOM_ANDROID_API int32_t loom_ios_cf_build_safari_ua_suffix(const char *sysVer, uint8_t **outBuf, int32_t *outLen) {
     (void)sysVer;
     and_set_out_str("LoomAndroid/1.0", outBuf, outLen);
     return 0;
@@ -712,7 +714,7 @@ int32_t loom_ios_cf_build_safari_ua_suffix(const char *sysVer, uint8_t **outBuf,
 // Native TLS WebSocket (Signaling Rendezvous + Encrypted Relay)
 // ============================================================================
 
-int64_t loom_relay_ws_open_ex(const char *url, int32_t timeoutMs, uint8_t **outErr, int32_t *outErrLen) {
+LOOM_ANDROID_API int64_t loom_relay_ws_open_ex(const char *url, int32_t timeoutMs, uint8_t **outErr, int32_t *outErrLen) {
     if (outErr) *outErr = NULL;
     if (outErrLen) *outErrLen = 0;
     JNIEnv *env = loom_jni_env();
@@ -734,7 +736,7 @@ int64_t loom_relay_ws_open_ex(const char *url, int32_t timeoutMs, uint8_t **outE
     return h;
 }
 
-int32_t loom_relay_ws_send(int64_t handle, int32_t isBinary, const uint8_t *buf, int32_t len) {
+LOOM_ANDROID_API int32_t loom_relay_ws_send(int64_t handle, int32_t isBinary, const uint8_t *buf, int32_t len) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_wsSend) return -1;
     jbyteArray jb = (*env)->NewByteArray(env, len > 0 ? (jsize)len : 0);
@@ -746,7 +748,7 @@ int32_t loom_relay_ws_send(int64_t handle, int32_t isBinary, const uint8_t *buf,
     return (int32_t)rc;
 }
 
-int32_t loom_relay_ws_recv(int64_t handle, int32_t timeoutMs, int32_t *outKind, uint8_t **outBuf, int32_t *outLen) {
+LOOM_ANDROID_API int32_t loom_relay_ws_recv(int64_t handle, int32_t timeoutMs, int32_t *outKind, uint8_t **outBuf, int32_t *outLen) {
     if (outKind) *outKind = 0;
     if (outBuf) *outBuf = NULL;
     if (outLen) *outLen = 0;
@@ -768,17 +770,17 @@ int32_t loom_relay_ws_recv(int64_t handle, int32_t timeoutMs, int32_t *outKind, 
     return rc;
 }
 
-void loom_relay_ws_close(int64_t handle) {
+LOOM_ANDROID_API void loom_relay_ws_close(int64_t handle) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_wsClose) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_wsClose, (jlong)handle);
 }
 
-int64_t loom_rendezvous_open(const char *url) {
+LOOM_ANDROID_API int64_t loom_rendezvous_open(const char *url) {
     return loom_relay_ws_open_ex(url, 8000, NULL, NULL);
 }
 
-int32_t loom_rendezvous_step(int64_t handle, const char *raw, uint8_t **outBuf, int32_t *outLen) {
+LOOM_ANDROID_API int32_t loom_rendezvous_step(int64_t handle, const char *raw, uint8_t **outBuf, int32_t *outLen) {
     if (outBuf) *outBuf = NULL;
     if (outLen) *outLen = 0;
     if (handle <= 0) return -3;
@@ -801,7 +803,7 @@ int32_t loom_rendezvous_step(int64_t handle, const char *raw, uint8_t **outBuf, 
     return 0;
 }
 
-void loom_rendezvous_close(int64_t handle) {
+LOOM_ANDROID_API void loom_rendezvous_close(int64_t handle) {
     loom_relay_ws_close(handle);
 }
 
@@ -809,25 +811,25 @@ void loom_rendezvous_close(int64_t handle) {
 // Network Path Monitor (`ConnectivityManager`)
 // ============================================================================
 
-int32_t loom_net_monitor_start(void) {
+LOOM_ANDROID_API int32_t loom_net_monitor_start(void) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netStart) return 0;
     return (int32_t)(*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netStart, carafe_android_activity());
 }
 
-int32_t loom_net_monitor_refresh(void) {
+LOOM_ANDROID_API int32_t loom_net_monitor_refresh(void) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netRefresh) return 0;
     return (int32_t)(*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netRefresh, carafe_android_activity());
 }
 
-void loom_net_monitor_stop(void) {
+LOOM_ANDROID_API void loom_net_monitor_stop(void) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netStop) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_netStop);
 }
 
-int32_t loom_net_monitor_snapshot(uint8_t **outBuf, int32_t *outLen) {
+LOOM_ANDROID_API int32_t loom_net_monitor_snapshot(uint8_t **outBuf, int32_t *outLen) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netSnapshot) {
         and_set_out_str("{\"generation\":1,\"satisfied\":true,\"interfaceKind\":\"wifi\",\"interfaceSig\":\"android\",\"isExpensive\":false,\"isConstrained\":false}", outBuf, outLen);
@@ -839,7 +841,7 @@ int32_t loom_net_monitor_snapshot(uint8_t **outBuf, int32_t *outLen) {
     return 0;
 }
 
-int32_t loom_net_monitor_wait(int64_t lastGen, int32_t timeoutMs) {
+LOOM_ANDROID_API int32_t loom_net_monitor_wait(int64_t lastGen, int32_t timeoutMs) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netWait) return 0;
     return (int32_t)(*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netWait, (jlong)lastGen, (jint)timeoutMs);
@@ -854,14 +856,14 @@ static pthread_cond_t  g_mdns_cv = PTHREAD_COND_INITIALIZER;
 static int64_t g_mdns_gen = 1;
 static int32_t g_mdns_running = 0;
 
-int32_t loom_mdns_browser_start(void) {
+LOOM_ANDROID_API int32_t loom_mdns_browser_start(void) {
     pthread_mutex_lock(&g_mdns_mu);
     g_mdns_running = 1;
     pthread_mutex_unlock(&g_mdns_mu);
     return 0;
 }
 
-int32_t loom_mdns_browser_refresh(int32_t clearCache) {
+LOOM_ANDROID_API int32_t loom_mdns_browser_refresh(int32_t clearCache) {
     (void)clearCache;
     pthread_mutex_lock(&g_mdns_mu);
     g_mdns_gen++;
@@ -870,18 +872,18 @@ int32_t loom_mdns_browser_refresh(int32_t clearCache) {
     return 0;
 }
 
-void loom_mdns_browser_pause(void) {
+LOOM_ANDROID_API void loom_mdns_browser_pause(void) {
     pthread_mutex_lock(&g_mdns_mu);
     g_mdns_running = 0;
     pthread_cond_broadcast(&g_mdns_cv);
     pthread_mutex_unlock(&g_mdns_mu);
 }
 
-void loom_mdns_browser_stop(void) {
+LOOM_ANDROID_API void loom_mdns_browser_stop(void) {
     loom_mdns_browser_pause();
 }
 
-int32_t loom_mdns_browser_snapshot(uint8_t **outBuf, int32_t *outLen) {
+LOOM_ANDROID_API int32_t loom_mdns_browser_snapshot(uint8_t **outBuf, int32_t *outLen) {
     char buf[128];
     pthread_mutex_lock(&g_mdns_mu);
     snprintf(buf, sizeof(buf), "{\"generation\":%lld,\"peers\":[]}", (long long)g_mdns_gen);
@@ -890,7 +892,7 @@ int32_t loom_mdns_browser_snapshot(uint8_t **outBuf, int32_t *outLen) {
     return 0;
 }
 
-int32_t loom_mdns_browser_wait(int64_t lastGen, int32_t timeoutMs) {
+LOOM_ANDROID_API int32_t loom_mdns_browser_wait(int64_t lastGen, int32_t timeoutMs) {
     pthread_mutex_lock(&g_mdns_mu);
     if (!g_mdns_running) { pthread_mutex_unlock(&g_mdns_mu); return -1; }
     if (g_mdns_gen > lastGen) { pthread_mutex_unlock(&g_mdns_mu); return 1; }

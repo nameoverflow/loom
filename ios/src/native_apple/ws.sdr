@@ -1,0 +1,807 @@
+/// Pure-Sidra Apple `NSURLSessionWebSocketTask` Clients for Rendezvous Signaling & Encrypted Relay (`wss://`).
+/// Uses Apple system SecTrust TLS validation, cellular NAT64, VPN, and proxy routing.
+
+use std.option.{Option, Some, None}
+use std.conc.{AtomicInt, MVar, atomicAdd, atomicNew, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet}
+use std.str.{intToStr}
+use sys.ffi.{withForeign, fnPtrTyped}
+use sys.time.{monotonicMs}
+use objc.{
+  Id, Sel, NSObject, NSData,
+  nsString, fromNSString, idAdopt, idRetain, withId, withAutoreleasePool,
+  objcClass, objcSel,
+  StateKey, classBuilderNew, classBuilderAddMethod, classBuilderAddProtocol,
+  classBuilderRegister, stateSet, stateGet,
+  objcBlock1Ptr, objcBlock2Ptr, objcBlockInvoke1PtrOpt,
+  DispatchQoS, QosUtility, dispatchGlobalAfterMs,
+  DispatchSemaphore, dispatchSemaphoreNew, dispatchSemaphoreSignal, dispatchSemaphoreWaitMs,
+  msgSend0, msgSendVoid0, msgSendVoid1I64, msgSendI64_0,
+}
+use sdk_ios.foundation.{
+  nsurlURLWithString, nsurlScheme, nsurlHost, nsurlUser, nsurlPassword,
+  nsurlSessionConfigurationEphemeralSessionConfiguration,
+  nsurlSessionConfigurationSetHTTPShouldSetCookies,
+  nsurlSessionConfigurationSetTimeoutIntervalForRequest,
+  nsurlSessionConfigurationSetTimeoutIntervalForResource,
+  nsurlSessionSessionWithConfigurationDelegateDelegateQueue,
+  nsurlSessionInvalidateAndCancel,
+  nsurlSessionWebSocketMessageInitWithString,
+  nsurlSessionWebSocketMessageInitWithData,
+}
+use sdk_ios.classes.{NSURLSession}
+use native_apple.core.{
+  isAppleHost, isExternalHelperHost, ptrIsNonNull, isKindOfClassRaw,
+  nsDataFromString, nsDataPtrToString, nsStrRawToString,
+  lmsg0, lmsgVoid0, lmsgI64_0,
+  assocGet, assocSet, assocRemove,
+  idRetainToAddr, addrToIdRetain, addrRelease,
+  attachStateIdNamed, getStateNamed, getStateIdNamed,
+  winCallI64_Str, winCallI64StrOut, winCallVoid_I64,
+  winCallRelayWsOpen, winCallRelayWsSend, winCallRelayWsRecv,
+}
+
+extern "objc_msgSend" def c_msgWsTaskWithURL(sess: local Ptr, s: Ptr, url: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgWsSendMsg(sock: local Ptr, s: Ptr, msg: local Ptr, cb: local Ptr): Void
+extern "objc_msgSend" def c_msgWsRecvMsg(sock: local Ptr, s: Ptr, cb: local Ptr): Void
+extern "objc_msgSend" def c_msgWsSendPing(sock: local Ptr, s: Ptr, cb: local Ptr): Void
+extern "objc_msgSend" def c_msgWsCancelCode(sock: local Ptr, s: Ptr, code: Int, reason: Option Ptr): Void
+extern "objc_msgSend" def c_msgWsVoidOptPtr(obj: local Ptr, s: Ptr, p: Option Ptr): Void
+
+def makeEphemeralWsSession(del: Id NSObject, reqTimeout: Float, resTimeout: Float): Id NSURLSession = {
+  let cfg = nsurlSessionConfigurationEphemeralSessionConfiguration();
+  nsurlSessionConfigurationSetHTTPShouldSetCookies(cfg, false);
+  withId(cfg, (cp: local Ptr) -> {
+    c_msgWsVoidOptPtr(cp, objcSel("setHTTPCookieStorage:"), None);
+    c_msgWsVoidOptPtr(cp, objcSel("setURLCredentialStorage:"), None);
+    c_msgWsVoidOptPtr(cp, objcSel("setURLCache:"), None)
+  });
+  nsurlSessionConfigurationSetTimeoutIntervalForRequest(cfg, reqTimeout);
+  nsurlSessionConfigurationSetTimeoutIntervalForResource(cfg, resTimeout);
+  nsurlSessionSessionWithConfigurationDelegateDelegateQueue(cfg, Some(del), None)
+}
+
+def wsBlockRedirectImp(
+  _self: Ptr, _cmd: Sel, _sess: Ptr, _task: Ptr, _resp: Ptr, _req: Ptr, completion: Ptr
+): Void = withAutoreleasePool(() -> {
+  if (ptrIsNonNull(completion)) objcBlockInvoke1PtrOpt(completion, None)
+})
+
+// ---------------------------------------------------------------------------
+// 1. Rendezvous Signaling WebSocket (`loom_rendezvous_*`)
+// ---------------------------------------------------------------------------
+
+data RendezvousState {
+  mu: MVar Void,
+  wake: DispatchSemaphore,
+  host: String,
+  session: Cell (Option (Id NSURLSession)),
+  socket: Cell (Option (Id NSObject)),
+  aborted: Cell Bool,
+  stepDone: Cell Bool,
+  stepGen: Cell Int,
+  stepReply: Cell (Option String),
+  stepErrDomain: Cell String,
+  stepErrCode: Cell Int,
+}
+
+def gRendClsReady: MVar Bool = mvarNew(false)
+def gRendMap: MVar (List (Int, Int)) = mvarNew(Nil)
+def gRendNextHandle: AtomicInt = atomicNew(1)
+def rendStateTag(): String = "loom.state.LoomRendezvousDelegate"
+
+def ensureRendClass(): Void = {
+  let ready = mvarTake(gRendClsReady);
+  if (!ready) {
+    match classBuilderNew("NSObject", "LoomRendezvousDelegate") {
+      Some(b) -> {
+        let _ = classBuilderAddProtocol(b, "NSURLSessionTaskDelegate");
+        let _ = classBuilderAddMethod(
+          b, "URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:",
+          fnPtrTyped(wsBlockRedirectImp)
+        );
+        let _ = classBuilderRegister(b);
+        ()
+      },
+      None -> (),
+    };
+    mvarPut(gRendClsReady, true)
+  } else {
+    mvarPut(gRendClsReady, true)
+  }
+}
+
+def abortRendezvousState(st: RendezvousState): Void = {
+  let _ = mvarTake(st.mu);
+  st.aborted <- true;
+  st.stepDone <- true;
+  let sockOpt = @st.socket;
+  let sessOpt = @st.session;
+  st.socket <- None;
+  st.session <- None;
+  let _ = dispatchSemaphoreSignal(st.wake);
+  mvarPut(st.mu, ());
+  match sockOpt {
+    Some(sk) -> withId(sk, (p: local Ptr) -> lmsgVoid0(p, "cancel")),
+    None -> (),
+  };
+  match sessOpt {
+    Some(s) -> nsurlSessionInvalidateAndCancel(s),
+    None -> (),
+  }
+}
+
+pub def appleRendezvousOpen(rawUrl: String): Int64 =
+  if (isExternalHelperHost()) winCallI64_Str("loom_rendezvous_open", rawUrl, 0)
+  else if (strLen(rawUrl) == 0 || !isAppleHost()) 0
+  else withAutoreleasePool(() ->
+    match nsurlURLWithString(nsString(rawUrl)) {
+      None -> 0,
+      Some(url) -> {
+        let scheme = match nsurlScheme(url) { Some(s) -> fromNSString(s), None -> "" };
+        let host = match nsurlHost(url) { Some(s) -> fromNSString(s), None -> "" };
+        let hasUser = match nsurlUser(url) { Some(_) -> true, None -> false };
+        let hasPass = match nsurlPassword(url) { Some(_) -> true, None -> false };
+        if (scheme != "wss" || strLen(host) == 0 || hasUser || hasPass) 0
+        else {
+          ensureRendClass();
+          let delRaw = msgSend0(msgSend0(objcClass("LoomRendezvousDelegate"), objcSel("alloc")), objcSel("init"));
+          let del: Id NSObject = idAdopt(delRaw);
+          let sess = makeEphemeralWsSession(del, 6.0, 10.0);
+          let sockOpt = withId(sess, (sp: local Ptr) ->
+            withId(url, (up: local Ptr) -> c_msgWsTaskWithURL(sp, objcSel("webSocketTaskWithURL:"), up))
+          );
+          match sockOpt {
+            None -> {
+              nsurlSessionInvalidateAndCancel(sess);
+              0
+            },
+            Some(skPtr) -> {
+              let sock: Id NSObject = idRetain(skPtr);
+              msgSendVoid1I64(skPtr, objcSel("setMaximumMessageSize:"), 32768);
+              msgSendVoid0(skPtr, objcSel("resume"));
+              let st = RendezvousState {
+                mu: mvarNew(()),
+                wake: dispatchSemaphoreNew(0),
+                host: host,
+                session: cell (Some(sess)),
+                socket: cell (Some(sock)),
+                aborted: cell false,
+                stepDone: cell false,
+                stepGen: cell 0,
+                stepReply: cell None,
+                stepErrDomain: cell "",
+                stepErrCode: cell 0,
+              };
+              attachStateIdNamed(del, rendStateTag(), st);
+              let h = atomicAdd(gRendNextHandle, 1);
+              let delAddr = idRetainToAddr(del);
+              let cur = mvarTake(gRendMap);
+              mvarPut(gRendMap, assocSet(cur, h, delAddr));
+              h
+            },
+          }
+        }
+      },
+    }
+  )
+
+pub def appleRendezvousStep(handle: Int64, rawPayload: String): (Int32, String) =
+  if (isExternalHelperHost()) winCallI64StrOut("loom_rendezvous_step", handle, rawPayload)
+  else if (handle <= 0) (-1i32, "")
+  else {
+    let delOpt = match assocGet(mvarRead(gRendMap), handle) {
+      Some(addr) -> addrToIdRetain(addr),
+      None -> None,
+    };
+    let stOpt: Option RendezvousState = match delOpt {
+      Some(del) -> getStateIdNamed(del, rendStateTag()),
+      None -> None,
+    };
+    match stOpt {
+      None -> (-1i32, ""),
+      Some(st) -> withAutoreleasePool(() -> {
+        let _ = mvarTake(st.mu);
+        if (@st.aborted) {
+          mvarPut(st.mu, ());
+          (-1i32, "")
+        } else match @st.socket {
+          None -> {
+            mvarPut(st.mu, ());
+            (-1i32, "")
+          },
+          Some(sock) -> {
+            let curGen = @st.stepGen + 1;
+            st.stepGen <- curGen;
+            st.stepDone <- false;
+            st.stepReply <- None;
+            st.stepErrDomain <- "";
+            st.stepErrCode <- 0;
+            mvarPut(st.mu, ());
+
+            let finishStep = (replyOpt: Option String, errPtr: Ptr) -> {
+              let dom = if (ptrIsNonNull(errPtr)) nsStrRawToString(msgSend0(errPtr, objcSel("domain"))) else "";
+              let code = if (ptrIsNonNull(errPtr)) msgSendI64_0(errPtr, objcSel("code")) else 0;
+              let _ = mvarTake(st.mu);
+              if (@st.stepGen == curGen && !@st.stepDone) {
+                if (!@st.aborted) {
+                  st.stepReply <- replyOpt;
+                  st.stepErrDomain <- dom;
+                  st.stepErrCode <- code
+                };
+                st.stepDone <- true;
+                let _ = dispatchSemaphoreSignal(st.wake);
+                ()
+              };
+              mvarPut(st.mu, ())
+            };
+
+            let startReceive = () -> {
+              let recvBlk = objcBlock2Ptr((msgPtr: Ptr, errPtr: Ptr) -> {
+                // NSURLSessionWebSocketMessageTypeString == 1
+                if (!ptrIsNonNull(errPtr) && ptrIsNonNull(msgPtr) && msgSendI64_0(msgPtr, objcSel("type")) == 1) {
+                  let s = nsStrRawToString(msgSend0(msgPtr, objcSel("string")));
+                  finishStep(Some(s), errPtr)
+                } else {
+                  finishStep(None, errPtr)
+                }
+              });
+              withId(sock, (skp: local Ptr) ->
+                withForeign(recvBlk, (bp: local Ptr) ->
+                  c_msgWsRecvMsg(skp, objcSel("receiveMessageWithCompletionHandler:"), bp)
+                )
+              )
+            };
+
+            if (strLen(rawPayload) > 0) {
+              let wsMsg = nsurlSessionWebSocketMessageInitWithString(nsString(rawPayload));
+              let sendBlk = objcBlock1Ptr((errPtr: Ptr) -> {
+                if (ptrIsNonNull(errPtr)) finishStep(None, errPtr)
+                else startReceive()
+              });
+              withId(sock, (skp: local Ptr) ->
+                withId(wsMsg, (mp: local Ptr) ->
+                  withForeign(sendBlk, (bp: local Ptr) ->
+                    c_msgWsSendMsg(skp, objcSel("sendMessage:completionHandler:"), mp, bp)
+                  )
+                )
+              )
+            } else {
+              startReceive()
+            };
+
+            let deadline = monotonicMs() + 5000;
+            let doneWait = cell false;
+            while (!@doneWait) {
+              let _ = mvarTake(st.mu);
+              let finished = @st.stepDone || @st.aborted;
+              mvarPut(st.mu, ());
+              if (finished) {
+                doneWait <- true
+              } else {
+                let rem = deadline - monotonicMs();
+                if (rem <= 0) doneWait <- true
+                else {
+                  let _ = dispatchSemaphoreWaitMs(st.wake, rem);
+                  ()
+                }
+              }
+            };
+
+            let _ = mvarTake(st.mu);
+            let wasAborted = @st.aborted;
+            let wasTimeout = !wasAborted && !@st.stepDone;
+            if (wasTimeout) st.stepDone <- true;
+            let replyOpt = if (!wasAborted && !wasTimeout) @st.stepReply else None;
+            let errDom = @st.stepErrDomain;
+            let errCode = @st.stepErrCode;
+            st.stepReply <- None;
+            st.stepErrDomain <- "";
+            st.stepErrCode <- 0;
+            mvarPut(st.mu, ());
+
+            if (wasAborted) {
+              (-3i32, "")
+            } else if (wasTimeout) {
+              abortRendezvousState(st);
+              (-2i32, st.host)
+            } else match replyOpt {
+              Some(reply) -> (0i32, reply),
+              None -> {
+                let host = if (strLen(st.host) > 0) st.host else "WSS";
+                let detail = withId(sock, (skp: local Ptr) -> {
+                  let resp = lmsg0(skp, "response");
+                  let httpCode = if (ptrIsNonNull(resp) && isKindOfClassRaw(resp, "NSHTTPURLResponse")) {
+                    msgSendI64_0(resp, objcSel("statusCode"))
+                  } else 0;
+                  let closeCode = lmsgI64_0(skp, "closeCode");
+                  if (httpCode >= 300) host + " · HTTP " + intToStr(httpCode)
+                  else if (closeCode != 0) host + " · WS " + intToStr(closeCode)
+                  else if (strLen(errDom) > 0) host + " · " + errDom + " " + intToStr(errCode)
+                  else host
+                });
+                (-4i32, detail)
+              },
+            }
+          },
+        }
+      }),
+    }
+  }
+
+pub def appleRendezvousClose(handle: Int64): Void =
+  if (isExternalHelperHost()) winCallVoid_I64("loom_rendezvous_close", handle)
+  else if (handle > 0) {
+    let cur = mvarTake(gRendMap);
+    let (next, addrOpt) = assocRemove(cur, handle);
+    mvarPut(gRendMap, next);
+    match addrOpt {
+      None -> (),
+      Some(addr) -> withAutoreleasePool(() -> {
+        match addrToIdRetain(addr) {
+          Some(del) -> {
+            let stOpt: Option RendezvousState = getStateIdNamed(del, rendStateTag());
+            match stOpt { Some(st) -> abortRendezvousState(st), None -> () }
+          },
+          None -> (),
+        };
+        addrRelease(addr)
+      }),
+    }
+  }
+
+// ---------------------------------------------------------------------------
+// 2. Encrypted Relay WebSocket (`loom_relay_ws_*`)
+// ---------------------------------------------------------------------------
+
+data RelayFrame {
+  kind: Int, // 1 = text, 2 = binary, 3 = close
+  payload: String,
+}
+
+data RelayWsState {
+  mu: MVar Void,
+  wake: DispatchSemaphore,
+  host: String,
+  opened: Cell Bool,
+  closed: Cell Bool,
+  lastErrDom: Cell String,
+  lastErrCode: Cell Int,
+  lastHttpStatus: Cell Int,
+  lastCloseCode: Cell Int,
+  session: Cell (Option (Id NSURLSession)),
+  socket: Cell (Option (Id NSObject)),
+  rxQueue: Cell (Vec RelayFrame),
+}
+
+def gRelayClsReady: MVar Bool = mvarNew(false)
+def gRelayMap: MVar (List (Int, Int)) = mvarNew(Nil)
+def gRelayNextHandle: AtomicInt = atomicNew(1)
+def relayStateTag(): String = "loom.state.LoomRelaySocketDelegate"
+
+def relayGetState(self: Ptr): Option RelayWsState =
+  getStateNamed(self, relayStateTag())
+
+def relayDidOpenImp(self: Ptr, _cmd: Sel, _sess: Ptr, _wsTask: Ptr, _proto: Ptr): Void =
+  withAutoreleasePool(() -> match relayGetState(self) {
+    None -> (),
+    Some(st) -> {
+      let _ = mvarTake(st.mu);
+      if (!@st.closed) {
+        st.opened <- true;
+        let _ = dispatchSemaphoreSignal(st.wake);
+        ()
+      };
+      mvarPut(st.mu, ())
+    },
+  })
+
+def relayDidCloseImp(self: Ptr, _cmd: Sel, _sess: Ptr, wsTask: Ptr, closeCode: Int, reasonPtr: Ptr): Void =
+  withAutoreleasePool(() -> match relayGetState(self) {
+    None -> (),
+    Some(st) -> {
+      let reasonStr = if (ptrIsNonNull(reasonPtr)) nsDataPtrToString(reasonPtr) else "";
+      let httpStatus = if (ptrIsNonNull(wsTask)) {
+        let r = msgSend0(wsTask, objcSel("response"));
+        if (ptrIsNonNull(r) && isKindOfClassRaw(r, "NSHTTPURLResponse")) msgSendI64_0(r, objcSel("statusCode")) else 0
+      } else 0;
+      let _ = mvarTake(st.mu);
+      if (!@st.closed) {
+        st.lastCloseCode <- closeCode;
+        if (httpStatus > 0) st.lastHttpStatus <- httpStatus;
+        vecPush(@st.rxQueue, RelayFrame { kind: 3, payload: reasonStr });
+        st.closed <- true;
+        let _ = dispatchSemaphoreSignal(st.wake);
+        ()
+      };
+      mvarPut(st.mu, ())
+    },
+  })
+
+def relayDidCompleteImp(self: Ptr, _cmd: Sel, _sess: Ptr, task: Ptr, errPtr: Ptr): Void =
+  withAutoreleasePool(() -> match relayGetState(self) {
+    None -> (),
+    Some(st) -> {
+      let dom = if (ptrIsNonNull(errPtr)) nsStrRawToString(msgSend0(errPtr, objcSel("domain"))) else "";
+      let code = if (ptrIsNonNull(errPtr)) msgSendI64_0(errPtr, objcSel("code")) else 0;
+      let httpStatus = if (ptrIsNonNull(task)) {
+        let r = msgSend0(task, objcSel("response"));
+        if (ptrIsNonNull(r) && isKindOfClassRaw(r, "NSHTTPURLResponse")) msgSendI64_0(r, objcSel("statusCode")) else 0
+      } else 0;
+      let _ = mvarTake(st.mu);
+      if (strLen(dom) > 0 && strLen(@st.lastErrDom) == 0) {
+        st.lastErrDom <- dom;
+        st.lastErrCode <- code
+      };
+      if (httpStatus > 0 && @st.lastHttpStatus == 0) st.lastHttpStatus <- httpStatus;
+      st.closed <- true;
+      let _ = dispatchSemaphoreSignal(st.wake);
+      mvarPut(st.mu, ())
+    },
+  })
+
+def ensureRelayClass(): Void = {
+  let ready = mvarTake(gRelayClsReady);
+  if (!ready) {
+    match classBuilderNew("NSObject", "LoomRelaySocketDelegate") {
+      Some(b) -> {
+        let _ = classBuilderAddProtocol(b, "NSURLSessionWebSocketDelegate");
+        let _ = classBuilderAddProtocol(b, "NSURLSessionTaskDelegate");
+        let _ = classBuilderAddMethod(
+          b, "URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:",
+          fnPtrTyped(wsBlockRedirectImp)
+        );
+        let _ = classBuilderAddMethod(
+          b, "URLSession:webSocketTask:didOpenWithProtocol:",
+          fnPtrTyped(relayDidOpenImp)
+        );
+        let _ = classBuilderAddMethod(
+          b, "URLSession:webSocketTask:didCloseWithCode:reason:",
+          fnPtrTyped(relayDidCloseImp)
+        );
+        let _ = classBuilderAddMethod(
+          b, "URLSession:task:didCompleteWithError:",
+          fnPtrTyped(relayDidCompleteImp)
+        );
+        let _ = classBuilderRegister(b);
+        ()
+      },
+      None -> (),
+    };
+    mvarPut(gRelayClsReady, true)
+  } else {
+    mvarPut(gRelayClsReady, true)
+  }
+}
+
+def closeRelayState(st: RelayWsState): Void = {
+  let _ = mvarTake(st.mu);
+  st.closed <- true;
+  let sockOpt = @st.socket;
+  let sessOpt = @st.session;
+  st.socket <- None;
+  st.session <- None;
+  let _ = dispatchSemaphoreSignal(st.wake);
+  mvarPut(st.mu, ());
+  match sockOpt {
+    Some(sk) -> withId(sk, (p: local Ptr) ->
+      // NSURLSessionWebSocketCloseCodeNormalClosure == 1000
+      c_msgWsCancelCode(p, objcSel("cancelWithCloseCode:reason:"), 1000, None)
+    ),
+    None -> (),
+  };
+  match sessOpt {
+    Some(s) -> nsurlSessionInvalidateAndCancel(s),
+    None -> (),
+  }
+}
+
+def pumpRelayReceive(st: RelayWsState): Void = {
+  let _ = mvarTake(st.mu);
+  let sockOpt = if (!@st.closed) @st.socket else None;
+  mvarPut(st.mu, ());
+  match sockOpt {
+    None -> (),
+    Some(sock) -> {
+      let recvBlk = objcBlock2Ptr((msgPtr: Ptr, errPtr: Ptr) -> {
+        if (ptrIsNonNull(errPtr) || !ptrIsNonNull(msgPtr)) {
+          let _ = mvarTake(st.mu);
+          st.closed <- true;
+          let _ = dispatchSemaphoreSignal(st.wake);
+          mvarPut(st.mu, ())
+        } else {
+          let msgType = msgSendI64_0(msgPtr, objcSel("type"));
+          let frame = if (msgType == 1) {
+            RelayFrame { kind: 1, payload: nsStrRawToString(msgSend0(msgPtr, objcSel("string"))) }
+          } else {
+            RelayFrame { kind: 2, payload: nsDataPtrToString(msgSend0(msgPtr, objcSel("data"))) }
+          };
+          let _ = mvarTake(st.mu);
+          let keep = !@st.closed;
+          if (keep) {
+            vecPush(@st.rxQueue, frame);
+            let _ = dispatchSemaphoreSignal(st.wake);
+            ()
+          };
+          mvarPut(st.mu, ());
+          if (keep) pumpRelayReceive(st)
+        }
+      });
+      withId(sock, (skp: local Ptr) ->
+        withForeign(recvBlk, (bp: local Ptr) ->
+          c_msgWsRecvMsg(skp, objcSel("receiveMessageWithCompletionHandler:"), bp)
+        )
+      )
+    },
+  }
+}
+
+def scheduleRelayPing(st: RelayWsState): Void =
+  dispatchGlobalAfterMs(QosUtility, 35000, () -> {
+    let _ = mvarTake(st.mu);
+    let sockOpt = if (!@st.closed) @st.socket else None;
+    mvarPut(st.mu, ());
+    match sockOpt {
+      None -> (),
+      Some(sock) -> {
+        let pongBlk = objcBlock1Ptr((errPtr: Ptr) -> {
+          if (ptrIsNonNull(errPtr)) closeRelayState(st)
+          else scheduleRelayPing(st)
+        });
+        withId(sock, (skp: local Ptr) ->
+          withForeign(pongBlk, (bp: local Ptr) ->
+            c_msgWsSendPing(skp, objcSel("sendPingWithPongReceiveHandler:"), bp)
+          )
+        )
+      },
+    }
+  })
+
+pub def appleRelayWsOpen(rawUrl: String, timeoutMs: Int): (Int64, String) =
+  if (isExternalHelperHost()) winCallRelayWsOpen(rawUrl, intToI32(timeoutMs))
+  else if (strLen(rawUrl) == 0 || !isAppleHost()) (0, "")
+  else withAutoreleasePool(() ->
+    match nsurlURLWithString(nsString(rawUrl)) {
+      None -> (0, "invalid relay URL"),
+      Some(url) -> {
+        let scheme = match nsurlScheme(url) { Some(s) -> fromNSString(s), None -> "" };
+        let host = match nsurlHost(url) { Some(s) -> fromNSString(s), None -> "" };
+        let hasUser = match nsurlUser(url) { Some(_) -> true, None -> false };
+        let hasPass = match nsurlPassword(url) { Some(_) -> true, None -> false };
+        if (strLen(host) == 0 || hasUser || hasPass) (0, "invalid relay URL")
+        else {
+          let isWss = scheme == "wss";
+          let isLoopWs = scheme == "ws" && (host == "127.0.0.1" || host == "localhost");
+          if (!isWss && !isLoopWs) (0, "unsupported relay scheme")
+          else {
+            ensureRelayClass();
+            let delRaw = msgSend0(msgSend0(objcClass("LoomRelaySocketDelegate"), objcSel("alloc")), objcSel("init"));
+            let del: Id NSObject = idAdopt(delRaw);
+            let st = RelayWsState {
+              mu: mvarNew(()),
+              wake: dispatchSemaphoreNew(0),
+              host: host,
+              opened: cell false,
+              closed: cell false,
+              lastErrDom: cell "",
+              lastErrCode: cell 0,
+              lastHttpStatus: cell 0,
+              lastCloseCode: cell 0,
+              session: cell None,
+              socket: cell None,
+              rxQueue: cell (vecNew()),
+            };
+            attachStateIdNamed(del, relayStateTag(), st);
+
+            let sess = makeEphemeralWsSession(del, 15.0, 0.0);
+            let sockOpt = withId(sess, (sp: local Ptr) ->
+              withId(url, (up: local Ptr) -> c_msgWsTaskWithURL(sp, objcSel("webSocketTaskWithURL:"), up))
+            );
+            match sockOpt {
+              None -> {
+                nsurlSessionInvalidateAndCancel(sess);
+                (0, host)
+              },
+              Some(skPtr) -> {
+                let sock: Id NSObject = idRetain(skPtr);
+                msgSendVoid1I64(skPtr, objcSel("setMaximumMessageSize:"), 131072);
+                let _ = mvarTake(st.mu);
+                st.session <- Some(sess);
+                st.socket <- Some(sock);
+                mvarPut(st.mu, ());
+                msgSendVoid0(skPtr, objcSel("resume"));
+
+                let effMs = if (timeoutMs > 0) timeoutMs else 6000;
+                let deadline = monotonicMs() + effMs;
+                let timedOut = cell false;
+                let doneWait = cell false;
+                while (!@doneWait) {
+                  let _ = mvarTake(st.mu);
+                  let ready = @st.opened || @st.closed;
+                  mvarPut(st.mu, ());
+                  if (ready) doneWait <- true
+                  else {
+                    let rem = deadline - monotonicMs();
+                    if (rem <= 0) {
+                      timedOut <- true;
+                      doneWait <- true
+                    } else {
+                      let _ = dispatchSemaphoreWaitMs(st.wake, rem);
+                      ()
+                    }
+                  }
+                };
+
+                let _ = mvarTake(st.mu);
+                let ok = @st.opened && !@st.closed;
+                let httpSt = @st.lastHttpStatus;
+                let closeCd = @st.lastCloseCode;
+                let errDom = @st.lastErrDom;
+                let errCd = @st.lastErrCode;
+                mvarPut(st.mu, ());
+
+                if (!ok) {
+                  let finalHttp = if (httpSt > 0) httpSt else {
+                    let r = msgSend0(skPtr, objcSel("response"));
+                    if (ptrIsNonNull(r) && isKindOfClassRaw(r, "NSHTTPURLResponse")) msgSendI64_0(r, objcSel("statusCode")) else 0
+                  };
+                  let finalClose = if (closeCd != 0) closeCd else msgSendI64_0(skPtr, objcSel("closeCode"));
+                  let detail = if (finalHttp >= 300) host + " · HTTP " + intToStr(finalHttp)
+                    else if (finalClose != 0) host + " · WS " + intToStr(finalClose)
+                    else if (strLen(errDom) > 0) host + " · " + errDom + " " + intToStr(errCd)
+                    else if (@timedOut) host + " · timeout"
+                    else host;
+                  closeRelayState(st);
+                  (0, detail)
+                } else {
+                  scheduleRelayPing(st);
+                  pumpRelayReceive(st);
+                  let h = atomicAdd(gRelayNextHandle, 1);
+                  let delAddr = idRetainToAddr(del);
+                  let cur = mvarTake(gRelayMap);
+                  mvarPut(gRelayMap, assocSet(cur, h, delAddr));
+                  (h, "")
+                }
+              },
+            }
+          }
+        }
+      },
+    }
+  )
+
+pub def appleRelayWsSend(handle: Int64, isBinary: Bool, payload: String): Int32 =
+  if (isExternalHelperHost()) winCallRelayWsSend(handle, if (isBinary) 1i32 else 0i32, payload)
+  else if (handle <= 0) -1i32
+  else {
+    let delOpt = match assocGet(mvarRead(gRelayMap), handle) {
+      Some(addr) -> addrToIdRetain(addr),
+      None -> None,
+    };
+    let stOpt: Option RelayWsState = match delOpt {
+      Some(del) -> getStateIdNamed(del, relayStateTag()),
+      None -> None,
+    };
+    match stOpt {
+      None -> -1i32,
+      Some(st) -> withAutoreleasePool(() -> {
+        let _ = mvarTake(st.mu);
+        let sockOpt = if (!@st.closed) @st.socket else None;
+        mvarPut(st.mu, ());
+        match sockOpt {
+          None -> -1i32,
+          Some(sock) -> {
+            let wsMsg = if (isBinary) {
+              nsurlSessionWebSocketMessageInitWithData(nsDataFromString(payload))
+            } else {
+              nsurlSessionWebSocketMessageInitWithString(nsString(payload))
+            };
+            let sem = dispatchSemaphoreNew(0);
+            let sendOk = cell false;
+            let sendBlk = objcBlock1Ptr((errPtr: Ptr) -> {
+              sendOk <- !ptrIsNonNull(errPtr);
+              let _ = dispatchSemaphoreSignal(sem);
+              ()
+            });
+            withId(sock, (skp: local Ptr) ->
+              withId(wsMsg, (mp: local Ptr) ->
+                withForeign(sendBlk, (bp: local Ptr) ->
+                  c_msgWsSendMsg(skp, objcSel("sendMessage:completionHandler:"), mp, bp)
+                )
+              )
+            );
+            if (!dispatchSemaphoreWaitMs(sem, 10000) || !@sendOk) {
+              closeRelayState(st);
+              -1i32
+            } else 0i32
+          },
+        }
+      }),
+    }
+  }
+
+def popRelayFrame(st: RelayWsState): Option RelayFrame = {
+  let v = @st.rxQueue;
+  let n = vecLen(v);
+  if (n <= 0) None
+  else {
+    let first = vecGet(v, 0);
+    let rest: Vec RelayFrame = vecNew();
+    let i = cell 1;
+    while (@i < n) {
+      match vecGet(v, @i) { Some(f) -> vecPush(rest, f), None -> () };
+      i <- @i + 1
+    };
+    st.rxQueue <- rest;
+    first
+  }
+}
+
+pub def appleRelayWsRecv(handle: Int64, timeoutMs: Int): (Int32, Int, String) =
+  if (isExternalHelperHost()) winCallRelayWsRecv(handle, intToI32(timeoutMs))
+  else if (handle <= 0) (-1i32, 0, "")
+  else {
+    let delOpt = match assocGet(mvarRead(gRelayMap), handle) {
+      Some(addr) -> addrToIdRetain(addr),
+      None -> None,
+    };
+    let stOpt: Option RelayWsState = match delOpt {
+      Some(del) -> getStateIdNamed(del, relayStateTag()),
+      None -> None,
+    };
+    match stOpt {
+      None -> (-1i32, 0, ""),
+      Some(st) -> {
+        let effMs = if (timeoutMs > 0) timeoutMs else 0;
+        let deadline = monotonicMs() + effMs;
+        let res: Cell (Option (Int32, Int, String)) = cell None;
+        while (match @res { None -> true, Some(_) -> false }) {
+          let _ = mvarTake(st.mu);
+          match popRelayFrame(st) {
+            Some(frame) -> {
+              mvarPut(st.mu, ());
+              res <- Some((1i32, frame.kind, frame.payload))
+            },
+            None -> if (@st.closed) {
+              mvarPut(st.mu, ());
+              res <- Some((-1i32, 0, ""))
+            } else {
+              mvarPut(st.mu, ());
+              if (effMs <= 0) {
+                res <- Some((0i32, 0, ""))
+              } else {
+                let rem = deadline - monotonicMs();
+                if (rem <= 0) res <- Some((0i32, 0, ""))
+                else {
+                  let _ = dispatchSemaphoreWaitMs(st.wake, rem);
+                  ()
+                }
+              }
+            },
+          }
+        };
+        match @res { Some(r) -> r, None -> (-1i32, 0, "") }
+      },
+    }
+  }
+
+pub def appleRelayWsClose(handle: Int64): Void =
+  if (isExternalHelperHost()) winCallVoid_I64("loom_relay_ws_close", handle)
+  else if (handle > 0) {
+    let cur = mvarTake(gRelayMap);
+    let (next, addrOpt) = assocRemove(cur, handle);
+    mvarPut(gRelayMap, next);
+    match addrOpt {
+      None -> (),
+      Some(addr) -> withAutoreleasePool(() -> {
+        match addrToIdRetain(addr) {
+          Some(del) -> {
+            let stOpt: Option RelayWsState = getStateIdNamed(del, relayStateTag());
+            match stOpt { Some(st) -> closeRelayState(st), None -> () }
+          },
+          None -> (),
+        };
+        addrRelease(addr)
+      }),
+    }
+  }

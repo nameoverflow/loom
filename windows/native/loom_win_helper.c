@@ -33,11 +33,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define LOOM_WIN_API __declspec(dllexport)
+#else
+#define LOOM_WIN_API
+#endif
+
 // ============================================================================
 // Common UTF-8 / UTF-16 & Owned Buffer Helpers
 // ============================================================================
 
-void loom_zlib_free(void *ptr) {
+LOOM_WIN_API void loom_zlib_free(void *ptr) {
     free(ptr);
 }
 
@@ -214,7 +220,7 @@ static uint32_t gz_crc32(const uint8_t *buf, size_t len) {
     return ~crc;
 }
 
-int32_t loom_zlib_gunzip(
+LOOM_WIN_API int32_t loom_zlib_gunzip(
     const uint8_t *in_buf, int32_t in_len, int32_t max_out_len,
     uint8_t **out_buf, int32_t *out_len
 ) {
@@ -511,21 +517,21 @@ static int win_secret_delete(const char *kind, const char *key) {
     return 0;
 }
 
-int32_t loom_device_save(const char *account, const char *record) {
+LOOM_WIN_API int32_t loom_device_save(const char *account, const char *record) {
     return win_secret_save("dev", account, record);
 }
-int32_t loom_device_read(const char *account, uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_device_read(const char *account, uint8_t **out, int32_t *len) {
     return win_secret_read("dev", account, out, len);
 }
-int32_t loom_device_delete(const char *account) {
+LOOM_WIN_API int32_t loom_device_delete(const char *account) {
     return win_secret_delete("dev", account);
 }
-int32_t loom_scan_invite(uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_scan_invite(uint8_t **out, int32_t *len) {
     if (out) *out = NULL;
     if (len) *len = 0;
     return -1;
 }
-int32_t loom_protect_directory(const char *path) {
+LOOM_WIN_API int32_t loom_protect_directory(const char *path) {
     if (!path || !*path) return -1;
     wchar_t *wp = win_u8_to_w(path);
     if (!wp) return -1;
@@ -539,7 +545,7 @@ int32_t loom_protect_directory(const char *path) {
 // Preferences, System Locale, Timezone, Lifecycle & Files
 // ============================================================================
 
-void loom_apple_pref_set(const char *key, const char *val) {
+LOOM_WIN_API void loom_apple_pref_set(const char *key, const char *val) {
     if (!key || !*key) return;
     HKEY hKey = NULL;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Loom\\Prefs", 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) != ERROR_SUCCESS) return;
@@ -552,7 +558,7 @@ void loom_apple_pref_set(const char *key, const char *val) {
     RegCloseKey(hKey);
 }
 
-int32_t loom_apple_pref_get(const char *key, uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_apple_pref_get(const char *key, uint8_t **out, int32_t *len) {
     if (out) *out = NULL;
     if (len) *len = 0;
     if (!key || !*key) return -1;
@@ -570,7 +576,7 @@ int32_t loom_apple_pref_get(const char *key, uint8_t **out, int32_t *len) {
     return 0;
 }
 
-int32_t loom_apple_system_lang(uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_apple_system_lang(uint8_t **out, int32_t *len) {
     wchar_t wloc[LOCALE_NAME_MAX_LENGTH] = {0};
     if (GetUserDefaultLocaleName(wloc, LOCALE_NAME_MAX_LENGTH) > 0) {
         char *u8 = win_w_to_u8(wloc);
@@ -580,7 +586,7 @@ int32_t loom_apple_system_lang(uint8_t **out, int32_t *len) {
     return 0;
 }
 
-int32_t loom_apple_tz_offset_min(void) {
+LOOM_WIN_API int32_t loom_apple_tz_offset_min(void) {
     TIME_ZONE_INFORMATION tzi;
     DWORD mode = GetTimeZoneInformation(&tzi);
     LONG bias = tzi.Bias;
@@ -589,15 +595,15 @@ int32_t loom_apple_tz_offset_min(void) {
     return (int32_t)(-bias);
 }
 
-int32_t loom_apple_exclude_from_backup_path(const char *path) { (void)path; return 0; }
-int32_t loom_apple_is_excluded_from_backup_path(const char *path) { (void)path; return 0; }
+LOOM_WIN_API int32_t loom_apple_exclude_from_backup_path(const char *path) { (void)path; return 0; }
+LOOM_WIN_API int32_t loom_apple_is_excluded_from_backup_path(const char *path) { (void)path; return 0; }
 
-void loom_ios_install_lifecycle_observers(void) {}
-void loom_ios_begin_background_flush(int32_t maxMs) { (void)maxMs; }
-void loom_ios_end_background_flush(void) {}
-int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) { (void)url_c; (void)scheme_c; return -1; }
-int32_t loom_ios_apple_signin_available(void) { return 0; }
-int32_t loom_ios_apple_signin_start(void) { return -1; }
+LOOM_WIN_API void loom_ios_install_lifecycle_observers(void) {}
+LOOM_WIN_API void loom_ios_begin_background_flush(int32_t maxMs) { (void)maxMs; }
+LOOM_WIN_API void loom_ios_end_background_flush(void) {}
+LOOM_WIN_API int32_t loom_ios_oauth_start(const char *url_c, const char *scheme_c) { (void)url_c; (void)scheme_c; return -1; }
+LOOM_WIN_API int32_t loom_ios_apple_signin_available(void) { return 0; }
+LOOM_WIN_API int32_t loom_ios_apple_signin_start(void) { return -1; }
 static BOOL CALLBACK loom_win_activate_cb(HWND hwnd, LPARAM lparam) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -608,11 +614,11 @@ static BOOL CALLBACK loom_win_activate_cb(HWND hwnd, LPARAM lparam) {
     }
     return TRUE;
 }
-void loom_desktop_activate_app(void) {
+LOOM_WIN_API void loom_desktop_activate_app(void) {
     EnumWindows(loom_win_activate_cb, (LPARAM)GetCurrentProcessId());
 }
 
-int32_t loom_ios_touch_file(const char *path) {
+LOOM_WIN_API int32_t loom_ios_touch_file(const char *path) {
     if (!path || !*path) return -1;
     wchar_t *wp = win_u8_to_w(path);
     if (!wp) return -1;
@@ -626,26 +632,26 @@ int32_t loom_ios_touch_file(const char *path) {
     return ok ? 0 : -1;
 }
 
-int32_t loom_ios_supports_media_actions(void) { return 0; }
-int32_t loom_ios_supports_video_player(void) { return 0; }
-int32_t loom_is_desktop(void) { return 1; }
-int32_t loom_ios_play_video(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_ios_supports_media_actions(void) { return 0; }
+LOOM_WIN_API int32_t loom_ios_supports_video_player(void) { return 0; }
+LOOM_WIN_API int32_t loom_is_desktop(void) { return 1; }
+LOOM_WIN_API int32_t loom_ios_play_video(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
     (void)path; (void)title; (void)cleanup; win_set_out_str("desktop", out, len); return -1;
 }
-int32_t loom_ios_save_image_to_photos(const char *path, uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_ios_save_image_to_photos(const char *path, uint8_t **out, int32_t *len) {
     (void)path; win_set_out_str("desktop", out, len); return -1;
 }
-int32_t loom_ios_share_file(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_ios_share_file(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
     (void)path; (void)title; (void)cleanup; win_set_out_str("desktop", out, len); return -1;
 }
-int32_t loom_apple_supports_quote_card(void) { return 0; }
-int32_t loom_apple_save_file_dialog(const char *path, const char *suggested_name, uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_apple_supports_quote_card(void) { return 0; }
+LOOM_WIN_API int32_t loom_apple_save_file_dialog(const char *path, const char *suggested_name, uint8_t **out, int32_t *len) {
     (void)path; (void)suggested_name; win_set_out_str("unavailable", out, len); return -1;
 }
-int32_t loom_ios_copy_image_to_pasteboard(const char *path, uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_ios_copy_image_to_pasteboard(const char *path, uint8_t **out, int32_t *len) {
     (void)path; win_set_out_str("unavailable", out, len); return -1;
 }
-int32_t loom_ios_render_quote_card_png(
+LOOM_WIN_API int32_t loom_ios_render_quote_card_png(
     const char *docJson, const char *brandLabel, const char *sloganLabel,
     const char *domainLabel, const char *dateLabel,
     int32_t cardWidth, int32_t padX, int32_t padTop, int32_t padBot,
@@ -685,9 +691,9 @@ int32_t loom_ios_render_quote_card_png(
 // Font Cache, Registration, SHA-256 & WinHTTP Download
 // ============================================================================
 
-int32_t loom_apple_register_bundled_fonts(void) { return 0; }
+LOOM_WIN_API int32_t loom_apple_register_bundled_fonts(void) { return 0; }
 
-int32_t loom_apple_font_cache_dir(uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_apple_font_cache_dir(uint8_t **out, int32_t *len) {
     wchar_t dir[MAX_PATH];
     if (!win_local_loom_dir(dir, MAX_PATH, L"Fonts")) { win_set_out_str("", out, len); return -1; }
     char *u8 = win_w_to_u8(dir);
@@ -697,7 +703,7 @@ int32_t loom_apple_font_cache_dir(uint8_t **out, int32_t *len) {
     return 0;
 }
 
-int32_t loom_apple_register_font_file(const char *path) {
+LOOM_WIN_API int32_t loom_apple_register_font_file(const char *path) {
     if (!path || !*path) return -1;
     wchar_t *wp = win_u8_to_w(path);
     if (!wp) return -1;
@@ -706,7 +712,7 @@ int32_t loom_apple_register_font_file(const char *path) {
     return added > 0 ? 0 : -1;
 }
 
-int32_t loom_apple_unregister_font_file(const char *path) {
+LOOM_WIN_API int32_t loom_apple_unregister_font_file(const char *path) {
     if (!path || !*path) return 0;
     wchar_t *wp = win_u8_to_w(path);
     if (!wp) return -1;
@@ -715,7 +721,7 @@ int32_t loom_apple_unregister_font_file(const char *path) {
     return 0;
 }
 
-int64_t loom_apple_file_size(const char *path) {
+LOOM_WIN_API int64_t loom_apple_file_size(const char *path) {
     if (!path || !*path) return -1;
     wchar_t *wp = win_u8_to_w(path);
     if (!wp) return -1;
@@ -728,7 +734,7 @@ int64_t loom_apple_file_size(const char *path) {
     return sz;
 }
 
-int32_t loom_apple_remove_file(const char *path) {
+LOOM_WIN_API int32_t loom_apple_remove_file(const char *path) {
     if (!path || !*path) return -1;
     wchar_t *wp = win_u8_to_w(path);
     if (!wp) return -1;
@@ -737,7 +743,7 @@ int32_t loom_apple_remove_file(const char *path) {
     return ok ? 0 : -1;
 }
 
-int32_t loom_apple_sha256_file(const char *path, uint8_t **out, int32_t *len) {
+LOOM_WIN_API int32_t loom_apple_sha256_file(const char *path, uint8_t **out, int32_t *len) {
     if (out) *out = NULL;
     if (len) *len = 0;
     if (!path || !*path) return -1;
@@ -773,7 +779,7 @@ int32_t loom_apple_sha256_file(const char *path, uint8_t **out, int32_t *len) {
     return rc;
 }
 
-int32_t loom_apple_download_font_file(const char *url, const char *dest, const char *sha) {
+LOOM_WIN_API int32_t loom_apple_download_font_file(const char *url, const char *dest, const char *sha) {
     if (!url || !dest) return -1;
     wchar_t *wurl = win_u8_to_w(url);
     wchar_t *wdest = win_u8_to_w(dest);
@@ -877,7 +883,7 @@ static void win_http_add_headers_json(HINTERNET hReq, const char *json) {
     }
 }
 
-int32_t loom_ios_http_request(
+LOOM_WIN_API int32_t loom_ios_http_request(
     int32_t reqId, const char *method, const char *url, const char *headersJson,
     const uint8_t *bodyBuf, int32_t bodyLen,
     const char *filePath, int64_t fileOffset, int32_t fileLen,
@@ -992,7 +998,7 @@ int32_t loom_ios_http_request(
     return ret;
 }
 
-void loom_ios_http_abort(int32_t reqId) {
+LOOM_WIN_API void loom_ios_http_abort(int32_t reqId) {
     HINTERNET h = NULL;
     AcquireSRWLockExclusive(&g_lh_mu);
     for (int i = 0; i < MAX_LOOM_HTTP; i++) {
@@ -1004,7 +1010,7 @@ void loom_ios_http_abort(int32_t reqId) {
     if (h) WinHttpCloseHandle(h);
 }
 
-void loom_ios_http_reset_pool(int32_t cancelInFlight) {
+LOOM_WIN_API void loom_ios_http_reset_pool(int32_t cancelInFlight) {
     if (!cancelInFlight) return;
     HINTERNET hs[MAX_LOOM_HTTP]; int n = 0;
     AcquireSRWLockExclusive(&g_lh_mu);
@@ -1024,7 +1030,7 @@ typedef struct {
     volatile LONG closed;
 } LoomWinSse;
 
-int64_t loom_ios_sse_open(const char *url, const char *headersJson) {
+LOOM_WIN_API int64_t loom_ios_sse_open(const char *url, const char *headersJson) {
     if (!url || !*url) return 0;
     wchar_t *wurl = win_u8_to_w(url);
     if (!wurl) return 0;
@@ -1058,7 +1064,7 @@ int64_t loom_ios_sse_open(const char *url, const char *headersJson) {
     return (int64_t)(uintptr_t)s;
 }
 
-int32_t loom_ios_sse_read(int64_t handle, int32_t timeoutMs, uint8_t **outBuf, int32_t *outLen) {
+LOOM_WIN_API int32_t loom_ios_sse_read(int64_t handle, int32_t timeoutMs, uint8_t **outBuf, int32_t *outLen) {
     if (outBuf) *outBuf = NULL;
     if (outLen) *outLen = 0;
     LoomWinSse *s = (LoomWinSse *)(uintptr_t)handle;
@@ -1082,7 +1088,7 @@ int32_t loom_ios_sse_read(int64_t handle, int32_t timeoutMs, uint8_t **outBuf, i
     return 1;
 }
 
-void loom_ios_sse_close(int64_t handle) {
+LOOM_WIN_API void loom_ios_sse_close(int64_t handle) {
     LoomWinSse *s = (LoomWinSse *)(uintptr_t)handle;
     if (!s) return;
     InterlockedExchange(&s->closed, 1);
@@ -1092,7 +1098,7 @@ void loom_ios_sse_close(int64_t handle) {
     free(s);
 }
 
-int64_t loom_ios_stream_open(
+LOOM_WIN_API int64_t loom_ios_stream_open(
     const char *method_c,
     const char *url_c,
     const char *headers_json_c,
@@ -1103,8 +1109,8 @@ int64_t loom_ios_stream_open(
     return 0;
 }
 
-int32_t loom_apple_preview_available(void) { return 0; }
-int32_t loom_apple_preview_mount(
+LOOM_WIN_API int32_t loom_apple_preview_available(void) { return 0; }
+LOOM_WIN_API int32_t loom_apple_preview_mount(
     int32_t gen, int32_t tunnel_port, int32_t target_port,
     const char *path_c, const char *secret_c,
     double x, double y, double w, double h
@@ -1113,27 +1119,27 @@ int32_t loom_apple_preview_mount(
     (void)x; (void)y; (void)w; (void)h;
     return -1;
 }
-void loom_apple_preview_update_rect(int32_t gen, double x, double y, double w, double h) {
+LOOM_WIN_API void loom_apple_preview_update_rect(int32_t gen, double x, double y, double w, double h) {
     (void)gen; (void)x; (void)y; (void)w; (void)h;
 }
-void loom_apple_preview_navigate(int32_t gen, const char *path_c) { (void)gen; (void)path_c; }
-void loom_apple_preview_nav_action(int32_t gen, const char *action_c) { (void)gen; (void)action_c; }
-void loom_apple_preview_unmount(int32_t gen) { (void)gen; }
+LOOM_WIN_API void loom_apple_preview_navigate(int32_t gen, const char *path_c) { (void)gen; (void)path_c; }
+LOOM_WIN_API void loom_apple_preview_nav_action(int32_t gen, const char *action_c) { (void)gen; (void)action_c; }
+LOOM_WIN_API void loom_apple_preview_unmount(int32_t gen) { (void)gen; }
 
 // ============================================================================
 // Cloudflare Access Cookie Persistence & Navigation Helpers
 // ============================================================================
 
-int32_t loom_ios_cf_cookie_load(const char *apiBase, uint8_t **outBuf, int32_t *outLen) {
+LOOM_WIN_API int32_t loom_ios_cf_cookie_load(const char *apiBase, uint8_t **outBuf, int32_t *outLen) {
     return win_secret_read("cf", apiBase, outBuf, outLen) == 0 ? 1 : 0;
 }
-int32_t loom_ios_cf_cookie_save(const char *apiBase, const char *cookieValue) {
+LOOM_WIN_API int32_t loom_ios_cf_cookie_save(const char *apiBase, const char *cookieValue) {
     return win_secret_save("cf", apiBase, cookieValue);
 }
-void loom_ios_cf_cookie_clear(const char *apiBase) {
+LOOM_WIN_API void loom_ios_cf_cookie_clear(const char *apiBase) {
     (void)win_secret_delete("cf", apiBase);
 }
-int32_t loom_ios_cf_auth_present_v2(
+LOOM_WIN_API int32_t loom_ios_cf_auth_present_v2(
     const char *apiBase, const char *loginUrl, const char *safariHandoffUrl, const char *callbackScheme,
     uint8_t **outBuf, int32_t *outLen
 ) {
@@ -1146,12 +1152,12 @@ int32_t loom_ios_cf_auth_present_v2(
     win_set_out_str("cf_auth_browser_opened", outBuf, outLen);
     return -1;
 }
-int32_t loom_ios_cf_classify_nav_url(const char *url) {
+LOOM_WIN_API int32_t loom_ios_cf_classify_nav_url(const char *url) {
     if (!url) return 0;
     if (strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0) return 1;
     return 0;
 }
-int32_t loom_ios_cf_build_safari_ua_suffix(const char *sysVer, uint8_t **outBuf, int32_t *outLen) {
+LOOM_WIN_API int32_t loom_ios_cf_build_safari_ua_suffix(const char *sysVer, uint8_t **outBuf, int32_t *outLen) {
     (void)sysVer;
     win_set_out_str("LoomDesktop/1.0", outBuf, outLen);
     return 0;
@@ -1235,12 +1241,12 @@ static void win_ws_destroy(LoomWinWs *ws) {
     free(ws);
 }
 
-int64_t loom_rendezvous_open(const char *url) {
+LOOM_WIN_API int64_t loom_rendezvous_open(const char *url) {
     LoomWinWs *ws = win_ws_connect(url, 8000, NULL, NULL);
     return (int64_t)(uintptr_t)ws;
 }
 
-int32_t loom_rendezvous_step(int64_t handle, const char *raw, uint8_t **outBuf, int32_t *outLen) {
+LOOM_WIN_API int32_t loom_rendezvous_step(int64_t handle, const char *raw, uint8_t **outBuf, int32_t *outLen) {
     if (outBuf) *outBuf = NULL;
     if (outLen) *outLen = 0;
     LoomWinWs *ws = (LoomWinWs *)(uintptr_t)handle;
@@ -1279,16 +1285,16 @@ int32_t loom_rendezvous_step(int64_t handle, const char *raw, uint8_t **outBuf, 
     return 0;
 }
 
-void loom_rendezvous_close(int64_t handle) {
+LOOM_WIN_API void loom_rendezvous_close(int64_t handle) {
     win_ws_destroy((LoomWinWs *)(uintptr_t)handle);
 }
 
-int64_t loom_relay_ws_open_ex(const char *url, int32_t timeoutMs, uint8_t **outErr, int32_t *outErrLen) {
+LOOM_WIN_API int64_t loom_relay_ws_open_ex(const char *url, int32_t timeoutMs, uint8_t **outErr, int32_t *outErrLen) {
     LoomWinWs *ws = win_ws_connect(url, timeoutMs > 0 ? timeoutMs : 6000, outErr, outErrLen);
     return (int64_t)(uintptr_t)ws;
 }
 
-int32_t loom_relay_ws_send(int64_t handle, int32_t isBinary, const uint8_t *buf, int32_t len) {
+LOOM_WIN_API int32_t loom_relay_ws_send(int64_t handle, int32_t isBinary, const uint8_t *buf, int32_t len) {
     LoomWinWs *ws = (LoomWinWs *)(uintptr_t)handle;
     if (!ws || !ws->hWs || InterlockedCompareExchange(&ws->closed, 0, 0) != 0) return -1;
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bt = isBinary ? WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE : WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
@@ -1296,7 +1302,7 @@ int32_t loom_relay_ws_send(int64_t handle, int32_t isBinary, const uint8_t *buf,
     return rc == NO_ERROR ? 0 : -1;
 }
 
-int32_t loom_relay_ws_recv(int64_t handle, int32_t timeoutMs, int32_t *outKind, uint8_t **outBuf, int32_t *outLen) {
+LOOM_WIN_API int32_t loom_relay_ws_recv(int64_t handle, int32_t timeoutMs, int32_t *outKind, uint8_t **outBuf, int32_t *outLen) {
     if (outKind) *outKind = 0;
     if (outBuf) *outBuf = NULL;
     if (outLen) *outLen = 0;
@@ -1335,7 +1341,7 @@ int32_t loom_relay_ws_recv(int64_t handle, int32_t timeoutMs, int32_t *outKind, 
     return 1;
 }
 
-void loom_relay_ws_close(int64_t handle) {
+LOOM_WIN_API void loom_relay_ws_close(int64_t handle) {
     win_ws_destroy((LoomWinWs *)(uintptr_t)handle);
 }
 
@@ -1376,32 +1382,32 @@ static void win_net_probe_locked(void) {
     WakeAllConditionVariable(&g_net_cv);
 }
 
-int32_t loom_net_monitor_start(void) {
+LOOM_WIN_API int32_t loom_net_monitor_start(void) {
     AcquireSRWLockExclusive(&g_net_mu);
     if (g_net_gen == 0) win_net_probe_locked();
     ReleaseSRWLockExclusive(&g_net_mu);
     return 0;
 }
 
-int32_t loom_net_monitor_refresh(void) {
+LOOM_WIN_API int32_t loom_net_monitor_refresh(void) {
     AcquireSRWLockExclusive(&g_net_mu);
     win_net_probe_locked();
     ReleaseSRWLockExclusive(&g_net_mu);
     return 0;
 }
 
-void loom_net_monitor_stop(void) {
+LOOM_WIN_API void loom_net_monitor_stop(void) {
     WakeAllConditionVariable(&g_net_cv);
 }
 
-int32_t loom_net_monitor_snapshot(uint8_t **outBuf, int32_t *outLen) {
+LOOM_WIN_API int32_t loom_net_monitor_snapshot(uint8_t **outBuf, int32_t *outLen) {
     AcquireSRWLockShared(&g_net_mu);
     win_set_out_str(g_net_snap, outBuf, outLen);
     ReleaseSRWLockShared(&g_net_mu);
     return 0;
 }
 
-int32_t loom_net_monitor_wait(int64_t lastGen, int32_t timeoutMs) {
+LOOM_WIN_API int32_t loom_net_monitor_wait(int64_t lastGen, int32_t timeoutMs) {
     AcquireSRWLockExclusive(&g_net_mu);
     if (g_net_gen > lastGen) { ReleaseSRWLockExclusive(&g_net_mu); return 1; }
     DWORD ms = timeoutMs > 0 ? (DWORD)timeoutMs : 0;
@@ -1420,11 +1426,11 @@ static CONDITION_VARIABLE g_mdns_cv = CONDITION_VARIABLE_INIT;
 static int64_t g_mdns_gen = 1;
 static volatile LONG g_mdns_running = 0;
 
-int32_t loom_mdns_browser_start(void) {
+LOOM_WIN_API int32_t loom_mdns_browser_start(void) {
     InterlockedExchange(&g_mdns_running, 1);
     return 0;
 }
-int32_t loom_mdns_browser_refresh(int32_t clearCache) {
+LOOM_WIN_API int32_t loom_mdns_browser_refresh(int32_t clearCache) {
     (void)clearCache;
     AcquireSRWLockExclusive(&g_mdns_mu);
     g_mdns_gen++;
@@ -1432,15 +1438,15 @@ int32_t loom_mdns_browser_refresh(int32_t clearCache) {
     ReleaseSRWLockExclusive(&g_mdns_mu);
     return 0;
 }
-void loom_mdns_browser_pause(void) {
+LOOM_WIN_API void loom_mdns_browser_pause(void) {
     InterlockedExchange(&g_mdns_running, 0);
     WakeAllConditionVariable(&g_mdns_cv);
 }
-void loom_mdns_browser_stop(void) {
+LOOM_WIN_API void loom_mdns_browser_stop(void) {
     InterlockedExchange(&g_mdns_running, 0);
     WakeAllConditionVariable(&g_mdns_cv);
 }
-int32_t loom_mdns_browser_snapshot(uint8_t **outBuf, int32_t *outLen) {
+LOOM_WIN_API int32_t loom_mdns_browser_snapshot(uint8_t **outBuf, int32_t *outLen) {
     char buf[128];
     AcquireSRWLockShared(&g_mdns_mu);
     snprintf(buf, sizeof(buf), "{\"generation\":%lld,\"peers\":[]}", (long long)g_mdns_gen);
@@ -1448,7 +1454,7 @@ int32_t loom_mdns_browser_snapshot(uint8_t **outBuf, int32_t *outLen) {
     win_set_out_str(buf, outBuf, outLen);
     return 0;
 }
-int32_t loom_mdns_browser_wait(int64_t lastGen, int32_t timeoutMs) {
+LOOM_WIN_API int32_t loom_mdns_browser_wait(int64_t lastGen, int32_t timeoutMs) {
     if (InterlockedCompareExchange(&g_mdns_running, 0, 0) == 0) return -1;
     AcquireSRWLockExclusive(&g_mdns_mu);
     if (g_mdns_gen > lastGen) { ReleaseSRWLockExclusive(&g_mdns_mu); return 1; }
@@ -1459,11 +1465,11 @@ int32_t loom_mdns_browser_wait(int64_t lastGen, int32_t timeoutMs) {
     return rc;
 }
 
-int32_t loom_apple_biometric_available(void) {
+LOOM_WIN_API int32_t loom_apple_biometric_available(void) {
     return 0;
 }
 
-int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
+LOOM_WIN_API int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
     (void)req_id;
     (void)reason_c;
     return -1;
@@ -1473,7 +1479,7 @@ int32_t loom_apple_biometric_auth(int32_t req_id, const char *reason_c) {
 // Desktop Local Server Autostart & Detached Launch Glue (Windows)
 // ============================================================================
 
-int32_t loom_win_autostart_set(const char *name_c, const char *cmd_c) {
+LOOM_WIN_API int32_t loom_win_autostart_set(const char *name_c, const char *cmd_c) {
     if (!name_c || !*name_c || !cmd_c || !*cmd_c) return -1;
     HKEY hKey = NULL;
     LSTATUS st = RegCreateKeyExW(
@@ -1496,7 +1502,7 @@ int32_t loom_win_autostart_set(const char *name_c, const char *cmd_c) {
     return rc;
 }
 
-int32_t loom_win_spawn_detached(
+LOOM_WIN_API int32_t loom_win_spawn_detached(
     const char *exe_c, const char *args_c, const char *workdir_c, const char *log_c
 ) {
     if (!exe_c || !*exe_c) return -1;

@@ -1,0 +1,1107 @@
+/// Pure-Sidra Apple `Network.framework` Path Monitor (`nw_path_monitor_*`)
+/// and Bonjour/mDNS LAN Browser + Resolver (`nw_browser_*` + `dns_sd.h`).
+
+use std.option.{Option, Some, None}
+use std.codec.{Value, VInt, VBool, VStr, VArr, VObj}
+use std.conc.{MVar, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.control.{contains, filter}
+use std.list.{listRev}
+use std.str.{intToStr}
+use sys.ffi.{
+  ptrFromInt, toInt, toString, sliceToString,
+  withStack, withForeign, fnPtrTyped, fnPtrRaw,
+  byteAt, readI64Le, writeI64Le, offset,
+}
+use sys.gc
+use json_sdr.{stringify as jsonStringify}
+use objc.{
+  objcBlock1Ptr, objcBlock2Ptr, objcBlockCustom,
+  objcReleaseRaw, withAutoreleasePool,
+}
+use native_apple.core.{
+  isAppleHost, isExternalHelperHost, resolveSym, ptrIsNonNull,
+  assocGet, assocSet, assocRemove,
+  rawSemNew, rawSemRetain, rawSemRelease, rawSemSignal, rawSemWaitMs,
+  rawQueueCreate, rawQueueAsync, rawQueueSync, rawQueueAfterMs,
+  winCallI32_0, winCallI32_I32, winCallVoid_0, winCallOut, winCallI32_I64_I32,
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic C ABI Signatures for `Network.framework` & `dns_sd` & `inet_ntop`
+// ---------------------------------------------------------------------------
+
+data NwEnumIfCb { run: Ptr -> Bool }
+data NwTxtApplyCb { run: (Ptr, Int32, Ptr, Int) -> Bool }
+data NwBrowseChgCb { run: (Ptr, Ptr, Bool) -> Void }
+
+extern noalloc "sdr_objc_block_get_handle" def c_nwEnumIfHandle(blk: Ptr): GCHandle NwEnumIfCb
+extern noalloc "sdr_objc_block_get_handle" def c_nwTxtApplyHandle(blk: Ptr): GCHandle NwTxtApplyCb
+extern noalloc "sdr_objc_block_get_handle" def c_nwBrowseChgHandle(blk: Ptr): GCHandle NwBrowseChgCb
+
+extern ptr def c_nw_create0(fp: Ptr): Option Ptr
+extern ptr def c_nw_create_bonjour(fp: Ptr, regtype: String, domain: String): Option Ptr
+extern ptr def c_nw_create_browser(fp: Ptr, desc: Ptr, params: Ptr): Option Ptr
+extern ptr def c_nw_set_bool(fp: Ptr, obj: Ptr, v: Bool): Void
+extern ptr def c_nw_void1(fp: Ptr, obj: Ptr): Void
+extern ptr def c_nw_set_handler(fp: Ptr, obj: Ptr, blk: local Ptr): Void
+extern ptr def c_nw_set_queue(fp: Ptr, obj: Ptr, q: local Ptr): Void
+extern ptr def c_nw_path_status(fp: Ptr, path: Ptr): Int32
+extern ptr def c_nw_path_uses_if(fp: Ptr, path: Ptr, ifType: Int32): Bool
+extern ptr def c_nw_path_bool(fp: Ptr, path: Ptr): Bool
+extern ptr def c_nw_path_enum_if(fp: Ptr, path: Ptr, blk: local Ptr): Void
+extern ptr def c_nw_if_name(fp: Ptr, iface: Ptr): Option Ptr
+extern ptr def c_nw_if_index(fp: Ptr, iface: Ptr): Int32
+extern ptr def c_nw_browse_changes(fp: Ptr, oldRes: Ptr, newRes: Ptr): Int64
+extern ptr def c_nw_copy_ptr(fp: Ptr, obj: Ptr): Option Ptr
+extern ptr def c_nw_ep_type(fp: Ptr, ep: Ptr): Int32
+extern ptr def c_nw_ep_str(fp: Ptr, ep: Ptr): Option Ptr
+extern ptr def c_nw_txt_apply(fp: Ptr, txt: Ptr, blk: local Ptr): Bool
+
+extern ptr def c_dnssd_dealloc(fp: Ptr, sdRef: Ptr): Void
+extern ptr def c_dnssd_set_queue(fp: Ptr, sdRef: Ptr, q: local Ptr): Int32
+extern ptr def c_dnssd_resolve(
+  fp: Ptr, sdRefOut: local Ptr, flags: Int32, ifIdx: Int32,
+  name: String, regtype: String, domain: String, cb: Ptr, ctx: Int64
+): Int32
+extern ptr def c_dnssd_getaddr(
+  fp: Ptr, sdRefOut: local Ptr, flags: Int32, ifIdx: Int32, proto: Int32,
+  hostname: String, cb: Ptr, ctx: Int64
+): Int32
+extern ptr def c_txt_count(fp: Ptr, txtLen: Int32, txtRec: Ptr): Int32
+extern ptr def c_txt_item(
+  fp: Ptr, txtLen: Int32, txtRec: Ptr, idx: Int32,
+  keyBufLen: Int32, keyBuf: local Ptr, valLenOut: local Ptr, valPtrOut: local Ptr
+): Int32
+extern ptr def c_inet_ntop(fp: Ptr, af: Int32, src: Ptr, dst: local Ptr, sz: Int32): Option Ptr
+
+def nwRelease(p: Ptr): Void =
+  if (ptrIsNonNull(p)) {
+    match resolveSym("nw_release") {
+      Some(fp) -> c_nw_void1(fp, p),
+      None -> objcReleaseRaw(p),
+    }
+  }
+
+// ---------------------------------------------------------------------------
+// 1. Thread-Safe `NWPathMonitor` (`loom_net_monitor_*`)
+// ---------------------------------------------------------------------------
+
+data NetMonState {
+  monPtr: Int,
+  queueAddr: Int,
+  started: Bool,
+  gen: Int,
+  satisfied: Bool,
+  kind: String,
+  sig: String,
+  expensive: Bool,
+  constrained: Bool,
+}
+
+def initNetMonState(): NetMonState = NetMonState {
+  monPtr: 0, queueAddr: 0, started: false, gen: 0,
+  satisfied: true, kind: "other", sig: "", expensive: false, constrained: false,
+}
+
+def gNetState: MVar NetMonState = mvarNew(initNetMonState())
+def gNetWaiters: MVar (List Int) = mvarNew(Nil)
+
+def broadcastNetWaiters(): Void = {
+  let ws = mvarTake(gNetWaiters);
+  mvarPut(gNetWaiters, Nil);
+  for s in ws {
+    rawSemSignal(s);
+    rawSemRelease(s)
+  }
+}
+
+def nwEnumIfInvoke(blk: Ptr, ifacePtr: Ptr): Bool = {
+  let h: GCHandle NwEnumIfCb = c_nwEnumIfHandle(blk);
+  let box = sys.gc.deref(h);
+  (box.run)(ifacePtr)
+}
+
+def attachNetMonitor(monPtr: Ptr, qAddr: Int): Void = {
+  let monAddr = toInt(monPtr);
+  let updBlk = objcBlock1Ptr((pathPtr: Ptr) -> {
+    let sat = match resolveSym("nw_path_get_status") {
+      Some(fp) -> c_nw_path_status(fp, pathPtr) == 1i32, // nw_path_status_satisfied == 1
+      None -> false,
+    };
+    let usesIf = (ifTy: Int32) -> match resolveSym("nw_path_uses_interface_type") {
+      Some(fp) -> c_nw_path_uses_if(fp, pathPtr, ifTy),
+      None -> false,
+    };
+    let kind = if (!sat) "none"
+      else if (usesIf(1i32)) "wifi"
+      else if (usesIf(2i32)) "cellular"
+      else if (usesIf(3i32)) "wired"
+      else "other";
+    let hasV4 = match resolveSym("nw_path_has_ipv4") { Some(fp) -> if (c_nw_path_bool(fp, pathPtr)) 1 else 0, None -> 0 };
+    let hasV6 = match resolveSym("nw_path_has_ipv6") { Some(fp) -> if (c_nw_path_bool(fp, pathPtr)) 1 else 0, None -> 0 };
+    let sigCell = cell ("v4=" + intToStr(hasV4) + ";v6=" + intToStr(hasV6) + ";");
+    match resolveSym("nw_path_enumerate_interfaces") {
+      Some(fpEnum) -> {
+        let enumCb = (iface: Ptr) -> {
+          if (ptrIsNonNull(iface) && strLen(@sigCell) < 108) {
+            let nm = match resolveSym("nw_interface_get_name") {
+              Some(fpNm) -> match c_nw_if_name(fpNm, iface) { Some(cp) -> toString(cp), None -> "" },
+              None -> "",
+            };
+            let idx = match resolveSym("nw_interface_get_index") {
+              Some(fpIdx) -> i32ToInt(c_nw_if_index(fpIdx, iface)),
+              None -> 0,
+            };
+            if (strLen(nm) > 0) {
+              let part = nm + ":" + intToStr(idx) + ",";
+              if (strLen(@sigCell) + strLen(part) < 127) {
+                sigCell <- @sigCell + part
+              }
+            }
+          };
+          true
+        };
+        let enumBlk = objcBlockCustom(fnPtrRaw(fnPtrTyped(nwEnumIfInvoke)), sys.gc.raw(sys.gc.pin(NwEnumIfCb { run: enumCb })));
+        withForeign(enumBlk, (bp: local Ptr) -> c_nw_path_enum_if(fpEnum, pathPtr, bp))
+      },
+      None -> (),
+    };
+    let exp = match resolveSym("nw_path_is_expensive") { Some(fp) -> c_nw_path_bool(fp, pathPtr), None -> false };
+    let con = match resolveSym("nw_path_is_constrained") { Some(fp) -> c_nw_path_bool(fp, pathPtr), None -> false };
+
+    let cur = mvarTake(gNetState);
+    let matchMon = cur.started && cur.monPtr == monAddr;
+    let next = if (matchMon) {
+      NetMonState {
+        ..cur,
+        gen: cur.gen + 1,
+        satisfied: sat,
+        kind: kind,
+        sig: @sigCell,
+        expensive: exp,
+        constrained: con,
+      }
+    } else cur;
+    mvarPut(gNetState, next);
+    if (matchMon) broadcastNetWaiters()
+  });
+  match resolveSym("nw_path_monitor_set_update_handler") {
+    Some(fp) -> withForeign(updBlk, (bp: local Ptr) -> c_nw_set_handler(fp, monPtr, bp)),
+    None -> (),
+  };
+  match (resolveSym("nw_path_monitor_set_queue"), ptrFromInt(qAddr)) {
+    (Some(fp), Some(qp)) -> c_nw_set_queue(fp, monPtr, qp),
+    _ -> (),
+  };
+  match resolveSym("nw_path_monitor_start") {
+    Some(fp) -> c_nw_void1(fp, monPtr),
+    None -> (),
+  }
+}
+
+pub def appleNetMonitorStart(): Int =
+  if (isExternalHelperHost()) i32ToInt(winCallI32_0("loom_net_monitor_start", -1i32))
+  else if (!isAppleHost()) -1
+  else {
+    let cur = mvarTake(gNetState);
+    if (cur.started) {
+      mvarPut(gNetState, cur);
+      0
+    } else match resolveSym("nw_path_monitor_create") {
+      None -> { mvarPut(gNetState, cur); -1 },
+      Some(fpCreate) -> match c_nw_create0(fpCreate) {
+        None -> { mvarPut(gNetState, cur); -1 },
+        Some(monPtr) -> {
+          let qAddr = if (cur.queueAddr != 0) cur.queueAddr else rawQueueCreate("dev.loomd.netmon");
+          mvarPut(gNetState, NetMonState { ..cur, monPtr: toInt(monPtr), queueAddr: qAddr, started: true });
+          attachNetMonitor(monPtr, qAddr);
+          0
+        },
+      },
+    }
+  }
+
+pub def appleNetMonitorRefresh(): Int =
+  if (isExternalHelperHost()) i32ToInt(winCallI32_0("loom_net_monitor_refresh", -1i32))
+  else if (!isAppleHost()) -1
+  else {
+    let cur = mvarTake(gNetState);
+    if (!cur.started) {
+      mvarPut(gNetState, cur);
+      appleNetMonitorStart()
+    } else match resolveSym("nw_path_monitor_create") {
+      None -> { mvarPut(gNetState, cur); -1 },
+      Some(fpCreate) -> match c_nw_create0(fpCreate) {
+        None -> { mvarPut(gNetState, cur); -1 },
+        Some(freshPtr) -> {
+          let prevAddr = cur.monPtr;
+          let qAddr = if (cur.queueAddr != 0) cur.queueAddr else rawQueueCreate("dev.loomd.netmon");
+          mvarPut(gNetState, NetMonState { ..cur, monPtr: toInt(freshPtr), queueAddr: qAddr });
+          attachNetMonitor(freshPtr, qAddr);
+          match ptrFromInt(prevAddr) {
+            Some(prevPtr) -> {
+              match resolveSym("nw_path_monitor_cancel") {
+                Some(fpCan) -> c_nw_void1(fpCan, prevPtr),
+                None -> (),
+              };
+              nwRelease(prevPtr)
+            },
+            None -> (),
+          };
+          0
+        },
+      },
+    }
+  }
+
+pub def appleNetMonitorStop(): Void =
+  if (isExternalHelperHost()) winCallVoid_0("loom_net_monitor_stop")
+  else if (isAppleHost()) {
+    let cur = mvarTake(gNetState);
+    let prevAddr = cur.monPtr;
+    let qKeep = cur.queueAddr;
+    mvarPut(gNetState, NetMonState { ..initNetMonState(), queueAddr: qKeep });
+    broadcastNetWaiters();
+    match ptrFromInt(prevAddr) {
+      Some(prevPtr) -> {
+        match resolveSym("nw_path_monitor_cancel") {
+          Some(fpCan) -> c_nw_void1(fpCan, prevPtr),
+          None -> (),
+        };
+        nwRelease(prevPtr)
+      },
+      None -> (),
+    }
+  }
+
+pub def appleNetMonitorSnapshot(): String =
+  if (isExternalHelperHost()) {
+    let (rc, v) = winCallOut("loom_net_monitor_snapshot");
+    if (rc == 0i32) v else ""
+  } else if (!isAppleHost()) {
+    ""
+  } else {
+    let cur = mvarRead(gNetState);
+    jsonStringify(VObj([
+      ("generation", VInt(cur.gen)),
+      ("satisfied", VBool(cur.satisfied)),
+      ("interfaceKind", VStr(cur.kind)),
+      ("interfaceSig", VStr(cur.sig)),
+      ("isExpensive", VBool(cur.expensive)),
+      ("isConstrained", VBool(cur.constrained)),
+    ]))
+  }
+
+pub def appleNetMonitorWait(lastGen: Int, timeoutMs: Int): Int =
+  if (isExternalHelperHost()) i32ToInt(winCallI32_I64_I32("loom_net_monitor_wait", lastGen, intToI32(timeoutMs), -1i32))
+  else if (!isAppleHost()) -1
+  else {
+    let cur = mvarTake(gNetState);
+    if (!cur.started) {
+      mvarPut(gNetState, cur);
+      -1
+    } else if (cur.gen != lastGen) {
+      mvarPut(gNetState, cur);
+      1
+    } else if (timeoutMs <= 0) {
+      mvarPut(gNetState, cur);
+      0
+    } else {
+      let sem = rawSemNew(0);
+      let ws = mvarTake(gNetWaiters);
+      mvarPut(gNetWaiters, Cons(rawSemRetain(sem), ws));
+      mvarPut(gNetState, cur);
+      let _ = rawSemWaitMs(sem, timeoutMs);
+      rawSemRelease(sem);
+      let after = mvarRead(gNetState);
+      if (!after.started) -1 else if (after.gen != lastGen) 1 else 0
+    }
+  }
+
+// ---------------------------------------------------------------------------
+// 2. Thread-Safe `NWBrowser` + `dns_sd` Bonjour/mDNS LAN Browser (`loom_mdns_browser_*`)
+// ---------------------------------------------------------------------------
+
+data MdnsPeer {
+  name: String,
+  regtype: String,
+  domain: String,
+  port: Int,
+  hostTarget: String,
+  addrs: List String,
+  txt: List (String, String),
+  resolveRef: Int,
+  addrRef: Int,
+  sessionId: Int,
+  resolveSeq: Int,
+}
+
+data MdnsPeerCtx {
+  name: String,
+  sessionId: Int,
+  resolveSeq: Int,
+}
+
+data MdnsGlobalState {
+  queueAddr: Int,
+  browserPtr: Int,
+  peers: List (String, MdnsPeer),
+  snapshotJson: String,
+  started: Bool,
+  gen: Int,
+  sessionId: Int,
+}
+
+def gMdnsState: MVar MdnsGlobalState = mvarNew(MdnsGlobalState {
+  queueAddr: 0,
+  browserPtr: 0,
+  peers: Nil,
+  snapshotJson: "{\"generation\":0,\"peers\":[]}",
+  started: false,
+  gen: 0,
+  sessionId: 0,
+})
+def gMdnsWaiters: MVar (List Int) = mvarNew(Nil)
+
+def mdnsQueueAddr(): Int = {
+  let cur = mvarTake(gMdnsState);
+  if (cur.queueAddr != 0) {
+    mvarPut(gMdnsState, cur);
+    cur.queueAddr
+  } else {
+    let nq = rawQueueCreate("dev.loomd.mdns");
+    mvarPut(gMdnsState, MdnsGlobalState { ..cur, queueAddr: nq });
+    nq
+  }
+}
+
+def broadcastMdnsWaiters(): Void = {
+  let ws = mvarTake(gMdnsWaiters);
+  mvarPut(gMdnsWaiters, Nil);
+  for s in ws {
+    rawSemSignal(s);
+    rawSemRelease(s)
+  }
+}
+
+def deallocDnsRef(addr: Int): Void =
+  if (addr != 0) {
+    match ptrFromInt(addr) {
+      Some(p) -> match resolveSym("DNSServiceRefDeallocate") {
+        Some(fp) -> c_dnssd_dealloc(fp, p),
+        None -> (),
+      },
+      None -> (),
+    }
+  }
+
+def renderMdnsSnapshotJson(gen: Int, peers: List (String, MdnsPeer)): String = {
+  let peersRev: Cell (List Value) = cell Nil;
+  for pair in peers {
+    match pair {
+      (_, p) -> {
+        let addrsRev: Cell (List Value) = cell Nil;
+        for ip in p.addrs { addrsRev <- Cons(VStr(ip), @addrsRev) };
+        let txtRev: Cell (List (String, Value)) = cell Nil;
+        for kv in p.txt {
+          match kv { (tk, tv) -> txtRev <- Cons((tk, VStr(tv)), @txtRev) }
+        };
+        let obj = VObj([
+          ("name", VStr(p.name)),
+          ("port", VInt(p.port)),
+          ("addrs", VArr(listRev(@addrsRev))),
+          ("txt", VObj(listRev(@txtRev))),
+        ]);
+        peersRev <- Cons(obj, @peersRev)
+      },
+    }
+  };
+  jsonStringify(VObj([
+    ("generation", VInt(gen)),
+    ("peers", VArr(listRev(@peersRev))),
+  ]))
+}
+
+def publishMdnsSnapshot(): Void = {
+  let cur = mvarTake(gMdnsState);
+  let nextGen = cur.gen + 1;
+  let snap = renderMdnsSnapshotJson(nextGen, cur.peers);
+  mvarPut(gMdnsState, MdnsGlobalState { ..cur, gen: nextGen, snapshotJson: snap });
+  broadcastMdnsWaiters()
+}
+
+def parseRawTxtRecord(txtRec: Ptr, txtLen: Int): List (String, String) =
+  if (!ptrIsNonNull(txtRec) || txtLen <= 0) Nil
+  else match (resolveSym("TXTRecordGetCount"), resolveSym("TXTRecordGetItemAtIndex")) {
+    (Some(fpCnt), Some(fpItem)) -> {
+      let cnt = i32ToInt(c_txt_count(fpCnt, intToI32(txtLen), txtRec));
+      let acc: Cell (List (String, String)) = cell Nil;
+      let i = cell 0;
+      while (@i < cnt) {
+        withStack(272, (buf: local Ptr) -> {
+          writeI64Le(buf, 256, 0);
+          writeI64Le(buf, 264, 0);
+          let rc = c_txt_item(
+            fpItem, intToI32(txtLen), txtRec, intToI32(@i),
+            256i32, buf, offset(buf, 256), offset(buf, 264)
+          );
+          if (rc == 0i32) {
+            let kStr = toString(buf);
+            if (strLen(kStr) > 0) {
+              let vLen = byteAt(buf, 256);
+              let vAddr = readI64Le(buf, 264);
+              let vStr = if (vLen > 0) match ptrFromInt(vAddr) {
+                Some(vp) -> sliceToString(vp, vLen),
+                None -> "",
+              } else "";
+              acc <- assocSet(@acc, kStr, vStr)
+            }
+          }
+        });
+        i <- @i + 1
+      };
+      @acc
+    },
+    _ -> Nil,
+  }
+
+def mdnsAddrCb(
+  _sdRef: Ptr,
+  flags: Int32,
+  _ifIdx: Int32,
+  errorCode: Int32,
+  _hostname: Ptr,
+  address: Ptr,
+  _ttl: Int32,
+  h: GCHandle MdnsPeerCtx
+): Void = withAutoreleasePool(() -> {
+  match sys.gc.tryDeref(h) {
+    None -> (),
+    Some(ctx) -> if (errorCode == 0i32 && ptrIsNonNull(address)) {
+      let family = byteAt(address, 1);
+      let ipOpt = match resolveSym("inet_ntop") {
+        None -> None,
+        Some(fpNtop) -> withStack(64, (ipBuf: local Ptr) -> {
+          if (family == 2) {
+            match c_inet_ntop(fpNtop, 2i32, offset(address, 4), ipBuf, 64i32) {
+              Some(_) -> Some(toString(ipBuf)),
+              None -> None,
+            }
+          } else if (family == 30) {
+            match c_inet_ntop(fpNtop, 30i32, offset(address, 8), ipBuf, 64i32) {
+              Some(_) -> Some(toString(ipBuf)),
+              None -> None,
+            }
+          } else None
+        }),
+      };
+      match ipOpt {
+        Some(ip) if (strLen(ip) > 0) -> {
+          let isAdd = (i32ToInt(flags) & 2) != 0; // kDNSServiceFlagsAdd = 2
+          let cur = mvarTake(gMdnsState);
+          let changed = cell false;
+          let nextPeers = if (cur.sessionId == ctx.sessionId) {
+            match assocGet(cur.peers, ctx.name) {
+              Some(p) if (p.sessionId == ctx.sessionId && p.resolveSeq == ctx.resolveSeq) -> {
+                let hasIp = contains(p.addrs, ip);
+                if (isAdd && !hasIp) {
+                  changed <- true;
+                  assocSet(cur.peers, ctx.name, MdnsPeer { ..p, addrs: Cons(ip, p.addrs) })
+                } else if (!isAdd && hasIp) {
+                  changed <- true;
+                  assocSet(cur.peers, ctx.name, MdnsPeer { ..p, addrs: filter(p.addrs, (x: String) -> x != ip) })
+                } else cur.peers
+              },
+              _ -> cur.peers,
+            }
+          } else cur.peers;
+          if (@changed) {
+            let nextGen = cur.gen + 1;
+            let snap = renderMdnsSnapshotJson(nextGen, nextPeers);
+            mvarPut(gMdnsState, MdnsGlobalState { ..cur, peers: nextPeers, gen: nextGen, snapshotJson: snap });
+            broadcastMdnsWaiters()
+          } else {
+            mvarPut(gMdnsState, cur)
+          }
+        },
+        _ -> (),
+      }
+    },
+  }
+})
+
+def cancelPeerAddrRefByCtx(ctx: MdnsPeerCtx): Void = {
+  let cur = mvarTake(gMdnsState);
+  let oldAddr = cell 0;
+  let nextPeers = if (cur.sessionId == ctx.sessionId) {
+    match assocGet(cur.peers, ctx.name) {
+      Some(p) if (p.resolveSeq == ctx.resolveSeq && p.addrRef != 0) -> {
+        oldAddr <- p.addrRef;
+        assocSet(cur.peers, ctx.name, MdnsPeer { ..p, addrRef: 0 })
+      },
+      _ -> cur.peers,
+    }
+  } else cur.peers;
+  mvarPut(gMdnsState, MdnsGlobalState { ..cur, peers: nextPeers });
+  deallocDnsRef(@oldAddr)
+}
+
+def cancelPeerResolveRefByCtx(ctx: MdnsPeerCtx): Void = {
+  let cur = mvarTake(gMdnsState);
+  let oldRes = cell 0;
+  let nextPeers = if (cur.sessionId == ctx.sessionId) {
+    match assocGet(cur.peers, ctx.name) {
+      Some(p) if (p.resolveSeq == ctx.resolveSeq && p.resolveRef != 0) -> {
+        oldRes <- p.resolveRef;
+        assocSet(cur.peers, ctx.name, MdnsPeer { ..p, resolveRef: 0 })
+      },
+      _ -> cur.peers,
+    }
+  } else cur.peers;
+  mvarPut(gMdnsState, MdnsGlobalState { ..cur, peers: nextPeers });
+  deallocDnsRef(@oldRes)
+}
+
+def mdnsResolveCb(
+  _sdRef: Ptr,
+  _flags: Int32,
+  _ifIdx: Int32,
+  errorCode: Int32,
+  _fullname: Ptr,
+  hosttargetPtr: Ptr,
+  portNetI32: Int32,
+  txtLenI32: Int32,
+  txtRecordPtr: Ptr,
+  h: GCHandle MdnsPeerCtx
+): Void = withAutoreleasePool(() -> {
+  match sys.gc.tryDeref(h) {
+    None -> (),
+    Some(ctx) -> {
+      let cur = mvarTake(gMdnsState);
+      let stillCurrent = cur.sessionId == ctx.sessionId && match assocGet(cur.peers, ctx.name) {
+        Some(p) -> p.sessionId == ctx.sessionId && p.resolveSeq == ctx.resolveSeq,
+        None -> false,
+      };
+      if (!stillCurrent) {
+        mvarPut(gMdnsState, cur)
+      } else {
+        let p0 = match assocGet(cur.peers, ctx.name) { Some(p) -> p, None -> panic("mdns peer missing") };
+        let oldResRef = p0.resolveRef;
+        let oldAddrRef = cell 0;
+        let hostTarget = if (errorCode == 0i32 && ptrIsNonNull(hosttargetPtr)) toString(hosttargetPtr) else "";
+        if (strLen(hostTarget) == 0) {
+          let nextPeers = assocSet(cur.peers, ctx.name, MdnsPeer { ..p0, resolveRef: 0 });
+          mvarPut(gMdnsState, MdnsGlobalState { ..cur, peers: nextPeers });
+          deallocDnsRef(oldResRef)
+        } else {
+          let pn = i32ToInt(portNetI32) & 65535;
+          let hostPort = ((pn & 255) << 8) | ((pn >>> 8) & 255);
+          let txtLen = i32ToInt(txtLenI32) & 65535;
+          let extraTxt = parseRawTxtRecord(txtRecordPtr, txtLen);
+          let mergedTxt = cell p0.txt;
+          for kv in extraTxt {
+            match kv { (tk, tv) -> mergedTxt <- assocSet(@mergedTxt, tk, tv) }
+          };
+          oldAddrRef <- p0.addrRef;
+          let p1 = MdnsPeer {
+            ..p0,
+            port: hostPort,
+            hostTarget: hostTarget,
+            txt: @mergedTxt,
+            resolveRef: 0,
+            addrRef: 0,
+          };
+          let nextPeers0 = assocSet(cur.peers, ctx.name, p1);
+          let nextGen = cur.gen + 1;
+          let snap = renderMdnsSnapshotJson(nextGen, nextPeers0);
+          mvarPut(gMdnsState, MdnsGlobalState { ..cur, peers: nextPeers0, gen: nextGen, snapshotJson: snap });
+          broadcastMdnsWaiters();
+          deallocDnsRef(oldResRef);
+          deallocDnsRef(@oldAddrRef);
+
+          match (resolveSym("DNSServiceGetAddrInfo"), resolveSym("DNSServiceSetDispatchQueue")) {
+            (Some(fpAddr), Some(fpSetQ)) -> {
+              let addrHandle = sys.gc.pin(ctx);
+              withStack(8, (refSlot: local Ptr) -> {
+                writeI64Le(refSlot, 0, 0);
+                let rc = c_dnssd_getaddr(
+                  fpAddr, refSlot, 0i32, 0i32, 3i32, hostTarget,
+                  fnPtrRaw(fnPtrTyped(mdnsAddrCb)), sys.gc.raw(addrHandle)
+                );
+                let refAddr = readI64Le(refSlot, 0);
+                if (rc == 0i32 && refAddr != 0) {
+                  match ptrFromInt(refAddr) {
+                    Some(rp) -> {
+                      let qAddr = mdnsQueueAddr();
+                      let qrc = match ptrFromInt(qAddr) {
+                        Some(qp) -> c_dnssd_set_queue(fpSetQ, rp, qp),
+                        None -> -1i32,
+                      };
+                      if (qrc == 0i32) {
+                        let st2 = mvarTake(gMdnsState);
+                        let stored = cell false;
+                        let np2 = if (st2.sessionId == ctx.sessionId) {
+                          match assocGet(st2.peers, ctx.name) {
+                            Some(px) if (px.resolveSeq == ctx.resolveSeq) -> {
+                              stored <- true;
+                              assocSet(st2.peers, ctx.name, MdnsPeer { ..px, addrRef: refAddr })
+                            },
+                            _ -> st2.peers,
+                          }
+                        } else st2.peers;
+                        mvarPut(gMdnsState, MdnsGlobalState { ..st2, peers: np2 });
+                        if (@stored) {
+                          rawQueueAfterMs(qAddr, 450, () -> {
+                            cancelPeerAddrRefByCtx(ctx);
+                            sys.gc.unpin(addrHandle)
+                          })
+                        } else {
+                          deallocDnsRef(refAddr);
+                          sys.gc.unpin(addrHandle)
+                        }
+                      } else {
+                        deallocDnsRef(refAddr);
+                        sys.gc.unpin(addrHandle)
+                      }
+                    },
+                    None -> sys.gc.unpin(addrHandle),
+                  }
+                } else {
+                  sys.gc.unpin(addrHandle)
+                }
+              })
+            },
+            _ -> (),
+          }
+        }
+      }
+    },
+  }
+})
+
+def triggerResolveOnQueue(peerName: String): Void =
+  if (strLen(peerName) > 0) {
+    let cur = mvarTake(gMdnsState);
+    match assocGet(cur.peers, peerName) {
+      None -> mvarPut(gMdnsState, cur),
+      Some(p0) -> {
+        let oldRes = p0.resolveRef;
+        let oldAddr = p0.addrRef;
+        let nextSeq = p0.resolveSeq + 1;
+        let p1 = MdnsPeer { ..p0, resolveRef: 0, addrRef: 0, resolveSeq: nextSeq };
+        mvarPut(gMdnsState, MdnsGlobalState { ..cur, peers: assocSet(cur.peers, peerName, p1) });
+        deallocDnsRef(oldRes);
+        deallocDnsRef(oldAddr);
+
+        let ctx = MdnsPeerCtx { name: p1.name, sessionId: p1.sessionId, resolveSeq: nextSeq };
+        match (resolveSym("DNSServiceResolve"), resolveSym("DNSServiceSetDispatchQueue")) {
+          (Some(fpRes), Some(fpSetQ)) -> {
+            let resHandle = sys.gc.pin(ctx);
+            withStack(8, (refSlot: local Ptr) -> {
+              writeI64Le(refSlot, 0, 0);
+              let rc = c_dnssd_resolve(
+                fpRes, refSlot, 0i32, 0i32,
+                p1.name, p1.regtype, p1.domain,
+                fnPtrRaw(fnPtrTyped(mdnsResolveCb)), sys.gc.raw(resHandle)
+              );
+              let refAddr = readI64Le(refSlot, 0);
+              if (rc == 0i32 && refAddr != 0) {
+                match ptrFromInt(refAddr) {
+                  Some(rp) -> {
+                    let qAddr = mdnsQueueAddr();
+                    let qrc = match ptrFromInt(qAddr) {
+                      Some(qp) -> c_dnssd_set_queue(fpSetQ, rp, qp),
+                      None -> -1i32,
+                    };
+                    if (qrc == 0i32) {
+                      let st2 = mvarTake(gMdnsState);
+                      let stored = cell false;
+                      let np2 = if (st2.sessionId == ctx.sessionId) {
+                        match assocGet(st2.peers, peerName) {
+                          Some(px) if (px.resolveSeq == nextSeq) -> {
+                            stored <- true;
+                            assocSet(st2.peers, peerName, MdnsPeer { ..px, resolveRef: refAddr })
+                          },
+                          _ -> st2.peers,
+                        }
+                      } else st2.peers;
+                      mvarPut(gMdnsState, MdnsGlobalState { ..st2, peers: np2 });
+                      if (@stored) {
+                        rawQueueAfterMs(qAddr, 800, () -> {
+                          cancelPeerResolveRefByCtx(ctx);
+                          sys.gc.unpin(resHandle)
+                        })
+                      } else {
+                        deallocDnsRef(refAddr);
+                        sys.gc.unpin(resHandle)
+                      }
+                    } else {
+                      deallocDnsRef(refAddr);
+                      sys.gc.unpin(resHandle)
+                    }
+                  },
+                  None -> sys.gc.unpin(resHandle),
+                }
+              } else {
+                sys.gc.unpin(resHandle)
+              }
+            })
+          },
+          _ -> (),
+        }
+      },
+    }
+  }
+
+def nwTxtApplyInvoke(blk: Ptr, keyPtr: Ptr, found: Int32, valPtr: Ptr, valLen: Int): Bool = {
+  let h: GCHandle NwTxtApplyCb = c_nwTxtApplyHandle(blk);
+  let box = sys.gc.deref(h);
+  (box.run)(keyPtr, found, valPtr, valLen)
+}
+
+def readNwTxtRecord(resultPtr: Ptr): List (String, String) =
+  if (!ptrIsNonNull(resultPtr)) Nil
+  else match (resolveSym("nw_browse_result_copy_txt_record_object"), resolveSym("nw_txt_record_apply")) {
+    (Some(fpCopy), Some(fpApply)) -> match c_nw_copy_ptr(fpCopy, resultPtr) {
+      None -> Nil,
+      Some(txtObj) -> {
+        let acc: Cell (List (String, String)) = cell Nil;
+        let cb = (keyPtr: Ptr, found: Int32, valPtr: Ptr, valLen: Int) -> {
+          if (ptrIsNonNull(keyPtr)) {
+            let kStr = toString(keyPtr);
+            if (strLen(kStr) > 0) {
+              // non_empty=4, empty=3, no_val=2
+              if (found == 4i32 && ptrIsNonNull(valPtr) && valLen > 0) {
+                acc <- assocSet(@acc, kStr, sliceToString(valPtr, valLen))
+              } else if (found == 3i32 || found == 2i32) {
+                acc <- assocSet(@acc, kStr, "")
+              }
+            }
+          };
+          true
+        };
+        let blk = objcBlockCustom(fnPtrRaw(fnPtrTyped(nwTxtApplyInvoke)), sys.gc.raw(sys.gc.pin(NwTxtApplyCb { run: cb })));
+        let _ = withForeign(blk, (bp: local Ptr) -> c_nw_txt_apply(fpApply, txtObj, bp));
+        nwRelease(txtObj);
+        @acc
+      },
+    },
+    _ -> Nil,
+  }
+
+def cancelAllPeersRefsOnQueue(removePeers: Bool): Void = {
+  let cur = mvarTake(gMdnsState);
+  let refsToFree: Cell (List Int) = cell Nil;
+  let cleanedPeers: Cell (List (String, MdnsPeer)) = cell Nil;
+  for pair in cur.peers {
+    match pair {
+      (k, p) -> {
+        if (p.resolveRef != 0) refsToFree <- Cons(p.resolveRef, @refsToFree);
+        if (p.addrRef != 0) refsToFree <- Cons(p.addrRef, @refsToFree);
+        if (!removePeers) {
+          cleanedPeers <- Cons((k, MdnsPeer { ..p, resolveRef: 0, addrRef: 0 }), @cleanedPeers)
+        }
+      },
+    }
+  };
+  let nextPeers = if (removePeers) Nil else listRev(@cleanedPeers);
+  mvarPut(gMdnsState, MdnsGlobalState { ..cur, peers: nextPeers });
+  for r in @refsToFree { deallocDnsRef(r) }
+}
+
+def nwBrowseChangedInvoke(blk: Ptr, oldRes: Ptr, newRes: Ptr, batchComplete: Bool): Void = withAutoreleasePool(() -> {
+  let h: GCHandle NwBrowseChgCb = c_nwBrowseChgHandle(blk);
+  let box = sys.gc.deref(h);
+  (box.run)(oldRes, newRes, batchComplete)
+})
+
+def startBrowserOnQueue(sessionId: Int): Void =
+  match (
+    resolveSym("nw_browse_descriptor_create_bonjour_service"),
+    resolveSym("nw_browse_descriptor_set_include_txt_record"),
+    resolveSym("nw_parameters_create"),
+    resolveSym("nw_parameters_set_include_peer_to_peer"),
+    resolveSym("nw_browser_create")
+  ) {
+    (Some(fpDesc), Some(fpIncTxt), Some(fpParams), Some(fpP2p), Some(fpBrowser)) -> {
+      match (c_nw_create_bonjour(fpDesc, "_loom._tcp", "local."), c_nw_create0(fpParams)) {
+        (Some(desc), Some(params)) -> {
+          c_nw_set_bool(fpIncTxt, desc, true);
+          c_nw_set_bool(fpP2p, params, false);
+          let browserOpt = c_nw_create_browser(fpBrowser, desc, params);
+          nwRelease(desc);
+          nwRelease(params);
+          match browserOpt {
+            None -> (),
+            Some(browser) -> {
+              let curSt = mvarTake(gMdnsState);
+              mvarPut(gMdnsState, MdnsGlobalState { ..curSt, browserPtr: toInt(browser) });
+              let qAddr = mdnsQueueAddr();
+              match (resolveSym("nw_browser_set_queue"), ptrFromInt(qAddr)) {
+                (Some(fpQ), Some(qp)) -> c_nw_set_queue(fpQ, browser, qp),
+                _ -> (),
+              };
+              match resolveSym("nw_browser_set_state_changed_handler") {
+                Some(fpSt) -> {
+                  let stBlk = objcBlock2Ptr((_s: Ptr, _e: Ptr) -> ());
+                  withForeign(stBlk, (bp: local Ptr) -> c_nw_set_handler(fpSt, browser, bp))
+                },
+                None -> (),
+              };
+              match resolveSym("nw_browser_set_browse_results_changed_handler") {
+                Some(fpChg) -> {
+                  let chgCb = (oldRes: Ptr, newRes: Ptr, _batchComplete: Bool) -> {
+                    if (mvarRead(gMdnsState).sessionId == sessionId) {
+                      let changes = match resolveSym("nw_browse_result_get_changes") {
+                        Some(fpGetChg) -> c_nw_browse_changes(fpGetChg, oldRes, newRes),
+                        None -> 0,
+                      };
+                      // removed = 4
+                      if ((changes & 4) != 0 && ptrIsNonNull(oldRes)) {
+                        match resolveSym("nw_browse_result_copy_endpoint") {
+                          Some(fpEp) -> match c_nw_copy_ptr(fpEp, oldRes) {
+                            Some(ep) -> {
+                              let isBonjour = match resolveSym("nw_endpoint_get_type") {
+                                Some(fpTy) -> c_nw_ep_type(fpTy, ep) == 3i32,
+                                None -> false,
+                              };
+                              if (isBonjour) {
+                                let nm = match resolveSym("nw_endpoint_get_bonjour_service_name") {
+                                  Some(fpNm) -> match c_nw_ep_str(fpNm, ep) { Some(cp) -> toString(cp), None -> "" },
+                                  None -> "",
+                                };
+                                if (strLen(nm) > 0) {
+                                  let st = mvarTake(gMdnsState);
+                                  let (nextPeers, remOpt) = assocRemove(st.peers, nm);
+                                  match remOpt {
+                                    Some(ex) -> {
+                                      let nextGen = st.gen + 1;
+                                      let snap = renderMdnsSnapshotJson(nextGen, nextPeers);
+                                      mvarPut(gMdnsState, MdnsGlobalState { ..st, peers: nextPeers, gen: nextGen, snapshotJson: snap });
+                                      deallocDnsRef(ex.resolveRef);
+                                      deallocDnsRef(ex.addrRef);
+                                      broadcastMdnsWaiters()
+                                    },
+                                    None -> mvarPut(gMdnsState, st),
+                                  }
+                                }
+                              };
+                              nwRelease(ep)
+                            },
+                            None -> (),
+                          },
+                          None -> (),
+                        }
+                      } else if (ptrIsNonNull(newRes)) {
+                        match resolveSym("nw_browse_result_copy_endpoint") {
+                          Some(fpEp) -> match c_nw_copy_ptr(fpEp, newRes) {
+                            Some(ep) -> {
+                              let isBonjour = match resolveSym("nw_endpoint_get_type") {
+                                Some(fpTy) -> c_nw_ep_type(fpTy, ep) == 3i32,
+                                None -> false,
+                              };
+                              if (isBonjour) {
+                                let nm = match resolveSym("nw_endpoint_get_bonjour_service_name") {
+                                  Some(fpNm) -> match c_nw_ep_str(fpNm, ep) { Some(cp) -> toString(cp), None -> "" },
+                                  None -> "",
+                                };
+                                let rt0 = match resolveSym("nw_endpoint_get_bonjour_service_type") {
+                                  Some(fpRt) -> match c_nw_ep_str(fpRt, ep) { Some(cp) -> toString(cp), None -> "" },
+                                  None -> "",
+                                };
+                                let dm0 = match resolveSym("nw_endpoint_get_bonjour_service_domain") {
+                                  Some(fpDm) -> match c_nw_ep_str(fpDm, ep) { Some(cp) -> toString(cp), None -> "" },
+                                  None -> "",
+                                };
+                                if (strLen(nm) > 0) {
+                                  let regtype = if (strLen(rt0) > 0) rt0 else "_loom._tcp";
+                                  let domain = if (strLen(dm0) > 0) dm0 else "local.";
+                                  let freshTxt = readNwTxtRecord(newRes);
+                                  let hasFreshTxt = match freshTxt { Cons(_, _) -> true, Nil -> false };
+                                  let needResolve = cell false;
+                                  let oldResToFree = cell 0;
+                                  let oldAddrToFree = cell 0;
+
+                                  let st = mvarTake(gMdnsState);
+                                  let basePeer = match assocGet(st.peers, nm) {
+                                    Some(ex) if (ex.sessionId == sessionId) -> {
+                                      // added=2, if_added=8, txt=32 -> mask 42
+                                      if ((changes & 42) != 0) needResolve <- true;
+                                      ex
+                                    },
+                                    other -> {
+                                      match other {
+                                        Some(old) -> {
+                                          oldResToFree <- old.resolveRef;
+                                          oldAddrToFree <- old.addrRef
+                                        },
+                                        None -> (),
+                                      };
+                                      needResolve <- true;
+                                      MdnsPeer {
+                                        name: nm, regtype: regtype, domain: domain,
+                                        port: 0, hostTarget: "",
+                                        addrs: Nil, txt: Nil,
+                                        resolveRef: 0, addrRef: 0,
+                                        sessionId: sessionId, resolveSeq: 0,
+                                      }
+                                    },
+                                  };
+                                  let updPeer = if (hasFreshTxt) MdnsPeer { ..basePeer, txt: freshTxt } else basePeer;
+                                  let nextPeers = assocSet(st.peers, nm, updPeer);
+                                  let nextGen = st.gen + 1;
+                                  let snap = renderMdnsSnapshotJson(nextGen, nextPeers);
+                                  mvarPut(gMdnsState, MdnsGlobalState { ..st, peers: nextPeers, gen: nextGen, snapshotJson: snap });
+                                  deallocDnsRef(@oldResToFree);
+                                  deallocDnsRef(@oldAddrToFree);
+                                  if (@needResolve) triggerResolveOnQueue(nm);
+                                  broadcastMdnsWaiters()
+                                }
+                              };
+                              nwRelease(ep)
+                            },
+                            None -> (),
+                          },
+                          None -> (),
+                        }
+                      }
+                    }
+                  };
+                  let chgBlk = objcBlockCustom(fnPtrRaw(fnPtrTyped(nwBrowseChangedInvoke)), sys.gc.raw(sys.gc.pin(NwBrowseChgCb { run: chgCb })));
+                  withForeign(chgBlk, (bp: local Ptr) -> c_nw_set_handler(fpChg, browser, bp))
+                },
+                None -> (),
+              };
+              match resolveSym("nw_browser_start") {
+                Some(fpStart) -> c_nw_void1(fpStart, browser),
+                None -> (),
+              }
+            },
+          }
+        },
+        (Some(d), None) -> nwRelease(d),
+        (None, Some(p)) -> nwRelease(p),
+        (None, None) -> (),
+      }
+    },
+    _ -> (),
+  }
+
+def cancelBrowserOnQueue(): Void = {
+  let cur = mvarTake(gMdnsState);
+  let addr = cur.browserPtr;
+  mvarPut(gMdnsState, MdnsGlobalState { ..cur, browserPtr: 0 });
+  if (addr != 0) {
+    match ptrFromInt(addr) {
+      Some(bp) -> {
+        match resolveSym("nw_browser_cancel") {
+          Some(fp) -> c_nw_void1(fp, bp),
+          None -> (),
+        };
+        nwRelease(bp)
+      },
+      None -> (),
+    }
+  }
+}
+
+pub def appleMdnsBrowserStart(): Int =
+  if (isExternalHelperHost()) i32ToInt(winCallI32_0("loom_mdns_browser_start", -1i32))
+  else if (!isAppleHost()) -1
+  else {
+    let cur = mvarTake(gMdnsState);
+    if (cur.started) {
+      mvarPut(gMdnsState, cur);
+      0
+    } else {
+      let nextSess = cur.sessionId + 1;
+      mvarPut(gMdnsState, MdnsGlobalState { ..cur, started: true, sessionId: nextSess });
+      rawQueueAsync(mdnsQueueAddr(), () -> {
+        cancelBrowserOnQueue();
+        startBrowserOnQueue(nextSess)
+      });
+      0
+    }
+  }
+
+pub def appleMdnsBrowserRefresh(clearCache: Bool): Int =
+  if (isExternalHelperHost()) i32ToInt(winCallI32_I32("loom_mdns_browser_refresh", if (clearCache) 1i32 else 0i32, -1i32))
+  else if (!isAppleHost()) -1
+  else {
+    let cur = mvarTake(gMdnsState);
+    let nextSess = cur.sessionId + 1;
+    mvarPut(gMdnsState, MdnsGlobalState { ..cur, started: true, sessionId: nextSess });
+    rawQueueAsync(mdnsQueueAddr(), () -> {
+      cancelBrowserOnQueue();
+      cancelAllPeersRefsOnQueue(clearCache);
+      if (clearCache) publishMdnsSnapshot();
+      startBrowserOnQueue(nextSess)
+    });
+    0
+  }
+
+pub def appleMdnsBrowserPause(): Void =
+  if (isExternalHelperHost()) winCallVoid_0("loom_mdns_browser_pause")
+  else if (isAppleHost()) {
+    let cur = mvarTake(gMdnsState);
+    let nextSess = cur.sessionId + 1;
+    mvarPut(gMdnsState, MdnsGlobalState { ..cur, started: false, sessionId: nextSess });
+    broadcastMdnsWaiters();
+    rawQueueAsync(mdnsQueueAddr(), () -> {
+      cancelBrowserOnQueue();
+      cancelAllPeersRefsOnQueue(false)
+    })
+  }
+
+pub def appleMdnsBrowserStop(): Void =
+  if (isExternalHelperHost()) winCallVoid_0("loom_mdns_browser_stop")
+  else if (isAppleHost()) {
+    let cur = mvarTake(gMdnsState);
+    let nextGen = cur.gen + 1;
+    let nextSess = cur.sessionId + 1;
+    let snap = "{\"generation\":" + intToStr(nextGen) + ",\"peers\":[]}";
+    mvarPut(gMdnsState, MdnsGlobalState {
+      ..cur, started: false, gen: nextGen, sessionId: nextSess, snapshotJson: snap,
+    });
+    broadcastMdnsWaiters();
+    rawQueueSync(mdnsQueueAddr(), () -> {
+      cancelBrowserOnQueue();
+      cancelAllPeersRefsOnQueue(true)
+    })
+  }
+
+pub def appleMdnsBrowserSnapshot(): String =
+  if (isExternalHelperHost()) {
+    let (rc, v) = winCallOut("loom_mdns_browser_snapshot");
+    if (rc == 0i32) v else ""
+  } else if (!isAppleHost()) {
+    ""
+  } else {
+    mvarRead(gMdnsState).snapshotJson
+  }
+
+pub def appleMdnsBrowserWait(lastGen: Int, timeoutMs: Int): Int =
+  if (isExternalHelperHost()) i32ToInt(winCallI32_I64_I32("loom_mdns_browser_wait", lastGen, intToI32(timeoutMs), -1i32))
+  else if (!isAppleHost()) -1
+  else {
+    let cur = mvarTake(gMdnsState);
+    if (!cur.started) {
+      mvarPut(gMdnsState, cur);
+      -1
+    } else if (cur.gen != lastGen) {
+      mvarPut(gMdnsState, cur);
+      1
+    } else if (timeoutMs <= 0) {
+      mvarPut(gMdnsState, cur);
+      0
+    } else {
+      let sem = rawSemNew(0);
+      let ws = mvarTake(gMdnsWaiters);
+      mvarPut(gMdnsWaiters, Cons(rawSemRetain(sem), ws));
+      mvarPut(gMdnsState, cur);
+      let _ = rawSemWaitMs(sem, timeoutMs);
+      rawSemRelease(sem);
+      let after = mvarRead(gMdnsState);
+      if (!after.started) -1 else if (after.gen != lastGen) 1 else 0
+    }
+  }

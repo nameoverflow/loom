@@ -1,0 +1,559 @@
+/// Pure-Sidra iOS Background Flush Task (`beginBackgroundTask`), Lifecycle Notification Observers,
+/// OAuth (`ASWebAuthenticationSession` + `extern init` URL Hook Swizzling), and Sign in with Apple.
+
+use std.option.{Option, Some, None}
+use std.conc.{MVar, mvarNew, mvarTake, mvarPut}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet}
+use sys.ffi.{ptrFromInt, toInt, withForeign, fnPtrTyped, fnPtrRaw}
+use objc.{
+  Id, Sel, NSObject,
+  nsString, fromNSString, idAdopt, idRetain, withId, withAutoreleasePool,
+  objcClass, objcSel,
+  classBuilderNew, classBuilderAddMethod, classBuilderAddProtocol, classBuilderRegister,
+  objcBlock0, objcBlock1Ptr, objcBlock2Ptr,
+  dispatchMainAsync, dispatchMainAfterMs, dispatchIsMainThread,
+  msgSend0, msgSendVoid0, msgSendVoid1Ptr, msgSendVoid1I64, msgSendVoid1Bool,
+  msgSendBool0, msgSendI64_0,
+}
+use sdk_ios.foundation.{nsurlURLWithString, nsOperationQueueMainQueue}
+use sdk_ios.auth.{
+  asAuthorizationAppleIDProviderInit, asAuthorizationAppleIDProviderCreateRequest,
+}
+use native_apple.core.{
+  isAppleHost, isIosHost, isExternalHelperHost, resolveSym, appleConstPtr, ptrIsNonNull,
+  isKindOfClassRaw, nsDataPtrToString, nsStrRawToString, nsMutArrayNew, nsMutArrayAddRaw,
+  nsMutArrayAddId, nsCollectionCountRaw, nsArrayAtRaw, nsSetAllObjectsRaw,
+  activeIosWindowRaw, lmsgVoid0, lmsgVoid1Ptr,
+  winCallVoid_0, winCallVoid_I32, winCallI32_0, winCallI32_Str2,
+}
+
+extern ptr def c_class_getInstanceMethod(fp: Ptr, cls: Ptr, s: Ptr): Option Ptr
+extern ptr def c_class_addMethod(fp: Ptr, cls: Ptr, s: Ptr, imp: Ptr, types: String): Bool
+extern ptr def c_method_setImplementation(fp: Ptr, method: Ptr, imp: Ptr): Option Ptr
+extern ptr def c_origSceneWillConnect(fp: Ptr, self: Ptr, cmd: Sel, scene: Ptr, sess: Ptr, opts: Ptr): Void
+
+extern "objc_msgSend" def c_msgBeginBgTask(app: Ptr, s: Ptr, name: local Ptr, handler: local Ptr): Int
+extern "objc_msgSend" def c_msgAddObserverBlock(nc: Ptr, s: Ptr, name: local Ptr, obj: Option Ptr, q: local Ptr, blk: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgWebAuthInit(alloc: Ptr, s: Ptr, url: local Ptr, scheme: local Ptr, cb: local Ptr): Option Ptr
+extern "objc_msgSend" def c_msgAuthCtrlInit(alloc: Ptr, s: Ptr, reqs: local Ptr): Option Ptr
+
+// ---------------------------------------------------------------------------
+// Registered Sidra Main-Thread Callbacks (replaces weak C externs)
+// ---------------------------------------------------------------------------
+
+def gLifecycleCb: Cell (Option (Int -> Void)) = cell None
+def gOpenUrlCb: Cell (Option (String -> Void)) = cell None
+def gAppleAuthCb: Cell (Option ((Int, String, String, String) -> Void)) = cell None
+
+pub def registerLifecycleCallback(cb: Int -> Void): Void = { gLifecycleCb <- Some(cb) }
+pub def registerOpenUrlCallback(cb: String -> Void): Void = { gOpenUrlCb <- Some(cb) }
+pub def registerAppleAuthCallback(cb: (Int, String, String, String) -> Void): Void = { gAppleAuthCb <- Some(cb) }
+
+def fireLifecycle(fg: Int): Void = match @gLifecycleCb { Some(cb) -> cb(fg), None -> () }
+def fireAppleAuth(status: Int, idToken: String, fullName: String, errCode: String): Void =
+  match @gAppleAuthCb { Some(cb) -> cb(status, idToken, fullName, errCode), None -> () }
+
+// ---------------------------------------------------------------------------
+// 1. iOS Background Flush Task & Lifecycle Observers
+// ---------------------------------------------------------------------------
+
+def gBgMu: MVar Void = mvarNew(())
+def gBgActive: Cell Bool = cell false
+def gBgTaskId: Cell Int = cell 0
+def gBgTaskGen: Cell Int = cell 0
+def gLifecycleInstalled: Cell Bool = cell false
+def gWasInactive: Cell Bool = cell false
+def gObserverTokens: Cell (Vec (Id NSObject)) = cell (vecNew())
+
+def endBgFlushLocked(): Void = {
+  let wasActive = @gBgActive;
+  let tid = @gBgTaskId;
+  gBgActive <- false;
+  gBgTaskId <- 0;
+  gBgTaskGen <- @gBgTaskGen + 1;
+  if (wasActive && tid != 0) {
+    dispatchMainAsync(() -> {
+      let app = msgSend0(objcClass("UIApplication"), objcSel("sharedApplication"));
+      if (ptrIsNonNull(app)) msgSendVoid1I64(app, objcSel("endBackgroundTask:"), tid)
+    })
+  }
+}
+
+pub def appleEndBackgroundFlush(): Void =
+  if (isExternalHelperHost()) winCallVoid_0("loom_ios_end_background_flush")
+  else if (isIosHost()) {
+    let _ = mvarTake(gBgMu);
+    endBgFlushLocked();
+    mvarPut(gBgMu, ())
+  }
+
+pub def appleBeginBackgroundFlush(maxMs: Int): Void =
+  if (isExternalHelperHost()) winCallVoid_I32("loom_ios_begin_background_flush", intToI32(maxMs))
+  else if (isIosHost()) {
+    let clamped = if (maxMs < 1000) 1000 else if (maxMs > 25000) 25000 else maxMs;
+    let startTask = () -> {
+      let _ = mvarTake(gBgMu);
+      endBgFlushLocked();
+      let myGen = @gBgTaskGen + 1;
+      gBgTaskGen <- myGen;
+      let tidCell = cell 0;
+      let expBlk = objcBlock0(() -> {
+        let tid = @tidCell;
+        let _ = mvarTake(gBgMu);
+        if (@gBgActive && @gBgTaskId == tid) {
+          gBgActive <- false;
+          gBgTaskId <- 0
+        };
+        mvarPut(gBgMu, ());
+        if (tid != 0) {
+          let app = msgSend0(objcClass("UIApplication"), objcSel("sharedApplication"));
+          if (ptrIsNonNull(app)) msgSendVoid1I64(app, objcSel("endBackgroundTask:"), tid);
+          tidCell <- 0
+        }
+      });
+      let app = msgSend0(objcClass("UIApplication"), objcSel("sharedApplication"));
+      let tid = if (ptrIsNonNull(app)) {
+        let nm = nsString("dev.loomd.flush");
+        withId(nm, (np: local Ptr) ->
+          withForeign(expBlk, (bp: local Ptr) ->
+            c_msgBeginBgTask(app, objcSel("beginBackgroundTaskWithName:expirationHandler:"), np, bp)
+          )
+        )
+      } else 0;
+      tidCell <- tid;
+      gBgTaskId <- tid;
+      gBgActive <- (tid != 0);
+      mvarPut(gBgMu, ());
+      if (tid != 0) {
+        dispatchMainAfterMs(clamped, () -> {
+          let _ = mvarTake(gBgMu);
+          if (@gBgTaskGen == myGen && @gBgActive && @gBgTaskId == tid) {
+            endBgFlushLocked()
+          };
+          mvarPut(gBgMu, ())
+        })
+      }
+    };
+    if (dispatchIsMainThread()) withAutoreleasePool(startTask)
+    else dispatchMainAsync(startTask)
+  }
+
+// ---------------------------------------------------------------------------
+// 2. OAuth URL Forwarding & `extern init` Swizzling (equivalent to `+load`)
+// ---------------------------------------------------------------------------
+
+def gPendingOpenUrls: Cell (Vec String) = cell (vecNew())
+def gSidraReady: Cell Bool = cell false
+def gUrlHooksInstalled: Cell Bool = cell false
+def gOrigSceneWillConnectPtr: Cell Int = cell 0
+
+def forwardOpenUrl(urlStr: String): Void =
+  if (strLen(urlStr) > 0) {
+    if (@gSidraReady) {
+      match @gOpenUrlCb { Some(cb) -> cb(urlStr), None -> () }
+    } else {
+      vecPush(@gPendingOpenUrls, urlStr)
+    }
+  }
+
+def drainPendingOpenUrls(): Void = {
+  gSidraReady <- true;
+  let pending = @gPendingOpenUrls;
+  let n = vecLen(pending);
+  if (n > 0) {
+    gPendingOpenUrls <- vecNew();
+    let i = cell 0;
+    while (@i < n) {
+      match vecGet(pending, @i) {
+        Some(u) -> match @gOpenUrlCb { Some(cb) -> cb(u), None -> () },
+        None -> (),
+      };
+      i <- @i + 1
+    }
+  }
+}
+
+def sceneOpenUrlContextsImp(_self: Ptr, _cmd: Sel, _scene: Ptr, urlContexts: Ptr): Void =
+  withAutoreleasePool(() -> {
+    match nsSetAllObjectsRaw(urlContexts) {
+      Some(arr) -> {
+        let n = nsCollectionCountRaw(arr);
+        let i = cell 0;
+        while (@i < n) {
+          match nsArrayAtRaw(arr, @i) {
+            Some(ctx) -> {
+              let u = msgSend0(ctx, objcSel("URL"));
+              if (ptrIsNonNull(u)) {
+                forwardOpenUrl(nsStrRawToString(msgSend0(u, objcSel("absoluteString"))))
+              }
+            },
+            None -> (),
+          };
+          i <- @i + 1
+        }
+      },
+      None -> (),
+    }
+  })
+
+def appOpenUrlImp(_self: Ptr, _cmd: Sel, _app: Ptr, url: Ptr, _opts: Ptr): Bool =
+  withAutoreleasePool(() -> {
+    if (ptrIsNonNull(url)) {
+      let s = nsStrRawToString(msgSend0(url, objcSel("absoluteString")));
+      if (strLen(s) > 0) {
+        forwardOpenUrl(s);
+        true
+      } else false
+    } else false
+  })
+
+def swizzledSceneWillConnectImp(self: Ptr, cmd: Sel, scene: Ptr, sess: Ptr, opts: Ptr): Void =
+  withAutoreleasePool(() -> {
+    match ptrFromInt(@gOrigSceneWillConnectPtr) {
+      Some(origFp) -> c_origSceneWillConnect(origFp, self, cmd, scene, sess, opts),
+      None -> (),
+    };
+    if (ptrIsNonNull(opts)) {
+      let ctxs = msgSend0(opts, objcSel("URLContexts"));
+      match nsSetAllObjectsRaw(ctxs) {
+        Some(arr) -> {
+          let n = nsCollectionCountRaw(arr);
+          let i = cell 0;
+          while (@i < n) {
+            match nsArrayAtRaw(arr, @i) {
+              Some(ctx) -> {
+                let u = msgSend0(ctx, objcSel("URL"));
+                if (ptrIsNonNull(u)) {
+                  forwardOpenUrl(nsStrRawToString(msgSend0(u, objcSel("absoluteString"))))
+                }
+              },
+              None -> (),
+            };
+            i <- @i + 1
+          }
+        },
+        None -> (),
+      }
+    }
+  })
+
+/// Install URL-opening hooks on `CarafeSceneDelegate` and `CarafeIOSAppDelegate` at binary load time.
+extern init def loomInstallIosUrlHooks(): Void =
+  if (isIosHost() && !@gUrlHooksInstalled) {
+    gUrlHooksInstalled <- true;
+    match (resolveSym("class_getInstanceMethod"), resolveSym("class_addMethod"), resolveSym("method_setImplementation")) {
+      (Some(fpGetM), Some(fpAddM), Some(fpSetImp)) -> {
+        let sceneCls = objcClass("CarafeSceneDelegate");
+        if (ptrIsNonNull(sceneCls)) {
+          let openSel = objcSel("scene:openURLContexts:");
+          match c_class_getInstanceMethod(fpGetM, sceneCls, openSel) {
+            None -> {
+              let _ = c_class_addMethod(fpAddM, sceneCls, openSel, fnPtrRaw(fnPtrTyped(sceneOpenUrlContextsImp)), "v@:@@");
+              ()
+            },
+            Some(_) -> (),
+          };
+          let connSel = objcSel("scene:willConnectToSession:options:");
+          match c_class_getInstanceMethod(fpGetM, sceneCls, connSel) {
+            Some(m) if (@gOrigSceneWillConnectPtr == 0) -> {
+              match c_method_setImplementation(fpSetImp, m, fnPtrRaw(fnPtrTyped(swizzledSceneWillConnectImp))) {
+                Some(orig) -> gOrigSceneWillConnectPtr <- toInt(orig),
+                None -> (),
+              }
+            },
+            _ -> (),
+          }
+        };
+        let appCls = objcClass("CarafeIOSAppDelegate");
+        if (ptrIsNonNull(appCls)) {
+          let appOpenSel = objcSel("application:openURL:options:");
+          match c_class_getInstanceMethod(fpGetM, appCls, appOpenSel) {
+            None -> {
+              let _ = c_class_addMethod(fpAddM, appCls, appOpenSel, fnPtrRaw(fnPtrTyped(appOpenUrlImp)), "B@:@@@");
+              ()
+            },
+            Some(_) -> (),
+          }
+        }
+      },
+      _ -> (),
+    }
+  }
+
+pub def appleInstallLifecycleObservers(): Void =
+  if (isExternalHelperHost()) winCallVoid_0("loom_ios_install_lifecycle_observers")
+  else if (isIosHost()) {
+    dispatchMainAsync(() -> {
+      let _ = mvarTake(gBgMu);
+      let already = @gLifecycleInstalled;
+      if (!already) gLifecycleInstalled <- true;
+      mvarPut(gBgMu, ());
+      if (!already) {
+        drainPendingOpenUrls();
+        let nc = msgSend0(objcClass("NSNotificationCenter"), objcSel("defaultCenter"));
+        let mainQ = nsOperationQueueMainQueue();
+        let addObs = (symName: String, cb: () -> Void) -> {
+          match appleConstPtr(symName) {
+            Some(noteName) -> {
+              let blk = objcBlock1Ptr((_note: Ptr) -> cb());
+              let tokOpt = withId(mainQ, (qp: local Ptr) ->
+                withForeign(blk, (bp: local Ptr) ->
+                  c_msgAddObserverBlock(nc, objcSel("addObserverForName:object:queue:usingBlock:"), noteName, None, qp, bp)
+                )
+              );
+              match tokOpt {
+                Some(tp) -> vecPush(@gObserverTokens, idRetain(tp)),
+                None -> (),
+              }
+            },
+            None -> (),
+          }
+        };
+        addObs("UIApplicationWillResignActiveNotification", () -> {
+          gWasInactive <- true
+        });
+        addObs("UIApplicationDidEnterBackgroundNotification", () -> {
+          gWasInactive <- true;
+          appleBeginBackgroundFlush(12000)
+        });
+        addObs("UIApplicationWillEnterForegroundNotification", () -> {
+          gWasInactive <- false;
+          appleEndBackgroundFlush();
+          fireLifecycle(1)
+        });
+        addObs("UIApplicationDidBecomeActiveNotification", () -> {
+          appleEndBackgroundFlush();
+          if (@gWasInactive) {
+            gWasInactive <- false;
+            fireLifecycle(1)
+          }
+        })
+      }
+    })
+  }
+
+// ---------------------------------------------------------------------------
+// 3. Native iOS OAuth (`ASWebAuthenticationSession`)
+// ---------------------------------------------------------------------------
+
+def gOAuthAnchorClsReady: Cell Bool = cell false
+def gOAuthAnchorObj: Cell (Option (Id NSObject)) = cell None
+def gOAuthSessionObj: Cell (Option (Id NSObject)) = cell None
+
+def oauthAnchorImp(_self: Ptr, _cmd: Sel, _sess: Ptr): Ptr =
+  withAutoreleasePool(() -> match activeIosWindowRaw() {
+    Some(w) -> w,
+    None -> objc.objcAutoreleaseRaw(msgSend0(msgSend0(objcClass("UIWindow"), objcSel("alloc")), objcSel("init"))),
+  })
+
+def ensureOAuthAnchor(): Id NSObject = {
+  if (!@gOAuthAnchorClsReady) {
+    gOAuthAnchorClsReady <- true;
+    match classBuilderNew("NSObject", "LoomOAuthAnchor") {
+      Some(b) -> {
+        let _ = classBuilderAddProtocol(b, "ASWebAuthenticationPresentationContextProviding");
+        let _ = classBuilderAddMethod(
+          b, "presentationAnchorForWebAuthenticationSession:",
+          fnPtrTyped(oauthAnchorImp)
+        );
+        let _ = classBuilderRegister(b);
+        ()
+      },
+      None -> (),
+    }
+  };
+  match @gOAuthAnchorObj {
+    Some(a) -> a,
+    None -> {
+      let a: Id NSObject = idAdopt(msgSend0(msgSend0(objcClass("LoomOAuthAnchor"), objcSel("alloc")), objcSel("init")));
+      gOAuthAnchorObj <- Some(a);
+      a
+    },
+  }
+}
+
+pub def appleOAuthStart(urlStr: String, schemeStr: String): Int =
+  if (isExternalHelperHost()) i32ToInt(winCallI32_Str2("loom_ios_oauth_start", urlStr, schemeStr, -1i32))
+  else if (!isIosHost() || strLen(urlStr) == 0 || strLen(schemeStr) == 0) -1
+  else {
+    let valid = withAutoreleasePool(() -> match nsurlURLWithString(nsString(urlStr)) {
+      Some(_) -> true,
+      None -> false,
+    });
+    if (!valid) -1
+    else {
+      dispatchMainAsync(() -> {
+        drainPendingOpenUrls();
+        match @gOAuthSessionObj {
+          Some(prev) -> {
+            withId(prev, (p: local Ptr) -> lmsgVoid0(p, "cancel"));
+            gOAuthSessionObj <- None
+          },
+          None -> (),
+        };
+        match nsurlURLWithString(nsString(urlStr)) {
+          None -> (),
+          Some(nsUrl) -> {
+            let anchor = ensureOAuthAnchor();
+            let schemeNs = nsString(schemeStr);
+            let cbBlk = objcBlock2Ptr((cbUrlPtr: Ptr, errPtr: Ptr) -> {
+              let cbUrlStr = if (ptrIsNonNull(cbUrlPtr)) nsStrRawToString(msgSend0(cbUrlPtr, objcSel("absoluteString"))) else "";
+              let isCanceled = if (ptrIsNonNull(errPtr)) {
+                let dom = nsStrRawToString(msgSend0(errPtr, objcSel("domain")));
+                let code = msgSendI64_0(errPtr, objcSel("code"));
+                // ASWebAuthenticationSessionErrorDomain = "com.apple.AuthenticationServices.WebAuthenticationSession", CanceledLogin = 1
+                dom == "com.apple.AuthenticationServices.WebAuthenticationSession" && code == 1
+              } else false;
+              dispatchMainAsync(() -> {
+                gOAuthSessionObj <- None;
+                if (strLen(cbUrlStr) > 0) forwardOpenUrl(cbUrlStr)
+                else if (isCanceled) forwardOpenUrl("loom://auth/callback#cloud_error=cancelled")
+                else forwardOpenUrl("loom://auth/callback#cloud_error=oauth_failed")
+              })
+            });
+            let alloc = msgSend0(objcClass("ASWebAuthenticationSession"), objcSel("alloc"));
+            let sessOpt = withId(nsUrl, (up: local Ptr) ->
+              withId(schemeNs, (sp: local Ptr) ->
+                withForeign(cbBlk, (bp: local Ptr) ->
+                  c_msgWebAuthInit(alloc, objcSel("initWithURL:callbackURLScheme:completionHandler:"), up, sp, bp)
+                )
+              )
+            );
+            match sessOpt {
+              None -> forwardOpenUrl("loom://auth/callback#cloud_error=oauth_failed"),
+              Some(sessRaw) -> {
+                let sess: Id NSObject = idAdopt(sessRaw);
+                withId(anchor, (ap: local Ptr) -> lmsgVoid1Ptr(sessRaw, "setPresentationContextProvider:", ap));
+                msgSendVoid1Bool(sessRaw, objcSel("setPrefersEphemeralWebBrowserSession:"), false);
+                gOAuthSessionObj <- Some(sess);
+                if (!msgSendBool0(sessRaw, objcSel("start"))) {
+                  gOAuthSessionObj <- None;
+                  forwardOpenUrl("loom://auth/callback#cloud_error=oauth_failed")
+                }
+              },
+            }
+          },
+        }
+      });
+      0
+    }
+  }
+
+// ---------------------------------------------------------------------------
+// 4. Native iOS Sign in with Apple (`ASAuthorizationAppleIDProvider`)
+// ---------------------------------------------------------------------------
+
+def gAppleAuthDelClsReady: Cell Bool = cell false
+def gAppleAuthDelObj: Cell (Option (Id NSObject)) = cell None
+
+def appleAuthAnchorImp(_self: Ptr, _cmd: Sel, _ctrl: Ptr): Ptr =
+  withAutoreleasePool(() -> match activeIosWindowRaw() {
+    Some(w) -> w,
+    None -> objc.objcAutoreleaseRaw(msgSend0(msgSend0(objcClass("UIWindow"), objcSel("alloc")), objcSel("init"))),
+  })
+
+def appleAuthDidCompleteImp(_self: Ptr, _cmd: Sel, _ctrl: Ptr, authPtr: Ptr): Void =
+  withAutoreleasePool(() -> {
+    gAppleAuthDelObj <- None;
+    let cred = if (ptrIsNonNull(authPtr)) msgSend0(authPtr, objcSel("credential")) else authPtr;
+    let tokStr = if (ptrIsNonNull(cred) && isKindOfClassRaw(cred, "ASAuthorizationAppleIDCredential")) {
+      let idTok = msgSend0(cred, objcSel("identityToken"));
+      if (ptrIsNonNull(idTok)) nsDataPtrToString(idTok) else ""
+    } else "";
+    let fullName = if (ptrIsNonNull(cred) && isKindOfClassRaw(cred, "ASAuthorizationAppleIDCredential")) {
+      let fnObj = msgSend0(cred, objcSel("fullName"));
+      if (ptrIsNonNull(fnObj)) {
+        let given = nsStrRawToString(msgSend0(fnObj, objcSel("givenName")));
+        let family = nsStrRawToString(msgSend0(fnObj, objcSel("familyName")));
+        if (strLen(given) > 0 && strLen(family) > 0) given + " " + family
+        else if (strLen(given) > 0) given
+        else family
+      } else ""
+    } else "";
+    dispatchMainAsync(() -> {
+      if (strLen(tokStr) > 0) fireAppleAuth(0, tokStr, fullName, "")
+      else fireAppleAuth(-1, "", "", "apple_missing_token")
+    })
+  })
+
+def appleAuthDidErrorImp(_self: Ptr, _cmd: Sel, _ctrl: Ptr, errPtr: Ptr): Void =
+  withAutoreleasePool(() -> {
+    gAppleAuthDelObj <- None;
+    let isCanceled = if (ptrIsNonNull(errPtr)) {
+      let dom = nsStrRawToString(msgSend0(errPtr, objcSel("domain")));
+      let code = msgSendI64_0(errPtr, objcSel("code"));
+      // ASAuthorizationErrorDomain = "com.apple.AuthenticationServices.AuthorizationError", Canceled = 1001
+      dom == "com.apple.AuthenticationServices.AuthorizationError" && code == 1001
+    } else false;
+    let codeStr = if (isCanceled) "cancelled" else "apple_signin_failed";
+    dispatchMainAsync(() -> fireAppleAuth(-1, "", "", codeStr))
+  })
+
+def ensureAppleAuthDelegateClass(): Void =
+  if (!@gAppleAuthDelClsReady) {
+    gAppleAuthDelClsReady <- true;
+    match classBuilderNew("NSObject", "LoomAppleAuthDelegate") {
+      Some(b) -> {
+        let _ = classBuilderAddProtocol(b, "ASAuthorizationControllerDelegate");
+        let _ = classBuilderAddProtocol(b, "ASAuthorizationControllerPresentationContextProviding");
+        let _ = classBuilderAddMethod(
+          b, "presentationAnchorForAuthorizationController:",
+          fnPtrTyped(appleAuthAnchorImp)
+        );
+        let _ = classBuilderAddMethod(
+          b, "authorizationController:didCompleteWithAuthorization:",
+          fnPtrTyped(appleAuthDidCompleteImp)
+        );
+        let _ = classBuilderAddMethod(
+          b, "authorizationController:didCompleteWithError:",
+          fnPtrTyped(appleAuthDidErrorImp)
+        );
+        let _ = classBuilderRegister(b);
+        ()
+      },
+      None -> (),
+    }
+  }
+
+pub def appleSignInAvailable(): Bool =
+  if (isExternalHelperHost()) winCallI32_0("loom_ios_apple_signin_available", 0i32) != 0i32
+  else isIosHost()
+
+pub def appleSignInStart(): Int =
+  if (isExternalHelperHost()) i32ToInt(winCallI32_0("loom_ios_apple_signin_start", -1i32))
+  else if (!isIosHost()) -1
+  else {
+    dispatchMainAsync(() -> {
+      ensureAppleAuthDelegateClass();
+      let provider = asAuthorizationAppleIDProviderInit();
+      let req = asAuthorizationAppleIDProviderCreateRequest(provider);
+      let scopes = nsMutArrayNew();
+      match appleConstPtr("ASAuthorizationScopeFullName") { Some(p) -> nsMutArrayAddRaw(scopes, p), None -> () };
+      match appleConstPtr("ASAuthorizationScopeEmail") { Some(p) -> nsMutArrayAddRaw(scopes, p), None -> () };
+      withId(req, (rp: local Ptr) ->
+        withId(scopes, (sp: local Ptr) -> lmsgVoid1Ptr(rp, "setRequestedScopes:", sp))
+      );
+      let reqs = nsMutArrayNew();
+      nsMutArrayAddId(reqs, req);
+      let alloc = msgSend0(objcClass("ASAuthorizationController"), objcSel("alloc"));
+      let ctrlOpt = withId(reqs, (rp: local Ptr) ->
+        c_msgAuthCtrlInit(alloc, objcSel("initWithAuthorizationRequests:"), rp)
+      );
+      match ctrlOpt {
+        None -> (),
+        Some(ctrlRaw) -> {
+          let ctrl: Id NSObject = idAdopt(ctrlRaw);
+          let del: Id NSObject = idAdopt(msgSend0(msgSend0(objcClass("LoomAppleAuthDelegate"), objcSel("alloc")), objcSel("init")));
+          gAppleAuthDelObj <- Some(del);
+          withId(del, (dp: local Ptr) -> {
+            lmsgVoid1Ptr(ctrlRaw, "setDelegate:", dp);
+            lmsgVoid1Ptr(ctrlRaw, "setPresentationContextProvider:", dp)
+          });
+          msgSendVoid0(ctrlRaw, objcSel("performRequests"));
+          let _ = ctrl;
+          ()
+        },
+      }
+    });
+    0
+  }

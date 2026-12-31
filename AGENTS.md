@@ -8,7 +8,7 @@
    - Loom（含守护进程、UI、iOS/macOS/Windows 客户端、Cloudflare Workers/控制面、CLI/MCP 工具等）**严禁使用非 Sidra 语言（JS/TS/Swift/ObjC/C/Python 等）编写业务逻辑**；
    - 仅允许保留无法由 Sidra 直接表达的**最小平台宿主胶水**（如 Web Canvas/WebRTC/WebCrypto 薄桥、Apple/Windows OS 系统 API 最小壳、底层文件锁 PAL）及构建/测试脚本；
    - 当 Sidra 对某目标平台（如 Cloudflare Workers、Web、Apple/Windows 原生）的支持不足时，**必须先补齐 Sidra 编译器或标准库/生态库能力**，严禁绕道用 JS/TS/Swift/ObjC/C/Python 写业务代码；
-   - 严禁继续向现有历史遗留非 Sidra 文件（如 `ui/web/{pair,nodes}.mjs`、`cf-signal/*.js`、`ios/native/loom_ios_helper.m`）追加新业务逻辑，应随相关改动逐步收口回 Sidra。
+   - 严禁继续向现有历史遗留非 Sidra 文件（如 `ui/web/{pair,nodes}.mjs`、`cf-signal/*.js`）追加新业务逻辑，应随相关改动逐步收口回 Sidra（原 `ios/native/loom_ios_helper.m` 已全量迁回纯 Sidra `ios/src/native_apple/` + `objc.sdr`）。
 2. **Single Binary + Embedded Carafe WasmGC UI**:
    - Backend (`src/*.sdr`) serves HTTP/SSE (`webui.sdr`, `webui/`), manages Router/Spaces/Tasks/Triggers/Jobs/IM, and embeds the compiled WebUI in `src/ui_assets.sdr` and starter skills in `src/builtin_skill_assets.sdr`.
    - Frontend (`ui/src/*.sdr`, `ui/web/*`) builds to WasmGC (`ui/build/web/loom_ui.wasm`) using Carafe (`~/code/carafe`).
