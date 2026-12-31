@@ -1,0 +1,375 @@
+/// Tailscale Happy Eyeballs direct-connect & cache specs for `loom_ios`.
+/// Covers:
+/// 1. `encodeTailscaleCache` / `decodeTailscaleCache` roundtrip, 7d TTL, and strict validation.
+/// 2. `tailscaleTargetsFromHint` numeric IP priority + SSRF-safe MagicDNS fallback.
+/// 3. `selectCachedEndpoints` preserving Tailscale IPv4/IPv6 on 5G cellular while skipping LAN-only IPs.
+/// 4. `routeMultiTierRaceWithDelay` Happy Eyeballs racing on 5G (TS on, TS off fast-fail,
+///    TS off blackhole), Home Wi-Fi (LAN wins first), Away Wi-Fi (TS wins before P2P), and REVOKED.
+/// 5. `interfaceSwitched(Wi-Fi -> 5G)` preserving an active `ts-quic` link instead of killing it like LAN.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.conc.{AtomicInt, atomicAdd, atomicLoad, atomicNew, atomicStore, mvarNew}
+use std.control.{len}
+use std.str.{intToStr}
+use sys.time.{monotonicMs, sleepMs}
+use net.udp.{udpBind, udpLocalPort}
+use net.quic.{
+  QuicServer, quicServerOnSocket, quicServerFingerprint, quicServerAcceptConn, quicServerClose,
+  quicConnect, quicConnOpenStream,
+}
+use crypto_box.{randomBytes}
+use loom_wire.node_protocol.{NodeProfile}
+use loom_apple.candidates.{Candidate, TailscaleDirectHint, candidate}
+use loom_apple.identity.{Identity, identity, keyId, decode, seconds}
+use loom_apple.pair.{Profile}
+use loom_apple.signal.{Negotiated}
+use loom_apple.session.{Link}
+use loom_apple.channel.{alpn}
+use transport.state.{loadLoomIosConfig, newTransportCore}
+use transport.session.{
+  ActiveLink, FallbackLink, QuicActive, FallbackActive,
+  encodeEndpointCache, selectCachedEndpoints,
+  encodeTailscaleCache, decodeTailscaleCache, tailscaleTargetsFromHint,
+  routeMultiTierRaceWithDelay, linkPath, linkBoot, closeActiveLink,
+  startPairedActiveWithTiming, interfaceSwitched, snapshot,
+}
+
+def dummyAppleProfile(): Profile = {
+  let d = match identity(match randomBytes(64) { Ok(b) -> b, Err(_) -> panic("rng") }) {
+    Ok(v) -> v,
+    Err(_) -> panic("id"),
+  };
+  Profile {
+    url: "wss://signal.loomd.dev/v1/ws",
+    node: "ln1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ed: d.ed,
+    box: d.box,
+    pqEk: "",
+    device: Identity { ..d, id: keyId("ld1_", match decode(d.ed, 32) { Ok(b) -> b, Err(_) -> panic("dec") }) },
+    epoch: 1,
+    stuns: Nil,
+  }
+}
+
+def dummyNodeProfile(): NodeProfile = NodeProfile {
+  nodeId: "ln1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  deviceId: "ld1_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  alias: "MacBook",
+  origin: "",
+  fallbackUrl: None,
+}
+
+def makeMockQuicLink(srv: QuicServer, port: Int, ip: String, pathLabel: String, boot: String): Link = {
+  let fp = quicServerFingerprint(srv);
+  let conn = match quicConnect("127.0.0.1", port, alpn(), fp, 2500) {
+    Ok(c) -> c,
+    Err(e) -> panic("mock quicConnect failed: " + e),
+  };
+  let st = match quicConnOpenStream(conn) {
+    Ok(s) -> s,
+    Err(e) -> panic("mock quicConnOpenStream failed: " + e),
+  };
+  let ep = match candidate("host", ip, port) {
+    Ok(c) -> c,
+    Err(e) -> panic("candidate failed: " + e),
+  };
+  Link {
+    endpoint: ep,
+    conn: conn,
+    stream: st,
+    negotiated: Negotiated {
+      profile: dummyAppleProfile(),
+      sid: "sid_ts_spec",
+      c: "cccccccccccccccccccccc",
+      s: "ssssssssssssssssssssss",
+      prev: "",
+      pairing: false,
+      fp: fp,
+      targets: [ep],
+    },
+    boot: boot,
+    path: pathLabel,
+    fallbackUrl: "",
+    pairProof: "",
+    relayUrls: Nil,
+    nodePqEk: "",
+    tailscaleHint: None,
+    rtt: 6,
+    previous: mvarNew(""),
+    renewed: atomicNew(monotonicMs()),
+    renewedSec: atomicNew(seconds()),
+    closed: atomicNew(0),
+  }
+}
+
+def makeMockFallback(origin: String, boot: String): FallbackLink = FallbackLink {
+  origin: origin,
+  sid: mvarNew("sid_fb_ts"),
+  boot: boot,
+  pairProof: "",
+  relayUrls: Nil,
+  nodePqEk: "",
+  tailscaleHint: None,
+  rtt: 45,
+  profile: dummyAppleProfile(),
+  cfClientId: "",
+  cfClientSecret: "",
+  cfCookie: mvarNew(""),
+  renewed: atomicNew(monotonicMs()),
+  renewedSec: atomicNew(seconds()),
+  closed: atomicNew(0),
+}
+
+def testTailscaleCacheAndMagicDnsSafety(fp: String): Void = {
+  let nowSec = 1800000000;
+  let hint = TailscaleDirectHint {
+    ips: ["100.94.95.38", "fd7a:115c:a1e0::42", "192.168.1.5", "100.100.100.100"],
+    dns: "MacBook-Air.Tail1234.ts.net.",
+    port: 41641,
+    fp: fp,
+  };
+  let encoded = match encodeTailscaleCache(hint, nowSec) {
+    Ok(s) -> s,
+    Err(e) -> panic("encodeTailscaleCache failed: " + e),
+  };
+  let decoded = match decodeTailscaleCache(encoded, nowSec + 100) {
+    Ok(h) -> h,
+    Err(e) -> panic("decodeTailscaleCache failed: " + e),
+  };
+  assert(decoded.ips == ["100.94.95.38", "fd7a:115c:a1e0::42"]);
+  assert(decoded.dns == "macbook-air.tail1234.ts.net");
+  assert(decoded.port == 41641);
+  assert(decoded.fp == fp);
+
+  // Stale cache (>7 days) rejected
+  assert(match decodeTailscaleCache(encoded, nowSec + 604801) { Err(_) -> true, Ok(_) -> false });
+
+  // Numeric targets take priority without invoking DNS resolver
+  let dnsCalls = atomicNew(0);
+  let numTargets = tailscaleTargetsFromHint(decoded, _ -> {
+    let _ = atomicAdd(dnsCalls, 1);
+    Some("100.64.0.9")
+  });
+  assert(atomicLoad(dnsCalls) == 0);
+  assert(len(numTargets) == 2);
+
+  // DNS-only hint resolves MagicDNS, accepting ONLY valid Tailscale IPs (SSRF protection!)
+  let dnsOnlyHint = TailscaleDirectHint { ips: Nil, dns: "mac.tail1234.ts.net", port: 41641, fp: fp };
+  let spoofedTargets = tailscaleTargetsFromHint(dnsOnlyHint, _ -> Some("8.8.8.8"));
+  assert(spoofedTargets == Nil);
+  let spoofedLan = tailscaleTargetsFromHint(dnsOnlyHint, _ -> Some("192.168.1.5"));
+  assert(spoofedLan == Nil);
+  let validDnsTargets = tailscaleTargetsFromHint(dnsOnlyHint, _ -> Some("100.94.95.38"));
+  assert(len(validDnsTargets) == 1);
+
+  // endpoint.json cache: Tailscale IPv4 & IPv6 stay selectable on 5G cellular!
+  let ts4Cand = match candidate("host", "100.94.95.38", 41641) { Ok(c) -> c, Err(_) -> panic("ts4") };
+  let rawTs4 = match encodeEndpointCache(ts4Cand, fp, nowSec, "") { Ok(s) -> s, Err(_) -> panic("enc4") };
+  match selectCachedEndpoints(rawTs4, nowSec + 10, true) {
+    Ok((cands, _)) -> assert(len(cands) == 1),
+    Err(e) -> panic("expected Tailscale IPv4 kept on cellular: " + e),
+  };
+
+  let ts6Cand = match candidate("host", "fd7a:115c:a1e0::42", 41641) { Ok(c) -> c, Err(_) -> panic("ts6") };
+  let rawTs6 = match encodeEndpointCache(ts6Cand, fp, nowSec, "") { Ok(s) -> s, Err(_) -> panic("enc6") };
+  match selectCachedEndpoints(rawTs6, nowSec + 10, true) {
+    Ok((cands, _)) -> assert(len(cands) == 1),
+    Err(e) -> panic("expected Tailscale IPv6 kept on cellular: " + e),
+  };
+
+  // Non-Tailscale ULA IPv6 is still skipped on cellular
+  let ulaCand = match candidate("host", "fd52::1", 41641) { Ok(c) -> c, Err(_) -> panic("ula") };
+  let rawUla = match encodeEndpointCache(ulaCand, fp, nowSec, "") { Ok(s) -> s, Err(_) -> panic("encUla") };
+  assert(match selectCachedEndpoints(rawUla, nowSec + 10, true) { Err(_) -> true, Ok(_) -> false })
+}
+
+def testHappyEyeballsTailscaleRaces(
+  tsLinkA: Link,
+  tsLinkD: Link,
+  lanLinkD: Link,
+  tsLinkE: Link
+): Void = {
+  // Scenario A: 5G cellular + Tailscale ON -> Tailscale wins immediately, Relay never starts!
+  let relayStartedA = atomicNew(0);
+  let resA = routeMultiTierRaceWithDelay(
+    true, true, true, 400, 1000, () -> false,
+    _ -> { sleepMs(10); Ok(QuicActive(tsLinkA)) },
+    _ -> Err("lan unused on 5g"),
+    cancel -> {
+      let until = monotonicMs() + 1000;
+      while (!cancel() && monotonicMs() < until) { sleepMs(10) };
+      Err("p2p slow")
+    },
+    _ -> { atomicStore(relayStartedA, 1); Err("relay should not start") },
+    _ -> Err("fb should not start")
+  );
+  match resA {
+    Ok(al) -> {
+      assert(linkPath(al) == "ts-quic" && linkBoot(al) == "boot-ts-5g");
+      closeActiveLink(al)
+    },
+    Err(e) -> panic("Scenario A failed: " + e),
+  };
+  sleepMs(30);
+  assert(atomicLoad(relayStartedA) == 0);
+
+  // Scenario B: 5G cellular + Tailscale OFF (fast fail) + P2P fast fail -> Relay wakes immediately
+  // without waiting for the 1200ms head-start!
+  let fbFast = makeMockFallback("https://relay.mock", "boot-relay-fast");
+  let t0B = monotonicMs();
+  let resB = routeMultiTierRaceWithDelay(
+    true, true, false, 1200, 1000, () -> false,
+    _ -> Err("ENETUNREACH"),
+    _ -> Err("lan unused"),
+    _ -> Err("p2p unreachable"),
+    _ -> Ok(FallbackActive(fbFast)),
+    _ -> Err("no fb")
+  );
+  let elapsedB = monotonicMs() - t0B;
+  match resB {
+    Ok(al) -> {
+      assert(linkBoot(al) == "boot-relay-fast");
+      assert(elapsedB < 500);
+      closeActiveLink(al)
+    },
+    Err(e) -> panic("Scenario B failed: " + e),
+  };
+
+  // Scenario C: 5G cellular + Tailscale OFF (blackholed 800ms) -> Relay still fires after 180ms head-start
+  let fbBh = makeMockFallback("https://relay.mock", "boot-relay-bh");
+  let t0C = monotonicMs();
+  let resC = routeMultiTierRaceWithDelay(
+    true, true, false, 0, 1000, () -> false,
+    cancel -> {
+      let until = monotonicMs() + 800;
+      while (!cancel() && monotonicMs() < until) { sleepMs(10) };
+      Err("ts timeout")
+    },
+    _ -> Err("lan unused"),
+    _ -> Err("p2p failed"),
+    _ -> Ok(FallbackActive(fbBh)),
+    _ -> Err("no fb")
+  );
+  let elapsedC = monotonicMs() - t0C;
+  match resC {
+    Ok(al) -> {
+      assert(linkBoot(al) == "boot-relay-bh");
+      assert(elapsedC < 650);
+      closeActiveLink(al)
+    },
+    Err(e) -> panic("Scenario C failed: " + e),
+  };
+
+  // Scenario D: Home Wi-Fi + Tailscale ON -> LAN wins at t=0 ahead of Tailscale (25ms stagger)
+  let resD = routeMultiTierRaceWithDelay(
+    false, true, false, 200, 1000, () -> false,
+    _ -> { sleepMs(80); Ok(QuicActive(tsLinkD)) },
+    _ -> Ok(QuicActive(lanLinkD)),
+    _ -> Err("p2p unused"),
+    _ -> Err("relay unused"),
+    _ -> Err("fb unused")
+  );
+  match resD {
+    Ok(al) -> {
+      assert(linkPath(al) == "lan-quic" && linkBoot(al) == "boot-lan-home");
+      closeActiveLink(al)
+    },
+    Err(e) -> panic("Scenario D failed: " + e),
+  };
+  sleepMs(30);
+  closeActiveLink(QuicActive(tsLinkD));
+
+  // Scenario E: Away Wi-Fi (LAN blackholed) + Tailscale ON -> Tailscale wins ahead of P2P
+  let resE = routeMultiTierRaceWithDelay(
+    false, true, false, 400, 1000, () -> false,
+    _ -> Ok(QuicActive(tsLinkE)),
+    cancel -> {
+      let until = monotonicMs() + 800;
+      while (!cancel() && monotonicMs() < until) { sleepMs(10) };
+      Err("lan timeout")
+    },
+    cancel -> {
+      let until = monotonicMs() + 800;
+      while (!cancel() && monotonicMs() < until) { sleepMs(10) };
+      Err("p2p slow")
+    },
+    _ -> Err("relay unused"),
+    _ -> Err("fb unused")
+  );
+  match resE {
+    Ok(al) -> {
+      assert(linkPath(al) == "ts-quic" && linkBoot(al) == "boot-ts-away");
+      closeActiveLink(al)
+    },
+    Err(e) -> panic("Scenario E failed: " + e),
+  };
+
+  // Scenario F: REVOKED on Tailscale immediately aborts all branches
+  let resF = routeMultiTierRaceWithDelay(
+    true, true, true, 0, 1000, () -> false,
+    _ -> Err("REVOKED"),
+    _ -> Err("lan unused"),
+    cancel -> {
+      let until = monotonicMs() + 400;
+      while (!cancel() && monotonicMs() < until) { sleepMs(10) };
+      Err("p2p cancelled")
+    },
+    _ -> Err("relay unused"),
+    _ -> Err("fb unused")
+  );
+  assert(match resF { Err(e) if (e == "REVOKED") -> true, _ -> false })
+}
+
+def testCellularSwitchPreservesTailscaleLink(initTs: Link, freshTs: Link): Void = {
+  let core = newTransportCore(loadLoomIosConfig());
+  let alive = atomicNew(1);
+  let sess = startPairedActiveWithTiming(
+    dummyNodeProfile(),
+    QuicActive(initTs),
+    core,
+    alive,
+    2000,
+    3000,
+    600,
+    (_, _) -> Ok(QuicActive(freshTs))
+  );
+  assert(snapshot(sess).path == "ts-quic");
+  // Switching Wi-Fi -> 5G while on Tailscale MUST NOT immediately drop epoch as LAN-unreachable
+  let genBefore = snapshot(sess).generation;
+  interfaceSwitched(sess, true, true);
+  assert(snapshot(sess).generation == genBefore);
+  assert(snapshot(sess).path == "ts-quic");
+  atomicStore(alive, 0);
+  sleepMs(40);
+  closeActiveLink(QuicActive(freshTs))
+}
+
+pub def main(): Void = {
+  let sock = match udpBind("127.0.0.1", 0) { Ok(s) -> s, Err(e) -> panic("udpBind: " + e) };
+  let port = udpLocalPort(sock);
+  let srv = match quicServerOnSocket(sock, alpn()) { Ok(s) -> s, Err(e) -> panic("quicServer: " + e) };
+  let fp = quicServerFingerprint(srv);
+  let stop = atomicNew(0);
+  let _ = std.conc.spawn(() -> {
+    while (atomicLoad(stop) == 0) {
+      let _ = quicServerAcceptConn(srv, 50);
+      ()
+    }
+  });
+  let tsLinkA = makeMockQuicLink(srv, port, "100.94.95.38", "ts-quic", "boot-ts-5g");
+  let tsLinkD = makeMockQuicLink(srv, port, "100.94.95.38", "ts-quic", "boot-ts-home");
+  let lanLinkD = makeMockQuicLink(srv, port, "192.168.2.144", "lan-quic", "boot-lan-home");
+  let tsLinkE = makeMockQuicLink(srv, port, "100.94.95.38", "ts-quic", "boot-ts-away");
+  let initTs = makeMockQuicLink(srv, port, "100.94.95.38", "ts-quic", "boot-ts-roam");
+  let freshTs = makeMockQuicLink(srv, port, "100.94.95.38", "ts-quic", "boot-ts-roam-2");
+  // Stop accept polling loop before timing-sensitive Happy Eyeballs specs
+  atomicStore(stop, 1);
+  sleepMs(60);
+
+  testTailscaleCacheAndMagicDnsSafety(fp);
+  testHappyEyeballsTailscaleRaces(tsLinkA, tsLinkD, lanLinkD, tsLinkE);
+  testCellularSwitchPreservesTailscaleLink(initTs, freshTs);
+  quicServerClose(srv);
+  printLn("tailscale_direct_spec: all assertions passed")
+}

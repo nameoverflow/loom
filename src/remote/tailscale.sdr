@@ -1,0 +1,309 @@
+/// Zero-dependency, pure-Sidra Tailscale direct-connect discovery for `loomd`.
+///
+/// Discovers active Tailscale overlay addresses on the local host without any Go or `tsnet`
+/// runtime dependency:
+/// 1. Scans local OS network interfaces (including `utun*`, `tailscale0`, and Wintun tunnels)
+///    for Tailscale CGNAT IPv4 (`100.64.0.0/10`) and Tailscale IPv6 (`fd7a:115c:a1e0::/48`)
+///    validated by `loom_wire.tailscale_kernel`.
+/// 2. Optionally runs `tailscale status --json` with a strict short timeout (`350ms`, cached
+///    for 15s) only when a Tailscale binary exists on disk, to read MagicDNS (`*.ts.net`) and
+///    authoritative `BackendState`. Missing or stopped Tailscale fails silently with zero errors.
+/// 3. Tracks live QUIC listener `(port, fp)` per `bootId` / `dataDir` so node-signed `welcome`
+///    envelopes, QUIC signaling answers, and node info endpoints advertise consistent Tailscale
+///    direct candidates.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.codec.{Value, VArr, VInt, VObj, VStr}
+use std.conc.{MVar, mvarNew, mvarPut, mvarRead, mvarTake}
+use std.control.{any, filter, findMap, map}
+use std.list.{listAppend, listRev}
+use std.str.{strContains, strTrim}
+use sys.env.{getEnv, hostOs}
+use sys.fs.{fileExists}
+use sys.proc.{Exited, Null, Piped, cmdOwnGroup, cmdStdio, command, runTimeout}
+use sys.time.{monotonicMs}
+use json_sdr.{parse as jsonParse}
+use loom_wire.{valField, valStr, valStrList}
+use loom_wire.tailscale_kernel.{isTailscalePortValid, shouldAdvertiseTailscaleIp}
+use loom_apple.candidates.{
+  isTailscaleIpv4, isTailscaleIpv6, normalizeTailscaleMagicDns, scanTailscaleInterfaceIps,
+}
+use util.{stripSidraThreadEnv, toLowerAscii}
+
+pub data TailscaleDiscovery {
+  ipv4s: List String,
+  ipv6s: List String,
+  magicDns: String,
+} : Eq
+
+pub data TailscaleCliState {
+  TsCliRunning(TailscaleDiscovery),
+  TsCliStopped,
+  TsCliUnavailable,
+} : Eq
+
+pub data TailscaleQuicEndpoint {
+  dataDir: String,
+  bootId: String,
+  port: Int,
+  fp: String,
+  ipv6: Bool,
+  enabled: Bool,
+} : Eq
+
+pub def emptyTailscaleDiscovery(): TailscaleDiscovery =
+  TailscaleDiscovery { ipv4s: Nil, ipv6s: Nil, magicDns: "" }
+
+pub def tailscaleDisabledByEnv(): Bool = match getEnv("LOOM_DISABLE_TAILSCALE") {
+  Some(v) -> {
+    let s = toLowerAscii(strTrim(v));
+    s == "1" || s == "true" || s == "yes"
+  },
+  None -> false,
+}
+
+def collectTailscaleIps(rawIps: List String, ipv6Enabled: Bool): (List String, List String) = {
+  let v4 = cell Nil;
+  let v6 = cell Nil;
+  let n4 = cell 0;
+  let n6 = cell 0;
+  for raw in rawIps {
+    let ip = strTrim(raw);
+    if (isTailscaleIpv4(ip)) {
+      if (shouldAdvertiseTailscaleIp(false, ipv6Enabled, @n4, 4) && !any(@v4, (x: String) -> x == ip)) {
+        v4 <- Cons(ip, @v4);
+        n4 <- @n4 + 1
+      }
+    } else if (isTailscaleIpv6(ip)) {
+      if (shouldAdvertiseTailscaleIp(true, ipv6Enabled, @n6, 4) && !any(@v6, (x: String) -> x == ip)) {
+        v6 <- Cons(ip, @v6);
+        n6 <- @n6 + 1
+      }
+    }
+  };
+  (listRev(@v4), listRev(@v6))
+}
+
+/// Parse `tailscale status --json` output into a strictly validated `TailscaleCliState`.
+pub def parseTailscaleStatusJson(raw: String, ipv6Enabled: Bool): TailscaleCliState =
+  match jsonParse(raw) {
+    Err(_) -> TsCliUnavailable,
+    Ok(v) -> match v {
+      VObj(_) -> {
+        let state = strTrim(valStr(v, "BackendState", ""));
+        if (state == "Running") {
+          let topIps = valStrList(v, "TailscaleIPs");
+          let (selfIps, rawDns) = match valField(v, "Self") {
+            Some(sv) -> (valStrList(sv, "TailscaleIPs"), valStr(sv, "DNSName", "")),
+            None -> (Nil, ""),
+          };
+          let (v4, v6) = collectTailscaleIps(listAppend(topIps, selfIps), ipv6Enabled);
+          let dns = normalizeTailscaleMagicDns(rawDns);
+          TsCliRunning(TailscaleDiscovery { ipv4s: v4, ipv6s: v6, magicDns: dns })
+        } else if (state == "Stopped" || state == "NeedsLogin" || state == "NeedsMachineAuth" || state == "NoState") {
+          TsCliStopped
+        } else {
+          TsCliUnavailable
+        }
+      },
+      _ -> TsCliUnavailable,
+    },
+  }
+
+/// Merge OS interface scan results with optional CLI status.
+/// An explicit `TsCliStopped` from `tailscale status --json` suppresses stale tunnel addresses.
+pub def mergeTailscaleDiscoveries(
+  ifV4: List String,
+  ifV6: List String,
+  cli: TailscaleCliState,
+  ipv6Enabled: Bool
+): TailscaleDiscovery = match cli {
+  TsCliStopped -> emptyTailscaleDiscovery(),
+  TsCliRunning(cd) -> {
+    let (v4, _) = collectTailscaleIps(listAppend(ifV4, cd.ipv4s), ipv6Enabled);
+    let (_, v6) = collectTailscaleIps(listAppend(ifV6, cd.ipv6s), ipv6Enabled);
+    TailscaleDiscovery { ipv4s: v4, ipv6s: v6, magicDns: cd.magicDns }
+  },
+  TsCliUnavailable -> {
+    let (v4, _) = collectTailscaleIps(ifV4, ipv6Enabled);
+    let (_, v6) = collectTailscaleIps(ifV6, ipv6Enabled);
+    TailscaleDiscovery { ipv4s: v4, ipv6s: v6, magicDns: "" }
+  },
+}
+
+pub def discoveryAllIps(d: TailscaleDiscovery): List String =
+  listAppend(d.ipv4s, d.ipv6s)
+
+def candidateTailscaleBinaries(): List String = {
+  let envBin = match getEnv("LOOM_TAILSCALE_BIN") {
+    Some(b) if (strTrim(b) != "") -> [strTrim(b)],
+    _ -> Nil,
+  };
+  let osBins = if (hostOs() == "macos") [
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+  ] else if (hostOs() == "linux") [
+    "/usr/bin/tailscale",
+    "/usr/local/bin/tailscale",
+  ] else Nil;
+  listAppend(envBin, osBins)
+}
+
+def findTailscaleBinary(): Option String =
+  findMap(candidateTailscaleBinaries(), (p: String) -> if (fileExists(p)) Some(p) else None)
+
+/// Probe `tailscale status --json` with a strict short timeout (`350ms` default).
+/// Never throws or logs when Tailscale is uninstalled, stopped, or slow.
+pub def probeTailscaleCliStatus(ipv6Enabled: Bool, timeoutMs: Int): TailscaleCliState =
+  if (tailscaleDisabledByEnv()) TsCliUnavailable
+  else match findTailscaleBinary() {
+    None -> TsCliUnavailable,
+    Some(bin) -> {
+      let effTimeout = if (timeoutMs <= 0) 350 else if (timeoutMs > 1000) 1000 else timeoutMs;
+      let cmd = stripSidraThreadEnv(
+        cmdStdio(cmdOwnGroup(command(bin, ["status", "--json"]), true), Null, Piped, Null)
+      );
+      match runTimeout(cmd, effTimeout) {
+        Ok(Some(out)) if (out.status == Exited(0) && strLen(out.stdout) > 0 && strLen(out.stdout) <= 524288) ->
+          parseTailscaleStatusJson(out.stdout, ipv6Enabled),
+        _ -> TsCliUnavailable,
+      }
+    },
+  }
+
+data CliCacheEntry {
+  tsMs: Int,
+  ipv6: Bool,
+  state: TailscaleCliState,
+}
+
+def cliCacheBox: MVar (Option CliCacheEntry) = mvarNew(None)
+def testOverrideBox: MVar (Option TailscaleDiscovery) = mvarNew(None)
+def quicEndpointRegistry: MVar (List TailscaleQuicEndpoint) = mvarNew(Nil)
+
+/// Test-only hook to inject deterministic Tailscale discovery results without modifying host interfaces.
+pub def setTailscaleDiscoveryOverrideForTest(opt: Option TailscaleDiscovery): Void = {
+  let _ = mvarTake(testOverrideBox);
+  mvarPut(testOverrideBox, opt)
+}
+
+/// Clear cached CLI probe (used after network changes or in tests).
+pub def invalidateTailscaleCliCache(): Void = {
+  let _ = mvarTake(cliCacheBox);
+  mvarPut(cliCacheBox, None)
+}
+
+def cachedCliStatus(ipv6Enabled: Bool): TailscaleCliState = {
+  let now = monotonicMs();
+  match mvarRead(cliCacheBox) {
+    Some(entry) if (entry.ipv6 == ipv6Enabled && now - entry.tsMs < 15000) -> entry.state,
+    _ -> {
+      let fresh = probeTailscaleCliStatus(ipv6Enabled, 350);
+      let _ = mvarTake(cliCacheBox);
+      mvarPut(cliCacheBox, Some(CliCacheEntry { tsMs: monotonicMs(), ipv6: ipv6Enabled, state: fresh }));
+      fresh
+    },
+  }
+}
+
+/// Discover active local Tailscale overlay IPv4/IPv6 addresses and optional MagicDNS hostname.
+pub def discoverTailscale(ipv6Enabled: Bool): TailscaleDiscovery =
+  if (tailscaleDisabledByEnv()) emptyTailscaleDiscovery()
+  else match mvarRead(testOverrideBox) {
+    Some(ov) -> {
+      let (v4, _) = collectTailscaleIps(ov.ipv4s, ipv6Enabled);
+      let (_, v6) = collectTailscaleIps(ov.ipv6s, ipv6Enabled);
+      let dns = normalizeTailscaleMagicDns(ov.magicDns);
+      TailscaleDiscovery { ipv4s: v4, ipv6s: v6, magicDns: dns }
+    },
+    None -> {
+      let (ifV4, ifV6) = scanTailscaleInterfaceIps(ipv6Enabled);
+      let cli = cachedCliStatus(ipv6Enabled);
+      mergeTailscaleDiscoveries(ifV4, ifV6, cli, ipv6Enabled)
+    },
+  }
+
+/// Discover active Tailscale numeric IPs (IPv4 first, then IPv6 if `ipv6Enabled`).
+pub def discoverTailscaleIps(ipv6Enabled: Bool): List String =
+  discoveryAllIps(discoverTailscale(ipv6Enabled))
+
+/// Register a live QUIC listener so `welcome`, `control "info"`, and `/api/node/info` can
+/// advertise authenticated Tailscale direct endpoints.
+pub def registerTailscaleQuicEndpoint(
+  dataDir: String,
+  bootId: String,
+  port: Int,
+  fp: String,
+  ipv6: Bool,
+  enabled: Bool
+): Void = {
+  let ep = TailscaleQuicEndpoint {
+    dataDir: dataDir,
+    bootId: bootId,
+    port: port,
+    fp: fp,
+    ipv6: ipv6,
+    enabled: enabled,
+  };
+  let old = mvarTake(quicEndpointRegistry);
+  let cleaned = filter(old, (e: TailscaleQuicEndpoint) -> e.bootId != bootId && (dataDir == "" || e.dataDir != dataDir));
+  mvarPut(quicEndpointRegistry, Cons(ep, cleaned))
+}
+
+pub def unregisterTailscaleQuicEndpoint(bootId: String): Void = {
+  let old = mvarTake(quicEndpointRegistry);
+  mvarPut(quicEndpointRegistry, filter(old, (e: TailscaleQuicEndpoint) -> e.bootId != bootId))
+}
+
+pub def lookupTailscaleQuicByBoot(bootId: String): Option TailscaleQuicEndpoint =
+  findMap(mvarRead(quicEndpointRegistry), (e: TailscaleQuicEndpoint) ->
+    if (e.bootId == bootId) Some(e) else None)
+
+pub def lookupTailscaleQuicByDataDir(dataDir: String): Option TailscaleQuicEndpoint =
+  findMap(mvarRead(quicEndpointRegistry), (e: TailscaleQuicEndpoint) ->
+    if (dataDir != "" && e.dataDir == dataDir) Some(e) else None)
+
+/// Build optional node-signed `welcome` fields advertising Tailscale direct QUIC hints
+/// (`ts_ips`, `ts_dns`, `ts_port`, `ts_fp`). Empty list when Tailscale is disabled or inactive.
+pub def tailscaleWelcomeFieldsForBoot(bootId: String): List (String, Value) =
+  match lookupTailscaleQuicByBoot(bootId) {
+    None -> Nil,
+    Some(ep) ->
+      if (!ep.enabled || !isTailscalePortValid(ep.port) || ep.fp == "") Nil
+      else {
+        let d = discoverTailscale(ep.ipv6);
+        let ips = discoveryAllIps(d);
+        if (ips == Nil && d.magicDns == "") Nil
+        else {
+          let f0 = [("ts_port", VInt(ep.port)), ("ts_fp", VStr(ep.fp))];
+          let f1 = if (d.magicDns != "") Cons(("ts_dns", VStr(d.magicDns)), f0) else f0;
+          if (ips != Nil) Cons(("ts_ips", VArr(map(ips, VStr))), f1) else f1
+        }
+      },
+  }
+
+/// Return public Tailscale direct status `(ips, magicDns, quicPort)` for node status & pairing info.
+pub def tailscaleStatusForDataDir(dataDir: String, ipv6Enabled: Bool, tailscaleEnabled: Bool): (List String, String, Int) =
+  if (!tailscaleEnabled) (Nil, "", 0)
+  else {
+    let epOpt = lookupTailscaleQuicByDataDir(dataDir);
+    let effIpv6 = match epOpt { Some(ep) -> ep.ipv6, None -> ipv6Enabled };
+    let port = match epOpt { Some(ep) if (isTailscalePortValid(ep.port)) -> ep.port, _ -> 0 };
+    let d = discoverTailscale(effIpv6);
+    (discoveryAllIps(d), d.magicDns, port)
+  }
+
+/// Format Tailscale IPs for concise `[remote.quic]` diagnostics logging.
+pub def formatTailscaleIpsLog(ips: List String): String = match ips {
+  Nil -> "none",
+  _ -> {
+    let out = cell "";
+    for ip in ips {
+      let item = if (strContains(ip, ":")) "[" + ip + "]" else ip;
+      out <- if (@out == "") item else @out + "," + item
+    };
+    @out
+  },
+}

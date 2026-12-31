@@ -1,0 +1,316 @@
+/// Tailscale direct-connect unit & end-to-end backend tests (`tests/tailscale_direct_test.sdr`).
+/// Covers:
+/// 1. `loom_apple.candidates` Tailscale IPv4/IPv6/MagicDNS validation, `isLanOnlyIp` separation,
+///    candidate priority ordering, deduplication, and `welcome` hint parsing.
+/// 2. `remote.tailscale` CLI JSON parsing (`Running` / `Stopped` / `NeedsLogin` / malformed),
+///    interface+CLI merging, silent fallback when uninstalled/stopped, and `loomd` registry.
+/// 3. End-to-end `remote.quic.listen` + `quic.offer` + `remote.session.control` (`welcome`) +
+///    `invitationWithFallbackAndTailscale` QR backward compatibility + direct QUIC `/api/health`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
+use std.conc.{atomicNew, atomicStore, mvarNew}
+use std.control.{any, len}
+use std.str.{intToStr, strContains, strStartsWith}
+use sys.fs.{mkdirAll, removeDirAll}
+use sys.time.{monotonicMs, monotonicNanos}
+use crypto_box.{randomBytes}
+use json_sdr.{parse as jsonParse}
+use net_sdr.udp.{udpBind, udpClose, udpLocalPort, udpPrimaryIpv4}
+use net_sdr.quic.{quicConnect, quicConnClose}
+use loom_wire.{valField, valInt, valStr, valStrList}
+use loom_wire.node_protocol.{canonical}
+use loom_apple.candidates.{
+  Candidate, TailscaleDirectHint, candidate, endpoints,
+  isLanOnlyIp, isTailscaleIp, isTailscaleIpv4, isTailscaleIpv6,
+  localCandidatesWithTailscale, normalizeTailscaleMagicDns, parseTailscaleHintFromWelcome,
+}
+use loom_apple.pair.{Intro, Profile, parseInvite}
+use loom_apple.signal.{prepareOfferMessage, answerMessageFor}
+use loom_apple.session.{close as closeAppleLink, resumeDirect}
+use remote.identity.*
+use remote.devices.{Device, loadAccess, register}
+use remote.pair.{invitationWithFallbackAndTailscale, newTicket}
+use remote.session.{Context, authenticate, control, newSession, arm}
+use remote.quic.{
+  listen as quicListen, listenerPort, listenerFingerprint, offer as quicOffer, stopListener,
+}
+use remote.tailscale.{
+  TailscaleDiscovery, TsCliRunning, TsCliStopped, TsCliUnavailable,
+  discoverTailscale, discoveryAllIps, mergeTailscaleDiscoveries, parseTailscaleStatusJson,
+  probeTailscaleCliStatus, setTailscaleDiscoveryOverrideForTest, tailscaleStatusForDataDir,
+  tailscaleWelcomeFieldsForBoot,
+}
+use types.{RemoteConfig}
+use webui.static.{newWebState}
+
+def unwrap(r: Result a String): a = match r {
+  Ok(v) -> v,
+  Err(e) -> panic("tailscale_direct_test unexpected Err: " + e),
+}
+
+def testCandidateClassificationAndOrdering(): Void = {
+  // 1. Tailscale IPv4 & IPv6 predicates + LAN separation
+  assert(isTailscaleIpv4("100.64.0.1"));
+  assert(isTailscaleIpv4("100.94.95.38"));
+  assert(isTailscaleIpv4("100.127.255.254"));
+  assert(!isTailscaleIpv4("100.64.0.0"));
+  assert(!isTailscaleIpv4("100.100.100.100"));
+  assert(!isTailscaleIpv4("100.127.255.255"));
+  assert(!isTailscaleIpv4("100.63.255.255"));
+  assert(!isTailscaleIpv4("192.168.2.144"));
+
+  assert(isTailscaleIpv6("fd7a:115c:a1e0::1"));
+  assert(isTailscaleIpv6("fd7a:115c:a1e0:ab12:4843:cd96:625e:5f26"));
+  assert(!isTailscaleIpv6("fd7a:115c:a1e0::"));
+  assert(!isTailscaleIpv6("fd7a:115c:a1e0::53"));
+  assert(!isTailscaleIpv6("fd52::1"));
+  assert(!isTailscaleIpv6("2001:db8::1"));
+
+  assert(isTailscaleIp("100.94.95.38") && isTailscaleIp("fd7a:115c:a1e0::1"));
+  assert(!isTailscaleIp("192.168.2.144") && !isTailscaleIp("fd52::1"));
+
+  // Crucial: Tailscale IPv6 (`fd7a:115c:a1e0::/48`) must NOT be treated as LAN-only!
+  assert(!isLanOnlyIp("100.94.95.38"));
+  assert(!isLanOnlyIp("fd7a:115c:a1e0::1"));
+  assert(isLanOnlyIp("fd52::1"));
+  assert(isLanOnlyIp("192.168.2.144"));
+
+  // 2. candidate() rejects Tailscale MagicDNS stubs and assigns verified priority delays
+  assert(match candidate("host", "100.100.100.100", 41641) { Err(_) -> true, Ok(_) -> false });
+  assert(match candidate("host", "fd7a:115c:a1e0::53", 41641) { Err(_) -> true, Ok(_) -> false });
+  let cLan = unwrap(candidate("host", "192.168.2.144", 5000));
+  let cTs4 = unwrap(candidate("host", "100.94.95.38", 5000));
+  let cTs6 = unwrap(candidate("host", "fd7a:115c:a1e0::42", 5000));
+  let cPub4 = unwrap(candidate("host", "36.101.79.56", 5000));
+  let cV6 = unwrap(candidate("host", "240e:314::1", 5000));
+  let cSrflx = unwrap(candidate("srflx", "198.51.100.10", 5000));
+  assert(cLan.delay == 0 && cTs4.delay == 10 && cTs6.delay == 20 && cPub4.delay == 50 && cV6.delay == 250 && cSrflx.delay == 600);
+
+  // 3. endpoints() orders LAN < TsV4 < TsV6 < PubV4 < GlobalV6 < Srflx and deduplicates
+  let raw = VObj([("candidates", VArr([
+    VObj([("kind", VStr("srflx")), ("ip", VStr("198.51.100.10")), ("port", VInt(5000))]),
+    VObj([("kind", VStr("host")), ("ip", VStr("240e:314::1")), ("port", VInt(5000))]),
+    VObj([("kind", VStr("host")), ("ip", VStr("fd7a:115c:a1e0::42")), ("port", VInt(5000))]),
+    VObj([("kind", VStr("host")), ("ip", VStr("100.94.95.38")), ("port", VInt(5000))]),
+    VObj([("kind", VStr("host")), ("ip", VStr("100.94.95.38")), ("port", VInt(5000))]),
+    VObj([("kind", VStr("host")), ("ip", VStr("36.101.79.56")), ("port", VInt(5000))]),
+    VObj([("kind", VStr("host")), ("ip", VStr("192.168.2.144")), ("port", VInt(5000))]),
+  ]))]);
+  let ordered = unwrap(endpoints(raw));
+  assert(len(ordered) == 6);
+  match ordered {
+    Cons(e0, Cons(e1, Cons(e2, Cons(e3, Cons(e4, Cons(e5, Nil)))))) -> {
+      assert(e0.ip == "192.168.2.144");
+      assert(e1.ip == "100.94.95.38");
+      assert(e2.ip == "fd7a:115c:a1e0::42");
+      assert(e3.ip == "36.101.79.56");
+      assert(e4.ip == "240e:314::1");
+      assert(e5.ip == "198.51.100.10")
+    },
+    _ -> panic("expected 6 ordered candidates"),
+  };
+
+  // 4. MagicDNS normalization & validation
+  assert(normalizeTailscaleMagicDns("  MacBook-Air.Tail1234.ts.net. ") == "macbook-air.tail1234.ts.net");
+  assert(normalizeTailscaleMagicDns("evil.example.com") == "");
+  assert(normalizeTailscaleMagicDns(".ts.net") == "");
+  assert(normalizeTailscaleMagicDns("bad host.ts.net") == "");
+
+  // 5. localCandidatesWithTailscale respects ipv6 flag and filters non-Tailscale / stub IPs
+  let s = unwrap(udpBind("0.0.0.0", 0));
+  let v4Only = localCandidatesWithTailscale(s, Nil, false, [
+    "100.94.95.38", "100.100.100.100", "fd7a:115c:a1e0::9", "8.8.8.8",
+  ]);
+  let p4Only = unwrap(endpoints(VObj([("candidates", v4Only)])));
+  assert(any(p4Only, (c: Candidate) -> c.ip == "100.94.95.38"));
+  assert(!any(p4Only, (c: Candidate) -> c.ip == "fd7a:115c:a1e0::9"));
+  assert(!any(p4Only, (c: Candidate) -> c.ip == "100.100.100.100"));
+  assert(!any(p4Only, (c: Candidate) -> c.ip == "8.8.8.8"));
+
+  let withV6 = localCandidatesWithTailscale(s, Nil, true, [
+    "100.94.95.38", "fd7a:115c:a1e0::9", "fd7a:115c:a1e0::53",
+  ]);
+  let pWithV6 = unwrap(endpoints(VObj([("candidates", withV6)])));
+  assert(any(pWithV6, (c: Candidate) -> c.ip == "100.94.95.38"));
+  assert(any(pWithV6, (c: Candidate) -> c.ip == "fd7a:115c:a1e0::9"));
+  assert(!any(pWithV6, (c: Candidate) -> c.ip == "fd7a:115c:a1e0::53"));
+  udpClose(s)
+}
+
+def testTailscaleStatusParsingAndMerge(): Void = {
+  let runningJson = "{\"BackendState\":\"Running\",\"TailscaleIPs\":[\"100.94.95.38\",\"fd7a:115c:a1e0::ab12\",\"100.100.100.100\",\"192.168.1.5\"],\"Self\":{\"DNSName\":\"MacBook-Air.tail12ab.ts.net.\",\"TailscaleIPs\":[\"100.94.95.38\"]}}";
+  match parseTailscaleStatusJson(runningJson, true) {
+    TsCliRunning(d) -> {
+      assert(d.ipv4s == ["100.94.95.38"]);
+      assert(d.ipv6s == ["fd7a:115c:a1e0::ab12"]);
+      assert(d.magicDns == "macbook-air.tail12ab.ts.net")
+    },
+    _ -> panic("expected TsCliRunning"),
+  };
+  match parseTailscaleStatusJson(runningJson, false) {
+    TsCliRunning(d) -> {
+      assert(d.ipv4s == ["100.94.95.38"]);
+      assert(d.ipv6s == Nil);
+      assert(d.magicDns == "macbook-air.tail12ab.ts.net")
+    },
+    _ -> panic("expected TsCliRunning ipv4-only"),
+  };
+  assert(parseTailscaleStatusJson("{\"BackendState\":\"Stopped\"}", true) == TsCliStopped);
+  assert(parseTailscaleStatusJson("{\"BackendState\":\"NeedsLogin\"}", true) == TsCliStopped);
+  assert(parseTailscaleStatusJson("{not json", true) == TsCliUnavailable);
+
+  // Stopped CLI must suppress stale interface addresses; Unavailable CLI keeps interface addresses.
+  let mergedStopped = mergeTailscaleDiscoveries(["100.64.1.1"], ["fd7a:115c:a1e0::1"], TsCliStopped, true);
+  assert(mergedStopped.ipv4s == Nil && mergedStopped.ipv6s == Nil && mergedStopped.magicDns == "");
+
+  let mergedUnavail = mergeTailscaleDiscoveries(["100.64.1.1"], ["fd7a:115c:a1e0::1"], TsCliUnavailable, true);
+  assert(mergedUnavail.ipv4s == ["100.64.1.1"] && mergedUnavail.ipv6s == ["fd7a:115c:a1e0::1"] && mergedUnavail.magicDns == "");
+
+  // Live host CLI probe must never crash/error regardless of whether Tailscale is installed or stopped
+  let _ = probeTailscaleCliStatus(true, 250);
+  ()
+}
+
+def testDaemonTailscaleSyncEndToEnd(): Void = {
+  let dir = "/tmp/loom_ts_direct_test_" + intToStr(monotonicNanos());
+  let _ = unwrap(mkdirAll(dir));
+  let root = unwrap(openIdentity(dir, true));
+  let acl = unwrap(loadAccess(dir));
+  let devKey = unwrap(identity(unwrap(randomBytes(64))));
+  let dev = Device {
+    id: keyId("ld1_", unwrap(decode(devKey.ed, 32))),
+    ed: devKey.ed,
+    box: devKey.box,
+    label: "Tailscale iPhone",
+    epoch: 1,
+    created: seconds(),
+    lastSeen: 0,
+    revoked: 0,
+  };
+  let _ = unwrap(register(acl, dev));
+
+  setTailscaleDiscoveryOverrideForTest(Some(TailscaleDiscovery {
+    ipv4s: ["100.94.95.38"],
+    ipv6s: ["fd7a:115c:a1e0::42"],
+    magicDns: "MacBook-Air.tail12ab.ts.net.",
+  }));
+
+  let ctx = Context {
+    root: root,
+    access: acl,
+    boot: unwrap(nonce()),
+    stopped: atomicNew(0),
+    url: "wss://offline-signal.invalid/v1/ws",
+    directUrl: "",
+    fallbackUrl: "",
+    relayUrls: mvarNew(Nil),
+    tickets: mvarNew(Nil),
+  };
+  let web = newWebState(dir, false);
+  let cfg = RemoteConfig {
+    quic: true,
+    ipv6: true,
+    mdns: false,
+    tailscale: true,
+    tls: None,
+    enabled: true,
+    signalUrl: "wss://offline-signal.invalid/v1/ws",
+    fallbackUrl: "",
+    relayEnabled: true,
+    relayUrl: "",
+    relayUrls: Nil,
+    relaySecret: "",
+    relayMaxTransferBytes: 5242880,
+    allowedWebOrigins: Nil,
+    stunUrls: Nil,
+    maxPeers: 4,
+  };
+
+  let listener = unwrap(quicListen(ctx, web, cfg));
+  let qPort = listenerPort(listener);
+  let qFp = listenerFingerprint(listener);
+  assert(qPort > 0 && qPort <= 65535);
+
+  // 1. Node status & welcome fields advertise Tailscale IPs, MagicDNS, QUIC port & cert fp
+  let (stIps, stDns, stPort) = tailscaleStatusForDataDir(dir, true, true);
+  assert(stIps == ["100.94.95.38", "fd7a:115c:a1e0::42"]);
+  assert(stDns == "macbook-air.tail12ab.ts.net");
+  assert(stPort == qPort);
+
+  let wFields = tailscaleWelcomeFieldsForBoot(ctx.boot);
+  let wParsed = parseTailscaleHintFromWelcome(VObj(wFields));
+  match wParsed {
+    Some(h) -> {
+      assert(h.ips == ["100.94.95.38", "fd7a:115c:a1e0::42"]);
+      assert(h.dns == "macbook-air.tail12ab.ts.net");
+      assert(h.port == qPort);
+      assert(h.fp == qFp)
+    },
+    None -> panic("expected valid TailscaleDirectHint from welcome fields"),
+  };
+
+  // 2. Signaling `quic.offer` includes Tailscale IPv4 & IPv6 candidates in encrypted answer
+  let appleProfile = Profile {
+    url: ctx.url,
+    node: root.id,
+    ed: root.ed,
+    box: root.box,
+    pqEk: root.pqEk,
+    device: Identity { ..devKey, id: dev.id },
+    epoch: 1,
+    stuns: Nil,
+  };
+  let intro = Intro { profile: appleProfile, prev: "", challenge: "" };
+  let sid = unwrap(nonce());
+  let ch = unwrap(nonce());
+  let prep = unwrap(prepareOfferMessage(intro, sid, ch, VArr(Nil)));
+  let attempt = unwrap(authenticate(ctx, None, prep.envelope));
+  let ansVal = unwrap(quicOffer(listener, attempt));
+  let negotiated = unwrap(answerMessageFor(intro, prep, ch, ansVal));
+  assert(any(negotiated.targets, (c: Candidate) -> c.ip == "100.94.95.38" && c.port == qPort && c.delay == 10));
+  assert(any(negotiated.targets, (c: Candidate) -> c.ip == "fd7a:115c:a1e0::42" && c.port == qPort && c.delay == 20));
+
+  // 3. Pairing invitation stays 100% QR backward-compatible while exposing outer tailscale metadata
+  let ticket = unwrap(newTicket(ctx.url));
+  let invVal = unwrap(invitationWithFallbackAndTailscale(ticket, root, "", stIps, stDns));
+  let uri = valStr(invVal, "uri", "");
+  assert(strStartsWith(uri, "loom://pair/v1#"));
+  let parsedInv = unwrap(parseInvite(uri));
+  assert(parsedInv.url == ctx.url);
+  assert(valStrList(invVal, "tailscale_ips") == ["100.94.95.38", "fd7a:115c:a1e0::42"]);
+  assert(valStr(invVal, "tailscale_dns", "") == "macbook-air.tail12ab.ts.net");
+
+  // 4. Full zero-signal direct QUIC handshake against live listener delivers TailscaleDirectHint in `welcome`!
+  let localIp = udpPrimaryIpv4();
+  if (localIp != "" && localIp != "127.0.0.1") {
+    let localCand = unwrap(candidate("host", localIp, qPort));
+    let link = unwrap(resumeDirect(appleProfile, localCand, qFp));
+    match link.tailscaleHint {
+      Some(h) -> {
+        assert(h.ips == ["100.94.95.38", "fd7a:115c:a1e0::42"]);
+        assert(h.dns == "macbook-air.tail12ab.ts.net");
+        assert(h.port == qPort);
+        assert(h.fp == qFp)
+      },
+      None -> panic("expected Link.tailscaleHint populated from signed welcome"),
+    };
+    closeAppleLink(link)
+  };
+
+  // 5. Clean teardown unregisters endpoint and clears test override
+  atomicStore(ctx.stopped, 1);
+  stopListener(listener);
+  assert(len(tailscaleWelcomeFieldsForBoot(ctx.boot)) == 0);
+  setTailscaleDiscoveryOverrideForTest(None);
+  let _ = removeDirAll(dir);
+  ()
+}
+
+pub def main(): Void = {
+  testCandidateClassificationAndOrdering();
+  testTailscaleStatusParsingAndMerge();
+  testDaemonTailscaleSyncEndToEnd();
+  printLn("tailscale_direct_test: all assertions passed")
+}

@@ -3,12 +3,22 @@
 use std.codec.*
 use std.list.{listAppend, listRev}
 use std.control.{len, map, filter, any}
-use std.str.{strContains, strStartsWith}
-use std.bytes.bytesGet
+use std.str.{strContains, strEndsWith, strStartsWith, strTrim}
+use std.bytes.{Bytes, bytesGet, bytesNew, bytesPushByte, bytesToString}
+use sys.ffi.{withBytes, byteAt}
 use net.udp.{parseIpv4Quad, formatIpv4Quad, parseIpv6, formatIpv6, udpDirectHosts, udpV6Hosts, UdpSocket, udpLocalPort}
-use net.ice.parseStunHostPort
-use loom_wire.valField
+use net.ice.{normalizeSha256Fingerprint, parseStunHostPort}
+use loom_wire.{valField, valStrList}
+use loom_wire.tailscale_kernel.{
+  isTailscaleIpv4Octets, isTailscaleIpv6PrefixBytes, isTailscaleIpv6HostValid,
+  isTailscaleMagicDnsValid, isTailscalePortValid,
+  classifyCandidateKindDelay, shouldAdvertiseTailscaleIp,
+}
 use identity.{field, number, require, pairs}
+
+extern "sdr_udp_list_if_addrs" def c_cand_list_if_addrs(
+  wantFamily: Int32, outBuf: local Ptr, maxEntries: Int32
+): Int32
 
 pub data Candidate { kind: String, ip: String, port: Int, delay: Int } : Eq
 
@@ -17,108 +27,314 @@ pub data Candidate { kind: String, ip: String, port: Int, delay: Int } : Eq
 /// Domestic + global servers are combined with multi-mapping STUN collection so split-routing
 /// proxies and global peers both receive valid reflexive candidates.
 pub def defaultStunUrls(): List String = [
-    "stun:stun.chat.bilibili.com:3478",
-    "stun:stun.miwifi.com:3478",
-    "stun:stun.cloudflare.com:3478",
-    "stun:stun.l.google.com:19302",
+  "stun:stun.chat.bilibili.com:3478",
+  "stun:stun.miwifi.com:3478",
+  "stun:stun.cloudflare.com:3478",
+  "stun:stun.l.google.com:19302",
 ]
 
-/// Return `true` if `ip` is a private LAN-only address (RFC1918 IPv4 or ULA IPv6 `fc00::/7`).
+/// Return `true` if `ip` is a valid Tailscale CGNAT IPv4 host address (`100.64.0.0/10`,
+/// excluding network, broadcast, and the `100.100.100.100` MagicDNS local stub).
+pub def isTailscaleIpv4(ip: String): Bool = match parseIpv4Quad(ip) {
+  Some((a, b, c, d)) -> formatIpv4Quad(a, b, c, d) == ip && isTailscaleIpv4Octets(a, b, c, d),
+  None -> false,
+}
+
+def isTailscaleIpv6Raw(raw: Bytes): Bool = {
+  let b0 = bytesGet(raw, 0) & 255;
+  let b1 = bytesGet(raw, 1) & 255;
+  let b2 = bytesGet(raw, 2) & 255;
+  let b3 = bytesGet(raw, 3) & 255;
+  let b4 = bytesGet(raw, 4) & 255;
+  let b5 = bytesGet(raw, 5) & 255;
+  let midZero = (bytesGet(raw, 6) & 255) == 0
+    && (bytesGet(raw, 7) & 255) == 0
+    && (bytesGet(raw, 8) & 255) == 0
+    && (bytesGet(raw, 9) & 255) == 0
+    && (bytesGet(raw, 10) & 255) == 0
+    && (bytesGet(raw, 11) & 255) == 0
+    && (bytesGet(raw, 12) & 255) == 0
+    && (bytesGet(raw, 13) & 255) == 0;
+  let b14 = bytesGet(raw, 14) & 255;
+  let b15 = bytesGet(raw, 15) & 255;
+  isTailscaleIpv6HostValid(b0, b1, b2, b3, b4, b5, midZero, b14, b15)
+}
+
+/// Return `true` if `ip` is a valid Tailscale IPv6 host address (`fd7a:115c:a1e0::/48`,
+/// excluding the subnet base and `fd7a:115c:a1e0::53` MagicDNS stub).
+pub def isTailscaleIpv6(ip: String): Bool = match parseIpv6(ip) {
+  Some(raw) -> isTailscaleIpv6Raw(raw),
+  None -> false,
+}
+
+/// Return `true` if `ip` is a valid Tailscale overlay address (CGNAT IPv4 or Tailscale IPv6).
+pub def isTailscaleIp(ip: String): Bool =
+  isTailscaleIpv4(ip) || isTailscaleIpv6(ip)
+
+/// Return `true` if `ip` is a private LAN-only address (RFC1918 IPv4 or non-Tailscale ULA IPv6 `fc00::/7`).
+/// Tailscale IPv6 (`fd7a:115c:a1e0::/48`) is NOT LAN-only because it routes over Tailscale VPN on cellular too.
 pub def isLanOnlyIp(ip: String): Bool = match parseIpv4Quad(ip) {
-    Some((a, b, _, _)) ->
-        a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168),
-    None -> match parseIpv6(ip) {
-        Some(raw) -> (bytesGet(raw, 0) & 254) == 252,
-        None -> false,
-    },
+  Some((a, b, _, _)) ->
+    a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168),
+  None -> match parseIpv6(ip) {
+    Some(raw) -> ((bytesGet(raw, 0) & 254) == 252) && !isTailscaleIpv6Raw(raw),
+    None -> false,
+  },
+}
+
+/// Scan local OS network interfaces (including `utun*` / `tailscale0` / Wintun tunnel interfaces)
+/// via `sdr_udp_list_if_addrs` and return `(tailscaleIpv4s, tailscaleIpv6s)` validated by `tailscale_kernel`.
+pub def scanTailscaleInterfaceIps(ipv6Enabled: Bool): (List String, List String) = {
+  let maxEnt = 128;
+  withBytes(maxEnt * 20, (buf: local Ptr) -> {
+    let n = i32ToInt(c_cand_list_if_addrs(0i32, buf, intToI32(maxEnt)));
+    let v4 = cell Nil;
+    let v6 = cell Nil;
+    let v4Count = cell 0;
+    let v6Count = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+      let base = @i * 20;
+      let af = byteAt(buf, base) & 255;
+      let fl = byteAt(buf, base + 1) & 255;
+      let isTunnel = (fl & 4) == 0;
+      if (af == 4 && isTunnel) {
+        let a = byteAt(buf, base + 4) & 255;
+        let b = byteAt(buf, base + 5) & 255;
+        let c = byteAt(buf, base + 6) & 255;
+        let d = byteAt(buf, base + 7) & 255;
+        if (isTailscaleIpv4Octets(a, b, c, d) && shouldAdvertiseTailscaleIp(false, ipv6Enabled, @v4Count, 4)) {
+          let ip = formatIpv4Quad(a, b, c, d);
+          if (!any(@v4, (x: String) -> x == ip)) {
+            v4 <- Cons(ip, @v4);
+            v4Count <- @v4Count + 1
+          }
+        }
+      } else if (af == 6 && (fl & 2) != 0) {
+        let raw = bytesNew();
+        let k = cell 0;
+        while (@k < 16) {
+          bytesPushByte(raw, byteAt(buf, base + 4 + @k) & 255);
+          k <- @k + 1
+        };
+        if (isTailscaleIpv6Raw(raw) && shouldAdvertiseTailscaleIp(true, ipv6Enabled, @v6Count, 4)) {
+          let ip = formatIpv6(raw);
+          if (!any(@v6, (x: String) -> x == ip)) {
+            v6 <- Cons(ip, @v6);
+            v6Count <- @v6Count + 1
+          }
+        }
+      };
+      i <- @i + 1
+    };
+    (listRev(@v4), listRev(@v6))
+  })
 }
 
 pub def candidate(kind: String, ip: String, port: Int): Result Candidate String = {
-    require((kind == "host" || kind == "srflx") && port > 0 && port <= 65535 &&
-        strLen(ip) <= 45 && !strContains(ip, "%") && !strContains(ip, "["), "invalid candidate")?;
-    let (addr, delay) = match parseIpv4Quad(ip) {
-        Some((a, b, c, d)) -> {
-            require(a > 0 && a != 127 && a < 224 && !(a == 169 && b == 254) &&
-                !(a == 198 && (b == 18 || b == 19)) && formatIpv4Quad(a, b, c, d) == ip, "invalid IPv4")?;
-            (ip, if (kind == "host") 0 else 600)
-        },
-        None -> {
-            let raw = match parseIpv6(ip) { Some(v) -> Ok(v), None -> Err("invalid IPv6") }?;
-            let first = bytesGet(raw, 0);
-            let ula = (first & 254) == 252;
-            require((ula && kind == "host") || (first & 224) == 32, "invalid IPv6 scope")?;
-            (formatIpv6(raw), if (ula) 0 else 250)
-        },
-    };
-    Ok(Candidate { kind: kind, ip: addr, port: port, delay: delay })
+  require((kind == "host" || kind == "srflx") && isTailscalePortValid(port) &&
+    strLen(ip) <= 45 && !strContains(ip, "%") && !strContains(ip, "["), "invalid candidate")?;
+  let isHost = kind == "host";
+  let (addr, delay) = match parseIpv4Quad(ip) {
+    Some((a, b, c, d)) -> {
+      require(a > 0 && a != 127 && a < 224 && !(a == 169 && b == 254) &&
+        !(a == 198 && (b == 18 || b == 19)) &&
+        !(a == 100 && b == 100 && c == 100 && d == 100) &&
+        formatIpv4Quad(a, b, c, d) == ip, "invalid IPv4")?;
+      let isTs4 = isTailscaleIpv4Octets(a, b, c, d);
+      let isLan = a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+      (ip, classifyCandidateKindDelay(isHost, isTs4, false, isLan, false))
+    },
+    None -> {
+      let raw = match parseIpv6(ip) { Some(v) -> Ok(v), None -> Err("invalid IPv6") }?;
+      let first = bytesGet(raw, 0);
+      let ula = (first & 254) == 252;
+      let globalV6 = (first & 224) == 32;
+      let isTs6 = isTailscaleIpv6Raw(raw);
+      let isTsPrefix = isTailscaleIpv6PrefixBytes(
+        bytesGet(raw, 0) & 255,
+        bytesGet(raw, 1) & 255,
+        bytesGet(raw, 2) & 255,
+        bytesGet(raw, 3) & 255,
+        bytesGet(raw, 4) & 255,
+        bytesGet(raw, 5) & 255
+      );
+      require((!isTsPrefix || isTs6) && ((ula && isHost) || globalV6), "invalid IPv6 scope")?;
+      let isLan = ula && !isTs6;
+      (formatIpv6(raw), classifyCandidateKindDelay(isHost, false, isTs6, isLan, globalV6))
+    },
+  };
+  Ok(Candidate { kind: kind, ip: addr, port: port, delay: delay })
 }
 pub def endpoints(v: Value): Result (List Candidate) String = {
-    let raw = match valField(v, "candidates") { Some(VArr(items)) -> Ok(items), _ -> Err("missing candidates") }?;
-    require(len(raw) <= 16, "candidate limit")?;
-    let xs = cell Nil;
-    for item in raw {
-        require(len(pairs(item)) == 3, "invalid candidate fields")?;
-        let c = candidate(field(item, "kind"), field(item, "ip"), number(item, "port"))?;
-        if (!any(@xs, (x: Candidate) -> x.ip == c.ip && x.port == c.port)) xs <- Cons(c, @xs)
-    };
-    let group = delay -> filter(listRev(@xs), (x: Candidate) -> x.delay == delay);
-    Ok(listAppend(group(0), listAppend(group(250), group(600))))
+  let raw = match valField(v, "candidates") { Some(VArr(items)) -> Ok(items), _ -> Err("missing candidates") }?;
+  require(len(raw) <= 16, "candidate limit")?;
+  let xs = cell Nil;
+  for item in raw {
+    require(len(pairs(item)) == 3, "invalid candidate fields")?;
+    let c = candidate(field(item, "kind"), field(item, "ip"), number(item, "port"))?;
+    if (!any(@xs, (x: Candidate) -> x.ip == c.ip && x.port == c.port)) xs <- Cons(c, @xs)
+  };
+  let ordered = listRev(@xs);
+  let group = delay -> filter(ordered, (x: Candidate) -> x.delay == delay);
+  Ok(listAppend(
+    group(0),
+    listAppend(
+      group(10),
+      listAppend(
+        group(20),
+        listAppend(group(50), listAppend(group(250), group(600)))
+      )
+    )
+  ))
 }
-pub def localCandidatesMulti(sock: UdpSocket, mapped: List (String, Int), ipv6: Bool): Value = {
-    let items = cell Nil;
-    let seen: Cell (List (String, Int)) = cell Nil;
-    let count = cell 0;
-    let add = (kind, ip, port) -> if (@count < 16) {
+pub def localCandidatesWithTailscale(
+  sock: UdpSocket,
+  mapped: List (String, Int),
+  ipv6: Bool,
+  tailscaleIps: List String
+): Value = {
+  let items = cell Nil;
+  let seen: Cell (List (String, Int)) = cell Nil;
+  let count = cell 0;
+  let add = (kind, ip, port) -> if (@count < 16) {
+    match candidate(kind, ip, port) {
+      Ok(c) if ((ipv6 || !strContains(c.ip, ":")) && !any(@seen, ((sip, sp)) -> sip == c.ip && sp == c.port)) -> {
+        seen <- Cons((c.ip, c.port), @seen);
+        items <- Cons(VObj([
+          ("kind", VStr(c.kind)), ("ip", VStr(c.ip)), ("port", VInt(c.port))]), @items);
+        count <- @count + 1
+      },
+      _ -> (),
+    }
+  };
+  let lport = udpLocalPort(sock);
+  for ip in udpDirectHosts(sock) { add("host", ip, lport) };
+  for tsIp in tailscaleIps {
+    let isV6 = strContains(tsIp, ":");
+    if (isTailscaleIp(tsIp) && shouldAdvertiseTailscaleIp(isV6, ipv6, @count, 16)) {
+      add("host", tsIp, lport)
+    }
+  };
+  for (ip, port) in mapped { add("srflx", ip, port) };
+  VArr(listRev(@items))
+}
+pub def localCandidatesMulti(sock: UdpSocket, mapped: List (String, Int), ipv6: Bool): Value =
+  localCandidatesWithTailscale(sock, mapped, ipv6, Nil)
+pub def localCandidates(sock: UdpSocket, mapped: Option (String, Int), ipv6: Bool): Value =
+  localCandidatesMulti(sock, match mapped { Some(ep) -> [ep], None -> Nil }, ipv6)
+
+/// Gather local host, optional Tailscale tunnel host, and multi-mapping srflx candidates using
+/// separate sockets for IPv4/STUN and IPv6 so both paths keep their own punched local UDP port.
+pub def localCandidatesSplitWithTailscale(
+  sock4: UdpSocket,
+  sock6: Option UdpSocket,
+  mapped: List (String, Int),
+  tailscaleIps: List String
+): Value =
+  match sock6 {
+    None -> localCandidatesWithTailscale(sock4, mapped, true, tailscaleIps),
+    Some(s6) -> {
+      let items = cell Nil;
+      let seen: Cell (List (String, Int)) = cell Nil;
+      let count = cell 0;
+      let add = (kind, ip, port) -> if (@count < 16) {
         match candidate(kind, ip, port) {
-            Ok(c) if ((ipv6 || !strContains(c.ip, ":")) && !any(@seen, ((sip, sp)) -> sip == c.ip && sp == c.port)) -> {
-                seen <- Cons((c.ip, c.port), @seen);
-                items <- Cons(VObj([
-                    ("kind", VStr(c.kind)), ("ip", VStr(c.ip)), ("port", VInt(c.port))]), @items);
-                count <- @count + 1
+          Ok(c) if (!any(@seen, ((sip, sp)) -> sip == c.ip && sp == c.port)) -> {
+            seen <- Cons((c.ip, c.port), @seen);
+            items <- Cons(VObj([
+              ("kind", VStr(c.kind)), ("ip", VStr(c.ip)), ("port", VInt(c.port))]), @items);
+            count <- @count + 1
+          },
+          _ -> (),
+        }
+      };
+      let p4 = udpLocalPort(sock4);
+      for ip in udpDirectHosts(sock4) {
+        if (!strContains(ip, ":")) add("host", ip, p4)
+      };
+      let p6 = udpLocalPort(s6);
+      for ip in udpV6Hosts(s6) { add("host", ip, p6) };
+      for tsIp in tailscaleIps {
+        let isV6 = strContains(tsIp, ":");
+        if (isTailscaleIp(tsIp) && shouldAdvertiseTailscaleIp(isV6, true, @count, 16)) {
+          add("host", tsIp, if (isV6) p6 else p4)
+        }
+      };
+      for (ip, port) in mapped { add("srflx", ip, port) };
+      VArr(listRev(@items))
+    },
+  }
+pub def localCandidatesSplitMulti(sock4: UdpSocket, sock6: Option UdpSocket, mapped: List (String, Int)): Value =
+  localCandidatesSplitWithTailscale(sock4, sock6, mapped, Nil)
+pub def localCandidatesSplit(sock4: UdpSocket, sock6: Option UdpSocket, mapped: Option (String, Int)): Value =
+  localCandidatesSplitMulti(sock4, sock6, match mapped { Some(ep) -> [ep], None -> Nil })
+pub def validStun(s: String): Bool = strStartsWith(s, "stun:") && strLen(s) <= 255 &&
+  !strContains(s, "/") && !strContains(s, "@") && !strContains(s, "%") &&
+  match parseStunHostPort(s) { Some(_) -> true, None -> false }
+
+/// Normalize (trim, lowercase, strip single trailing `.`) and strictly validate a Tailscale
+/// MagicDNS hostname (`*.ts.net`) using the verified kernel. Returns `""` if invalid.
+pub def normalizeTailscaleMagicDns(raw: String): String = {
+  let t = strTrim(raw);
+  let n0 = strLen(t);
+  let stripped = if (n0 > 1 && strEndsWith(t, ".")) strSlice(t, 0, n0 - 1) else t;
+  let n = strLen(stripped);
+  if (n < 8 || n > 253) ""
+  else {
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+      let b = strByteAt(stripped, @i) & 255;
+      bytesPushByte(out, if (b >= 65 && b <= 90) b + 32 else b);
+      i <- @i + 1
+    };
+    let norm = bytesToString(out);
+    if (isTailscaleMagicDnsValid(norm)) norm else ""
+  }
+}
+
+/// Authenticated Tailscale direct QUIC endpoint hint advertised in a node-signed `welcome` message.
+pub data TailscaleDirectHint {
+  ips: List String,
+  dns: String,
+  port: Int,
+  fp: String,
+} : Eq
+
+/// Extract and validate optional Tailscale direct QUIC hints (`ts_ips`, `ts_dns`, `ts_port`, `ts_fp`)
+/// from a node-signed `welcome` record. Returns `None` if absent or malformed.
+pub def parseTailscaleHintFromWelcome(w: Value): Option TailscaleDirectHint = {
+  let port = number(w, "ts_port");
+  let rawFp = field(w, "ts_fp");
+  if (!isTailscalePortValid(port) || rawFp == "") None
+  else match normalizeSha256Fingerprint(rawFp) {
+    None -> None,
+    Some(normFp) -> {
+      let validIps = cell Nil;
+      let count = cell 0;
+      for rawIp in valStrList(w, "ts_ips") {
+        let ip = strTrim(rawIp);
+        let isV6 = strContains(ip, ":");
+        if (isTailscaleIp(ip) && shouldAdvertiseTailscaleIp(isV6, true, @count, 8)) {
+          match candidate("host", ip, port) {
+            Ok(c) if (!any(@validIps, (x: String) -> x == c.ip)) -> {
+              validIps <- Cons(c.ip, @validIps);
+              count <- @count + 1
             },
             _ -> (),
+          }
         }
-    };
-    let lport = udpLocalPort(sock);
-    for ip in udpDirectHosts(sock) { add("host", ip, lport) };
-    for (ip, port) in mapped { add("srflx", ip, port) };
-    VArr(listRev(@items))
+      };
+      let dns = normalizeTailscaleMagicDns(field(w, "ts_dns"));
+      let ips = listRev(@validIps);
+      if (ips == Nil && dns == "") None
+      else Some(TailscaleDirectHint {
+        ips: ips,
+        dns: dns,
+        port: port,
+        fp: normFp,
+      })
+    },
+  }
 }
-pub def localCandidates(sock: UdpSocket, mapped: Option (String, Int), ipv6: Bool): Value =
-    localCandidatesMulti(sock, match mapped { Some(ep) -> [ep], None -> Nil }, ipv6)
-
-/// Gather local host and multi-mapping srflx candidates using separate sockets for IPv4/STUN and IPv6
-/// so both paths keep their own punched local UDP port during concurrent QUIC dialing.
-pub def localCandidatesSplitMulti(sock4: UdpSocket, sock6: Option UdpSocket, mapped: List (String, Int)): Value =
-    match sock6 {
-        None -> localCandidatesMulti(sock4, mapped, true),
-        Some(s6) -> {
-            let items = cell Nil;
-            let seen: Cell (List (String, Int)) = cell Nil;
-            let count = cell 0;
-            let add = (kind, ip, port) -> if (@count < 16) {
-                match candidate(kind, ip, port) {
-                    Ok(c) if (!any(@seen, ((sip, sp)) -> sip == c.ip && sp == c.port)) -> {
-                        seen <- Cons((c.ip, c.port), @seen);
-                        items <- Cons(VObj([
-                            ("kind", VStr(c.kind)), ("ip", VStr(c.ip)), ("port", VInt(c.port))]), @items);
-                        count <- @count + 1
-                    },
-                    _ -> (),
-                }
-            };
-            let p4 = udpLocalPort(sock4);
-            for ip in udpDirectHosts(sock4) {
-                if (!strContains(ip, ":")) add("host", ip, p4)
-            };
-            let p6 = udpLocalPort(s6);
-            for ip in udpV6Hosts(s6) { add("host", ip, p6) };
-            for (ip, port) in mapped { add("srflx", ip, port) };
-            VArr(listRev(@items))
-        },
-    }
-pub def localCandidatesSplit(sock4: UdpSocket, sock6: Option UdpSocket, mapped: Option (String, Int)): Value =
-    localCandidatesSplitMulti(sock4, sock6, match mapped { Some(ep) -> [ep], None -> Nil })
-pub def validStun(s: String): Bool = strStartsWith(s, "stun:") && strLen(s) <= 255 &&
-    !strContains(s, "/") && !strContains(s, "@") && !strContains(s, "%") &&
-    match parseStunHostPort(s) { Some(_) -> true, None -> false }
