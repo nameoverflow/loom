@@ -88,9 +88,17 @@ fi
 rm -rf "${OUT_APP}.dSYM"
 xcrun dsymutil "$BIN_PATH" -o "${OUT_APP}.dSYM" 2>/dev/null || true
 RAW_BIN_BYTES="$(stat -f%z "$BIN_PATH")"
-xcrun strip "$BIN_PATH"
+# CRITICAL: use `strip -x` (local symbols only) to preserve global `carafe_*` exports for `dlsym`
+xcrun strip -x "$BIN_PATH"
 STRIPPED_BIN_BYTES="$(stat -f%z "$BIN_PATH")"
 echo "==> Stripped macOS Release executable: ${RAW_BIN_BYTES} -> ${STRIPPED_BIN_BYTES} bytes (dSYM at ${OUT_APP}.dSYM)"
+MAC_EXPORTS="$(xcrun dyld_info -exports "$BIN_PATH" 2>/dev/null || true)"
+for req_sym in _carafe_init _carafe_step_frame; do
+  if ! grep -Fq "$req_sym" <<< "$MAC_EXPORTS"; then
+    echo "ERROR: Required Carafe callback symbol '$req_sym' missing from macOS Mach-O export trie!" >&2
+    exit 1
+  fi
+done
 
 ICON_SRC="$IOS_DIR/Assets.xcassets/AppIcon.appiconset/AppIcon-Default.png"
 if [[ -f "$ICON_SRC" ]]; then

@@ -505,7 +505,11 @@ assert ent.get("com.apple.developer.team-identifier") == team_id, "team-identifi
 assert ent.get("get-task-allow") is False, "get-task-allow must be false"
 assert ent.get("keychain-access-groups") == [expected_aid], "keychain-access-groups mismatch"
 
-print(f"    OK {bid} v{info['CFBundleShortVersionString']} (build {info['CFBundleVersion']}), Assets.car=OK, Privacy=OK, Entitlements=OK")
+exports_out = subprocess.check_output(["xcrun", "dyld_info", "-exports", os.path.join(app_path, "Loom")], text=True)
+for req_sym in ("_carafe_init", "_carafe_step_frame", "_carafe_on_lifecycle", "_carafe_on_open_url"):
+    assert req_sym in exports_out, f"Missing required dynamic export {req_sym} in Loom Mach-O (strip -x broken?)"
+
+print(f"    OK {bid} v{info['CFBundleShortVersionString']} (build {info['CFBundleVersion']}), Assets.car=OK, Privacy=OK, Entitlements=OK, Exports=OK")
 PY
 
 # 9. Package .ipa (and preserve matching dSYM bundle alongside IPA for crash symbolication)

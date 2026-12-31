@@ -40,16 +40,40 @@ fi
 mkdir -p "$(dirname "$OUT_APP")"
 rm -rf "$OUT_APP"
 
+echo "==> Verifying iOS Sidra runtime reports hostOs() == \"ios\"..."
+IOS_RT_LIB="${SIDRA_HOME:-$HOME/.sidra}/lib/libsidra_runtime_ios.a"
+if [[ -f "$IOS_RT_LIB" ]]; then
+  RT_PROBE_OBJ="$(mktemp "${TMPDIR:-/tmp}/loom_ios_sdr_pal.XXXXXX.o")"
+  ar p "$IOS_RT_LIB" ios_sdr_pal.o > "$RT_PROBE_OBJ"
+  IOS_RT_HOST_OS="$(DEVELOPER_DIR="$DEV_DIR" xcrun otool -v -s __TEXT __cstring "$RT_PROBE_OBJ" | awk '$2 == "ios" || $2 == "macos" {print $2}' | head -n 1 || true)"
+  rm -f "$RT_PROBE_OBJ"
+  if [[ "$IOS_RT_HOST_OS" != "ios" ]]; then
+    echo "ERROR: $IOS_RT_LIB reports sdr_sys_host_os='${IOS_RT_HOST_OS:-unknown}' (expected 'ios'). Rebuild sidra runtime-ios!" >&2
+    exit 1
+  fi
+fi
+
 echo "==> Building Loom iOS binary ($BUNDLE_ID) with Sidra..."
 (cd "$IOS_DIR" && MACOSX_DEPLOYMENT_TARGET=14.0 sidra build --target ios-app --release -o "$OUT_APP")
 
-# Preserve matching dSYM before stripping local/non-dynamic symbols from the Release executable
+# Preserve matching dSYM before stripping local/non-global symbols from the Release executable.
+# CRITICAL: use `strip -x` (local symbols only), NEVER bare `strip` — Carafe's pure-Sidra iOS host
+# resolves exported `carafe_*` callbacks at runtime via `dlsym(RTLD_DEFAULT, ...)`.
 rm -rf "${OUT_APP}.dSYM"
 DEVELOPER_DIR="$DEV_DIR" xcrun dsymutil "$OUT_APP/Loom" -o "${OUT_APP}.dSYM" 2>/dev/null || true
 RAW_BIN_BYTES="$(stat -f%z "$OUT_APP/Loom")"
-DEVELOPER_DIR="$DEV_DIR" xcrun strip "$OUT_APP/Loom"
+DEVELOPER_DIR="$DEV_DIR" xcrun strip -x "$OUT_APP/Loom"
 STRIPPED_BIN_BYTES="$(stat -f%z "$OUT_APP/Loom")"
 echo "==> Stripped Release executable: ${RAW_BIN_BYTES} -> ${STRIPPED_BIN_BYTES} bytes (dSYM preserved at ${OUT_APP}.dSYM)"
+
+EXPORT_TRIE="$(DEVELOPER_DIR="$DEV_DIR" xcrun dyld_info -exports "$OUT_APP/Loom" 2>/dev/null || true)"
+for req_sym in _carafe_init _carafe_step_frame _carafe_on_lifecycle _carafe_on_open_url; do
+  if ! grep -Fq "$req_sym" <<< "$EXPORT_TRIE"; then
+    echo "ERROR: Required Carafe callback symbol '$req_sym' missing from Mach-O export trie after strip -x!" >&2
+    exit 1
+  fi
+done
+echo "==> Verified Mach-O dynamic exports (_carafe_init, _carafe_step_frame, _carafe_on_lifecycle, _carafe_on_open_url)"
 
 if [[ -f "$IOS_DIR/PrivacyInfo.xcprivacy" ]]; then
   cp "$IOS_DIR/PrivacyInfo.xcprivacy" "$OUT_APP/PrivacyInfo.xcprivacy"
