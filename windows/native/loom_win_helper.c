@@ -638,6 +638,48 @@ int32_t loom_ios_save_image_to_photos(const char *path, uint8_t **out, int32_t *
 int32_t loom_ios_share_file(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
     (void)path; (void)title; (void)cleanup; win_set_out_str("desktop", out, len); return -1;
 }
+int32_t loom_apple_supports_quote_card(void) { return 0; }
+int32_t loom_apple_save_file_dialog(const char *path, const char *suggested_name, uint8_t **out, int32_t *len) {
+    (void)path; (void)suggested_name; win_set_out_str("unavailable", out, len); return -1;
+}
+int32_t loom_ios_copy_image_to_pasteboard(const char *path, uint8_t **out, int32_t *len) {
+    (void)path; win_set_out_str("unavailable", out, len); return -1;
+}
+int32_t loom_ios_render_quote_card_png(
+    const char *docJson, const char *brandLabel, const char *sloganLabel,
+    const char *domainLabel, const char *dateLabel,
+    int32_t cardWidth, int32_t padX, int32_t padTop, int32_t padBot,
+    int32_t footerGap, int32_t footerH, int32_t radius,
+    int32_t fontSize, int32_t lineHeight, int32_t tableFontSize, int32_t tableLineHeight, int32_t scale,
+    int32_t cardBgRgba, int32_t borderRgba, int32_t selFgRgba, int32_t selBgRgba,
+    int32_t mutedFgRgba, int32_t farMutedFgRgba,
+    int32_t fade0, int32_t fade1, int32_t fade2, int32_t fade3, int32_t fade4,
+    int32_t dividerRgba, int32_t codeBgRgba, int32_t codeFgRgba,
+    int32_t mutedCodeBgRgba, int32_t mutedCodeFgRgba,
+    int32_t tableHeaderBgRgba, int32_t tableBorderRgba, int32_t quoteBarRgba,
+    int32_t brandBgRgba, int32_t brandInnerRgba, int32_t brandFgRgba, int32_t shuttleAccentRgba,
+    int32_t metaFgRgba, int32_t dateFgRgba,
+    int32_t hlPadX, int32_t hlRadius, int32_t hlInsetY, int32_t selWeight,
+    const char *proseFontStack, int32_t proseScalePct,
+    const char *codeFontStack, int32_t codeScalePct,
+    const char *outPath, uint8_t **outErrBuf, int32_t *outErrLen
+) {
+    (void)docJson; (void)brandLabel; (void)sloganLabel; (void)domainLabel; (void)dateLabel;
+    (void)cardWidth; (void)padX; (void)padTop; (void)padBot; (void)footerGap; (void)footerH; (void)radius;
+    (void)fontSize; (void)lineHeight; (void)tableFontSize; (void)tableLineHeight; (void)scale;
+    (void)cardBgRgba; (void)borderRgba; (void)selFgRgba; (void)selBgRgba;
+    (void)mutedFgRgba; (void)farMutedFgRgba;
+    (void)fade0; (void)fade1; (void)fade2; (void)fade3; (void)fade4;
+    (void)dividerRgba; (void)codeBgRgba; (void)codeFgRgba;
+    (void)mutedCodeBgRgba; (void)mutedCodeFgRgba;
+    (void)tableHeaderBgRgba; (void)tableBorderRgba; (void)quoteBarRgba;
+    (void)brandBgRgba; (void)brandInnerRgba; (void)brandFgRgba; (void)shuttleAccentRgba;
+    (void)metaFgRgba; (void)dateFgRgba;
+    (void)hlPadX; (void)hlRadius; (void)hlInsetY; (void)selWeight;
+    (void)proseFontStack; (void)proseScalePct; (void)codeFontStack; (void)codeScalePct; (void)outPath;
+    win_set_out_str("unavailable", outErrBuf, outErrLen);
+    return -1;
+}
 
 // ============================================================================
 // Font Cache, Registration, SHA-256 & WinHTTP Download
