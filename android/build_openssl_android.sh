@@ -50,6 +50,7 @@ mkdir -p "$(dirname "$TARBALL")" "$(dirname "$OUT_DIR")"
 if [ ! -f "$TARBALL" ]; then
     TARBALL="$SIDRA_HOME/deps/openssl-android/.openssl-$OPENSSL_VER.tar.gz"
     if [ ! -f "$TARBALL" ]; then
+        mkdir -p "$(dirname "$TARBALL")"
         echo "[loom-android] Downloading OpenSSL ${OPENSSL_VER}..."
         curl -fL --retry 3 -o "$TARBALL.tmp" \
             "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz"
