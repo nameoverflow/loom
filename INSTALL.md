@@ -2,7 +2,7 @@
 
 Loom ships as a **single native binary** with zero Docker, zero Node.js runtime, and zero Electron. The WebUI is embedded directly inside the binary.
 
-> **Latest release (`v0.2.0`)**: Prebuilt binaries and desktop apps are published at [github.com/nameoverflow/loom/releases/tag/v0.2.0](https://github.com/nameoverflow/loom/releases/tag/v0.2.0) — `Loom-macos-arm64.dmg` / `.zip`, `loom-darwin-arm64`, `loom-linux-x86_64`, `loom-linux-arm64`, and `Loom-windows-x86_64.exe` with `SHA256SUMS`. The iOS app is available on **[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**.
+> **Latest release (`v0.2.1`)**: Prebuilt binaries, desktop apps, and Android APK are published at [github.com/nameoverflow/loom/releases/tag/v0.2.1](https://github.com/nameoverflow/loom/releases/tag/v0.2.1) — `Loom-macos-arm64.dmg` / `.zip`, `loom-darwin-arm64`, `loom-linux-x86_64`, `loom-linux-arm64`, `Loom-windows-x86_64.exe`, and `Loom-android-arm64.apk` (Android 9+ / ARM64) with `SHA256SUMS`. The iOS app is available on **[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**.
 
 ---
 
@@ -28,7 +28,7 @@ You can also use the mirrored URL: `curl -fsSL https://loomd.dev/install.sh | sh
 | --- | --- | --- |
 | `--dry-run` / `-n` | off | Print detected OS/arch, asset URL, checksum URL, and target path without downloading |
 | `--dir <path>` / `LOOM_INSTALL_DIR` | `~/.local/bin` | Installation directory |
-| `--version <tag>` / `LOOM_VERSION` | `latest` | Pin a release tag (e.g. `v0.2.0`) |
+| `--version <tag>` / `LOOM_VERSION` | `latest` | Pin a release tag (e.g. `v0.2.1`) |
 | `LOOM_REPO` | `nameoverflow/loom` | Override GitHub repository slug |
 | `LOOM_RELEASE_BASE_URL` | GitHub Releases | Mirror or local HTTP base URL for air-gapped / CI testing |
 
@@ -80,6 +80,15 @@ The Windows native desktop client builds with MSVC + LLVM/Clang + static OpenSSL
 
 ```sh
 bash scripts/build_windows.sh dist/Loom-windows-x86_64.exe
+```
+
+### Android (`arm64-v8a` APK)
+
+Prebuilt signed APKs (`Loom-android-arm64.apk`, Android 9+ / API 28+, 16 KB page aligned) are published on every GitHub Release. To build locally with Android SDK/NDK 27+ and build-tools 35:
+
+```sh
+(cd ios && sidra fetch)
+bash android/build_apk.sh --out-apk dist/Loom-android-arm64.apk
 ```
 
 ---
@@ -143,7 +152,7 @@ Keep Loom bound to `127.0.0.1` — you do **not** need to expose ports to the in
    loom pair
    ```
 
-3. Scan the QR code or paste the invite code in [app.loomd.dev](https://app.loomd.dev), the native macOS app (`Loom-macos-arm64.dmg`), or the native iOS app (**[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**). Traffic flows end-to-end encrypted over WebRTC/QUIC directly between your device and your machine.
+3. Scan the QR code or paste the invite code in [app.loomd.dev](https://app.loomd.dev), the native macOS app (`Loom-macos-arm64.dmg`), the native iOS app (**[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**), or the native Android app (**[`Loom-android-arm64.apk`](https://github.com/nameoverflow/loom/releases/latest/download/Loom-android-arm64.apk)**). Traffic flows end-to-end encrypted over WebRTC/QUIC directly between your device and your machine.
 
 4. Manage paired devices at any time:
 

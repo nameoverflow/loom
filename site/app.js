@@ -841,6 +841,7 @@
     var RELEASES_LATEST = 'https://github.com/nameoverflow/loom/releases/latest';
     var MACOS_DMG_URL = 'https://github.com/nameoverflow/loom/releases/latest/download/Loom-macos-arm64.dmg';
     var WIN_EXE_URL = 'https://github.com/nameoverflow/loom/releases/latest/download/Loom-windows-x86_64.exe';
+    var ANDROID_APK_URL = 'https://github.com/nameoverflow/loom/releases/latest/download/Loom-android-arm64.apk';
     var TESTFLIGHT_URL = 'https://testflight.apple.com/join/wK3v6jbJ';
     var WEB_APP_URL = 'https://app.loomd.dev/';
 
@@ -863,7 +864,7 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected macOS (Apple Silicon) · v0.2.0 · 20 MB .dmg'
+        note: 'Detected macOS (Apple Silicon) · v0.2.1 · 20 MB .dmg'
       },
       'macos-intel': {
         card: 'web',
@@ -887,7 +888,7 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected Windows (x86_64) · v0.2.0 · 22 MB standalone app'
+        note: 'Detected Windows (x86_64) · v0.2.1 · 22 MB standalone app'
       },
       ios: {
         card: 'ios',
@@ -901,6 +902,18 @@
         showAll: true,
         note: 'Detected iOS · Public TestFlight beta is live'
       },
+      android: {
+        card: 'android',
+        label: 'Android (ARM64)',
+        primaryText: 'Download for Android',
+        primaryArrow: '↓',
+        primaryHref: ANDROID_APK_URL,
+        secondaryText: 'Open Web App',
+        secondaryArrow: '↗',
+        secondaryHref: WEB_APP_URL,
+        showAll: true,
+        note: 'Detected Android · v0.2.1 · 18 MB ARM64 .apk'
+      },
       linux: {
         card: 'linux',
         label: 'Linux',
@@ -911,7 +924,7 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected Linux · One-line installer for x86_64 & arm64 (v0.2.0)'
+        note: 'Detected Linux · One-line installer for x86_64 & arm64 (v0.2.1)'
       },
       web: {
         card: 'web',
@@ -923,7 +936,7 @@
         secondaryArrow: '↓',
         secondaryHref: '#install',
         showAll: false,
-        note: 'macOS · Windows · iPhone (TestFlight) · Web · Linux'
+        note: 'macOS · Windows · iPhone (TestFlight) · Android · Web · Linux'
       }
     };
 
@@ -950,7 +963,7 @@
 
       if (/iphone|ipod|ipad/i.test(ua) || isIPadOS || uadPlat === 'ios') return 'ios';
       if (/windows phone|win32|win64|windows nt|wow64/i.test(ua)) return 'windows';
-      if (/android/i.test(ua)) return 'web';
+      if (/android/i.test(ua) || uadPlat === 'android') return 'android';
       if (/cros/i.test(ua)) return 'web';
       if (/macintosh|mac os x/i.test(ua)) return 'macos';
       if (/linux|x11/i.test(ua)) return 'linux';
