@@ -1,9 +1,10 @@
 // Loom Native Android Platform Helper (`android/native/loom_android_helper.c`)
 //
 // Thin C/JNI + POSIX + zlib + OpenSSL SHA-256 adapter implementing the exact
-// `loom_*` platform C ABI shared with iOS/macOS (`ios/native/loom_ios_helper.m`)
+// `loom_*` platform C ABI shared with iOS/macOS (`ios/src/native_apple/`)
 // and Windows (`windows/native/loom_win_helper.c`). Zero business/UI/layout logic.
 
+#include <android/log.h>
 #include <jni.h>
 #include <openssl/evp.h>
 #include <zlib.h>
@@ -11,6 +12,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,20 +23,26 @@
 #include <unistd.h>
 
 #define LOOM_ANDROID_API __attribute__((visibility("default"), used))
+#define LOOM_LOG_TAG "LoomAndroid"
+#define LOOM_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOOM_LOG_TAG, __VA_ARGS__)
 
-// Thin accessors exported by `carafe/host/android/carafe_android.c`.
+// Thin thread-safe accessors exported by `carafe/host/android/carafe_android.c`.
 extern JavaVM *carafe_android_jvm(void);
-extern jobject carafe_android_activity(void);
+extern jobject carafe_android_app_context_ref(JNIEnv *env);
+extern jobject carafe_android_activity_ref(JNIEnv *env);
 extern const char *carafe_android_files_dir(void);
 extern const char *carafe_android_cache_dir(void);
+extern int32_t carafe_android_register_font_file(const char *path);
+extern int32_t carafe_android_unregister_font_file(const char *path);
 
 // ============================================================================
-// JNI Thread Attachment (Auto-Detach on Thread Exit) & Bridge Class Cache
+// JNI Thread Attachment, Exception Guard & Standard UTF-8 <-> UTF-16 Helpers
 // ============================================================================
 
-static pthread_key_t  g_loom_jni_key;
-static pthread_once_t g_loom_jni_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t g_loom_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_key_t   g_loom_jni_key;
+static pthread_once_t  g_loom_jni_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_loom_init_mu  = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int     g_bridge_ready  = 0;
 
 static jclass    g_bridge_cls = NULL;
 static jmethodID g_m_prefSet = NULL;
@@ -48,6 +57,7 @@ static jmethodID g_m_httpRequest = NULL;
 static jmethodID g_m_httpAbort = NULL;
 static jmethodID g_m_httpResetPool = NULL;
 static jmethodID g_m_sseOpen = NULL;
+static jmethodID g_m_streamOpen = NULL;
 static jmethodID g_m_sseRead = NULL;
 static jmethodID g_m_sseClose = NULL;
 static jmethodID g_m_wsOpen = NULL;
@@ -86,6 +96,96 @@ static JNIEnv *loom_jni_env(void) {
     return NULL;
 }
 
+static bool loom_jni_clear_exc(JNIEnv *env, const char *where) {
+    if (env && (*env)->ExceptionCheck(env)) {
+        LOOM_LOGE("JNI exception in %s", where ? where : "unknown");
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        return true;
+    }
+    return false;
+}
+
+// Standard RFC 3629 UTF-8 -> JNI UTF-16 (`NewString`), safe for Emoji & CJK Extension B.
+static jstring and_utf8_to_jstring_n(JNIEnv *env, const char *utf8, size_t len) {
+    if (!env) return NULL;
+    if (!utf8 || len == 0) {
+        jchar empty = 0;
+        jstring s = (*env)->NewString(env, &empty, 0);
+        loom_jni_clear_exc(env, "NewString(empty)");
+        return s;
+    }
+    jchar stackBuf[256];
+    jchar *buf = (len <= 256) ? stackBuf : (jchar *)malloc(len * sizeof(jchar));
+    if (!buf) return NULL;
+
+    size_t i = 0;
+    jsize outLen = 0;
+    const uint8_t *p = (const uint8_t *)utf8;
+    while (i < len) {
+        uint8_t c = p[i];
+        if (c < 0x80) {
+            buf[outLen++] = (jchar)c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            uint8_t c1 = p[i + 1];
+            if ((c1 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(c1 & 0x3F);
+                if (cp >= 0x80) {
+                    buf[outLen++] = (jchar)cp;
+                    i += 2;
+                    continue;
+                }
+            }
+            buf[outLen++] = 0xFFFD;
+            i += 1;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            uint8_t c1 = p[i + 1], c2 = p[i + 2];
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x0F) << 12)
+                    | ((uint32_t)(c1 & 0x3F) << 6)
+                    | (uint32_t)(c2 & 0x3F);
+                if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                    buf[outLen++] = (jchar)cp;
+                    i += 3;
+                    continue;
+                }
+            }
+            buf[outLen++] = 0xFFFD;
+            i += 1;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            uint8_t c1 = p[i + 1], c2 = p[i + 2], c3 = p[i + 3];
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x07) << 18)
+                    | ((uint32_t)(c1 & 0x3F) << 12)
+                    | ((uint32_t)(c2 & 0x3F) << 6)
+                    | (uint32_t)(c3 & 0x3F);
+                if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                    cp -= 0x10000;
+                    buf[outLen++] = (jchar)(0xD800u | (cp >> 10));
+                    buf[outLen++] = (jchar)(0xDC00u | (cp & 0x3FFu));
+                    i += 4;
+                    continue;
+                }
+            }
+            buf[outLen++] = 0xFFFD;
+            i += 1;
+        } else {
+            buf[outLen++] = 0xFFFD;
+            i += 1;
+        }
+    }
+
+    jstring s = (*env)->NewString(env, buf, outLen);
+    loom_jni_clear_exc(env, "NewString");
+    if (buf != stackBuf) free(buf);
+    return s;
+}
+
+static jstring and_jstr(JNIEnv *env, const char *s) {
+    return and_utf8_to_jstring_n(env, s, s ? strlen(s) : 0);
+}
+
 static void loom_sync_dir_envs(void) {
     const char *fdir = carafe_android_files_dir();
     if (fdir && fdir[0]) {
@@ -103,35 +203,54 @@ static void loom_sync_dir_envs(void) {
 
 static int loom_ensure_bridge(JNIEnv *env) {
     if (!env) return 0;
-    if (g_bridge_cls) return 1;
-    pthread_mutex_lock(&g_loom_init_mu);
-    if (!g_bridge_cls) {
-        loom_sync_dir_envs();
-        jclass localCls = (*env)->FindClass(env, "dev/loomd/app/LoomAndroidBridge");
-        if (!localCls) {
-            (*env)->ExceptionClear(env);
-            jobject act = carafe_android_activity();
-            if (act) {
-                jclass actCls = (*env)->GetObjectClass(env, act);
-                jmethodID getCL = (*env)->GetMethodID(env, actCls, "getClassLoader", "()Ljava/lang/ClassLoader;");
-                jobject cl = getCL ? (*env)->CallObjectMethod(env, act, getCL) : NULL;
-                if (cl) {
-                    jclass clCls = (*env)->GetObjectClass(env, cl);
-                    jmethodID loadCls = (*env)->GetMethodID(env, clCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-                    jstring cname = (*env)->NewStringUTF(env, "dev.loomd.app.LoomAndroidBridge");
-                    localCls = loadCls ? (jclass)(*env)->CallObjectMethod(env, cl, loadCls, cname) : NULL;
-                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); localCls = NULL; }
-                    (*env)->DeleteLocalRef(env, cname);
-                    (*env)->DeleteLocalRef(env, clCls);
-                    (*env)->DeleteLocalRef(env, cl);
-                }
-                (*env)->DeleteLocalRef(env, actCls);
-            }
-        }
-        if (localCls) {
-            g_bridge_cls = (jclass)(*env)->NewGlobalRef(env, localCls);
-            (*env)->DeleteLocalRef(env, localCls);
+    if (atomic_load_explicit(&g_bridge_ready, memory_order_acquire) != 0) return 1;
 
+    pthread_mutex_lock(&g_loom_init_mu);
+    if (atomic_load_explicit(&g_bridge_ready, memory_order_relaxed) != 0) {
+        pthread_mutex_unlock(&g_loom_init_mu);
+        return 1;
+    }
+
+    loom_sync_dir_envs();
+    jclass localCls = (*env)->FindClass(env, "dev/loomd/app/LoomAndroidBridge");
+    if (!localCls) {
+        (*env)->ExceptionClear(env);
+        jobject ctx = carafe_android_app_context_ref(env);
+        if (ctx) {
+            jclass ctxCls = (*env)->GetObjectClass(env, ctx);
+            if (!loom_jni_clear_exc(env, "ensure_bridge.GetObjectClass") && ctxCls) {
+                jmethodID getCL = (*env)->GetMethodID(env, ctxCls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+                if (!loom_jni_clear_exc(env, "ensure_bridge.getCL") && getCL) {
+                    jobject cl = (*env)->CallObjectMethod(env, ctx, getCL);
+                    if (!loom_jni_clear_exc(env, "ensure_bridge.CallGetCL") && cl) {
+                        jclass clCls = (*env)->GetObjectClass(env, cl);
+                        if (!loom_jni_clear_exc(env, "ensure_bridge.clCls") && clCls) {
+                            jmethodID loadCls = (*env)->GetMethodID(env, clCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                            jstring cname = and_jstr(env, "dev.loomd.app.LoomAndroidBridge");
+                            if (!loom_jni_clear_exc(env, "ensure_bridge.loadCls") && loadCls && cname) {
+                                localCls = (jclass)(*env)->CallObjectMethod(env, cl, loadCls, cname);
+                                if (loom_jni_clear_exc(env, "ensure_bridge.CallLoadClass")) {
+                                    if (localCls) (*env)->DeleteLocalRef(env, localCls);
+                                    localCls = NULL;
+                                }
+                            }
+                            if (cname) (*env)->DeleteLocalRef(env, cname);
+                            (*env)->DeleteLocalRef(env, clCls);
+                        }
+                        (*env)->DeleteLocalRef(env, cl);
+                    }
+                }
+                (*env)->DeleteLocalRef(env, ctxCls);
+            }
+            (*env)->DeleteLocalRef(env, ctx);
+        }
+    }
+
+    if (localCls) {
+        jclass globalCls = (jclass)(*env)->NewGlobalRef(env, localCls);
+        (*env)->DeleteLocalRef(env, localCls);
+        if (!loom_jni_clear_exc(env, "ensure_bridge.NewGlobalRef") && globalCls) {
+            g_bridge_cls       = globalCls;
             g_m_prefSet        = (*env)->GetStaticMethodID(env, g_bridge_cls, "prefSet", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V");
             g_m_prefGet        = (*env)->GetStaticMethodID(env, g_bridge_cls, "prefGet", "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;");
             g_m_systemLang     = (*env)->GetStaticMethodID(env, g_bridge_cls, "systemLang", "()Ljava/lang/String;");
@@ -144,6 +263,7 @@ static int loom_ensure_bridge(JNIEnv *env) {
             g_m_httpAbort      = (*env)->GetStaticMethodID(env, g_bridge_cls, "httpAbort", "(I)V");
             g_m_httpResetPool  = (*env)->GetStaticMethodID(env, g_bridge_cls, "httpResetPool", "(Z)V");
             g_m_sseOpen        = (*env)->GetStaticMethodID(env, g_bridge_cls, "sseOpen", "(Ljava/lang/String;Ljava/lang/String;)J");
+            g_m_streamOpen     = (*env)->GetStaticMethodID(env, g_bridge_cls, "streamOpen", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)J");
             g_m_sseRead        = (*env)->GetStaticMethodID(env, g_bridge_cls, "sseRead", "(JI)[Ljava/lang/Object;");
             g_m_sseClose       = (*env)->GetStaticMethodID(env, g_bridge_cls, "sseClose", "(J)V");
             g_m_wsOpen         = (*env)->GetStaticMethodID(env, g_bridge_cls, "wsOpen", "(Ljava/lang/String;I)[Ljava/lang/Object;");
@@ -156,21 +276,29 @@ static int loom_ensure_bridge(JNIEnv *env) {
             g_m_netSnapshot    = (*env)->GetStaticMethodID(env, g_bridge_cls, "netSnapshot", "()Ljava/lang/String;");
             g_m_netWait        = (*env)->GetStaticMethodID(env, g_bridge_cls, "netWait", "(JI)I");
             g_m_downloadToFile = (*env)->GetStaticMethodID(env, g_bridge_cls, "downloadToFile", "(Ljava/lang/String;Ljava/lang/String;)I");
+            loom_jni_clear_exc(env, "ensure_bridge.methods");
 
             jclass intCls = (*env)->FindClass(env, "java/lang/Integer");
-            if (intCls) {
+            if (!loom_jni_clear_exc(env, "ensure_bridge.Integer") && intCls) {
                 g_m_intValue = (*env)->GetMethodID(env, intCls, "intValue", "()I");
+                loom_jni_clear_exc(env, "ensure_bridge.intValue");
                 (*env)->DeleteLocalRef(env, intCls);
             }
             jclass longCls = (*env)->FindClass(env, "java/lang/Long");
-            if (longCls) {
+            if (!loom_jni_clear_exc(env, "ensure_bridge.Long") && longCls) {
                 g_m_longValue = (*env)->GetMethodID(env, longCls, "longValue", "()J");
+                loom_jni_clear_exc(env, "ensure_bridge.longValue");
                 (*env)->DeleteLocalRef(env, longCls);
             }
+
+            // Publish with release semantics strictly AFTER all MethodIDs are populated.
+            atomic_store_explicit(&g_bridge_ready, 1, memory_order_release);
         }
     }
+
+    int ready = atomic_load_explicit(&g_bridge_ready, memory_order_relaxed);
     pthread_mutex_unlock(&g_loom_init_mu);
-    return g_bridge_cls != NULL;
+    return ready != 0;
 }
 
 // ============================================================================
@@ -197,32 +325,86 @@ static void and_set_out_str(const char *s, uint8_t **out_buf, int32_t *out_len) 
     and_set_out_bytes(s, strlen(s), out_buf, out_len);
 }
 
+// JNI UTF-16 (`GetStringChars`) -> Standard RFC 3629 UTF-8 owned buffer.
 static void and_copy_jstring(JNIEnv *env, jstring js, uint8_t **out_buf, int32_t *out_len) {
-    if (!js) { and_set_out_bytes(NULL, 0, out_buf, out_len); return; }
-    const char *u = (*env)->GetStringUTFChars(env, js, NULL);
-    if (u) {
-        and_set_out_str(u, out_buf, out_len);
-        (*env)->ReleaseStringUTFChars(env, js, u);
-    } else {
+    if (!env || !js) { and_set_out_bytes(NULL, 0, out_buf, out_len); return; }
+    jsize u16Len = (*env)->GetStringLength(env, js);
+    if (loom_jni_clear_exc(env, "and_copy_jstring.len") || u16Len <= 0) {
         and_set_out_bytes(NULL, 0, out_buf, out_len);
+        return;
+    }
+    const jchar *u16 = (*env)->GetStringChars(env, js, NULL);
+    if (loom_jni_clear_exc(env, "and_copy_jstring.chars") || !u16) {
+        and_set_out_bytes(NULL, 0, out_buf, out_len);
+        return;
+    }
+    size_t maxBytes = (size_t)u16Len * 3 + 1;
+    uint8_t *out = (uint8_t *)malloc(maxBytes);
+    if (!out) {
+        (*env)->ReleaseStringChars(env, js, u16);
+        and_set_out_bytes(NULL, 0, out_buf, out_len);
+        return;
+    }
+    size_t pos = 0;
+    for (jsize i = 0; i < u16Len; ) {
+        uint32_t c = u16[i];
+        uint32_t cp;
+        if (c >= 0xD800u && c <= 0xDBFFu && i + 1 < u16Len) {
+            uint32_t c2 = u16[i + 1];
+            if (c2 >= 0xDC00u && c2 <= 0xDFFFu) {
+                cp = 0x10000u + (((c - 0xD800u) << 10) | (c2 - 0xDC00u));
+                i += 2;
+            } else {
+                cp = 0xFFFDu;
+                i += 1;
+            }
+        } else if (c >= 0xD800u && c <= 0xDFFFu) {
+            cp = 0xFFFDu;
+            i += 1;
+        } else {
+            cp = c;
+            i += 1;
+        }
+        if (cp < 0x80u) {
+            out[pos++] = (uint8_t)cp;
+        } else if (cp < 0x800u) {
+            out[pos++] = (uint8_t)(0xC0u | (cp >> 6));
+            out[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            out[pos++] = (uint8_t)(0xE0u | (cp >> 12));
+            out[pos++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[pos++] = (uint8_t)(0xF0u | (cp >> 18));
+            out[pos++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[pos++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[pos] = 0;
+    (*env)->ReleaseStringChars(env, js, u16);
+    if (out_buf && out_len) {
+        *out_buf = out;
+        *out_len = (int32_t)pos;
+    } else {
+        free(out);
     }
 }
 
 static void and_copy_jbytes(JNIEnv *env, jbyteArray jb, uint8_t **out_buf, int32_t *out_len) {
-    if (!jb) { and_set_out_bytes(NULL, 0, out_buf, out_len); return; }
+    if (!env || !jb) { and_set_out_bytes(NULL, 0, out_buf, out_len); return; }
     jsize n = (*env)->GetArrayLength(env, jb);
-    if (n <= 0) { and_set_out_bytes(NULL, 0, out_buf, out_len); return; }
+    if (loom_jni_clear_exc(env, "and_copy_jbytes.len") || n <= 0) {
+        and_set_out_bytes(NULL, 0, out_buf, out_len);
+        return;
+    }
     jbyte *p = (*env)->GetByteArrayElements(env, jb, NULL);
-    if (p) {
+    if (!loom_jni_clear_exc(env, "and_copy_jbytes.elems") && p) {
         and_set_out_bytes(p, (size_t)n, out_buf, out_len);
         (*env)->ReleaseByteArrayElements(env, jb, p, JNI_ABORT);
     } else {
         and_set_out_bytes(NULL, 0, out_buf, out_len);
     }
-}
-
-static jstring and_jstr(JNIEnv *env, const char *s) {
-    return (*env)->NewStringUTF(env, s ? s : "");
 }
 
 LOOM_ANDROID_API int32_t loom_zlib_gunzip(
@@ -286,13 +468,19 @@ LOOM_ANDROID_API int32_t loom_zlib_gunzip(
 static int32_t and_secret_save(const char *kind, const char *key, const char *val) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_secretSave) return -1;
+    jobject ctx = carafe_android_app_context_ref(env);
     jstring jk = and_jstr(env, kind);
     jstring jacc = and_jstr(env, key);
     jstring jv = and_jstr(env, val);
-    jint rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_secretSave, carafe_android_activity(), jk, jacc, jv);
-    (*env)->DeleteLocalRef(env, jk);
-    (*env)->DeleteLocalRef(env, jacc);
-    (*env)->DeleteLocalRef(env, jv);
+    jint rc = -1;
+    if (ctx && jk && jacc && jv) {
+        rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_secretSave, ctx, jk, jacc, jv);
+        if (loom_jni_clear_exc(env, "secretSave")) rc = -1;
+    }
+    if (ctx) (*env)->DeleteLocalRef(env, ctx);
+    if (jk) (*env)->DeleteLocalRef(env, jk);
+    if (jacc) (*env)->DeleteLocalRef(env, jacc);
+    if (jv) (*env)->DeleteLocalRef(env, jv);
     return (int32_t)rc;
 }
 
@@ -301,11 +489,20 @@ static int32_t and_secret_read(const char *kind, const char *key, uint8_t **out,
     if (len) *len = 0;
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_secretRead) return -1;
+    jobject ctx = carafe_android_app_context_ref(env);
     jstring jk = and_jstr(env, kind);
     jstring jacc = and_jstr(env, key);
-    jstring res = (jstring)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_secretRead, carafe_android_activity(), jk, jacc);
-    (*env)->DeleteLocalRef(env, jk);
-    (*env)->DeleteLocalRef(env, jacc);
+    jstring res = NULL;
+    if (ctx && jk && jacc) {
+        res = (jstring)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_secretRead, ctx, jk, jacc);
+        if (loom_jni_clear_exc(env, "secretRead")) {
+            if (res) (*env)->DeleteLocalRef(env, res);
+            res = NULL;
+        }
+    }
+    if (ctx) (*env)->DeleteLocalRef(env, ctx);
+    if (jk) (*env)->DeleteLocalRef(env, jk);
+    if (jacc) (*env)->DeleteLocalRef(env, jacc);
     if (!res) return -1;
     and_copy_jstring(env, res, out, len);
     (*env)->DeleteLocalRef(env, res);
@@ -315,11 +512,17 @@ static int32_t and_secret_read(const char *kind, const char *key, uint8_t **out,
 static int32_t and_secret_delete(const char *kind, const char *key) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_secretDelete) return 0;
+    jobject ctx = carafe_android_app_context_ref(env);
     jstring jk = and_jstr(env, kind);
     jstring jacc = and_jstr(env, key);
-    jint rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_secretDelete, carafe_android_activity(), jk, jacc);
-    (*env)->DeleteLocalRef(env, jk);
-    (*env)->DeleteLocalRef(env, jacc);
+    jint rc = 0;
+    if (ctx && jk && jacc) {
+        rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_secretDelete, ctx, jk, jacc);
+        if (loom_jni_clear_exc(env, "secretDelete")) rc = 0;
+    }
+    if (ctx) (*env)->DeleteLocalRef(env, ctx);
+    if (jk) (*env)->DeleteLocalRef(env, jk);
+    if (jacc) (*env)->DeleteLocalRef(env, jacc);
     return (int32_t)rc;
 }
 
@@ -351,11 +554,16 @@ LOOM_ANDROID_API int32_t loom_protect_directory(const char *path) {
 LOOM_ANDROID_API void loom_apple_pref_set(const char *key, const char *val) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_prefSet) return;
+    jobject ctx = carafe_android_app_context_ref(env);
     jstring jk = and_jstr(env, key);
     jstring jv = and_jstr(env, val);
-    (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_prefSet, carafe_android_activity(), jk, jv);
-    (*env)->DeleteLocalRef(env, jk);
-    (*env)->DeleteLocalRef(env, jv);
+    if (ctx && jk && jv) {
+        (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_prefSet, ctx, jk, jv);
+        loom_jni_clear_exc(env, "prefSet");
+    }
+    if (ctx) (*env)->DeleteLocalRef(env, ctx);
+    if (jk) (*env)->DeleteLocalRef(env, jk);
+    if (jv) (*env)->DeleteLocalRef(env, jv);
 }
 
 LOOM_ANDROID_API int32_t loom_apple_pref_get(const char *key, uint8_t **out, int32_t *len) {
@@ -363,9 +571,18 @@ LOOM_ANDROID_API int32_t loom_apple_pref_get(const char *key, uint8_t **out, int
     if (len) *len = 0;
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_prefGet) return -1;
+    jobject ctx = carafe_android_app_context_ref(env);
     jstring jk = and_jstr(env, key);
-    jstring res = (jstring)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_prefGet, carafe_android_activity(), jk);
-    (*env)->DeleteLocalRef(env, jk);
+    jstring res = NULL;
+    if (ctx && jk) {
+        res = (jstring)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_prefGet, ctx, jk);
+        if (loom_jni_clear_exc(env, "prefGet")) {
+            if (res) (*env)->DeleteLocalRef(env, res);
+            res = NULL;
+        }
+    }
+    if (ctx) (*env)->DeleteLocalRef(env, ctx);
+    if (jk) (*env)->DeleteLocalRef(env, jk);
     if (!res) return -1;
     and_copy_jstring(env, res, out, len);
     (*env)->DeleteLocalRef(env, res);
@@ -379,6 +596,10 @@ LOOM_ANDROID_API int32_t loom_apple_system_lang(uint8_t **out, int32_t *len) {
         return 0;
     }
     jstring res = (jstring)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_systemLang);
+    if (loom_jni_clear_exc(env, "systemLang")) {
+        if (res) (*env)->DeleteLocalRef(env, res);
+        res = NULL;
+    }
     if (res) {
         and_copy_jstring(env, res, out, len);
         (*env)->DeleteLocalRef(env, res);
@@ -391,7 +612,9 @@ LOOM_ANDROID_API int32_t loom_apple_system_lang(uint8_t **out, int32_t *len) {
 LOOM_ANDROID_API int32_t loom_apple_tz_offset_min(void) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_tzOffsetMin) return 0;
-    return (int32_t)(*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_tzOffsetMin);
+    jint v = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_tzOffsetMin);
+    if (loom_jni_clear_exc(env, "tzOffsetMin")) return 0;
+    return (int32_t)v;
 }
 
 LOOM_ANDROID_API void loom_ios_install_lifecycle_observers(void) {
@@ -405,9 +628,15 @@ LOOM_ANDROID_API int32_t loom_ios_oauth_start(const char *url_c, const char *sch
     (void)scheme_c;
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_openOAuthUrl) return -1;
+    jobject act = carafe_android_activity_ref(env);
     jstring ju = and_jstr(env, url_c);
-    jint rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_openOAuthUrl, carafe_android_activity(), ju);
-    (*env)->DeleteLocalRef(env, ju);
+    jint rc = -1;
+    if (act && ju) {
+        rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_openOAuthUrl, act, ju);
+        if (loom_jni_clear_exc(env, "openOAuthUrl")) rc = -1;
+    }
+    if (act) (*env)->DeleteLocalRef(env, act);
+    if (ju) (*env)->DeleteLocalRef(env, ju);
     return (int32_t)rc;
 }
 
@@ -483,7 +712,7 @@ LOOM_ANDROID_API int32_t loom_win_spawn_detached(const char *exe_c, const char *
 }
 
 // ============================================================================
-// Font Cache & OpenSSL SHA-256
+// Font Cache, Dynamic Registration (`CarafeTextRasterizer`) & OpenSSL SHA-256
 // ============================================================================
 
 LOOM_ANDROID_API int32_t loom_apple_register_bundled_fonts(void) {
@@ -505,13 +734,11 @@ LOOM_ANDROID_API int32_t loom_apple_font_cache_dir(uint8_t **out, int32_t *len) 
 }
 
 LOOM_ANDROID_API int32_t loom_apple_register_font_file(const char *path) {
-    (void)path;
-    return 0;
+    return carafe_android_register_font_file(path);
 }
 
 LOOM_ANDROID_API int32_t loom_apple_unregister_font_file(const char *path) {
-    (void)path;
-    return 0;
+    return carafe_android_unregister_font_file(path);
 }
 
 LOOM_ANDROID_API int64_t loom_apple_file_size(const char *path) {
@@ -569,9 +796,13 @@ LOOM_ANDROID_API int32_t loom_apple_download_font_file(const char *url, const ch
     snprintf(tmp, sizeof(tmp), "%s.tmp", dest);
     jstring ju = and_jstr(env, url);
     jstring jt = and_jstr(env, tmp);
-    jint dl = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_downloadToFile, ju, jt);
-    (*env)->DeleteLocalRef(env, ju);
-    (*env)->DeleteLocalRef(env, jt);
+    jint dl = -1;
+    if (ju && jt) {
+        dl = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_downloadToFile, ju, jt);
+        if (loom_jni_clear_exc(env, "downloadToFile")) dl = -1;
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jt) (*env)->DeleteLocalRef(env, jt);
     if (dl != 0) { unlink(tmp); return -1; }
     if (sha && sha[0]) {
         uint8_t *got = NULL;
@@ -585,7 +816,7 @@ LOOM_ANDROID_API int32_t loom_apple_download_font_file(const char *url, const ch
 }
 
 // ============================================================================
-// Redirect-Safe HTTP & Streaming SSE (`cf_auth.sdr`)
+// Redirect-Safe HTTP & Streaming SSE / NDJSON (`cf_auth.sdr`)
 // ============================================================================
 
 LOOM_ANDROID_API int32_t loom_ios_http_request(
@@ -597,7 +828,10 @@ LOOM_ANDROID_API int32_t loom_ios_http_request(
     if (outBuf) *outBuf = NULL;
     if (outLen) *outLen = 0;
     JNIEnv *env = loom_jni_env();
-    if (!loom_ensure_bridge(env) || !g_m_httpRequest) return -1;
+    if (!loom_ensure_bridge(env) || !g_m_httpRequest) {
+        and_set_out_str("android http bridge unavailable", outBuf, outLen);
+        return 0;
+    }
 
     jstring jm = and_jstr(env, method);
     jstring ju = and_jstr(env, url);
@@ -606,23 +840,46 @@ LOOM_ANDROID_API int32_t loom_ios_http_request(
     jbyteArray jb = NULL;
     if (bodyBuf && bodyLen > 0) {
         jb = (*env)->NewByteArray(env, (jsize)bodyLen);
-        if (jb) (*env)->SetByteArrayRegion(env, jb, 0, (jsize)bodyLen, (const jbyte *)bodyBuf);
+        if (!loom_jni_clear_exc(env, "httpRequest.NewByteArray") && jb) {
+            (*env)->SetByteArrayRegion(env, jb, 0, (jsize)bodyLen, (const jbyte *)bodyBuf);
+            loom_jni_clear_exc(env, "httpRequest.SetByteArrayRegion");
+        }
     }
 
-    jobjectArray arr = (jobjectArray)(*env)->CallStaticObjectMethod(
-        env, g_bridge_cls, g_m_httpRequest,
-        (jint)reqId, jm, ju, jh, jb, jfp, (jlong)fileOffset, (jint)fileLen, (jint)timeoutMs
-    );
-    (*env)->DeleteLocalRef(env, jm);
-    (*env)->DeleteLocalRef(env, ju);
-    (*env)->DeleteLocalRef(env, jh);
-    (*env)->DeleteLocalRef(env, jfp);
+    jobjectArray arr = NULL;
+    if (jm && ju && jh && jfp) {
+        arr = (jobjectArray)(*env)->CallStaticObjectMethod(
+            env, g_bridge_cls, g_m_httpRequest,
+            (jint)reqId, jm, ju, jh, jb, jfp, (jlong)fileOffset, (jint)fileLen, (jint)timeoutMs
+        );
+        if (loom_jni_clear_exc(env, "httpRequest")) {
+            if (arr) (*env)->DeleteLocalRef(env, arr);
+            arr = NULL;
+        }
+    }
+    if (jm) (*env)->DeleteLocalRef(env, jm);
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    if (jfp) (*env)->DeleteLocalRef(env, jfp);
     if (jb) (*env)->DeleteLocalRef(env, jb);
 
-    if (!arr) return -1;
+    if (!arr) {
+        and_set_out_str("android http request failed", outBuf, outLen);
+        return 0;
+    }
     jobject stObj = (*env)->GetObjectArrayElement(env, arr, 0);
     jbyteArray bObj = (jbyteArray)(*env)->GetObjectArrayElement(env, arr, 1);
-    int32_t status = (stObj && g_m_intValue) ? (int32_t)(*env)->CallIntMethod(env, stObj, g_m_intValue) : -1;
+    if (loom_jni_clear_exc(env, "httpRequest.elements")) {
+        if (stObj) (*env)->DeleteLocalRef(env, stObj);
+        if (bObj) (*env)->DeleteLocalRef(env, bObj);
+        (*env)->DeleteLocalRef(env, arr);
+        return 0;
+    }
+    int32_t status = 0;
+    if (stObj && g_m_intValue) {
+        status = (int32_t)(*env)->CallIntMethod(env, stObj, g_m_intValue);
+        if (loom_jni_clear_exc(env, "httpRequest.intValue")) status = 0;
+    }
     and_copy_jbytes(env, bObj, outBuf, outLen);
     if (stObj) (*env)->DeleteLocalRef(env, stObj);
     if (bObj) (*env)->DeleteLocalRef(env, bObj);
@@ -634,12 +891,14 @@ LOOM_ANDROID_API void loom_ios_http_abort(int32_t reqId) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_httpAbort) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_httpAbort, (jint)reqId);
+    loom_jni_clear_exc(env, "httpAbort");
 }
 
 LOOM_ANDROID_API void loom_ios_http_reset_pool(int32_t cancelInFlight) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_httpResetPool) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_httpResetPool, (jboolean)(cancelInFlight ? JNI_TRUE : JNI_FALSE));
+    loom_jni_clear_exc(env, "httpResetPool");
 }
 
 LOOM_ANDROID_API int64_t loom_ios_sse_open(const char *url, const char *headersJson) {
@@ -647,9 +906,42 @@ LOOM_ANDROID_API int64_t loom_ios_sse_open(const char *url, const char *headersJ
     if (!loom_ensure_bridge(env) || !g_m_sseOpen) return 0;
     jstring ju = and_jstr(env, url);
     jstring jh = and_jstr(env, headersJson);
-    jlong h = (*env)->CallStaticLongMethod(env, g_bridge_cls, g_m_sseOpen, ju, jh);
-    (*env)->DeleteLocalRef(env, ju);
-    (*env)->DeleteLocalRef(env, jh);
+    jlong h = 0;
+    if (ju && jh) {
+        h = (*env)->CallStaticLongMethod(env, g_bridge_cls, g_m_sseOpen, ju, jh);
+        if (loom_jni_clear_exc(env, "sseOpen")) h = 0;
+    }
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    return (int64_t)h;
+}
+
+LOOM_ANDROID_API int64_t loom_ios_stream_open(
+    const char *method, const char *url, const char *headersJson,
+    const uint8_t *bodyBuf, int32_t bodyLen
+) {
+    JNIEnv *env = loom_jni_env();
+    if (!loom_ensure_bridge(env) || !g_m_streamOpen) return 0;
+    jstring jm = and_jstr(env, method);
+    jstring ju = and_jstr(env, url);
+    jstring jh = and_jstr(env, headersJson);
+    jbyteArray jb = NULL;
+    if (bodyBuf && bodyLen > 0) {
+        jb = (*env)->NewByteArray(env, (jsize)bodyLen);
+        if (!loom_jni_clear_exc(env, "streamOpen.NewByteArray") && jb) {
+            (*env)->SetByteArrayRegion(env, jb, 0, (jsize)bodyLen, (const jbyte *)bodyBuf);
+            loom_jni_clear_exc(env, "streamOpen.SetByteArrayRegion");
+        }
+    }
+    jlong h = 0;
+    if (jm && ju && jh) {
+        h = (*env)->CallStaticLongMethod(env, g_bridge_cls, g_m_streamOpen, jm, ju, jh, jb);
+        if (loom_jni_clear_exc(env, "streamOpen")) h = 0;
+    }
+    if (jm) (*env)->DeleteLocalRef(env, jm);
+    if (ju) (*env)->DeleteLocalRef(env, ju);
+    if (jh) (*env)->DeleteLocalRef(env, jh);
+    if (jb) (*env)->DeleteLocalRef(env, jb);
     return (int64_t)h;
 }
 
@@ -659,10 +951,23 @@ LOOM_ANDROID_API int32_t loom_ios_sse_read(int64_t handle, int32_t timeoutMs, ui
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_sseRead) return -1;
     jobjectArray arr = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_sseRead, (jlong)handle, (jint)timeoutMs);
-    if (!arr) return -1;
+    if (loom_jni_clear_exc(env, "sseRead") || !arr) {
+        if (arr) (*env)->DeleteLocalRef(env, arr);
+        return -1;
+    }
     jobject rcObj = (*env)->GetObjectArrayElement(env, arr, 0);
     jbyteArray bObj = (jbyteArray)(*env)->GetObjectArrayElement(env, arr, 1);
-    int32_t rc = (rcObj && g_m_intValue) ? (int32_t)(*env)->CallIntMethod(env, rcObj, g_m_intValue) : -1;
+    if (loom_jni_clear_exc(env, "sseRead.elements")) {
+        if (rcObj) (*env)->DeleteLocalRef(env, rcObj);
+        if (bObj) (*env)->DeleteLocalRef(env, bObj);
+        (*env)->DeleteLocalRef(env, arr);
+        return -1;
+    }
+    int32_t rc = -1;
+    if (rcObj && g_m_intValue) {
+        rc = (int32_t)(*env)->CallIntMethod(env, rcObj, g_m_intValue);
+        if (loom_jni_clear_exc(env, "sseRead.intValue")) rc = -1;
+    }
     and_copy_jbytes(env, bObj, outBuf, outLen);
     if (rcObj) (*env)->DeleteLocalRef(env, rcObj);
     if (bObj) (*env)->DeleteLocalRef(env, bObj);
@@ -674,6 +979,7 @@ LOOM_ANDROID_API void loom_ios_sse_close(int64_t handle) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_sseClose) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_sseClose, (jlong)handle);
+    loom_jni_clear_exc(env, "sseClose");
 }
 
 // ============================================================================
@@ -723,12 +1029,32 @@ LOOM_ANDROID_API int64_t loom_relay_ws_open_ex(const char *url, int32_t timeoutM
         return 0;
     }
     jstring ju = and_jstr(env, url);
-    jobjectArray arr = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_wsOpen, ju, (jint)(timeoutMs > 0 ? timeoutMs : 6000));
-    (*env)->DeleteLocalRef(env, ju);
-    if (!arr) return 0;
+    jobjectArray arr = NULL;
+    if (ju) {
+        arr = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_wsOpen, ju, (jint)(timeoutMs > 0 ? timeoutMs : 6000));
+        if (loom_jni_clear_exc(env, "wsOpen")) {
+            if (arr) (*env)->DeleteLocalRef(env, arr);
+            arr = NULL;
+        }
+        (*env)->DeleteLocalRef(env, ju);
+    }
+    if (!arr) {
+        and_set_out_str("ws open failed", outErr, outErrLen);
+        return 0;
+    }
     jobject hObj = (*env)->GetObjectArrayElement(env, arr, 0);
     jbyteArray eObj = (jbyteArray)(*env)->GetObjectArrayElement(env, arr, 1);
-    int64_t h = (hObj && g_m_longValue) ? (int64_t)(*env)->CallLongMethod(env, hObj, g_m_longValue) : 0;
+    if (loom_jni_clear_exc(env, "wsOpen.elements")) {
+        if (hObj) (*env)->DeleteLocalRef(env, hObj);
+        if (eObj) (*env)->DeleteLocalRef(env, eObj);
+        (*env)->DeleteLocalRef(env, arr);
+        return 0;
+    }
+    int64_t h = 0;
+    if (hObj && g_m_longValue) {
+        h = (int64_t)(*env)->CallLongMethod(env, hObj, g_m_longValue);
+        if (loom_jni_clear_exc(env, "wsOpen.longValue")) h = 0;
+    }
     if (h == 0) and_copy_jbytes(env, eObj, outErr, outErrLen);
     if (hObj) (*env)->DeleteLocalRef(env, hObj);
     if (eObj) (*env)->DeleteLocalRef(env, eObj);
@@ -740,11 +1066,20 @@ LOOM_ANDROID_API int32_t loom_relay_ws_send(int64_t handle, int32_t isBinary, co
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_wsSend) return -1;
     jbyteArray jb = (*env)->NewByteArray(env, len > 0 ? (jsize)len : 0);
-    if (jb && buf && len > 0) {
+    if (loom_jni_clear_exc(env, "wsSend.NewByteArray") || !jb) {
+        if (jb) (*env)->DeleteLocalRef(env, jb);
+        return -1;
+    }
+    if (buf && len > 0) {
         (*env)->SetByteArrayRegion(env, jb, 0, (jsize)len, (const jbyte *)buf);
+        if (loom_jni_clear_exc(env, "wsSend.SetByteArrayRegion")) {
+            (*env)->DeleteLocalRef(env, jb);
+            return -1;
+        }
     }
     jint rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_wsSend, (jlong)handle, (jboolean)(isBinary ? JNI_TRUE : JNI_FALSE), jb);
-    if (jb) (*env)->DeleteLocalRef(env, jb);
+    if (loom_jni_clear_exc(env, "wsSend")) rc = -1;
+    (*env)->DeleteLocalRef(env, jb);
     return (int32_t)rc;
 }
 
@@ -755,12 +1090,30 @@ LOOM_ANDROID_API int32_t loom_relay_ws_recv(int64_t handle, int32_t timeoutMs, i
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_wsRecv) return -1;
     jobjectArray arr = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_wsRecv, (jlong)handle, (jint)timeoutMs);
-    if (!arr) return -1;
+    if (loom_jni_clear_exc(env, "wsRecv") || !arr) {
+        if (arr) (*env)->DeleteLocalRef(env, arr);
+        return -1;
+    }
     jobject rcObj = (*env)->GetObjectArrayElement(env, arr, 0);
     jobject kObj  = (*env)->GetObjectArrayElement(env, arr, 1);
     jbyteArray bObj = (jbyteArray)(*env)->GetObjectArrayElement(env, arr, 2);
-    int32_t rc = (rcObj && g_m_intValue) ? (int32_t)(*env)->CallIntMethod(env, rcObj, g_m_intValue) : -1;
-    int32_t kind = (kObj && g_m_intValue) ? (int32_t)(*env)->CallIntMethod(env, kObj, g_m_intValue) : 0;
+    if (loom_jni_clear_exc(env, "wsRecv.elements")) {
+        if (rcObj) (*env)->DeleteLocalRef(env, rcObj);
+        if (kObj) (*env)->DeleteLocalRef(env, kObj);
+        if (bObj) (*env)->DeleteLocalRef(env, bObj);
+        (*env)->DeleteLocalRef(env, arr);
+        return -1;
+    }
+    int32_t rc = -1;
+    int32_t kind = 0;
+    if (rcObj && g_m_intValue) {
+        rc = (int32_t)(*env)->CallIntMethod(env, rcObj, g_m_intValue);
+        if (loom_jni_clear_exc(env, "wsRecv.rc")) rc = -1;
+    }
+    if (kObj && g_m_intValue) {
+        kind = (int32_t)(*env)->CallIntMethod(env, kObj, g_m_intValue);
+        if (loom_jni_clear_exc(env, "wsRecv.kind")) kind = 0;
+    }
     if (outKind) *outKind = kind;
     and_copy_jbytes(env, bObj, outBuf, outLen);
     if (rcObj) (*env)->DeleteLocalRef(env, rcObj);
@@ -774,6 +1127,7 @@ LOOM_ANDROID_API void loom_relay_ws_close(int64_t handle) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_wsClose) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_wsClose, (jlong)handle);
+    loom_jni_clear_exc(env, "wsClose");
 }
 
 LOOM_ANDROID_API int64_t loom_rendezvous_open(const char *url) {
@@ -814,19 +1168,34 @@ LOOM_ANDROID_API void loom_rendezvous_close(int64_t handle) {
 LOOM_ANDROID_API int32_t loom_net_monitor_start(void) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netStart) return 0;
-    return (int32_t)(*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netStart, carafe_android_activity());
+    jobject ctx = carafe_android_app_context_ref(env);
+    jint rc = 0;
+    if (ctx) {
+        rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netStart, ctx);
+        if (loom_jni_clear_exc(env, "netStart")) rc = 0;
+        (*env)->DeleteLocalRef(env, ctx);
+    }
+    return (int32_t)rc;
 }
 
 LOOM_ANDROID_API int32_t loom_net_monitor_refresh(void) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netRefresh) return 0;
-    return (int32_t)(*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netRefresh, carafe_android_activity());
+    jobject ctx = carafe_android_app_context_ref(env);
+    jint rc = 0;
+    if (ctx) {
+        rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netRefresh, ctx);
+        if (loom_jni_clear_exc(env, "netRefresh")) rc = 0;
+        (*env)->DeleteLocalRef(env, ctx);
+    }
+    return (int32_t)rc;
 }
 
 LOOM_ANDROID_API void loom_net_monitor_stop(void) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netStop) return;
     (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_m_netStop);
+    loom_jni_clear_exc(env, "netStop");
 }
 
 LOOM_ANDROID_API int32_t loom_net_monitor_snapshot(uint8_t **outBuf, int32_t *outLen) {
@@ -836,15 +1205,25 @@ LOOM_ANDROID_API int32_t loom_net_monitor_snapshot(uint8_t **outBuf, int32_t *ou
         return 0;
     }
     jstring js = (jstring)(*env)->CallStaticObjectMethod(env, g_bridge_cls, g_m_netSnapshot);
-    and_copy_jstring(env, js, outBuf, outLen);
-    if (js) (*env)->DeleteLocalRef(env, js);
+    if (loom_jni_clear_exc(env, "netSnapshot")) {
+        if (js) (*env)->DeleteLocalRef(env, js);
+        js = NULL;
+    }
+    if (js) {
+        and_copy_jstring(env, js, outBuf, outLen);
+        (*env)->DeleteLocalRef(env, js);
+    } else {
+        and_set_out_str("{\"generation\":1,\"satisfied\":true,\"interfaceKind\":\"wifi\",\"interfaceSig\":\"android\",\"isExpensive\":false,\"isConstrained\":false}", outBuf, outLen);
+    }
     return 0;
 }
 
 LOOM_ANDROID_API int32_t loom_net_monitor_wait(int64_t lastGen, int32_t timeoutMs) {
     JNIEnv *env = loom_jni_env();
     if (!loom_ensure_bridge(env) || !g_m_netWait) return 0;
-    return (int32_t)(*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netWait, (jlong)lastGen, (jint)timeoutMs);
+    jint rc = (*env)->CallStaticIntMethod(env, g_bridge_cls, g_m_netWait, (jlong)lastGen, (jint)timeoutMs);
+    if (loom_jni_clear_exc(env, "netWait")) return 0;
+    return (int32_t)rc;
 }
 
 // ============================================================================

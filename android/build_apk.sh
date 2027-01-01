@@ -227,6 +227,7 @@ EXTRA_ARGS=(
     --extra-export carafe_hmr_save
     --extra-export carafe_hmr_restore
     --extra-export carafe_hmr_dispose
+    --extra-export carafe_invalidate_gpu_state
 )
 if [ -n "$SIDRA_ANDROID_RUNTIME" ]; then
     EXTRA_ARGS+=(--runtime "$SIDRA_ANDROID_RUNTIME")
@@ -288,7 +289,7 @@ if [ -n "$BAD_UNDEF" ]; then
 fi
 
 DEFINED="$("$LLVM_NM" -D --defined-only "$SO_PATH" | awk '{print $NF}' | sed 's/@.*$//')"
-for req in loom_zlib_gunzip loom_apple_pref_get loom_device_read loom_ios_http_request; do
+for req in loom_zlib_gunzip loom_apple_pref_get loom_device_read loom_ios_http_request loom_ios_stream_open carafe_invalidate_gpu_state carafe_android_register_font_file; do
     case $'\n'"$DEFINED"$'\n' in
         *$'\n'"$req"$'\n'*) ;;
         *)

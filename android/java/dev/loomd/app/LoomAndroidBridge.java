@@ -28,7 +28,6 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -40,21 +39,25 @@ import java.util.Iterator;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Thin Android platform IO adapter for Loom (`android/native/loom_android_helper.c`).
  * Exposes SharedPreferences, Android Keystore AES-256-GCM secret storage, Custom Tabs OAuth,
- * redirect-safe HttpURLConnection HTTP/SSE, RFC 6455 TLS WebSocket, and ConnectivityManager.
- * Zero business, protocol, gesture, or UI logic.
+ * redirect-safe HttpURLConnection HTTP/SSE/NDJSON streaming, RFC 6455 TLS WebSocket, and
+ * ConnectivityManager. Zero business, protocol, gesture, or UI logic.
  */
 public final class LoomAndroidBridge {
     private static final String PREFS_NAME = "dev.loomd.app.prefs";
@@ -62,7 +65,12 @@ public final class LoomAndroidBridge {
     private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
     private static final String KEY_ALIAS = "dev.loomd.app.vault.aes256gcm.v1";
 
+    private static final int HTTP_STATUS_NETWORK_ERROR = 0;
+    private static final int HTTP_STATUS_ABORTED = -2;
+    private static final int HTTP_STATUS_CF_CHALLENGE = -401;
+
     private static final ConcurrentHashMap<Integer, HttpURLConnection> sHttpConns = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Boolean> sAbortedHttpIds = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, SseStream> sSseStreams = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, WsConn> sWsConns = new ConcurrentHashMap<>();
     private static final AtomicLong sHandleSeq = new AtomicLong(1);
@@ -198,7 +206,83 @@ public final class LoomAndroidBridge {
     }
 
     // =========================================================================
-    // Redirect-Safe HTTP & Streaming SSE (`cf_auth.sdr`)
+    // Cloudflare Access Challenge Detection (Exact Parity with iOS `http_sse.sdr`)
+    // =========================================================================
+
+    private static boolean isCfAccessUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) return false;
+        try {
+            URI u = URI.create(rawUrl.trim());
+            String host = u.getHost() != null ? u.getHost().toLowerCase(Locale.US) : "";
+            String path = u.getPath() != null ? u.getPath().toLowerCase(Locale.US) : "";
+            return "cloudflareaccess.com".equals(host)
+                || host.endsWith(".cloudflareaccess.com")
+                || path.contains("/cdn-cgi/access/login")
+                || path.contains("/cdn-cgi/access/verify-code")
+                || path.contains("/cdn-cgi/access/session-expired");
+        } catch (Throwable ignored) {
+            String low = rawUrl.toLowerCase(Locale.US);
+            return low.contains(".cloudflareaccess.com")
+                || low.contains("/cdn-cgi/access/login")
+                || low.contains("/cdn-cgi/access/verify-code")
+                || low.contains("/cdn-cgi/access/session-expired");
+        }
+    }
+
+    private static boolean bodyIsCfAccessHtml(byte[] body) {
+        if (body == null || body.length < 16) return false;
+        int cap = Math.min(body.length, 4096);
+        int i = 0;
+        if (cap >= 3
+            && (body[0] & 0xFF) == 0xEF
+            && (body[1] & 0xFF) == 0xBB
+            && (body[2] & 0xFF) == 0xBF) {
+            i = 3;
+        }
+        while (i < cap) {
+            int b = body[i] & 0xFF;
+            if (b == ' ' || b == '\t' || b == '\r' || b == '\n') i++;
+            else break;
+        }
+        if (i >= cap || (body[i] & 0xFF) != '<') return false;
+        String low = new String(body, i, cap - i, StandardCharsets.UTF_8).toLowerCase(Locale.US);
+        return low.contains("cloudflare access")
+            || low.contains(".cloudflareaccess.com")
+            || low.contains("/cdn-cgi/access/login")
+            || low.contains("/cdn-cgi/access/verify-code")
+            || low.contains("/cdn-cgi/access/session-expired");
+    }
+
+    private static String resolveRelativeUrl(String baseUrl, String location) {
+        if (location == null || location.isEmpty()) return "";
+        try {
+            return new URL(new URL(baseUrl), location).toString();
+        } catch (Throwable ignored) {
+            return location;
+        }
+    }
+
+    private static String detectCfChallengeUrl(HttpURLConnection conn, String reqUrl, int statusCode, byte[] body) {
+        String loc = conn.getHeaderField("Location");
+        if (loc != null && !loc.isEmpty()) {
+            String resolved = resolveRelativeUrl(reqUrl, loc);
+            if (isCfAccessUrl(resolved)) return resolved;
+        }
+        String wwwAuth = conn.getHeaderField("WWW-Authenticate");
+        if (wwwAuth != null && wwwAuth.toLowerCase(Locale.US).contains("cloudflare-access")) {
+            return reqUrl;
+        }
+        URL finalUrl = conn.getURL();
+        String finalStr = finalUrl != null ? finalUrl.toString() : reqUrl;
+        if (isCfAccessUrl(finalStr)) return finalStr;
+        if ((statusCode == 200 || statusCode == 401 || statusCode == 403) && bodyIsCfAccessHtml(body)) {
+            return finalStr;
+        }
+        return null;
+    }
+
+    // =========================================================================
+    // Redirect-Safe HTTP & Streaming SSE / NDJSON (`cf_auth.sdr`)
     // =========================================================================
 
     private static void applyHeaders(HttpURLConnection conn, String headersJson) {
@@ -214,11 +298,33 @@ public final class LoomAndroidBridge {
         } catch (Throwable ignored) {}
     }
 
-    private static byte[] readAllBytes(InputStream is) throws IOException {
+    private static boolean hasHeaderIgnoreCase(String headersJson, String targetName) {
+        if (headersJson == null || headersJson.isEmpty()) return false;
+        try {
+            JSONObject obj = new JSONObject(headersJson);
+            Iterator<String> it = obj.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (k != null && k.equalsIgnoreCase(targetName)) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static byte[] readAllBytes(InputStream is, int maxBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
-        while ((n = is.read(buf)) > 0) out.write(buf, 0, n);
+        int total = 0;
+        while ((n = is.read(buf)) > 0) {
+            if (maxBytes > 0 && total + n > maxBytes) {
+                int take = maxBytes - total;
+                if (take > 0) out.write(buf, 0, take);
+                break;
+            }
+            out.write(buf, 0, n);
+            total += n;
+        }
         return out.toByteArray();
     }
 
@@ -226,7 +332,10 @@ public final class LoomAndroidBridge {
         int reqId, String method, String urlStr, String headersJson,
         byte[] body, String filePath, long fileOffset, int fileLen, int timeoutMs
     ) {
-        int statusOut = -1;
+        if (reqId > 0 && sAbortedHttpIds.remove(reqId) != null) {
+            return new Object[] { Integer.valueOf(HTTP_STATUS_ABORTED), new byte[0] };
+        }
+        int statusOut = HTTP_STATUS_NETWORK_ERROR;
         byte[] bytesOut = null;
         HttpURLConnection conn = null;
         try {
@@ -253,7 +362,13 @@ public final class LoomAndroidBridge {
             }
 
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            if (reqId > 0) sHttpConns.put(reqId, conn);
+            if (reqId > 0) {
+                sHttpConns.put(reqId, conn);
+                if (sAbortedHttpIds.remove(reqId) != null) {
+                    sHttpConns.remove(reqId, conn);
+                    return new Object[] { Integer.valueOf(HTTP_STATUS_ABORTED), new byte[0] };
+                }
+            }
             String m = (method != null && !method.isEmpty()) ? method : "GET";
             conn.setRequestMethod(m);
             conn.setInstanceFollowRedirects(false);
@@ -269,21 +384,38 @@ public final class LoomAndroidBridge {
                 }
             }
             int sc = conn.getResponseCode();
-            if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
-                String loc = conn.getHeaderField("Location");
-                statusOut = -401;
-                bytesOut = loc != null ? loc.getBytes(StandardCharsets.UTF_8) : new byte[0];
+            InputStream is = sc >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            byte[] respBody = is != null ? readAllBytes(is, -1) : new byte[0];
+
+            if (reqId > 0 && sAbortedHttpIds.remove(reqId) != null) {
+                statusOut = HTTP_STATUS_ABORTED;
+                bytesOut = new byte[0];
             } else {
-                statusOut = sc;
-                InputStream is = sc >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                bytesOut = is != null ? readAllBytes(is) : new byte[0];
+                String cfUrl = detectCfChallengeUrl(conn, urlStr, sc, respBody);
+                if (cfUrl != null) {
+                    statusOut = HTTP_STATUS_CF_CHALLENGE;
+                    bytesOut = cfUrl.getBytes(StandardCharsets.UTF_8);
+                } else {
+                    // Non-CF 3xx redirects return their actual HTTP status code (matching iOS URLSession).
+                    statusOut = sc;
+                    bytesOut = respBody;
+                }
             }
         } catch (Throwable t) {
-            statusOut = -1;
-            String msg = t.getMessage() != null ? t.getMessage() : t.toString();
-            bytesOut = msg.getBytes(StandardCharsets.UTF_8);
+            boolean wasAborted = (reqId > 0) && (sAbortedHttpIds.remove(reqId) != null);
+            if (wasAborted) {
+                statusOut = HTTP_STATUS_ABORTED;
+                bytesOut = new byte[0];
+            } else {
+                statusOut = HTTP_STATUS_NETWORK_ERROR;
+                String msg = t.getMessage() != null ? t.getMessage() : t.toString();
+                bytesOut = msg.getBytes(StandardCharsets.UTF_8);
+            }
         } finally {
-            if (reqId > 0) sHttpConns.remove(reqId, conn);
+            if (reqId > 0) {
+                sHttpConns.remove(reqId, conn);
+                if (sAbortedHttpIds.size() > 1024) sAbortedHttpIds.clear();
+            }
             if (conn != null) {
                 try { conn.disconnect(); } catch (Throwable ignored) {}
             }
@@ -292,6 +424,8 @@ public final class LoomAndroidBridge {
     }
 
     public static void httpAbort(int reqId) {
+        if (reqId <= 0) return;
+        sAbortedHttpIds.put(reqId, Boolean.TRUE);
         HttpURLConnection conn = sHttpConns.remove(reqId);
         if (conn != null) {
             try { conn.disconnect(); } catch (Throwable ignored) {}
@@ -301,6 +435,7 @@ public final class LoomAndroidBridge {
     public static void httpResetPool(boolean cancelInFlight) {
         if (!cancelInFlight) return;
         for (Integer k : sHttpConns.keySet()) {
+            sAbortedHttpIds.put(k, Boolean.TRUE);
             HttpURLConnection c = sHttpConns.remove(k);
             if (c != null) {
                 try { c.disconnect(); } catch (Throwable ignored) {}
@@ -308,60 +443,190 @@ public final class LoomAndroidBridge {
         }
     }
 
+    private static final class StreamItem {
+        final int rc;       // 1=chunk, -1=error/closed, -2=SSE non-2xx, -3=stream clean EOF, -401=CF, <=-100=stream HTTP err
+        final byte[] data;
+
+        StreamItem(int rc, byte[] data) {
+            this.rc = rc;
+            this.data = data;
+        }
+    }
+
     private static final class SseStream {
         final HttpURLConnection conn;
-        final InputStream is;
-        final int status;
-        final String redirectLoc;
+        final boolean isSse;
+        final LinkedBlockingQueue<StreamItem> queue = new LinkedBlockingQueue<>(256);
+        volatile InputStream is = null;
         volatile boolean closed = false;
+        volatile boolean terminalEnqueued = false;
 
-        SseStream(HttpURLConnection conn, InputStream is, int status, String redirectLoc) {
+        SseStream(HttpURLConnection conn, boolean isSse) {
             this.conn = conn;
-            this.is = is;
-            this.status = status;
-            this.redirectLoc = redirectLoc;
+            this.isSse = isSse;
+        }
+
+        void enqueue(StreamItem item) {
+            try {
+                queue.put(item);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        void enqueueTerminal(StreamItem item) {
+            if (terminalEnqueued) return;
+            terminalEnqueued = true;
+            if (!queue.offer(item)) {
+                try {
+                    queue.put(item);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    private static long openStreamInternal(
+        String method, String urlStr, String headersJson, byte[] bodyBytes, boolean isSse
+    ) {
+        if (urlStr == null || urlStr.isEmpty()) return 0;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            String effMethod = (method != null && !method.isEmpty()) ? method : (isSse ? "GET" : "POST");
+            conn.setRequestMethod(effMethod);
+            conn.setInstanceFollowRedirects(false);
+            // Set timeouts strictly BEFORE connecting (OkHttp ignores post-connect setReadTimeout).
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(0);
+            applyHeaders(conn, headersJson);
+            if (isSse && !hasHeaderIgnoreCase(headersJson, "Accept")) {
+                conn.setRequestProperty("Accept", "text/event-stream");
+            }
+            if (!hasHeaderIgnoreCase(headersJson, "Cache-Control")) {
+                conn.setRequestProperty("Cache-Control", "no-cache");
+            }
+            if (!hasHeaderIgnoreCase(headersJson, "Accept-Encoding")) {
+                conn.setRequestProperty("Accept-Encoding", "identity");
+            }
+
+            SseStream stream = new SseStream(conn, isSse);
+            long h = sHandleSeq.getAndIncrement();
+            sSseStreams.put(h, stream);
+
+            final HttpURLConnection fConn = conn;
+            final byte[] fBody = bodyBytes;
+            final String fMethod = effMethod;
+            Thread reader = new Thread(() -> {
+                try {
+                    if (fBody != null && fBody.length > 0 && !"GET".equals(fMethod) && !"HEAD".equals(fMethod)) {
+                        fConn.setDoOutput(true);
+                        fConn.setFixedLengthStreamingMode(fBody.length);
+                        try (OutputStream os = fConn.getOutputStream()) {
+                            os.write(fBody);
+                        }
+                    }
+                    int sc = fConn.getResponseCode();
+                    String cfHeaderUrl = detectCfChallengeUrl(fConn, urlStr, sc, null);
+                    String ct = fConn.getHeaderField("Content-Type");
+                    boolean isHtmlAuth = (sc == 200 || sc == 401 || sc == 403)
+                        && ct != null && ct.toLowerCase(Locale.US).contains("text/html");
+                    if (cfHeaderUrl != null) {
+                        stream.enqueueTerminal(new StreamItem(HTTP_STATUS_CF_CHALLENGE, cfHeaderUrl.getBytes(StandardCharsets.UTF_8)));
+                        return;
+                    }
+                    if (isHtmlAuth) {
+                        URL fu = fConn.getURL();
+                        String uStr = fu != null ? fu.toString() : urlStr;
+                        stream.enqueueTerminal(new StreamItem(HTTP_STATUS_CF_CHALLENGE, uStr.getBytes(StandardCharsets.UTF_8)));
+                        return;
+                    }
+                    if (sc < 200 || sc >= 300) {
+                        if (isSse) {
+                            byte[] msg = ("SSE HTTP " + sc).getBytes(StandardCharsets.UTF_8);
+                            stream.enqueueTerminal(new StreamItem(-2, msg));
+                        } else {
+                            InputStream es = fConn.getErrorStream();
+                            byte[] errBody = es != null ? readAllBytes(es, 32768) : new byte[0];
+                            if (bodyIsCfAccessHtml(errBody)) {
+                                URL fu = fConn.getURL();
+                                String uStr = fu != null ? fu.toString() : urlStr;
+                                stream.enqueueTerminal(new StreamItem(HTTP_STATUS_CF_CHALLENGE, uStr.getBytes(StandardCharsets.UTF_8)));
+                            } else {
+                                stream.enqueueTerminal(new StreamItem(-sc, errBody));
+                            }
+                        }
+                        return;
+                    }
+
+                    InputStream in = fConn.getInputStream();
+                    stream.is = in;
+                    byte[] buf = new byte[4096];
+                    boolean sawValidChunk = false;
+                    int n;
+                    while (!stream.closed && (n = in.read(buf)) > 0) {
+                        byte[] chunk = Arrays.copyOf(buf, n);
+                        if (!sawValidChunk && bodyIsCfAccessHtml(chunk)) {
+                            URL fu = fConn.getURL();
+                            String uStr = fu != null ? fu.toString() : urlStr;
+                            stream.enqueueTerminal(new StreamItem(HTTP_STATUS_CF_CHALLENGE, uStr.getBytes(StandardCharsets.UTF_8)));
+                            return;
+                        }
+                        sawValidChunk = true;
+                        stream.enqueue(new StreamItem(1, chunk));
+                    }
+                    if (!stream.closed) {
+                        if (isSse) {
+                            stream.enqueueTerminal(new StreamItem(-1, "sse closed".getBytes(StandardCharsets.UTF_8)));
+                        } else {
+                            stream.enqueueTerminal(new StreamItem(-3, new byte[0]));
+                        }
+                    }
+                } catch (Throwable t) {
+                    if (!stream.closed) {
+                        String msg = t.getMessage() != null ? t.getMessage() : "sse closed";
+                        stream.enqueueTerminal(new StreamItem(-1, msg.getBytes(StandardCharsets.UTF_8)));
+                    }
+                } finally {
+                    try { if (stream.is != null) stream.is.close(); } catch (Throwable ignored) {}
+                    try { fConn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }, isSse ? ("loom-sse-" + h) : ("loom-stream-" + h));
+            reader.setDaemon(true);
+            reader.start();
+            return h;
+        } catch (Throwable t) {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
+            return 0;
         }
     }
 
     public static long sseOpen(String urlStr, String headersJson) {
-        try {
-            HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setInstanceFollowRedirects(false);
-            conn.setRequestProperty("Accept", "text/event-stream");
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(1000);
-            applyHeaders(conn, headersJson);
-            int sc = conn.getResponseCode();
-            String loc = conn.getHeaderField("Location");
-            InputStream is = (sc >= 200 && sc < 300) ? conn.getInputStream() : null;
-            long h = sHandleSeq.getAndIncrement();
-            sSseStreams.put(h, new SseStream(conn, is, sc, loc));
-            return h;
-        } catch (Throwable t) {
-            return 0;
-        }
+        return openStreamInternal("GET", urlStr, headersJson, null, true);
+    }
+
+    public static long streamOpen(String method, String urlStr, String headersJson, byte[] body) {
+        String m = (method != null && !method.isEmpty()) ? method : "POST";
+        return openStreamInternal(m, urlStr, headersJson, body, false);
     }
 
     public static Object[] sseRead(long handle, int timeoutMs) {
         SseStream s = sSseStreams.get(handle);
         if (s == null || s.closed) return new Object[] { Integer.valueOf(-1), null };
-        if (s.status == 301 || s.status == 302 || s.status == 303 || s.status == 307 || s.status == 308) {
-            byte[] loc = s.redirectLoc != null ? s.redirectLoc.getBytes(StandardCharsets.UTF_8) : new byte[0];
-            return new Object[] { Integer.valueOf(-401), loc };
-        }
-        if (s.status < 200 || s.status >= 300 || s.is == null) {
-            byte[] msg = ("SSE HTTP " + s.status).getBytes(StandardCharsets.UTF_8);
-            return new Object[] { Integer.valueOf(-2), msg };
-        }
         try {
-            if (timeoutMs > 0) s.conn.setReadTimeout(timeoutMs);
-            byte[] buf = new byte[4096];
-            int n = s.is.read(buf);
-            if (n < 0) return new Object[] { Integer.valueOf(-1), null };
-            if (n == 0) return new Object[] { Integer.valueOf(0), null };
-            return new Object[] { Integer.valueOf(1), Arrays.copyOf(buf, n) };
-        } catch (SocketTimeoutException te) {
+            StreamItem item = (timeoutMs > 0)
+                ? s.queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+                : s.queue.poll();
+            if (item == null) {
+                if (s.closed) return new Object[] { Integer.valueOf(-1), null };
+                return new Object[] { Integer.valueOf(0), null };
+            }
+            return new Object[] { Integer.valueOf(item.rc), item.data };
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
             return new Object[] { Integer.valueOf(0), null };
         } catch (Throwable t) {
             return new Object[] { Integer.valueOf(-1), null };
@@ -372,35 +637,169 @@ public final class LoomAndroidBridge {
         SseStream s = sSseStreams.remove(handle);
         if (s == null) return;
         s.closed = true;
+        s.queue.clear();
+        s.queue.offer(new StreamItem(-1, null));
         try { if (s.is != null) s.is.close(); } catch (Throwable ignored) {}
         try { s.conn.disconnect(); } catch (Throwable ignored) {}
     }
 
     // =========================================================================
-    // RFC 6455 TLS/Plain WebSocket over Android System SSLSocketFactory
+    // RFC 6455 TLS WebSocket (Strict Hostname Verification + Per-Socket Locks + Reader Thread)
     // =========================================================================
+
+    private static final class WsRxItem {
+        final int rc;    // 1=frame, -1=error/eof
+        final int kind;  // 1=text, 2=binary, 3=close
+        final byte[] data;
+
+        WsRxItem(int rc, int kind, byte[] data) {
+            this.rc = rc;
+            this.kind = kind;
+            this.data = data;
+        }
+    }
 
     private static final class WsConn {
         final Socket sock;
         final BufferedInputStream in;
         final BufferedOutputStream out;
+        final Object writeLock = new Object();
+        final LinkedBlockingQueue<WsRxItem> rxQueue = new LinkedBlockingQueue<>(512);
         volatile boolean closed = false;
+        volatile boolean eof = false;
 
         WsConn(Socket sock) throws IOException {
             this.sock = sock;
             this.in = new BufferedInputStream(sock.getInputStream(), 16384);
             this.out = new BufferedOutputStream(sock.getOutputStream(), 16384);
         }
+
+        void enqueue(WsRxItem item) {
+            try {
+                rxQueue.put(item);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.US);
+        return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "[::1]".equals(h);
+    }
+
+    private static void startWsReader(long handle, WsConn ws) {
+        Thread reader = new Thread(() -> {
+            ByteArrayOutputStream acc = null;
+            int msgKind = 0;
+            try {
+                // Dedicated blocking reader eliminates mid-frame SocketTimeoutException RFC 6455 desync.
+                ws.sock.setSoTimeout(0);
+                while (!ws.closed) {
+                    int b0 = ws.in.read();
+                    if (b0 < 0) break;
+                    int b1 = ws.in.read();
+                    if (b1 < 0) break;
+                    boolean fin = (b0 & 0x80) != 0;
+                    int op = b0 & 0x0F;
+                    boolean masked = (b1 & 0x80) != 0;
+                    long plen = b1 & 0x7F;
+                    if (plen == 126) {
+                        byte[] ext = new byte[2];
+                        readExact(ws.in, ext, 0, 2);
+                        plen = ((ext[0] & 0xFF) << 8) | (ext[1] & 0xFF);
+                    } else if (plen == 127) {
+                        byte[] ext = new byte[8];
+                        readExact(ws.in, ext, 0, 8);
+                        plen = 0;
+                        for (int i = 0; i < 8; i++) plen = (plen << 8) | (ext[i] & 0xFFL);
+                    }
+                    if (plen < 0 || plen > 33554432L) {
+                        throw new IOException("ws frame too large");
+                    }
+                    byte[] mask = null;
+                    if (masked) {
+                        mask = new byte[4];
+                        readExact(ws.in, mask, 0, 4);
+                    }
+                    byte[] body = new byte[(int) plen];
+                    if (plen > 0) readExact(ws.in, body, 0, (int) plen);
+                    if (masked && mask != null) {
+                        for (int i = 0; i < body.length; i++) body[i] = (byte) (body[i] ^ mask[i & 3]);
+                    }
+                    if (op == 0x9) { // Ping -> Pong (per-socket writeLock)
+                        try { wsWriteFrame(ws, 0xA, body); } catch (Throwable ignored) {}
+                        continue;
+                    }
+                    if (op == 0xA) { // Pong
+                        continue;
+                    }
+                    if (op == 0x8) { // Close
+                        ws.enqueue(new WsRxItem(1, 3, body));
+                        break;
+                    }
+                    if (op == 0x1 || op == 0x2) {
+                        msgKind = (op == 0x1) ? 1 : 2;
+                        if (fin && acc == null) {
+                            ws.enqueue(new WsRxItem(1, msgKind, body));
+                        } else {
+                            acc = new ByteArrayOutputStream();
+                            acc.write(body);
+                            if (fin) {
+                                ws.enqueue(new WsRxItem(1, msgKind, acc.toByteArray()));
+                                acc = null;
+                            }
+                        }
+                    } else if (op == 0x0 && acc != null) {
+                        if (acc.size() + body.length > 33554432) {
+                            throw new IOException("ws fragmented message too large");
+                        }
+                        acc.write(body);
+                        if (fin) {
+                            ws.enqueue(new WsRxItem(1, msgKind, acc.toByteArray()));
+                            acc = null;
+                        }
+                    }
+                }
+                if (!ws.closed) {
+                    ws.eof = true;
+                    ws.enqueue(new WsRxItem(-1, 0, null));
+                }
+            } catch (Throwable t) {
+                if (!ws.closed) {
+                    ws.eof = true;
+                    String msg = t.getMessage() != null ? t.getMessage() : "ws error";
+                    ws.enqueue(new WsRxItem(-1, 0, msg.getBytes(StandardCharsets.UTF_8)));
+                }
+            } finally {
+                try { ws.sock.close(); } catch (Throwable ignored) {}
+            }
+        }, "loom-ws-rx-" + handle);
+        reader.setDaemon(true);
+        reader.start();
     }
 
     public static Object[] wsOpen(String urlStr, int timeoutMs) {
         Socket sock = null;
         try {
+            if (urlStr == null || urlStr.isEmpty()) throw new IOException("empty ws url");
             URI uri = URI.create(urlStr);
-            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "wss";
-            boolean secure = "wss".equals(scheme) || "https".equals(scheme);
+            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
             String host = uri.getHost();
             if (host == null || host.isEmpty()) throw new IOException("empty ws host");
+            if (uri.getRawUserInfo() != null && !uri.getRawUserInfo().isEmpty()) {
+                throw new IOException("ws url credentials disallowed");
+            }
+            boolean secure;
+            if ("wss".equals(scheme)) {
+                secure = true;
+            } else if ("ws".equals(scheme) && isLoopbackHost(host)) {
+                secure = false;
+            } else {
+                throw new IOException("cleartext non-loopback ws:// disallowed");
+            }
+
             int port = uri.getPort() > 0 ? uri.getPort() : (secure ? 443 : 80);
             String path = uri.getRawPath();
             if (path == null || path.isEmpty()) path = "/";
@@ -415,7 +814,13 @@ public final class LoomAndroidBridge {
                 SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                     .createSocket(raw, host, port, true);
                 ssl.setSoTimeout(to);
+                SSLParameters params = ssl.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(params);
                 ssl.startHandshake();
+                if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.getSession())) {
+                    throw new SSLPeerUnverifiedException("TLS hostname verification failed for " + host);
+                }
                 sock = ssl;
             } else {
                 sock = raw;
@@ -461,6 +866,7 @@ public final class LoomAndroidBridge {
             }
             long h = sHandleSeq.getAndIncrement();
             sWsConns.put(h, ws);
+            startWsReader(h, ws);
             return new Object[] { Long.valueOf(h), null };
         } catch (Throwable t) {
             if (sock != null) {
@@ -473,7 +879,6 @@ public final class LoomAndroidBridge {
 
     private static String readHttpLine(InputStream in) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        int prev = -1;
         for (;;) {
             int b = in.read();
             if (b < 0) return baos.size() == 0 ? null : baos.toString("US-ASCII");
@@ -484,11 +889,8 @@ public final class LoomAndroidBridge {
                 return new String(arr, 0, len, StandardCharsets.US_ASCII);
             }
             baos.write(b);
-            prev = b;
             if (baos.size() > 16384) throw new IOException("ws header too long");
-            if (prev < -1) break;
         }
-        return null;
     }
 
     private static void readExact(InputStream in, byte[] dst, int off, int len) throws IOException {
@@ -500,30 +902,33 @@ public final class LoomAndroidBridge {
         }
     }
 
-    private static synchronized void wsWriteFrame(WsConn ws, int opcode, byte[] payload) throws IOException {
-        byte[] data = payload != null ? payload : new byte[0];
-        int len = data.length;
-        ws.out.write(0x80 | (opcode & 0x0F));
-        if (len <= 125) {
-            ws.out.write(0x80 | len);
-        } else if (len <= 65535) {
-            ws.out.write(0x80 | 126);
-            ws.out.write((len >>> 8) & 0xFF);
-            ws.out.write(len & 0xFF);
-        } else {
-            ws.out.write(0x80 | 127);
-            long l64 = len & 0xFFFFFFFFL;
-            for (int i = 7; i >= 0; i--) ws.out.write((int) ((l64 >>> (i * 8)) & 0xFF));
+    private static void wsWriteFrame(WsConn ws, int opcode, byte[] payload) throws IOException {
+        synchronized (ws.writeLock) {
+            if (ws.closed) throw new IOException("ws closed");
+            byte[] data = payload != null ? payload : new byte[0];
+            int len = data.length;
+            ws.out.write(0x80 | (opcode & 0x0F));
+            if (len <= 125) {
+                ws.out.write(0x80 | len);
+            } else if (len <= 65535) {
+                ws.out.write(0x80 | 126);
+                ws.out.write((len >>> 8) & 0xFF);
+                ws.out.write(len & 0xFF);
+            } else {
+                ws.out.write(0x80 | 127);
+                long l64 = len & 0xFFFFFFFFL;
+                for (int i = 7; i >= 0; i--) ws.out.write((int) ((l64 >>> (i * 8)) & 0xFF));
+            }
+            byte[] mask = new byte[4];
+            sRng.nextBytes(mask);
+            ws.out.write(mask);
+            byte[] masked = new byte[len];
+            for (int i = 0; i < len; i++) {
+                masked[i] = (byte) (data[i] ^ mask[i & 3]);
+            }
+            ws.out.write(masked);
+            ws.out.flush();
         }
-        byte[] mask = new byte[4];
-        sRng.nextBytes(mask);
-        ws.out.write(mask);
-        byte[] masked = new byte[len];
-        for (int i = 0; i < len; i++) {
-            masked[i] = (byte) (data[i] ^ mask[i & 3]);
-        }
-        ws.out.write(masked);
-        ws.out.flush();
     }
 
     public static int wsSend(long handle, boolean isBinary, byte[] data) {
@@ -546,66 +951,18 @@ public final class LoomAndroidBridge {
             return new Object[] { Integer.valueOf(-1), Integer.valueOf(0), null };
         }
         try {
-            ws.sock.setSoTimeout(timeoutMs > 0 ? timeoutMs : 8000);
-            ByteArrayOutputStream acc = null;
-            int msgKind = 0;
-            for (;;) {
-                int b0 = ws.in.read();
-                if (b0 < 0) return new Object[] { Integer.valueOf(-1), Integer.valueOf(0), null };
-                int b1 = ws.in.read();
-                if (b1 < 0) return new Object[] { Integer.valueOf(-1), Integer.valueOf(0), null };
-                boolean fin = (b0 & 0x80) != 0;
-                int op = b0 & 0x0F;
-                boolean masked = (b1 & 0x80) != 0;
-                long plen = b1 & 0x7F;
-                if (plen == 126) {
-                    byte[] ext = new byte[2];
-                    readExact(ws.in, ext, 0, 2);
-                    plen = ((ext[0] & 0xFF) << 8) | (ext[1] & 0xFF);
-                } else if (plen == 127) {
-                    byte[] ext = new byte[8];
-                    readExact(ws.in, ext, 0, 8);
-                    plen = 0;
-                    for (int i = 0; i < 8; i++) plen = (plen << 8) | (ext[i] & 0xFFL);
-                }
-                if (plen < 0 || plen > 33554432L) {
+            WsRxItem item = (timeoutMs > 0)
+                ? ws.rxQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+                : ws.rxQueue.poll();
+            if (item == null) {
+                if (ws.closed || ws.eof) {
                     return new Object[] { Integer.valueOf(-1), Integer.valueOf(0), null };
                 }
-                byte[] mask = null;
-                if (masked) {
-                    mask = new byte[4];
-                    readExact(ws.in, mask, 0, 4);
-                }
-                byte[] body = new byte[(int) plen];
-                if (plen > 0) readExact(ws.in, body, 0, (int) plen);
-                if (masked && mask != null) {
-                    for (int i = 0; i < body.length; i++) body[i] = (byte) (body[i] ^ mask[i & 3]);
-                }
-                if (op == 0x9) { // Ping -> Pong
-                    try { wsWriteFrame(ws, 0xA, body); } catch (Throwable ignored) {}
-                    continue;
-                }
-                if (op == 0xA) { // Pong
-                    continue;
-                }
-                if (op == 0x8) { // Close
-                    return new Object[] { Integer.valueOf(1), Integer.valueOf(3), body };
-                }
-                if (op == 0x1 || op == 0x2) {
-                    msgKind = (op == 0x1) ? 1 : 2;
-                    if (fin && acc == null) {
-                        return new Object[] { Integer.valueOf(1), Integer.valueOf(msgKind), body };
-                    }
-                    acc = new ByteArrayOutputStream();
-                    acc.write(body);
-                } else if (op == 0x0 && acc != null) {
-                    acc.write(body);
-                }
-                if (fin && acc != null) {
-                    return new Object[] { Integer.valueOf(1), Integer.valueOf(msgKind), acc.toByteArray() };
-                }
+                return new Object[] { Integer.valueOf(0), Integer.valueOf(0), null };
             }
-        } catch (SocketTimeoutException te) {
+            return new Object[] { Integer.valueOf(item.rc), Integer.valueOf(item.kind), item.data };
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
             return new Object[] { Integer.valueOf(0), Integer.valueOf(0), null };
         } catch (Throwable t) {
             String msg = t.getMessage() != null ? t.getMessage() : "ws error";
@@ -617,8 +974,10 @@ public final class LoomAndroidBridge {
         WsConn ws = sWsConns.remove(handle);
         if (ws == null) return;
         ws.closed = true;
-        try { wsWriteFrame(ws, 0x8, new byte[0]); } catch (Throwable ignored) {}
+        // Close socket immediately (never block on wsWriteFrame or a stalled TCP send buffer).
         try { ws.sock.close(); } catch (Throwable ignored) {}
+        ws.rxQueue.clear();
+        ws.rxQueue.offer(new WsRxItem(-1, 0, null));
     }
 
     // =========================================================================
