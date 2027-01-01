@@ -98,11 +98,29 @@ pub verified def computeMediaByteRange(kind: Int, valA: Int, valB: Int, size: In
     None
   }
 
-/// Whether the write-through sequential buffer has enough bytes to open `AVPlayer` immediately.
+/// Whether the write-through sequential buffer has enough bytes (and a known total length
+/// required for RFC 9110 `Content-Length` / `Content-Range` framing) to open `AVPlayer` immediately.
 pub verified def mediaReadyToStartPlayback(downloadedBytes: Int, totalBytes: Int, completed: Bool): Bool
-  ensures ok -> ok <==> (completed || downloadedBytes >= 262144 || (totalBytes > 0 && downloadedBytes >= totalBytes))
+  ensures ok -> ok <==> (completed || (totalBytes > 0 && (downloadedBytes >= 262144 || downloadedBytes >= totalBytes)))
 =
-  completed || downloadedBytes >= 262144 || (totalBytes > 0 && downloadedBytes >= totalBytes)
+  completed || (totalBytes > 0 && (downloadedBytes >= 262144 || downloadedBytes >= totalBytes))
+
+/// Verified local-prefix availability for a loopback Range proxy read.
+/// Only running (`status == 0`) or committed (`status == 1`) jobs have a readable local backing file;
+/// failed (`2`) or cancelled (`3`) jobs have deleted `.part` and expose `0` local bytes.
+pub verified def mediaProxyLocalAvailBytes(status: Int, downloadedBytes: Int, totalBytes: Int): Int
+  ensures n -> n >= 0
+=
+  if (status == 1) (if (totalBytes > 0) totalBytes else 0)
+  else if (status == 0) (if (downloadedBytes > 0) downloadedBytes else 0)
+  else 0
+
+/// Verified cancellation predicate: a transfer job is only cancelled when it has neither
+/// active waiters nor active/reserved loopback proxies.
+pub verified def mediaTransferShouldCancel(activeWaiters: Int, proxyRefs: Int): Bool
+  ensures c -> c <==> (activeWaiters <= 0 && proxyRefs <= 0)
+=
+  activeWaiters <= 0 && proxyRefs <= 0
 
 /// Whether byte range `[start, start + count)` is already available in the local write-through file.
 pub verified def mediaRangeCoveredByPrefix(start: Int, count: Int, downloadedBytes: Int): Bool
@@ -311,9 +329,9 @@ pub def lookupMediaDiskCache(core: TransportCore, cleanPath: String, suggestedNa
   })
 }
 
-/// Evict oldest committed media cache files until total bytes `<= maxBytes`.
-/// Never touches active `.part` files being written by in-flight transfers.
-pub def evictMediaDiskCacheLru(dir: String, maxBytes: Int): Void = match readDir(dir) {
+/// Evict oldest committed media cache files until total bytes `<= maxBytes`, never deleting
+/// `keepPath` (if non-empty) or active `.part` files being written by in-flight transfers.
+pub def evictMediaDiskCacheLruKeeping(dir: String, maxBytes: Int, keepPath: String): Void = match readDir(dir) {
   Err(_) -> (),
   Ok(names) -> {
     let entriesRev: Cell (List CacheDiskEntry) = cell Nil;
@@ -342,7 +360,7 @@ pub def evictMediaDiskCacheLru(dir: String, maxBytes: Int): Void = match readDir
       let sorted = sortCacheEntriesOldestFirst(listRev(@entriesRev));
       let curTotal = cell @total;
       for e in sorted {
-        if (@curTotal > maxBytes) {
+        if (@curTotal > maxBytes && (strLen(keepPath) == 0 || e.filePath != keepPath)) {
           match removeFile(e.filePath) {
             Ok(_) -> curTotal <- @curTotal - e.size,
             Err(_) -> (),
@@ -352,6 +370,11 @@ pub def evictMediaDiskCacheLru(dir: String, maxBytes: Int): Void = match readDir
     }
   },
 }
+
+/// Evict oldest committed media cache files until total bytes `<= maxBytes`.
+/// Never touches active `.part` files being written by in-flight transfers.
+pub def evictMediaDiskCacheLru(dir: String, maxBytes: Int): Void =
+  evictMediaDiskCacheLruKeeping(dir, maxBytes, "")
 
 // ============================================================================
 // 3. Transport-Agnostic Streaming GET (Direct HTTP, QUIC, Relay, Fallback)
@@ -804,11 +827,11 @@ def notifyJobWaitersProgress(core: TransportCore, job: MediaTransferJob, force: 
 
 def maybeCancelJobIfUnused(job: MediaTransferJob): Void = {
   let ws = mvarRead(job.waiters);
-  let hasActiveWaiter = cell false;
+  let activeWaiters = cell 0;
   for w in ws {
-    if (atomicLoad(w.cancelled) == 0) hasActiveWaiter <- true
+    if (atomicLoad(w.cancelled) == 0) activeWaiters <- @activeWaiters + 1
   };
-  if (!@hasActiveWaiter && atomicLoad(job.proxyRefCount) <= 0) {
+  if (mediaTransferShouldCancel(@activeWaiters, atomicLoad(job.proxyRefCount))) {
     atomicStore(job.cancelled, 1)
   }
 }
@@ -914,7 +937,7 @@ def startJobBackgroundDownload(
         let committed = withMediaCacheLock(core, () -> {
           match renameFile(job.partPath, job.finalPath) {
             Ok(()) -> {
-              evictMediaDiskCacheLru(cacheDir, defaultMediaDiskCacheMaxBytes());
+              evictMediaDiskCacheLruKeeping(cacheDir, defaultMediaDiskCacheMaxBytes(), job.finalPath);
               true
             },
             Err(_) -> fileExists(job.finalPath),
@@ -1127,8 +1150,9 @@ def handleProxyClient(
       } else {
         let mime = mvarRead(job.mimeType);
         let total = atomicLoad(job.totalBytes);
-        if (total <= 0) {
-          // Fallback when upstream omitted Content-Length: stream full response once known
+        let initSt = atomicLoad(job.status);
+        if (total <= 0 || initSt == 3 || (initSt == 2 && !fileExists(job.finalPath))) {
+          // Fail fast when upstream length is unknown or backing transfer was cancelled/failed
           let _ = writeAllTcpStr(conn, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
           ()
         } else if (method == "HEAD") {
@@ -1162,11 +1186,12 @@ def handleProxyClient(
                   let pos = cell start;
                   let targetEnd = start + count;
                   let clientDead = atomicNew(0);
+                  let localMisses = cell 0;
                   for () {
                     if (@pos < targetEnd && atomicLoad(clientDead) == 0 && atomicLoad(proxyClosed) == 0 && atomicLoad(alive) != 0) {
                       atomicStore(lastActivityMs, monotonicMs());
                       let st = atomicLoad(job.status);
-                      let avail = if (st == 1) total else atomicLoad(job.downloadedBytes);
+                      let avail = mediaProxyLocalAvailBytes(st, atomicLoad(job.downloadedBytes), total);
                       if (@pos < avail) {
                         let remLocal = avail - @pos;
                         let remWant = targetEnd - @pos;
@@ -1176,17 +1201,30 @@ def handleProxyClient(
                           else if (fileExists(job.partPath)) job.partPath
                           else job.finalPath;
                         match readFileSliceFd(srcPath, @pos, step) {
-                          Ok(chunk) if (strLen(chunk) > 0) ->
+                          Ok(chunk) if (strLen(chunk) > 0) -> {
+                            localMisses <- 0;
                             match writeAllTcpStr(conn, chunk) {
                               Ok(()) -> pos <- @pos + strLen(chunk),
                               Err(_) -> atomicStore(clientDead, 1),
-                            },
-                          _ -> sleepMs(5),
+                            }
+                          },
+                          _ -> {
+                            // Tolerate brief atomic rename transition (`partPath` -> `finalPath`),
+                            // but never spin forever if backing file vanished.
+                            localMisses <- @localMisses + 1;
+                            if (@localMisses >= 40) {
+                              atomicStore(clientDead, 1)
+                            } else {
+                              sleepMs(5)
+                            }
+                          },
                         }
                       } else if (mediaRangeWaitForSequential(@pos, avail, st == 0)) {
                         sleepMs(10)
+                      } else if (st == 3) {
+                        atomicStore(clientDead, 1)
                       } else {
-                        // Far-ahead timeline scrub (or job failed/cancelled): stream directly from upstream Range!
+                        // Far-ahead timeline scrub (or job failed after partial download): stream directly from upstream Range!
                         let upRange = "bytes=" + intToStr(@pos) + "-" + intToStr(targetEnd - 1);
                         let upCancel: () -> [Send] Bool = () -> atomicLoad(clientDead) != 0 || atomicLoad(proxyClosed) != 0 || atomicLoad(alive) == 0;
                         let _ = streamArtifactUpstream(
@@ -1273,4 +1311,78 @@ pub def startMediaRangeProxy(
     maybeCancelJobIfUnused(job)
   });
   Ok(playUrl)
+}
+
+/// Immediately shut down an ephemeral loopback media proxy (`http://127.0.0.1:<port>/m/<secret>/<leaf>`)
+/// if native player presentation fails before the player can take ownership.
+pub def closeMediaRangeProxyUrl(playUrl: String): Void =
+  if (strStartsWith(playUrl, "http://127.0.0.1:")) {
+    match parseUrl(playUrl) {
+      Ok(u) -> {
+        let p = u.path;
+        if (strStartsWith(p, "/m/")) {
+          match strIndexOfByte(p, 47, 3) {
+            Some(slash2) -> {
+              let closePath = strSlice(p, 0, slash2 + 1) + "close";
+              match tcpConnectTimeout("127.0.0.1", u.port, 1000) {
+                Ok(conn) -> {
+                  let _ = tcpSetWriteTimeout(conn, 1000);
+                  let _ = writeAllTcpStr(
+                    conn,
+                    "DELETE " + closePath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                  );
+                  tcpClose(conn)
+                },
+                Err(_) -> (),
+              }
+            },
+            None -> (),
+          }
+        }
+      },
+      Err(_) -> (),
+    }
+  }
+
+/// Wait for `job` until either the full file is committed to disk cache (`Ok(finalPath)`) OR
+/// enough prefix bytes (with a known `totalBytes`) are flushed to launch the loopback Range proxy.
+/// Atomically starts `startMediaRangeProxy` (incrementing `job.proxyRefCount`) BEFORE detaching
+/// `waiter`, eliminating the single-waiter race where detaching the sole playback waiter cancels
+/// the background download and deletes `.part` before the loopback proxy can attach.
+pub def waitMediaTransferForPlayback(
+  core: TransportCore,
+  session: Option Paired,
+  alive: AtomicInt,
+  job: MediaTransferJob,
+  waiter: MediaTransferWaiter,
+  displayFileName: String
+): Result String String = {
+  let result = for () {
+    if (atomicLoad(waiter.cancelled) != 0) {
+      Err("cancelled")
+    } else if (atomicLoad(alive) == 0) {
+      Err("offline")
+    } else {
+      let st = atomicLoad(job.status);
+      if (st == 1) {
+        Ok(job.finalPath)
+      } else if (st == 2) {
+        let msg = mvarRead(job.errMsg);
+        Err(if (strLen(msg) > 0) msg else "unavailable")
+      } else if (st == 3) {
+        Err("cancelled")
+      } else {
+        let dl = atomicLoad(job.downloadedBytes);
+        let tot = atomicLoad(job.totalBytes);
+        if (mediaReadyToStartPlayback(dl, tot, false)) {
+          startMediaRangeProxy(core, session, alive, job, displayFileName)
+        } else {
+          sleepMs(10);
+          continue()
+        }
+      }
+    }
+  };
+  detachWaiterFromJob(job, waiter.reqId);
+  result
 }

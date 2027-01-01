@@ -14,8 +14,10 @@ use transport.direct.{
 use transport.media_proxy.{
   parseMediaByteRange, parseContentRangeTotalBytes, mediaReadyToStartPlayback,
   mediaRangeCoveredByPrefix, mediaRangeWaitForSequential,
+  mediaProxyLocalAvailBytes, mediaTransferShouldCancel,
   lookupMediaDiskCache, attachOrStartMediaTransfer, waitMediaTransferReady,
-  cancelMediaTransferWaiter, startMediaRangeProxy
+  waitMediaTransferForPlayback, cancelMediaTransferWaiter, startMediaRangeProxy,
+  closeMediaRangeProxyUrl
 }
 use transport.cache.{writeArtifactToDiskCache}
 use loom_wire.node_protocol.{NodeProfile}
@@ -298,6 +300,16 @@ def testUnifiedMediaCacheSingleflightAndLoopbackRangeProxy(): Void = {
   assert(!mediaReadyToStartPlayback(65536, 17282979, false));
   assert(mediaReadyToStartPlayback(262144, 17282979, false));
   assert(mediaReadyToStartPlayback(1024, 1024, false));
+  assert(!mediaReadyToStartPlayback(262144, -1, false));
+  assert(!mediaReadyToStartPlayback(262144, 0, false));
+  assert(mediaReadyToStartPlayback(262144, -1, true));
+  assert(mediaProxyLocalAvailBytes(0, 262144, 2479657) == 262144);
+  assert(mediaProxyLocalAvailBytes(1, 262144, 2479657) == 2479657);
+  assert(mediaProxyLocalAvailBytes(2, 262144, 2479657) == 0);
+  assert(mediaProxyLocalAvailBytes(3, 262144, 2479657) == 0);
+  assert(mediaTransferShouldCancel(0, 0));
+  assert(!mediaTransferShouldCancel(1, 0));
+  assert(!mediaTransferShouldCancel(0, 1));
   assert(mediaRangeCoveredByPrefix(0, 65536, 262144));
   assert(!mediaRangeCoveredByPrefix(200000, 100000, 262144));
   assert(mediaRangeWaitForSequential(300000, 262144, true));
@@ -437,11 +449,170 @@ def testUnifiedMediaCacheSingleflightAndLoopbackRangeProxy(): Void = {
   ()
 }
 
+def testSingleWaiterVideoPlaybackNoPrematureCancelAndNoProxyHang(): Void = {
+  // Regression test for single-waiter video playback (>256 KiB):
+  // 1. Sole Play waiter must hand off to `proxyRefCount` BEFORE detaching, never cancelling the download.
+  // 2. Unknown `Content-Length` must wait for completion instead of returning a 503 loopback URL.
+  // 3. Cancelled job backing a proxy must fail fast with 503 instead of spinning forever.
+  let totalLen = 786432; // 768 KiB > 256 KiB start threshold
+  let mp4Buf = bytesNew();
+  for (bi = 0) {
+    if (bi < totalLen) {
+      bytesPushByte(mp4Buf, (bi * 17 + 53) & 255);
+      continue(bi + 1)
+    }
+  };
+  let mp4Data = bytesToString(mp4Buf);
+  let noClLen = 393216; // 384 KiB > 256 KiB without Content-Length
+  let noClData = strSlice(mp4Data, 0, noClLen);
+  let upstreamHits = atomicNew(0);
+
+  let listener = match tcpListen("127.0.0.1", 0) {
+    Ok(l) -> l,
+    Err(e) -> panic("regression upstream tcpListen failed: " + e),
+  };
+  let upPort = tcpLocalPort(listener);
+  let _ = spawn(() -> {
+    for (handled = 0) {
+      if (handled < 2) {
+        match tcpAccept(listener) {
+          Err(_) -> (),
+          Ok(conn) -> {
+            let req = match tcpRead(conn, 8192) { Ok(s) -> s, Err(_) -> "" };
+            let _ = atomicAdd(upstreamHits, 1);
+            if (strContains(req, "GET /api/artifacts/launch_solo.mp4 ")) {
+              let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: "
+                + intToStr(totalLen) + "\r\nConnection: close\r\n\r\n";
+              let _ = tcpWrite(conn, head);
+              for (off = 0) {
+                if (off < totalLen) {
+                  let end = if (off + 65536 > totalLen) totalLen else off + 65536;
+                  let _ = tcpWrite(conn, strSlice(mp4Data, off, end));
+                  sleepMs(12);
+                  continue(end)
+                }
+              }
+            } else if (strContains(req, "GET /api/artifacts/unknown_len.mp4 ")) {
+              // Omit Content-Length to exercise unknown-totalBytes safety gate
+              let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n";
+              let _ = tcpWrite(conn, head);
+              for (off = 0) {
+                if (off < noClLen) {
+                  let end = if (off + 65536 > noClLen) noClLen else off + 65536;
+                  let _ = tcpWrite(conn, strSlice(noClData, off, end));
+                  sleepMs(8);
+                  continue(end)
+                }
+              }
+            } else {
+              let _ = tcpWrite(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+              ()
+            };
+            tcpClose(conn);
+            continue(handled + 1)
+          },
+        }
+      }
+    };
+    tcpCloseListener(listener)
+  });
+
+  let tmpBase = "/tmp/loom-media-solo-play-test-" + intToStr(nowMs());
+  let cacheDir = pathJoin(tmpBase, "cache");
+  let _ = mkdirAll(cacheDir);
+  let prof = NodeProfile {
+    nodeId: "n-solo", deviceId: "d-solo", alias: "SoloPlay",
+    origin: "http://127.0.0.1:" + intToStr(upPort),
+    fallbackUrl: None,
+  };
+  let rt = mountedDirect(prof, "", 1, cacheDir);
+
+  // Case 1: Single Play waiter ONLY (no concurrent share waiter!)
+  let (soloJob, soloWaiter) = attachOrStartMediaTransfer(rt.mediaHub, rt.core, rt.session, rt.alive, "/api/artifacts/launch_solo.mp4", "launch_solo.mp4", 9101, false);
+  let playUrl = match waitMediaTransferForPlayback(rt.core, rt.session, rt.alive, soloJob, soloWaiter, "launch_solo.mp4") {
+    Ok(u) -> u,
+    Err(e) -> panic("solo waitMediaTransferForPlayback failed: " + e),
+  };
+  assert(strStartsWith(playUrl, "http://127.0.0.1:"));
+  assert(atomicLoad(soloJob.cancelled) == 0);
+  assert(atomicLoad(soloJob.proxyRefCount) >= 1);
+
+  let restUrl = strSlice(playUrl, strLen("http://127.0.0.1:"), strLen(playUrl));
+  let slashIdx = match strIndexOfByte(restUrl, 47, 0) { Some(i) -> i, None -> panic("missing slash") };
+  let proxyPort = match std.str.parseInt(strSlice(restUrl, 0, slashIdx)) { Ok(p) -> p, Err(_) -> panic("bad proxy port") };
+  let proxyPath = strSlice(restUrl, slashIdx, strLen(restUrl));
+
+  // AVPlayer initial 2-byte probe must succeed with exact bytes
+  let probe = httpLoopbackRawReq(proxyPort, "GET " + proxyPath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n");
+  assert(strStartsWith(probe, "HTTP/1.1 206 Partial Content\r\n"));
+  assert(strEndsWith(probe, strSlice(mp4Data, 0, 2)));
+
+  // Full Range read across write-through `.part` -> committed `finalPath` must deliver every byte cleanly
+  let fullResp = httpLoopbackRawReq(
+    proxyPort,
+    "GET " + proxyPath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-" + intToStr(totalLen - 1) + "\r\nConnection: close\r\n\r\n"
+  );
+  assert(strStartsWith(fullResp, "HTTP/1.1 206 Partial Content\r\n"));
+  assert(strContains(fullResp, "Content-Range: bytes 0-" + intToStr(totalLen - 1) + "/" + intToStr(totalLen)));
+  assert(strEndsWith(fullResp, mp4Data));
+
+  // Closing loopback proxy URL shuts it down cleanly; disk cache retains the committed file
+  closeMediaRangeProxyUrl(playUrl);
+  let waitDone = monotonicMs() + 3000;
+  for () {
+    if (atomicLoad(soloJob.status) == 0 && monotonicMs() < waitDone) {
+      sleepMs(10);
+      continue()
+    }
+  };
+  assert(atomicLoad(soloJob.status) == 1);
+  match lookupMediaDiskCache(rt.core, "/api/artifacts/launch_solo.mp4", "launch_solo.mp4") {
+    Some(hitPath) -> match readFileBytes(hitPath) {
+      Ok(bs) -> assert(bytesToString(bs) == mp4Data),
+      Err(e) -> panic("read committed solo mp4 failed: " + e),
+    },
+    None -> panic("expected committed solo mp4 in disk cache"),
+  };
+
+  // Case 2: Cancelled job behind a proxy must fail fast with 503 (never spin in sleepMs loop)
+  atomicStore(soloJob.status, 3);
+  let deadUrl = match startMediaRangeProxy(rt.core, rt.session, rt.alive, soloJob, "launch_solo.mp4") {
+    Ok(u) -> u,
+    Err(e) -> panic("dead proxy start failed: " + e),
+  };
+  let deadRest = strSlice(deadUrl, strLen("http://127.0.0.1:"), strLen(deadUrl));
+  let deadSlash = match strIndexOfByte(deadRest, 47, 0) { Some(i) -> i, None -> panic("missing dead slash") };
+  let deadPort = match std.str.parseInt(strSlice(deadRest, 0, deadSlash)) { Ok(p) -> p, Err(_) -> panic("bad dead port") };
+  let deadPath = strSlice(deadRest, deadSlash, strLen(deadRest));
+  let deadResp = httpLoopbackRawReq(deadPort, "GET " + deadPath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n");
+  assert(strStartsWith(deadResp, "HTTP/1.1 503 Service Unavailable"));
+  closeMediaRangeProxyUrl(deadUrl);
+
+  // Case 3: Upstream without Content-Length (>256 KiB) must NOT launch 503 proxy early; returns committed file path
+  let (noClJob, noClWaiter) = attachOrStartMediaTransfer(rt.mediaHub, rt.core, rt.session, rt.alive, "/api/artifacts/unknown_len.mp4", "unknown_len.mp4", 9102, false);
+  let localPath = match waitMediaTransferForPlayback(rt.core, rt.session, rt.alive, noClJob, noClWaiter, "unknown_len.mp4") {
+    Ok(p) -> p,
+    Err(e) -> panic("unknown-length playback wait failed: " + e),
+  };
+  assert(!strStartsWith(localPath, "http://"));
+  assert(fileExists(localPath));
+  match readFileBytes(localPath) {
+    Ok(bs) -> assert(bytesToString(bs) == noClData),
+    Err(e) -> panic("read unknown_len mp4 failed: " + e),
+  };
+  assert(atomicLoad(upstreamHits) == 2);
+
+  closeDirect(rt);
+  let _ = removeDirAll(tmpBase);
+  ()
+}
+
 pub def main(): Void = {
   testNormalizeAndDataUrlDecoding();
   testExtensionAndFilenameSanitization();
   testStageFromDiskCacheAndDataUrl();
   testStageFromAuthenticatedHttpAndDrainCallback();
   testUnifiedMediaCacheSingleflightAndLoopbackRangeProxy();
+  testSingleWaiterVideoPlaybackNoPrematureCancelAndNoProxyHang();
   printLn("[PASS] iOS media staging, unified LRU cache, singleflight coalescing, loopback Range proxy & callback delivery")
 }
