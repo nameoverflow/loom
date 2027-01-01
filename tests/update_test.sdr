@@ -4,33 +4,43 @@
 /// 3. Auto-update eligibility gate (`shouldAutoUpdateDaemon`: opt-in, dev-mode, busy, failed-version backoff)
 /// 4. Mock GitHub Release API + ETag 304 caching + 403/network silent degradation + persistence
 /// 5. Fail-closed SHA-256 tamper rejection, missing SHA256SUMS rejection, and atomic binary replacement
-/// 6. `loom dev` protection & busy `pending_idle` queueing -> idle promotion
+/// 6. `loom dev` protection & non-interrupting hot-swap while `loom-shim` tasks run
 /// 7. HTTP API routes (`/api/update/status`, `/api/update/config`, `/api/update/dismiss`, `/api/update/apply`)
 
-use std.conc.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake}
+use std.conc.{AtomicInt, Chan, MVar, atomicLoad, atomicNew, atomicStore, chanTryRecv, chanUnbounded, mvarNew, mvarPut, mvarTake}
 use std.control.{any, len}
 use std.option.{Option, Some, None}
 use std.path.{pathJoin}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, strContains, strTrim}
 use sys.fs.{fileExists, mkdirAll, readDir, readFile, removeDirAll, writeFile}
-use sys.time.{monotonicNanos}
+use sys.time.{monotonicNanos, nowMs, sleepMs}
 use crypto_sdr.{sha256Hex}
 use json_sdr.{parse as jsonParse}
 use web_sdr.test.{testClient, testGet, testPostJson}
-use test_support.{testRespJson}
+use test_support.{mkTestShimCtx, spawnShimServerBg, testRespJson, waitCond}
 use loom_wire.{UpdateStatusDto, isNewerVersion as wireIsNewerVersion, wireFromVal}
 use types.*
-use store.{ConfigPatch, emptyConfigPatch, ensureLayout, loadConfig, saveEditableConfig}
+use store.{ConfigPatch, emptyConfigPatch, ensureLayout, loadConfig, saveEditableConfig, saveTask}
+use runtime.{
+  hubDevBusySnapshot, isHubDraining, markTaskShimHosted, markTaskWorkerLive,
+  newStandaloneHub, putPersistentSession, shutdownHub,
+}
+use shim.{
+  ShimServerOpts, isOsPidAlive, loadShimMeta, runnerCtxPath, runnerLogPath,
+  runnerMetaPath, runnerSockPath, saveShimCtx, shimCancel, shimStatus,
+}
+use persistent_cli.{reattachPersistentHandleFromShim}
 use update_kernel.{
-  AutoUpdatePendingIdle, AutoUpdateProceed, AutoUpdateSkip, formatVersionTag,
+  AutoUpdateProceed, AutoUpdateSkip, formatVersionTag,
   isDevOrDirtyVersion, isNewerVersion, isValidSha256Hex, parseSemVer,
   parseSha256SumsForAsset, releaseAssetForTarget, shouldAutoUpdateDaemon,
   verifySha256Match,
 }
 use update.{
   ReleaseHttpResponse, RelHttpNetErr, RelHttpNotModified, RelHttpOk, RelHttpStatusErr,
-  ReleaseTransport, checkForUpdatesWith, dismissUpdateVersion, getUpdateStatus,
+  ReleaseTransport, checkForUpdatesWith, consumePendingExecRestart, dismissUpdateVersion,
+  executeNonDestructiveUpdateDrain, getUpdateStatus, hasActiveRunningTasks,
   loadPersistedUpdateState, markUpdateDevMode, newUpdateServiceWithTarget,
   parseGitHubReleaseJson, requestApplyDaemonUpdateWith, tickUpdateAutoApplyWith,
   updateReleaseConfig,
@@ -160,8 +170,8 @@ def testAutoUpdateSafetyGate(): Void = {
   // Failed version anti-loop backoff -> skip same version, allow newer version!
   assert(shouldAutoUpdateDaemon(true, false, false, "0.2.1", "v0.2.2", "v0.2.2") == AutoUpdateSkip);
   assert(shouldAutoUpdateDaemon(true, false, false, "0.2.1", "v0.2.3", "v0.2.2") == AutoUpdateProceed);
-  // Busy with running tasks -> pending_idle
-  assert(shouldAutoUpdateDaemon(true, false, true, "0.2.1", "v0.2.2", "") == AutoUpdatePendingIdle);
+  // Running tasks NEVER block zero-downtime hot-swap auto-update!
+  assert(shouldAutoUpdateDaemon(true, false, true, "0.2.1", "v0.2.2", "") == AutoUpdateProceed);
   // Enabled + non-dev + idle + newer + not failed -> proceed!
   assert(shouldAutoUpdateDaemon(true, false, false, "0.2.1", "v0.2.2", "") == AutoUpdateProceed);
   printLn("PASS: testAutoUpdateSafetyGate")
@@ -291,8 +301,8 @@ def testSha256TamperRejectionAndAtomicSwap(): Void = {
     mvarPut(restarted, p)
   };
   let badRes = requestApplyDaemonUpdateWith(
-    svc, cfg, true, true, false, Some(targetBin),
-    () -> false, () -> (), setRestarted, transport,
+    svc, cfg, true, false, Some(targetBin),
+    () -> (), setRestarted, transport,
   );
   match badRes {
     Ok(_) -> panic("tampered binary must fail SHA-256 verification"),
@@ -311,7 +321,7 @@ def testSha256TamperRejectionAndAtomicSwap(): Void = {
   // Auto-update tick must NOT loop on failed version `v0.2.2`!
   let cfgAuto = LoomConfig { ..cfg, autoUpdateDaemon: true };
   assert(!tickUpdateAutoApplyWith(
-    svc, cfgAuto, () -> false, Some(targetBin), false,
+    svc, cfgAuto, false, Some(targetBin), false,
     () -> (), setRestarted, transport,
   ));
   assert(readRestarted() == "");
@@ -319,8 +329,8 @@ def testSha256TamperRejectionAndAtomicSwap(): Void = {
   // 2. Valid SHA-256 manual retry -> atomically replaces target binary and invokes restart hook!
   atomicStore(serveTampered, 0);
   let okRes = requestApplyDaemonUpdateWith(
-    svc, cfg, true, true, false, Some(targetBin),
-    () -> false, () -> (), setRestarted, transport,
+    svc, cfg, true, false, Some(targetBin),
+    () -> (), setRestarted, transport,
   );
   match okRes {
     Err(e) -> panic("expected valid SHA-256 apply to succeed: " + e),
@@ -349,8 +359,8 @@ def testSha256TamperRejectionAndAtomicSwap(): Void = {
   let svcNoSums = newUpdateServiceWithTarget(dirNoSums, "0.2.1", false, "macos", "arm64");
   let _ = checkForUpdatesWith(svcNoSums, loadConfig(dirNoSums), 1798000015000, false, noSumsTransport);
   match requestApplyDaemonUpdateWith(
-    svcNoSums, loadConfig(dirNoSums), true, true, false, Some(targetBin),
-    () -> false, () -> (), (_: String) -> (), noSumsTransport,
+    svcNoSums, loadConfig(dirNoSums), true, false, Some(targetBin),
+    () -> (), (_: String) -> (), noSumsTransport,
   ) {
     Ok(_) -> panic("missing SHA256SUMS must fail closed"),
     Err(e) -> assert(strContains(e, "SHA256SUMS")),
@@ -361,20 +371,20 @@ def testSha256TamperRejectionAndAtomicSwap(): Void = {
   printLn("PASS: testSha256TamperRejectionAndAtomicSwap")
 }
 
-def testDevModeProtectionAndPendingIdleQueue(): Void = {
-  let dir = freshDir("dev_and_idle");
+def testDevModeProtectionAndNonInterruptingHotSwap(): Void = {
+  let dir = freshDir("dev_and_hotswap");
   let binDir = pathJoin(dir, "bin");
   let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
   let _ = match mkdirAll(binDir) { Ok(_) -> (), Err(e) -> panic(e) };
   let targetBin = pathJoin(binDir, "loom");
-  let newContent = "#!/bin/sh\necho idle-updated-v0.2.2\n";
+  let newContent = "#!/bin/sh\necho hotswap-updated-v0.2.2\n";
   let _ = match writeFile(targetBin, "old") { Ok(_) -> (), Err(e) -> panic(e) };
   let goodSums = sha256Hex(newContent) + "  loom-linux-x86_64\n";
 
   let transport = ReleaseTransport {
     fetchRelease: (_url: String, _etag: String, _ua: String) -> RelHttpOk {
       body: mockReleaseJson("v0.2.2", "mock://bin/loom-linux-x86_64", "mock://bin/SHA256SUMS"),
-      etag: "etag-idle",
+      etag: "etag-hotswap",
     },
     downloadFile: (url: String, dst: String, _ua: String) ->
       if (strContains(url, "SHA256SUMS")) writeFile(dst, goodSums) else writeFile(dst, newContent),
@@ -389,58 +399,109 @@ def testDevModeProtectionAndPendingIdleQueue(): Void = {
   assert(!devStatus.auto_update_supported);
   assert(strContains(devStatus.auto_update_unsupported_reason, "loom dev"));
   match requestApplyDaemonUpdateWith(
-    devSvc, cfgAuto, true, true, false, Some(targetBin),
-    () -> false, () -> (), (_: String) -> (), transport,
+    devSvc, cfgAuto, true, false, Some(targetBin),
+    () -> (), (_: String) -> (), transport,
   ) {
     Ok(_) -> panic("loom dev mode must reject update apply"),
     Err(e) -> assert(strContains(e, "loom dev")),
   };
   assert(!tickUpdateAutoApplyWith(
-    devSvc, cfgAuto, () -> false, Some(targetBin), false,
+    devSvc, cfgAuto, false, Some(targetBin), false,
     () -> (), (_: String) -> (), transport,
   ));
   assert(match readFile(targetBin) { Ok(s) -> s == "old", Err(_) -> false });
 
-  // 2. Non-dev daemon with busy task -> enters `pending_idle` and waits cleanly until idle!
+  // 2. Non-dev daemon WITH an active live `loom-shim` Worker task (`hasActiveRunningTasks == true`):
+  //    BOTH auto-update AND manual hot-swap proceed immediately without waiting AND keep `loom-shim` alive!
+  let rId = "upd_live_worker_1";
+  let rSock = runnerSockPath(dir, rId);
+  let rLog = runnerLogPath(dir, rId);
+  let rMeta = runnerMetaPath(dir, rId);
+  let rCtxP = runnerCtxPath(dir, rId);
+  let initCtx = mkTestShimCtx(
+    rId, "task:t_live_upd", "worker", "t_live_upd", "main", "claude", "claude_stream", "work"
+  );
+  let _ = saveShimCtx(rCtxP, initCtx);
+  let srvDone = spawnShimServerBg(ShimServerOpts {
+    id: rId,
+    sockPath: rSock,
+    logPath: rLog,
+    metaPath: rMeta,
+    cwd: dir,
+    orphanTtlMs: 60000,
+    program: "/bin/sh",
+    args: ["-c", "sleep 30"],
+  });
+  let meta = match loadShimMeta(rMeta) { Some(m) -> m, None -> panic("missing shim meta") };
+  assert(meta.childPid > 0 && isOsPidAlive(meta.childPid));
+
+  let liveTask = newJobTask("t_live_upd", "Running Worker", "keep running", CliWorker("claude"), dir, nowMs());
+  let _ = match saveTask(dir, liveTask) { Ok(_) -> (), Err(e) -> panic(e) };
+
+  let hub = newStandaloneHub();
+  let h = match reattachPersistentHandleFromShim(dir, meta, initCtx, 0) {
+    Ok(x) -> x,
+    Err(e) -> panic("reattach shim handle failed: " + e),
+  };
+  putPersistentSession(hub, "task:t_live_upd", h);
+  markTaskWorkerLive(hub, "t_live_upd");
+  markTaskShimHosted(hub, "t_live_upd", true);
+  assert(hasActiveRunningTasks(hub, dir));
+  let (_, liveWorkers, shimAct, _, nonShimBusy) = hubDevBusySnapshot(hub);
+  assert(liveWorkers == 1 && shimAct == 1 && !nonShimBusy);
+
+  let drainCh: Chan Void = chanUnbounded();
   let prodSvc = newUpdateServiceWithTarget(dir, "0.2.1", false, "linux", "x86_64");
   let _ = checkForUpdatesWith(prodSvc, cfgAuto, 1798000021000, false, transport);
-  let busy = atomicNew(1);
-  let restarted: MVar String = mvarNew("");
-  let readRestarted = () -> {
-    let v = mvarTake(restarted);
-    mvarPut(restarted, v);
-    v
-  };
-  let setRestarted = (p: String) -> {
-    let _ = mvarTake(restarted);
-    mvarPut(restarted, p)
-  };
 
-  // Auto tick while busy -> transitions to `pending_idle`, does NOT replace binary yet
-  assert(!tickUpdateAutoApplyWith(
-    prodSvc, cfgAuto, () -> atomicLoad(busy) != 0, Some(targetBin), false,
-    () -> (), setRestarted, transport,
-  ));
-  let stPending = getUpdateStatus(prodSvc, cfgAuto);
-  assert(stPending.status == "pending_idle");
-  assert(stPending.pending_apply == true);
-  assert(readRestarted() == "");
-  assert(match readFile(targetBin) { Ok(s) -> s == "old", Err(_) -> false });
-
-  // Tasks finish (`busy = false`) -> next idle tick downloads, verifies SHA-256, swaps, restarts!
-  atomicStore(busy, 0);
+  // Auto-update tick with `hasRunningTasks = true` triggers IMMEDIATELY and runs non-destructive drain!
   assert(tickUpdateAutoApplyWith(
-    prodSvc, cfgAuto, () -> atomicLoad(busy) != 0, Some(targetBin), false,
-    () -> (), setRestarted, transport,
+    prodSvc, cfgAuto, true, Some(targetBin), false,
+    () -> (),
+    (binPath: String) -> executeNonDestructiveUpdateDrain(prodSvc, hub, drainCh, binPath, 500, 0),
+    transport,
   ));
   let stDone = getUpdateStatus(prodSvc, cfgAuto);
   assert(stDone.status == "restarting");
   assert(stDone.pending_apply == false);
-  assert(readRestarted() == targetBin);
+  assert(consumePendingExecRestart(prodSvc) == Some(targetBin));
   assert(match readFile(targetBin) { Ok(s) -> s == newContent, Err(_) -> false });
+  assert(isHubDraining(hub));
+  assert(match chanTryRecv(drainCh) { Some(_) -> true, None -> false });
 
+  // Shutting down the old hub after `detachHubOnDrain` MUST NOT kill the running `loom-shim` worker!
+  shutdownHub(hub);
+  sleepMs(80);
+  assert(isOsPidAlive(meta.childPid));
+  assert(match shimStatus(rSock) { Ok(s) -> s.alive, Err(_) -> false });
+
+  // 3. Manual update apply also succeeds immediately when `hasRunningTasks == true` (no blocking)!
+  let _ = match writeFile(targetBin, "old-manual") { Ok(_) -> (), Err(e) -> panic(e) };
+  let manSvc = newUpdateServiceWithTarget(dir, "0.2.1", false, "linux", "x86_64");
+  let _ = checkForUpdatesWith(manSvc, cfg0, 1798000022000, false, transport);
+  let manRestarted = mvarNew("");
+  let manRes = requestApplyDaemonUpdateWith(
+    manSvc, cfg0, true, false, Some(targetBin),
+    () -> (),
+    (binPath: String) -> {
+      let _ = mvarTake(manRestarted);
+      mvarPut(manRestarted, binPath)
+    },
+    transport,
+  );
+  match manRes {
+    Err(e) -> panic("manual update while tasks run must succeed: " + e),
+    Ok(dto) -> assert(dto.status == "restarting"),
+  };
+  assert(mvarTake(manRestarted) == targetBin);
+  assert(match readFile(targetBin) { Ok(s) -> s == newContent, Err(_) -> false });
+  assert(isOsPidAlive(meta.childPid));
+
+  // Clean up test shim process cleanly
+  let _ = shimCancel(rSock, true);
+  assert(waitCond(3000, () -> atomicLoad(srvDone) == 1));
   let _ = removeDirAll(dir);
-  printLn("PASS: testDevModeProtectionAndPendingIdleQueue")
+  printLn("PASS: testDevModeProtectionAndNonInterruptingHotSwap")
 }
 
 def testUpdateHttpApiEndpoints(): Void = {
@@ -497,6 +558,6 @@ pub def main(): Void = {
   testAutoUpdateSafetyGate();
   testMockGitHubCheckEtagAndSilentDegrade();
   testSha256TamperRejectionAndAtomicSwap();
-  testDevModeProtectionAndPendingIdleQueue();
+  testDevModeProtectionAndNonInterruptingHotSwap();
   testUpdateHttpApiEndpoints()
 }
