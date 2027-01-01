@@ -50,6 +50,10 @@ static jmethodID g_m_prefGet = NULL;
 static jmethodID g_m_systemLang = NULL;
 static jmethodID g_m_tzOffsetMin = NULL;
 static jmethodID g_m_openOAuthUrl = NULL;
+static jmethodID g_m_playVideo = NULL;
+static jmethodID g_m_shareFile = NULL;
+static jmethodID g_m_saveImageToPhotos = NULL;
+static jmethodID g_m_copyImageToPasteboard = NULL;
 static jmethodID g_m_secretSave = NULL;
 static jmethodID g_m_secretRead = NULL;
 static jmethodID g_m_secretDelete = NULL;
@@ -255,8 +259,12 @@ static int loom_ensure_bridge(JNIEnv *env) {
             g_m_prefGet        = (*env)->GetStaticMethodID(env, g_bridge_cls, "prefGet", "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;");
             g_m_systemLang     = (*env)->GetStaticMethodID(env, g_bridge_cls, "systemLang", "()Ljava/lang/String;");
             g_m_tzOffsetMin    = (*env)->GetStaticMethodID(env, g_bridge_cls, "tzOffsetMin", "()I");
-            g_m_openOAuthUrl   = (*env)->GetStaticMethodID(env, g_bridge_cls, "openOAuthUrl", "(Landroid/app/Activity;Ljava/lang/String;)I");
-            g_m_secretSave     = (*env)->GetStaticMethodID(env, g_bridge_cls, "secretSave", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I");
+            g_m_openOAuthUrl          = (*env)->GetStaticMethodID(env, g_bridge_cls, "openOAuthUrl", "(Landroid/app/Activity;Ljava/lang/String;)I");
+            g_m_playVideo             = (*env)->GetStaticMethodID(env, g_bridge_cls, "playVideo", "(Landroid/app/Activity;Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+            g_m_shareFile             = (*env)->GetStaticMethodID(env, g_bridge_cls, "shareFile", "(Landroid/app/Activity;Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+            g_m_saveImageToPhotos     = (*env)->GetStaticMethodID(env, g_bridge_cls, "saveImageToPhotos", "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;");
+            g_m_copyImageToPasteboard = (*env)->GetStaticMethodID(env, g_bridge_cls, "copyImageToPasteboard", "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;");
+            g_m_secretSave            = (*env)->GetStaticMethodID(env, g_bridge_cls, "secretSave", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I");
             g_m_secretRead     = (*env)->GetStaticMethodID(env, g_bridge_cls, "secretRead", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
             g_m_secretDelete   = (*env)->GetStaticMethodID(env, g_bridge_cls, "secretDelete", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)I");
             g_m_httpRequest    = (*env)->GetStaticMethodID(env, g_bridge_cls, "httpRequest", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;[BLjava/lang/String;JII)[Ljava/lang/Object;");
@@ -654,19 +662,96 @@ LOOM_ANDROID_API int32_t loom_ios_touch_file(const char *path) {
 }
 
 LOOM_ANDROID_API int32_t loom_is_desktop(void) { return 0; }
-LOOM_ANDROID_API int32_t loom_ios_supports_media_actions(void) { return 0; }
-LOOM_ANDROID_API int32_t loom_ios_supports_video_player(void) { return 0; }
+LOOM_ANDROID_API int32_t loom_ios_supports_media_actions(void) { return 1; }
+LOOM_ANDROID_API int32_t loom_ios_supports_video_player(void) { return 1; }
+
+static int32_t and_media_call3(
+    jmethodID mid, const char *where,
+    const char *a0, const char *a1, const char *a2,
+    uint8_t **out, int32_t *len
+) {
+    if (out) *out = NULL;
+    if (len) *len = 0;
+    JNIEnv *env = loom_jni_env();
+    if (!loom_ensure_bridge(env) || !mid) {
+        and_set_out_str("android media bridge unavailable", out, len);
+        return -1;
+    }
+    jobject act = carafe_android_activity_ref(env);
+    jobject ctx = carafe_android_app_context_ref(env);
+    jstring j0 = and_jstr(env, a0);
+    jstring j1 = and_jstr(env, a1);
+    jstring j2 = and_jstr(env, a2);
+    jstring err = NULL;
+    int32_t rc = -1;
+    if (ctx && j0 && j1 && j2) {
+        err = (jstring)(*env)->CallStaticObjectMethod(env, g_bridge_cls, mid, act, ctx, j0, j1, j2);
+        if (loom_jni_clear_exc(env, where)) {
+            if (err) (*env)->DeleteLocalRef(env, err);
+            err = NULL;
+            and_set_out_str("jni_exception", out, len);
+        } else if (!err) {
+            rc = 0;
+        } else {
+            and_copy_jstring(env, err, out, len);
+            (*env)->DeleteLocalRef(env, err);
+        }
+    } else {
+        and_set_out_str("android_context_unavailable", out, len);
+    }
+    if (act) (*env)->DeleteLocalRef(env, act);
+    if (ctx) (*env)->DeleteLocalRef(env, ctx);
+    if (j0) (*env)->DeleteLocalRef(env, j0);
+    if (j1) (*env)->DeleteLocalRef(env, j1);
+    if (j2) (*env)->DeleteLocalRef(env, j2);
+    return rc;
+}
+
+static int32_t and_media_call1(
+    jmethodID mid, const char *where, const char *a0, uint8_t **out, int32_t *len
+) {
+    if (out) *out = NULL;
+    if (len) *len = 0;
+    JNIEnv *env = loom_jni_env();
+    if (!loom_ensure_bridge(env) || !mid) {
+        and_set_out_str("android media bridge unavailable", out, len);
+        return -1;
+    }
+    jobject ctx = carafe_android_app_context_ref(env);
+    jstring j0 = and_jstr(env, a0);
+    jstring err = NULL;
+    int32_t rc = -1;
+    if (ctx && j0) {
+        err = (jstring)(*env)->CallStaticObjectMethod(env, g_bridge_cls, mid, ctx, j0);
+        if (loom_jni_clear_exc(env, where)) {
+            if (err) (*env)->DeleteLocalRef(env, err);
+            err = NULL;
+            and_set_out_str("jni_exception", out, len);
+        } else if (!err) {
+            rc = 0;
+        } else {
+            and_copy_jstring(env, err, out, len);
+            (*env)->DeleteLocalRef(env, err);
+        }
+    } else {
+        and_set_out_str("android_context_unavailable", out, len);
+    }
+    if (ctx) (*env)->DeleteLocalRef(env, ctx);
+    if (j0) (*env)->DeleteLocalRef(env, j0);
+    return rc;
+}
+
 LOOM_ANDROID_API int32_t loom_ios_play_video(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
-    (void)path; (void)title; (void)cleanup; and_set_out_str("unavailable", out, len); return -1;
+    return and_media_call3(g_m_playVideo, "playVideo", path, title, cleanup, out, len);
 }
 LOOM_ANDROID_API int32_t loom_ios_save_image_to_photos(const char *path, uint8_t **out, int32_t *len) {
-    (void)path; and_set_out_str("unavailable", out, len); return -1;
+    return and_media_call1(g_m_saveImageToPhotos, "saveImageToPhotos", path, out, len);
 }
 LOOM_ANDROID_API int32_t loom_ios_share_file(const char *path, const char *title, const char *cleanup, uint8_t **out, int32_t *len) {
-    (void)path; (void)title; (void)cleanup; and_set_out_str("unavailable", out, len); return -1;
+    return and_media_call3(g_m_shareFile, "shareFile", path, title, cleanup, out, len);
 }
 LOOM_ANDROID_API int32_t loom_ios_copy_image_to_pasteboard(const char *path, uint8_t **out, int32_t *len) {
-    (void)path; and_set_out_str("unavailable", out, len); return -1;
+    return and_media_call1(g_m_copyImageToPasteboard, "copyImageToPasteboard", path, out, len);
 }
 LOOM_ANDROID_API int32_t loom_ios_render_quote_card_png(
     const char *docJson, const char *brandLabel, const char *sloganLabel,

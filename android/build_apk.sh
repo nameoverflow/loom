@@ -216,11 +216,16 @@ EXTRA_ARGS=(
     --extra-export carafe_set_safe_area
     --extra-export carafe_set_keyboard_height
     --extra-export carafe_set_system_dark
+    --extra-export carafe_set_reduced_motion
+    --extra-export carafe_set_system_locale
+    --extra-export carafe_back_action
     --extra-export carafe_on_lifecycle
     --extra-export carafe_on_image_request
     --extra-export carafe_on_open_url
     --extra-export carafe_on_file_picked
     --extra-export carafe_on_file_handle
+    --extra-export carafe_file_paste_info
+    --extra-export carafe_on_file_pasted
     --extra-export carafe_on_biometric_auth
     --extra-export carafe_on_apple_auth
     --extra-export carafe_on_preview_status
@@ -289,7 +294,7 @@ if [ -n "$BAD_UNDEF" ]; then
 fi
 
 DEFINED="$("$LLVM_NM" -D --defined-only "$SO_PATH" | awk '{print $NF}' | sed 's/@.*$//')"
-for req in loom_zlib_gunzip loom_apple_pref_get loom_device_read loom_ios_http_request loom_ios_stream_open carafe_invalidate_gpu_state carafe_android_register_font_file; do
+for req in loom_zlib_gunzip loom_apple_pref_get loom_device_read loom_ios_http_request loom_ios_stream_open loom_ios_play_video loom_ios_share_file loom_ios_save_image_to_photos loom_ios_copy_image_to_pasteboard carafe_invalidate_gpu_state carafe_set_system_locale carafe_back_action carafe_file_paste_info carafe_on_file_pasted carafe_on_file_handle carafe_android_register_font_file; do
     case $'\n'"$DEFINED"$'\n' in
         *$'\n'"$req"$'\n'*) ;;
         *)
