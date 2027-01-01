@@ -4,7 +4,7 @@
 
 Stop juggling ten terminal tabs for Claude Code, Codex, and Gemini. Loom runs them in parallel from a single binary, keeps secrets out of model context, and lets you steer everything from your browser, iPhone, Android phone, or chat apps over end-to-end encrypted connections.
 
-[![Release v0.2.2](https://img.shields.io/github/v/release/nameoverflow/loom?style=flat-square&color=111111)](https://github.com/nameoverflow/loom/releases/tag/v0.2.2)
+[![Release v0.2.3](https://img.shields.io/github/v/release/nameoverflow/loom?style=flat-square&color=111111)](https://github.com/nameoverflow/loom/releases/tag/v0.2.3)
 [![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight_Public_Beta-111111?style=flat-square)](https://testflight.apple.com/join/wK3v6jbJ)
 [![Android APK](https://img.shields.io/badge/Android-ARM64_APK-111111?style=flat-square)](https://github.com/nameoverflow/loom/releases/latest/download/Loom-android-arm64.apk)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111111?style=flat-square)](LICENSE)
