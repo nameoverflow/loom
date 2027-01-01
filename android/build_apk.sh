@@ -294,7 +294,17 @@ if [ -n "$BAD_UNDEF" ]; then
 fi
 
 DEFINED="$("$LLVM_NM" -D --defined-only "$SO_PATH" | awk '{print $NF}' | sed 's/@.*$//')"
-for req in loom_zlib_gunzip loom_apple_pref_get loom_device_read loom_ios_http_request loom_ios_stream_open loom_ios_play_video loom_ios_share_file loom_ios_save_image_to_photos loom_ios_copy_image_to_pasteboard carafe_invalidate_gpu_state carafe_set_system_locale carafe_back_action carafe_file_paste_info carafe_on_file_pasted carafe_on_file_handle carafe_android_register_font_file; do
+for req in \
+    loom_android_free \
+    loom_android_pref_set loom_android_pref_get loom_android_system_lang loom_android_tz_offset_min \
+    loom_android_secret_save loom_android_secret_read loom_android_secret_delete \
+    loom_android_open_oauth_url \
+    loom_android_play_video loom_android_share_file loom_android_save_image_to_photos loom_android_copy_image_to_pasteboard \
+    loom_android_net_start loom_android_net_refresh loom_android_net_stop loom_android_net_snapshot loom_android_net_wait \
+    carafe_invalidate_gpu_state carafe_set_system_locale carafe_back_action \
+    carafe_file_paste_info carafe_on_file_pasted carafe_on_file_handle \
+    carafe_android_jvm carafe_android_files_dir carafe_android_cache_dir \
+    carafe_android_register_font_file carafe_android_unregister_font_file; do
     case $'\n'"$DEFINED"$'\n' in
         *$'\n'"$req"$'\n'*) ;;
         *)
@@ -303,6 +313,13 @@ for req in loom_zlib_gunzip loom_apple_pref_get loom_device_read loom_ios_http_r
             ;;
     esac
 done
+
+FORBIDDEN_LEGACY="$(printf '%s\n' "$DEFINED" | grep -E '^(loom_ios_|loom_apple_|loom_win_|loom_relay_ws_|loom_rendezvous_|loom_mdns_browser_|loom_zlib_|loom_device_|loom_scan_invite|loom_is_desktop)' || true)"
+if [ -n "$FORBIDDEN_LEGACY" ]; then
+    echo "ERROR: Forbidden legacy weak-symbol C helper exports found in $SO_PATH:" >&2
+    echo "$FORBIDDEN_LEGACY" >&2
+    exit 1
+fi
 
 echo "[loom-android] Verifying 16KB page alignment, APK signature & manifest badging..."
 "$BT_DIR/zipalign" -c -P 16 4 "$OUT_APK"
