@@ -1,0 +1,1248 @@
+/// `loomd` Release Update Checker, Fail-Closed SHA-256 Verifier, Atomic Self-Updater,
+/// and `loom update` CLI command (`update`).
+///
+/// All core decisions (SemVer comparison, platform asset mapping, SHA256SUMS parsing &
+/// fail-closed hash matching, dev-mode / busy / failed-version auto-update gating, and
+/// phase transitions) delegate directly to the formally verified `update_kernel` module.
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
+use std.conc.{Chan, MVar, chanSend, mvarNew, mvarPut, mvarTake, spawn}
+use std.control.{any, findMap, foldl, map}
+use std.list.{listAppend, listRev}
+use std.option.{Option, Some, None}
+use std.path.{pathDirname, pathJoin}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, parseInt, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use sys.env.{args, exePath, getEnv, hostArch, hostOs}
+use sys.fs.{chmod, fileExists, mkdirAll, readFile, removeFile, renameFile, writeFileAtomic}
+use sys.io.{eprintLn}
+use sys.proc.{Exited, Output, Signaled, cmdOwnGroup, command, runTimeout}
+use sys.time.{monotonicNanos, nowMs, sleepMs}
+use crypto_box.{fileDigest}
+use crypto_sdr.{hexEncode}
+use json_sdr.{parse as jsonParse, stringifyPretty as jsonStringifyPretty}
+use loom_wire.{UpdateStatusDto, loomReleaseVersion, valArr}
+use types.*
+use store.{ensureLayout, listOpenTasks, loadConfig, saveEditableConfig, ConfigPatch, emptyConfigPatch, valBool, valField, valInt, valStr}
+use runtime.{RuntimeHub, bumpHubVersion, hubDevBusySnapshot}
+use dev_supervisor.{execReplaceSelf, readDevReloadStatus}
+use util.{stripSidraThreadEnv, toLowerAscii, utf8SafeCut}
+use update_kernel.{
+  AutoUpdatePendingIdle, AutoUpdateProceed, AutoUpdateSkip, UpdateMachineState, UpdatePhase,
+  UpdApplying, UpdAvailable, UpdChecking, UpdDownloading, UpdError, UpdIdle, UpdPendingIdle,
+  UpdRestarting, UpdVerifying, formatVersionTag, isNewerVersion, parseSha256SumsForAsset,
+  releaseAssetForTarget, shouldAutoUpdateDaemon, updateMachineApplyDone, updateMachineCheckDone,
+  updateMachineDownloadDone, updateMachineInit, updateMachineRequestApply,
+  updateMachineSetAutoEnabled, updateMachineSetDevMode, updateMachineStartCheck,
+  updateMachineTickIdle, updateMachineVerifyDone, updatePhaseLabel, verifySha256Match,
+}
+
+// ---------------------------------------------------------------------------
+// Version & Dev-Mode Helpers
+// ---------------------------------------------------------------------------
+
+/// Effective running `loomd` version (respects `LOOM_VERSION_OVERRIDE` for tests).
+pub def effectiveDaemonVersion(): String = match getEnv("LOOM_VERSION_OVERRIDE") {
+  Some(v) if (strTrim(v) != "") -> strTrim(v),
+  _ -> loomReleaseVersion(),
+}
+
+/// True when `loomd` is running under `loom dev` live-reload supervisor or `--hmr` dev mode.
+pub def detectDaemonDevMode(dataDir: String, hasHmr: Bool): Bool = {
+  if (hasHmr) {
+    true
+  } else {
+    let hasSupTok = match getEnv("LOOM_SUPERVISOR_TOKEN") {
+      Some(t) if (strTrim(t) != "") -> true,
+      _ -> false,
+    };
+    if (hasSupTok) {
+      true
+    } else {
+      match readDevReloadStatus(dataDir) {
+        Some(st) -> st.active,
+        None -> false,
+      }
+    }
+  }
+}
+
+/// Determine whether `loomd` auto-update/apply is supported on the current host & mode.
+pub def autoUpdateSupportInfo(isDevMode: Bool, os: String, arch: String): (Bool, String) =
+  if (isDevMode) {
+    (false, "Auto-update is disabled while running in loom dev mode.")
+  } else {
+    match releaseAssetForTarget(os, arch) {
+      Some(_) -> (true, ""),
+      None -> (false, "No prebuilt release binary is available for " + os + "/" + arch + "."),
+    }
+  }
+
+/// True if the daemon is managed by launchd (`com.loom.agent`) or systemd (`Restart=always`).
+pub def isManagedByServiceSupervisor(): Bool = {
+  let hasSystemd = match getEnv("INVOCATION_ID") {
+    Some(s) if (strTrim(s) != "") -> true,
+    _ -> match getEnv("NOTIFY_SOCKET") {
+      Some(s) if (strTrim(s) != "") -> true,
+      _ -> false,
+    },
+  };
+  let hasLaunchd = match getEnv("XPC_SERVICE_NAME") {
+    Some(s) -> strContains(s, "com.loom"),
+    None -> false,
+  };
+  hasSystemd || hasLaunchd
+}
+
+/// True if any Router turn, live Task Worker, pending dispatch, or active JobTask (`TaskRunning`) is busy.
+pub def isDaemonBusyForUpdate(hub: RuntimeHub, dataDir: String): Bool = {
+  let (rRunning, liveWorkers, _shimAct, nonShimCnt, _nonShimBusy) = hubDevBusySnapshot(hub);
+  if (rRunning || liveWorkers > 0 || nonShimCnt > 0) {
+    true
+  } else {
+    let openTasks = listOpenTasks(dataDir);
+    any(openTasks, (t: TaskRecord) -> match (t.kind, t.status) {
+      (JobTask, TaskRunning) -> true,
+      _ -> false,
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Persisted Update State (`<dataDir>/update_state.json`)
+// ---------------------------------------------------------------------------
+
+pub data PersistedUpdateState {
+  repo: String,
+  etag: String,
+  latestVersion: String,
+  releaseUrl: String,
+  releaseNotes: String,
+  publishedAt: String,
+  assets: List (String, String),
+  lastCheckedAtMs: Int,
+  dismissedVersion: String,
+  lastFailedVersion: String,
+  lastError: String,
+} : Eq
+
+pub def emptyPersistedUpdateState(): PersistedUpdateState = PersistedUpdateState {
+  repo: "",
+  etag: "",
+  latestVersion: "",
+  releaseUrl: "",
+  releaseNotes: "",
+  publishedAt: "",
+  assets: Nil,
+  lastCheckedAtMs: 0,
+  dismissedVersion: "",
+  lastFailedVersion: "",
+  lastError: "",
+}
+
+pub def updateStatePath(dataDir: String): String =
+  pathJoin(dataDir, "update_state.json")
+
+def encodeAssetsValue(assets: List (String, String)): Value =
+  VArr(map(assets, (kv: (String, String)) -> match kv {
+    (name, url) -> VObj([("name", VStr(name)), ("url", VStr(url))]),
+  }))
+
+def decodeAssetsValue(v: Value): List (String, String) = {
+  let rev = foldl(valArr(v, "assets"), Nil, (acc: List (String, String), item: Value) -> {
+    let nm = strTrim(valStr(item, "name", ""));
+    let u = strTrim(valStr(item, "url", ""));
+    if (nm != "" && u != "") Cons((nm, u), acc) else acc
+  });
+  listRev(rev)
+}
+
+pub def loadPersistedUpdateState(dataDir: String): PersistedUpdateState = {
+  let p = updateStatePath(dataDir);
+  if (!fileExists(p)) {
+    emptyPersistedUpdateState()
+  } else {
+    match readFile(p) {
+      Err(_) -> emptyPersistedUpdateState(),
+      Ok(raw) -> match jsonParse(raw) {
+        Err(_) -> emptyPersistedUpdateState(),
+        Ok(v) -> PersistedUpdateState {
+          repo: strTrim(valStr(v, "repo", "")),
+          etag: strTrim(valStr(v, "etag", "")),
+          latestVersion: strTrim(valStr(v, "latest_version", "")),
+          releaseUrl: strTrim(valStr(v, "release_url", "")),
+          releaseNotes: valStr(v, "release_notes", ""),
+          publishedAt: strTrim(valStr(v, "published_at", "")),
+          assets: decodeAssetsValue(v),
+          lastCheckedAtMs: valInt(v, "last_checked_at_ms", 0),
+          dismissedVersion: strTrim(valStr(v, "dismissed_version", "")),
+          lastFailedVersion: strTrim(valStr(v, "last_failed_version", "")),
+          lastError: valStr(v, "last_error", ""),
+        },
+      },
+    }
+  }
+}
+
+pub def savePersistedUpdateState(dataDir: String, st: PersistedUpdateState): Result Void String = {
+  let _ = ensureLayout(dataDir)?;
+  let payload = jsonStringifyPretty(VObj([
+    ("repo", VStr(st.repo)),
+    ("etag", VStr(st.etag)),
+    ("latest_version", VStr(st.latestVersion)),
+    ("release_url", VStr(st.releaseUrl)),
+    ("release_notes", VStr(st.releaseNotes)),
+    ("published_at", VStr(st.publishedAt)),
+    ("assets", encodeAssetsValue(st.assets)),
+    ("last_checked_at_ms", VInt(st.lastCheckedAtMs)),
+    ("dismissed_version", VStr(st.dismissedVersion)),
+    ("last_failed_version", VStr(st.lastFailedVersion)),
+    ("last_error", VStr(st.lastError)),
+  ])) + "\n";
+  writeFileAtomic(updateStatePath(dataDir), payload)
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Release API Parsing & Pluggable HTTP Transport
+// ---------------------------------------------------------------------------
+
+pub data ParsedRelease {
+  tagName: String,
+  htmlUrl: String,
+  releaseNotes: String,
+  publishedAt: String,
+  assets: List (String, String),
+} : Eq
+
+pub def summarizeReleaseNotes(raw: String): String = {
+  let trimmed = strTrim(raw);
+  if (strLen(trimmed) <= 1500) {
+    trimmed
+  } else {
+    strTrim(strSlice(trimmed, 0, utf8SafeCut(trimmed, 1500))) + "\n..."
+  }
+}
+
+/// Parse GitHub `/repos/<owner>/<repo>/releases/latest` JSON payload.
+pub def parseGitHubReleaseJson(raw: String): Result ParsedRelease String =
+  match jsonParse(raw) {
+    Err(e) -> Err("invalid GitHub release JSON: " + e),
+    Ok(v) -> {
+      if (valBool(v, "draft", false)) {
+        Err("release is marked as draft")
+      } else {
+        let tag = strTrim(valStr(v, "tag_name", ""));
+        if (tag == "") {
+          Err("missing tag_name in GitHub release response")
+        } else {
+          let htmlUrl = strTrim(valStr(v, "html_url", ""));
+          let notes = summarizeReleaseNotes(valStr(v, "body", ""));
+          let publishedAt = strTrim(valStr(v, "published_at", ""));
+          let assetsRev = foldl(valArr(v, "assets"), Nil, (acc: List (String, String), item: Value) -> {
+            let nm = strTrim(valStr(item, "name", ""));
+            let dl = strTrim(valStr(item, "browser_download_url", ""));
+            if (nm != "" && dl != "") Cons((nm, dl), acc) else acc
+          });
+          Ok(ParsedRelease {
+            tagName: tag,
+            htmlUrl: htmlUrl,
+            releaseNotes: notes,
+            publishedAt: publishedAt,
+            assets: listRev(assetsRev),
+          })
+        }
+      }
+    },
+  }
+
+pub data ReleaseHttpResponse {
+  RelHttpNotModified,
+  RelHttpOk { body: String, etag: String },
+  RelHttpStatusErr { status: Int, detail: String },
+  RelHttpNetErr(String),
+} : Eq
+
+/// Pluggable transport record so production uses `curl` while unit tests inject pure mocks.
+pub data ReleaseTransport {
+  fetchRelease: (String, String, String) -> ReleaseHttpResponse,
+  downloadFile: (String, String, String) -> Result Void String,
+}
+
+def extractEtagFromHeaders(rawHeaders: String): String = {
+  let lines = strSplitChar(rawHeaders, '\n');
+  // In case of redirects, take the LAST ETag header seen.
+  foldl(lines, "", (best: String, line: String) -> {
+    let t = strTrim(line);
+    match strIndexOfByte(t, 58, 0) {
+      Some(idx) if (idx > 0) -> {
+        let k = toLowerAscii(strTrim(strSlice(t, 0, idx)));
+        if (k == "etag") {
+          strTrim(strSlice(t, idx + 1, strLen(t)))
+        } else {
+          best
+        }
+      },
+      _ -> best,
+    }
+  })
+}
+
+def releaseTempBase(dataDir: String, tag: String): String = {
+  let dir = pathJoin(dataDir, "runtime");
+  let _ = mkdirAll(dir);
+  pathJoin(dir, ".loom-" + tag + "-" + intToStr(monotonicNanos()))
+}
+
+/// Fetch GitHub Releases latest JSON via `curl` with `User-Agent` and optional `If-None-Match` ETag.
+pub def fetchReleaseViaCurl(dataDir: String, url: String, etag: String, userAgent: String): ReleaseHttpResponse = {
+  let base = releaseTempBase(dataDir, "relcheck");
+  let hdrPath = base + ".hdr";
+  let bodyPath = base + ".body";
+  let baseArgs = [
+    "-sS",
+    "-L",
+    "--max-redirs", "5",
+    "--connect-timeout", "10",
+    "--max-time", "20",
+    "-D", hdrPath,
+    "-o", bodyPath,
+    "-w", "%{http_code}",
+    "-H", "User-Agent: " + userAgent,
+    "-H", "Accept: application/vnd.github+json",
+    "-H", "X-GitHub-Api-Version: 2022-11-28",
+  ];
+  let withEtag = if (strTrim(etag) != "") {
+    listAppend(baseArgs, ["-H", "If-None-Match: " + strTrim(etag)])
+  } else {
+    baseArgs
+  };
+  let fullArgs = listAppend(withEtag, [url]);
+  let cmd = stripSidraThreadEnv(cmdOwnGroup(command("curl", fullArgs), true));
+  let res = match runTimeout(cmd, 25000) {
+    Err(e) -> RelHttpNetErr("curl spawn failed: " + e),
+    Ok(None) -> RelHttpNetErr("release check timed out"),
+    Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+      let code = match parseInt(strTrim(stdout)) {
+        Ok(n) -> n,
+        Err(_) -> 0,
+      };
+      if (code == 304) {
+        RelHttpNotModified
+      } else if (code >= 200 && code < 300) {
+        let body = match readFile(bodyPath) { Ok(s) -> s, Err(_) -> "" };
+        let hdrs = match readFile(hdrPath) { Ok(s) -> s, Err(_) -> "" };
+        RelHttpOk { body: body, etag: extractEtagFromHeaders(hdrs) }
+      } else {
+        let body = match readFile(bodyPath) { Ok(s) -> strTrim(s), Err(_) -> "" };
+        let snippet = if (strLen(body) > 200) strSlice(body, 0, utf8SafeCut(body, 200)) else body;
+        RelHttpStatusErr { status: code, detail: snippet }
+      }
+    },
+    Ok(Some(Output { status: Exited(c), stdout: _, stderr })) ->
+      RelHttpNetErr("curl exit=" + intToStr(c) + ": " + strTrim(stderr)),
+    Ok(Some(Output { status: Signaled(sig), stdout: _, stderr: _ })) ->
+      RelHttpNetErr("curl killed by signal " + intToStr(sig)),
+  };
+  let _ = removeFile(hdrPath);
+  let _ = removeFile(bodyPath);
+  res
+}
+
+/// Download a release artifact directly to `dstPath` via `curl`.
+pub def downloadFileViaCurl(url: String, dstPath: String, userAgent: String): Result Void String = {
+  let fullArgs = [
+    "-fsSL",
+    "--max-redirs", "5",
+    "--connect-timeout", "15",
+    "--max-time", "180",
+    "-H", "User-Agent: " + userAgent,
+    "-o", dstPath,
+    url,
+  ];
+  let cmd = stripSidraThreadEnv(cmdOwnGroup(command("curl", fullArgs), true));
+  match runTimeout(cmd, 190000) {
+    Err(e) -> Err("curl download failed to start: " + e),
+    Ok(None) -> Err("download timed out"),
+    Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> Ok(()),
+    Ok(Some(Output { status: Exited(c), stdout: _, stderr })) ->
+      Err("download failed (curl exit=" + intToStr(c) + "): " + strTrim(stderr)),
+    Ok(Some(Output { status: Signaled(sig), stdout: _, stderr: _ })) ->
+      Err("download interrupted by signal " + intToStr(sig)),
+  }
+}
+
+pub def defaultReleaseTransport(dataDir: String): ReleaseTransport = ReleaseTransport {
+  fetchRelease: (url: String, etag: String, ua: String) -> fetchReleaseViaCurl(dataDir, url, etag, ua),
+  downloadFile: (url: String, dst: String, ua: String) -> downloadFileViaCurl(url, dst, ua),
+}
+
+pub def releaseLatestApiUrl(repo: String): String = {
+  let base = match getEnv("LOOM_UPDATE_API_BASE") {
+    Some(u) if (strTrim(u) != "") -> {
+      let t = strTrim(u);
+      let n = strLen(t);
+      if (n > 0 && strByteAt(t, n - 1) == 47) strSlice(t, 0, n - 1) else t
+    },
+    _ -> "https://api.github.com",
+  };
+  let cleanRepo = if (strTrim(repo) != "") strTrim(repo) else "nameoverflow/loom";
+  base + "/repos/" + cleanRepo + "/releases/latest"
+}
+
+// ---------------------------------------------------------------------------
+// File Digest & Atomic Executable Replacement
+// ---------------------------------------------------------------------------
+
+/// Compute lowercase 64-hex SHA-256 digest of a file on disk.
+pub def computeFileSha256Hex(path: String): Result String String =
+  match fileDigest(path) {
+    Ok(raw) -> Ok(hexEncode(raw)),
+    Err(e) -> Err("failed computing SHA-256 of " + path + ": " + e),
+  }
+
+/// Resolve the real filesystem path of the currently executing `loom` binary.
+pub def resolveCurrentExecutablePath(): Result String String = {
+  let candidate = match exePath() {
+    Some(p) if (strTrim(p) != "") -> strTrim(p),
+    _ -> match args() {
+      Cons(p, _) if (strTrim(p) != "") -> strTrim(p),
+      _ -> "",
+    },
+  };
+  if (candidate == "") {
+    Err("unable to resolve current executable path")
+  } else if (hostOs() == "windows") {
+    Ok(candidate)
+  } else {
+    match runTimeout(stripSidraThreadEnv(cmdOwnGroup(command("python3", ["-c", "import os,sys; print(os.path.realpath(sys.argv[1]))", candidate]), true)), 3000) {
+      Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) if (strTrim(stdout) != "") -> Ok(strTrim(stdout)),
+      _ -> Ok(candidate),
+    }
+  }
+}
+
+/// Atomically replace `targetPath` with freshly downloaded `stagedPath` (must be in same directory).
+/// - Unix (macOS / Linux): `chmod 0755` on `stagedPath` then atomic `renameFile(stagedPath, targetPath)`
+///   (macOS arm64 safe: replaces directory entry with a new inode without touching mapped code pages).
+/// - Windows: moves live executable to `<targetPath>.old`, then renames `stagedPath` into `targetPath`
+///   (restoring `.old` on failure).
+pub def replaceExecutableAtomic(stagedPath: String, targetPath: String): Result Void String =
+  if (hostOs() == "windows") {
+    let oldPath = targetPath + ".old";
+    if (fileExists(oldPath)) {
+      let _ = removeFile(oldPath);
+      ()
+    };
+    let movedOld = if (fileExists(targetPath)) {
+      match renameFile(targetPath, oldPath) {
+        Ok(()) -> Ok(true),
+        Err(e) -> Err("failed moving active Windows executable aside: " + e),
+      }
+    } else {
+      Ok(false)
+    };
+    match movedOld {
+      Err(e) -> Err(e),
+      Ok(hadOld) -> match renameFile(stagedPath, targetPath) {
+        Ok(()) -> Ok(()),
+        Err(e) -> {
+          if (hadOld && fileExists(oldPath)) {
+            let _ = renameFile(oldPath, targetPath);
+            ()
+          };
+          Err("failed placing updated Windows executable: " + e)
+        },
+      },
+    }
+  } else {
+    match chmod(stagedPath, 0o755) {
+      Err(e) -> Err("failed setting executable permissions: " + e),
+      Ok(()) -> match renameFile(stagedPath, targetPath) {
+        Ok(()) -> Ok(()),
+        Err(e) -> Err("atomic rename failed: " + e),
+      },
+    }
+  }
+
+/// Best-effort cleanup of leftover `.old` Windows executable on startup.
+pub def cleanupWindowsOldBinary(): Void =
+  if (hostOs() == "windows") {
+    match exePath() {
+      Some(p) if (strTrim(p) != "") -> {
+        let oldP = strTrim(p) + ".old";
+        if (fileExists(oldP)) {
+          let _ = removeFile(oldP);
+          ()
+        }
+      },
+      _ -> (),
+    }
+  }
+
+// ---------------------------------------------------------------------------
+// Stateful `UpdateService` (Single-Lock MVar, Production Kernel Consumer)
+// ---------------------------------------------------------------------------
+
+data UpdateRuntime {
+  machine: UpdateMachineState,
+  persisted: PersistedUpdateState,
+  pendingApply: Bool,
+  inFlight: Bool,
+  lastError: String,
+}
+
+pub data UpdateService {
+  dataDir: String,
+  currentVersion: String,
+  hostOsName: String,
+  hostArchName: String,
+  stateLock: MVar UpdateRuntime,
+  pendingExecPath: MVar (Option String),
+}
+
+pub def newUpdateServiceWithTarget(
+  dataDir: String,
+  currentVersion: String,
+  isDevMode: Bool,
+  osName: String,
+  archName: String
+): UpdateService = {
+  let cfg = loadConfig(dataDir);
+  let persisted = loadPersistedUpdateState(dataDir);
+  let hasNewer = isNewerVersion(currentVersion, persisted.latestVersion);
+  let failedBefore = persisted.lastFailedVersion != "" && persisted.lastFailedVersion == persisted.latestVersion;
+  let m0 = updateMachineInit(cfg.autoUpdateDaemon, isDevMode);
+  let m1 = updateMachineCheckDone(m0, hasNewer, failedBefore);
+  UpdateService {
+    dataDir: dataDir,
+    currentVersion: currentVersion,
+    hostOsName: osName,
+    hostArchName: archName,
+    stateLock: mvarNew(UpdateRuntime {
+      machine: m1,
+      persisted: persisted,
+      pendingApply: false,
+      inFlight: false,
+      lastError: persisted.lastError,
+    }),
+    pendingExecPath: mvarNew(None),
+  }
+}
+
+pub def newUpdateService(dataDir: String, isDevMode: Bool): UpdateService =
+  newUpdateServiceWithTarget(dataDir, effectiveDaemonVersion(), isDevMode, hostOs(), hostArch())
+
+pub def markUpdateDevMode(svc: UpdateService, isDevMode: Bool): Void = {
+  let cur = mvarTake(svc.stateLock);
+  let nextM = updateMachineSetDevMode(cur.machine, isDevMode);
+  mvarPut(svc.stateLock, UpdateRuntime { ..cur, machine: nextM })
+}
+
+pub def recordPendingExecRestart(svc: UpdateService, binPath: String): Void = {
+  let _ = mvarTake(svc.pendingExecPath);
+  mvarPut(svc.pendingExecPath, Some(binPath))
+}
+
+pub def consumePendingExecRestart(svc: UpdateService): Option String = {
+  let v = mvarTake(svc.pendingExecPath);
+  mvarPut(svc.pendingExecPath, None);
+  v
+}
+
+def buildStatusDtoLocked(svc: UpdateService, cfg: LoomConfig, rt: UpdateRuntime): UpdateStatusDto = {
+  let (supported, unsupReason) = autoUpdateSupportInfo(rt.machine.isDevMode, svc.hostOsName, svc.hostArchName);
+  let newer = isNewerVersion(svc.currentVersion, rt.persisted.latestVersion);
+  UpdateStatusDto {
+    daemon_version: svc.currentVersion,
+    latest_version: rt.persisted.latestVersion,
+    release_url: rt.persisted.releaseUrl,
+    release_notes: rt.persisted.releaseNotes,
+    published_at: rt.persisted.publishedAt,
+    daemon_update_available: newer,
+    check_updates: cfg.checkUpdates,
+    auto_update_enabled: cfg.autoUpdateDaemon,
+    auto_update_supported: supported,
+    auto_update_unsupported_reason: unsupReason,
+    check_interval_hours: cfg.checkIntervalHours,
+    release_repo: cfg.releaseRepo,
+    status: updatePhaseLabel(rt.machine.phase),
+    last_error: rt.lastError,
+    last_checked_at_ms: rt.persisted.lastCheckedAtMs,
+    dismissed_version: rt.persisted.dismissedVersion,
+    pending_apply: rt.pendingApply,
+  }
+}
+
+pub def getUpdateStatus(svc: UpdateService, cfg: LoomConfig): UpdateStatusDto = {
+  let cur = mvarTake(svc.stateLock);
+  let mSynced = updateMachineSetAutoEnabled(cur.machine, cfg.autoUpdateDaemon);
+  let nextRt = UpdateRuntime { ..cur, machine: mSynced };
+  let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+  mvarPut(svc.stateLock, nextRt);
+  dto
+}
+
+/// Update `check_updates` / `auto_update_daemon` / `check_interval_hours` in `loom.toml`
+/// and synchronize in-memory `UpdateService` state.
+pub def updateReleaseConfig(
+  svc: UpdateService,
+  checkUpdatesOpt: Option Bool,
+  autoUpdateOpt: Option Bool,
+  intervalHoursOpt: Option Int
+): Result UpdateStatusDto String = {
+  let patch = ConfigPatch {
+    ..emptyConfigPatch(),
+    checkUpdates: checkUpdatesOpt,
+    autoUpdateDaemon: autoUpdateOpt,
+    checkIntervalHours: intervalHoursOpt,
+  };
+  let nextCfg = saveEditableConfig(svc.dataDir, patch)?;
+  let cur = mvarTake(svc.stateLock);
+  let mSynced = updateMachineSetAutoEnabled(cur.machine, nextCfg.autoUpdateDaemon);
+  let nextRt = UpdateRuntime { ..cur, machine: mSynced };
+  let dto = buildStatusDtoLocked(svc, nextCfg, nextRt);
+  mvarPut(svc.stateLock, nextRt);
+  Ok(dto)
+}
+
+/// Record `dismissed_version` in `update_state.json` so reminder banners stay quiet for that version.
+pub def dismissUpdateVersion(svc: UpdateService, cfg: LoomConfig, version: String): Result UpdateStatusDto String = {
+  let vTrim = strTrim(version);
+  let cur = mvarTake(svc.stateLock);
+  let nextPersisted = PersistedUpdateState { ..cur.persisted, dismissedVersion: vTrim };
+  let saveRes = savePersistedUpdateState(svc.dataDir, nextPersisted);
+  let nextRt = UpdateRuntime { ..cur, persisted: nextPersisted };
+  let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+  mvarPut(svc.stateLock, nextRt);
+  match saveRes {
+    Ok(()) -> Ok(dto),
+    Err(e) -> Err(e),
+  }
+}
+
+/// Perform one Release check using `transport`.
+/// - When `silent == true` (background periodic check), network / 403 / rate-limit errors degrade
+///   quietly without overwriting cached release metadata or flooding errors.
+/// - When `silent == false` (manual `POST /api/update/check` or CLI), errors are recorded in `last_error`.
+pub def checkForUpdatesWith(
+  svc: UpdateService,
+  cfg: LoomConfig,
+  tsNowMs: Int,
+  silent: Bool,
+  transport: ReleaseTransport
+): UpdateStatusDto = {
+  let cur0 = mvarTake(svc.stateLock);
+  if (cur0.inFlight) {
+    let dto = buildStatusDtoLocked(svc, cfg, cur0);
+    mvarPut(svc.stateLock, cur0);
+    dto
+  } else {
+    let mChecking = updateMachineStartCheck(updateMachineSetAutoEnabled(cur0.machine, cfg.autoUpdateDaemon));
+    let etagToSend = if (cur0.persisted.repo == cfg.releaseRepo) cur0.persisted.etag else "";
+    mvarPut(svc.stateLock, UpdateRuntime {
+      ..cur0,
+      machine: mChecking,
+      inFlight: true,
+    });
+
+    let url = releaseLatestApiUrl(cfg.releaseRepo);
+    let ua = "loomd/" + svc.currentVersion;
+    let httpRes = (transport.fetchRelease)(url, etagToSend, ua);
+
+    let cur1 = mvarTake(svc.stateLock);
+    let nextRt = match httpRes {
+      RelHttpNotModified -> {
+        let p = PersistedUpdateState {
+          ..cur1.persisted,
+          repo: cfg.releaseRepo,
+          lastCheckedAtMs: tsNowMs,
+          lastError: "",
+        };
+        let hasNewer = isNewerVersion(svc.currentVersion, p.latestVersion);
+        let failedBefore = p.lastFailedVersion != "" && p.lastFailedVersion == p.latestVersion;
+        let _ = savePersistedUpdateState(svc.dataDir, p);
+        UpdateRuntime {
+          ..cur1,
+          machine: updateMachineCheckDone(cur1.machine, hasNewer, failedBefore),
+          persisted: p,
+          inFlight: false,
+          lastError: "",
+        }
+      },
+      RelHttpOk { body, etag } -> match parseGitHubReleaseJson(body) {
+        Ok(rel) -> {
+          let newTag = rel.tagName;
+          let prevFailed = cur1.persisted.lastFailedVersion;
+          let keepFailed = if (prevFailed == newTag) prevFailed else "";
+          let p = PersistedUpdateState {
+            repo: cfg.releaseRepo,
+            etag: if (etag != "") etag else cur1.persisted.etag,
+            latestVersion: newTag,
+            releaseUrl: if (rel.htmlUrl != "") rel.htmlUrl else "https://github.com/" + cfg.releaseRepo + "/releases/tag/" + newTag,
+            releaseNotes: rel.releaseNotes,
+            publishedAt: rel.publishedAt,
+            assets: rel.assets,
+            lastCheckedAtMs: tsNowMs,
+            dismissedVersion: cur1.persisted.dismissedVersion,
+            lastFailedVersion: keepFailed,
+            lastError: "",
+          };
+          let hasNewer = isNewerVersion(svc.currentVersion, p.latestVersion);
+          let failedBefore = keepFailed != "" && keepFailed == p.latestVersion;
+          let _ = savePersistedUpdateState(svc.dataDir, p);
+          UpdateRuntime {
+            ..cur1,
+            machine: updateMachineCheckDone(cur1.machine, hasNewer, failedBefore),
+            persisted: p,
+            inFlight: false,
+            lastError: "",
+          }
+        },
+        Err(parseErr) -> {
+          let errOut = if (silent) cur1.lastError else parseErr;
+          let p = PersistedUpdateState {
+            ..cur1.persisted,
+            lastCheckedAtMs: tsNowMs,
+            lastError: errOut,
+          };
+          let hasNewer = isNewerVersion(svc.currentVersion, p.latestVersion);
+          let failedBefore = p.lastFailedVersion != "" && p.lastFailedVersion == p.latestVersion;
+          let _ = savePersistedUpdateState(svc.dataDir, p);
+          UpdateRuntime {
+            ..cur1,
+            machine: updateMachineCheckDone(cur1.machine, hasNewer, failedBefore),
+            persisted: p,
+            inFlight: false,
+            lastError: errOut,
+          }
+        },
+      },
+      RelHttpStatusErr { status, detail } -> {
+        let msg = "GitHub release check returned HTTP " + intToStr(status) + (if (detail != "") ": " + detail else "");
+        let errOut = if (silent) cur1.lastError else msg;
+        let p = PersistedUpdateState {
+          ..cur1.persisted,
+          lastCheckedAtMs: tsNowMs,
+          lastError: errOut,
+        };
+        let hasNewer = isNewerVersion(svc.currentVersion, p.latestVersion);
+        let failedBefore = p.lastFailedVersion != "" && p.lastFailedVersion == p.latestVersion;
+        let _ = savePersistedUpdateState(svc.dataDir, p);
+        UpdateRuntime {
+          ..cur1,
+          machine: updateMachineCheckDone(cur1.machine, hasNewer, failedBefore),
+          persisted: p,
+          inFlight: false,
+          lastError: errOut,
+        }
+      },
+      RelHttpNetErr(e) -> {
+        let errOut = if (silent) cur1.lastError else e;
+        let p = PersistedUpdateState {
+          ..cur1.persisted,
+          lastCheckedAtMs: tsNowMs,
+          lastError: errOut,
+        };
+        let hasNewer = isNewerVersion(svc.currentVersion, p.latestVersion);
+        let failedBefore = p.lastFailedVersion != "" && p.lastFailedVersion == p.latestVersion;
+        let _ = savePersistedUpdateState(svc.dataDir, p);
+        UpdateRuntime {
+          ..cur1,
+          machine: updateMachineCheckDone(cur1.machine, hasNewer, failedBefore),
+          persisted: p,
+          inFlight: false,
+          lastError: errOut,
+        }
+      },
+    };
+    let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+    mvarPut(svc.stateLock, nextRt);
+    dto
+  }
+}
+
+pub def checkForUpdates(svc: UpdateService, cfg: LoomConfig, tsNowMs: Int, silent: Bool): UpdateStatusDto =
+  checkForUpdatesWith(svc, cfg, tsNowMs, silent, defaultReleaseTransport(svc.dataDir))
+
+// ---------------------------------------------------------------------------
+// Fail-Closed Download, SHA-256 Verify, Atomic Replace & Restart
+// ---------------------------------------------------------------------------
+
+def lookupAssetUrl(assets: List (String, String), targetName: String): Option String =
+  findMap(assets, (kv: (String, String)) -> match kv {
+    (nm, u) if (nm == targetName) -> Some(u),
+    _ -> None,
+  })
+
+def setApplyErrorLocked(
+  svc: UpdateService,
+  cur: UpdateRuntime,
+  nextMachine: UpdateMachineState,
+  targetVersion: String,
+  errMsg: String
+): UpdateRuntime = {
+  let p = PersistedUpdateState {
+    ..cur.persisted,
+    lastFailedVersion: if (targetVersion != "") targetVersion else cur.persisted.lastFailedVersion,
+    lastError: errMsg,
+  };
+  let _ = savePersistedUpdateState(svc.dataDir, p);
+  UpdateRuntime {
+    ..cur,
+    machine: nextMachine,
+    persisted: p,
+    pendingApply: false,
+    inFlight: false,
+    lastError: errMsg,
+  }
+}
+
+/// Core synchronous fail-closed download -> SHA-256 verify -> atomic binary replace pipeline.
+/// Assumes `svc` is already in `UpdDownloading` with `inFlight == true`.
+def runDownloadVerifyApplySync(
+  svc: UpdateService,
+  cfg: LoomConfig,
+  assetName: String,
+  binUrl: String,
+  sumsUrl: String,
+  targetBinPath: String,
+  targetVersion: String,
+  isBusyFn: () -> Bool,
+  onPhaseChange: () -> Void,
+  onRestart: String -> Void,
+  transport: ReleaseTransport
+): Result UpdateStatusDto String = {
+  let binDir = pathDirname(targetBinPath);
+  let _ = mkdirAll(binDir);
+  let stamp = intToStr(monotonicNanos());
+  let tmpBin = pathJoin(binDir, ".loom-update-bin-" + stamp + ".tmp");
+  let tmpSums = pathJoin(binDir, ".loom-update-sums-" + stamp + ".tmp");
+  let ua = "loomd/" + svc.currentVersion;
+
+  let cleanupTemps = () -> {
+    if (fileExists(tmpBin)) { let _ = removeFile(tmpBin); () };
+    if (fileExists(tmpSums)) { let _ = removeFile(tmpSums); () }
+  };
+
+  let dlRes = match (transport.downloadFile)(sumsUrl, tmpSums, ua) {
+    Err(e) -> Err("failed downloading SHA256SUMS: " + e),
+    Ok(()) -> match (transport.downloadFile)(binUrl, tmpBin, ua) {
+      Err(e) -> Err("failed downloading " + assetName + ": " + e),
+      Ok(()) -> Ok(()),
+    },
+  };
+
+  match dlRes {
+    Err(dlErr) -> {
+      cleanupTemps();
+      let cur = mvarTake(svc.stateLock);
+      let nextM = updateMachineDownloadDone(cur.machine, false);
+      let nextRt = setApplyErrorLocked(svc, cur, nextM, targetVersion, dlErr);
+      let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+      mvarPut(svc.stateLock, nextRt);
+      onPhaseChange();
+      Err(dlErr)
+    },
+    Ok(()) -> {
+      // Advance to `verifying`
+      let curV = mvarTake(svc.stateLock);
+      let mVerifying = updateMachineDownloadDone(curV.machine, true);
+      mvarPut(svc.stateLock, UpdateRuntime { ..curV, machine: mVerifying });
+      onPhaseChange();
+
+      let sumsTextRes = readFile(tmpSums);
+      let actualHashRes = computeFileSha256Hex(tmpBin);
+      let verifyResult: Result Void String = match (sumsTextRes, actualHashRes) {
+        (Err(e), _) -> Err("failed reading SHA256SUMS: " + e),
+        (_, Err(e)) -> Err(e),
+        (Ok(sumsText), Ok(actualHex)) -> {
+          let expectedOpt = parseSha256SumsForAsset(sumsText, assetName);
+          if (verifySha256Match(expectedOpt, actualHex)) {
+            Ok(())
+          } else {
+            match expectedOpt {
+              None -> Err("SHA256SUMS missing or ambiguous checksum for " + assetName),
+              Some(exp) -> Err("SHA-256 mismatch for " + assetName + " (expected " + exp + ", got " + actualHex + ")"),
+            }
+          }
+        },
+      };
+
+      match verifyResult {
+        Err(verErr) -> {
+          cleanupTemps();
+          let curF = mvarTake(svc.stateLock);
+          let nextM = updateMachineVerifyDone(curF.machine, false, false);
+          let nextRt = setApplyErrorLocked(svc, curF, nextM, targetVersion, verErr);
+          mvarPut(svc.stateLock, nextRt);
+          onPhaseChange();
+          Err(verErr)
+        },
+        Ok(()) -> {
+          let busyNow = isBusyFn();
+          let curA = mvarTake(svc.stateLock);
+          let mAfterVerify = updateMachineVerifyDone(curA.machine, true, busyNow);
+          match mAfterVerify.phase {
+            UpdPendingIdle -> {
+              // Tasks became busy while downloading: abort swap cleanly and wait for idle.
+              cleanupTemps();
+              let nextRt = UpdateRuntime {
+                ..curA,
+                machine: mAfterVerify,
+                pendingApply: true,
+                inFlight: false,
+                lastError: "",
+              };
+              let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+              mvarPut(svc.stateLock, nextRt);
+              onPhaseChange();
+              Ok(dto)
+            },
+            UpdApplying -> {
+              mvarPut(svc.stateLock, UpdateRuntime { ..curA, machine: mAfterVerify });
+              onPhaseChange();
+              if (fileExists(tmpSums)) { let _ = removeFile(tmpSums); () };
+              match replaceExecutableAtomic(tmpBin, targetBinPath) {
+                Err(repErr) -> {
+                  cleanupTemps();
+                  let curR = mvarTake(svc.stateLock);
+                  let nextM = updateMachineApplyDone(curR.machine, false);
+                  let nextRt = setApplyErrorLocked(svc, curR, nextM, targetVersion, repErr);
+                  mvarPut(svc.stateLock, nextRt);
+                  onPhaseChange();
+                  Err(repErr)
+                },
+                Ok(()) -> {
+                  let curOk = mvarTake(svc.stateLock);
+                  let mRestart = updateMachineApplyDone(curOk.machine, true);
+                  let pClean = PersistedUpdateState {
+                    ..curOk.persisted,
+                    lastFailedVersion: "",
+                    lastError: "",
+                  };
+                  let _ = savePersistedUpdateState(svc.dataDir, pClean);
+                  let nextRt = UpdateRuntime {
+                    ..curOk,
+                    machine: mRestart,
+                    persisted: pClean,
+                    pendingApply: false,
+                    inFlight: false,
+                    lastError: "",
+                  };
+                  let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+                  mvarPut(svc.stateLock, nextRt);
+                  onPhaseChange();
+                  onRestart(targetBinPath);
+                  Ok(dto)
+                },
+              }
+            },
+            _ -> {
+              cleanupTemps();
+              let nextRt = setApplyErrorLocked(svc, curA, mAfterVerify, targetVersion, "update blocked by safety gate");
+              mvarPut(svc.stateLock, nextRt);
+              onPhaseChange();
+              Err("update blocked by safety gate")
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Request applying the latest cached release to `loomd`.
+/// - Respects `!isDevMode`, asset availability, `SHA256SUMS` presence, and busy task queueing (`pending_idle`).
+/// - When `asyncRun == true` (HTTP API), returns immediately once transitioned to `downloading` or `pending_idle`,
+///   and runs download/verify/apply on a background thread.
+/// - When `asyncRun == false` (CLI & synchronous unit tests), completes synchronously.
+pub def requestApplyDaemonUpdateWith(
+  svc: UpdateService,
+  cfg: LoomConfig,
+  waitForIdle: Bool,
+  manual: Bool,
+  asyncRun: Bool,
+  targetBinPathOpt: Option String,
+  isBusyFn: () -> Bool,
+  onPhaseChange: () -> Void,
+  onRestart: String -> Void,
+  transport: ReleaseTransport
+): Result UpdateStatusDto String = {
+  let assetOpt = releaseAssetForTarget(svc.hostOsName, svc.hostArchName);
+  let cur0 = mvarTake(svc.stateLock);
+  let mSynced = updateMachineSetAutoEnabled(cur0.machine, cfg.autoUpdateDaemon);
+  if (mSynced.isDevMode) {
+    mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+    Err("loomd self-update is disabled in loom dev mode")
+  } else if (cur0.inFlight) {
+    let dto = buildStatusDtoLocked(svc, cfg, UpdateRuntime { ..cur0, machine: mSynced });
+    mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+    Ok(dto)
+  } else {
+    match assetOpt {
+      None -> {
+        mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+        Err("no release asset mapped for " + svc.hostOsName + "/" + svc.hostArchName)
+      },
+      Some(assetName) -> {
+        let latest = cur0.persisted.latestVersion;
+        if (!isNewerVersion(svc.currentVersion, latest)) {
+          mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+          Err("loomd is already up to date (" + formatVersionTag(svc.currentVersion) + ")")
+        } else {
+          match (lookupAssetUrl(cur0.persisted.assets, assetName), lookupAssetUrl(cur0.persisted.assets, "SHA256SUMS")) {
+            (None, _) -> {
+              mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+              Err("release " + latest + " does not include asset " + assetName)
+            },
+            (_, None) -> {
+              mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+              Err("release " + latest + " is missing SHA256SUMS (fail-closed abort)")
+            },
+            (Some(binUrl), Some(sumsUrl)) -> {
+              let targetBinRes = match targetBinPathOpt {
+                Some(p) -> Ok(p),
+                None -> resolveCurrentExecutablePath(),
+              };
+              match targetBinRes {
+                Err(e) -> {
+                  mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+                  Err(e)
+                },
+                Ok(targetBinPath) -> {
+                  let busy = isBusyFn();
+                  let nextM = updateMachineRequestApply(mSynced, manual, waitForIdle, busy);
+                  match nextM.phase {
+                    UpdPendingIdle -> {
+                      let nextRt = UpdateRuntime {
+                        ..cur0,
+                        machine: nextM,
+                        pendingApply: true,
+                        inFlight: false,
+                        lastError: "",
+                      };
+                      let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+                      mvarPut(svc.stateLock, nextRt);
+                      onPhaseChange();
+                      Ok(dto)
+                    },
+                    UpdDownloading -> {
+                      let nextRt = UpdateRuntime {
+                        ..cur0,
+                        machine: nextM,
+                        pendingApply: false,
+                        inFlight: true,
+                        lastError: "",
+                      };
+                      let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+                      mvarPut(svc.stateLock, nextRt);
+                      onPhaseChange();
+                      if (asyncRun) {
+                        let _ = spawn(() -> {
+                          let _ = runDownloadVerifyApplySync(
+                            svc, cfg, assetName, binUrl, sumsUrl, targetBinPath, latest,
+                            isBusyFn, onPhaseChange, onRestart, transport,
+                          );
+                          ()
+                        });
+                        Ok(dto)
+                      } else {
+                        runDownloadVerifyApplySync(
+                          svc, cfg, assetName, binUrl, sumsUrl, targetBinPath, latest,
+                          isBusyFn, onPhaseChange, onRestart, transport,
+                        )
+                      }
+                    },
+                    _ -> {
+                      mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+                      if (busy && !waitForIdle) {
+                        Err("loomd has running tasks; retry with wait_for_idle=true")
+                      } else {
+                        Err("update cannot be applied in current state")
+                      }
+                    },
+                  }
+                },
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Trigger a graceful server drain + restart after an update binary has been atomically swapped in.
+pub def triggerGracefulUpdateRestart(
+  svc: UpdateService,
+  hub: RuntimeHub,
+  drainCh: Chan Void,
+  updatedBinPath: String
+): Void = {
+  recordPendingExecRestart(svc, updatedBinPath);
+  let _ = bumpHubVersion(hub);
+  let _ = spawn(() -> {
+    // Allow SSE / HTTP status response to flush to connected UI clients before draining.
+    sleepMs(180);
+    let _ = chanSend(drainCh, ());
+    ()
+  });
+  ()
+}
+
+/// Scheduler idle tick called periodically from `webui.sdr`:
+/// 1. Evaluates `shouldAutoUpdateDaemon` when `auto_update_daemon = true` (entering `pending_idle` if busy).
+/// 2. Promotes `pending_idle` (manual or auto) into download/verify/apply once no tasks are running.
+pub def tickUpdateAutoApplyWith(
+  svc: UpdateService,
+  cfg: LoomConfig,
+  isBusyFn: () -> Bool,
+  targetBinPathOpt: Option String,
+  asyncRun: Bool,
+  onPhaseChange: () -> Void,
+  onRestart: String -> Void,
+  transport: ReleaseTransport
+): Bool = {
+  let cur = mvarTake(svc.stateLock);
+  let mSynced = updateMachineSetAutoEnabled(cur.machine, cfg.autoUpdateDaemon);
+  if (cur.inFlight || mSynced.isDevMode) {
+    mvarPut(svc.stateLock, UpdateRuntime { ..cur, machine: mSynced });
+    false
+  } else {
+    let busy = isBusyFn();
+    let pending = cur.pendingApply || mSynced.phase == UpdPendingIdle;
+    if (pending) {
+      if (busy) {
+        let mTick = updateMachineTickIdle(mSynced, true);
+        mvarPut(svc.stateLock, UpdateRuntime { ..cur, machine: mTick });
+        false
+      } else {
+        mvarPut(svc.stateLock, UpdateRuntime { ..cur, machine: mSynced });
+        match requestApplyDaemonUpdateWith(
+          svc, cfg, true, true, asyncRun, targetBinPathOpt, isBusyFn, onPhaseChange, onRestart, transport
+        ) {
+          Ok(_) -> true,
+          Err(_) -> false,
+        }
+      }
+    } else {
+      let dec = shouldAutoUpdateDaemon(
+        cfg.autoUpdateDaemon,
+        mSynced.isDevMode,
+        busy,
+        svc.currentVersion,
+        cur.persisted.latestVersion,
+        cur.persisted.lastFailedVersion,
+      );
+      match dec {
+        AutoUpdateSkip -> {
+          mvarPut(svc.stateLock, UpdateRuntime { ..cur, machine: mSynced });
+          false
+        },
+        AutoUpdatePendingIdle -> {
+          let nextM = updateMachineRequestApply(mSynced, false, true, true);
+          mvarPut(svc.stateLock, UpdateRuntime { ..cur, machine: nextM, pendingApply: true });
+          onPhaseChange();
+          false
+        },
+        AutoUpdateProceed -> {
+          mvarPut(svc.stateLock, UpdateRuntime { ..cur, machine: mSynced });
+          match requestApplyDaemonUpdateWith(
+            svc, cfg, true, false, asyncRun, targetBinPathOpt, isBusyFn, onPhaseChange, onRestart, transport
+          ) {
+            Ok(_) -> true,
+            Err(_) -> false,
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Complete self-restart after `startWebServerWithOptions` finishes draining and closes listening sockets.
+pub def finishPendingUpdateRestartIfRequested(svc: UpdateService): Void =
+  match consumePendingExecRestart(svc) {
+    None -> (),
+    Some(binPath) -> {
+      if (isManagedByServiceSupervisor()) {
+        printLn("[update] Replaced binary at " + binPath + "; exiting cleanly for service manager restart.")
+      } else if (hostOs() != "windows") {
+        let origArgs = args();
+        let execArgs = match origArgs {
+          Cons(_, rest) -> Cons(binPath, rest),
+          Nil -> [binPath],
+        };
+        printLn("[update] Re-executing updated loomd binary: " + binPath);
+        match execReplaceSelf(binPath, execArgs) {
+          Ok(()) -> (),
+          Err(e) -> eprintLn("[update] execv restart failed: " + e),
+        }
+      } else {
+        printLn("[update] Replaced binary at " + binPath + "; restart loom to run the new version.")
+      }
+    },
+  }
+
+// ---------------------------------------------------------------------------
+// CLI Subcommand: `loom update [--check]`
+// ---------------------------------------------------------------------------
+
+pub def runUpdateCliCommand(cfg: LoomConfig, uArgs: List String): Int = {
+  let (checkOnly, showHelp) = for (cur = uArgs, chk = false, hlp = false) {
+    match cur {
+      Nil -> (chk, hlp),
+      Cons("--check", rest) -> continue(rest, true, hlp),
+      Cons("-c", rest) -> continue(rest, true, hlp),
+      Cons("--help", rest) -> continue(rest, chk, true),
+      Cons("-h", rest) -> continue(rest, chk, true),
+      Cons(_, rest) -> continue(rest, chk, hlp),
+    }
+  };
+  if (showHelp) {
+    printLn("Usage: loom update [--check]");
+    printLn("  --check    Check GitHub Releases for a newer version without installing");
+    0
+  } else {
+    let isDev = detectDaemonDevMode(cfg.dataDir, false);
+    let svc = newUpdateService(cfg.dataDir, isDev);
+    printLn("Checking " + cfg.releaseRepo + " for updates (current: " + formatVersionTag(svc.currentVersion) + ")...");
+    let status = checkForUpdates(svc, cfg, nowMs(), false);
+    if (status.last_error != "") {
+      eprintLn("Update check failed: " + status.last_error);
+      1
+    } else if (!status.daemon_update_available) {
+      let latestDisp = if (status.latest_version != "") formatVersionTag(status.latest_version) else formatVersionTag(status.daemon_version);
+      printLn("Loom is up to date (" + formatVersionTag(status.daemon_version) + ", latest: " + latestDisp + ").");
+      0
+    } else {
+      printLn("New release available: " + formatVersionTag(status.latest_version));
+      if (status.release_url != "") {
+        printLn("Release URL: " + status.release_url)
+      };
+      if (checkOnly) {
+        0
+      } else if (!status.auto_update_supported) {
+        eprintLn("Cannot apply update: " + status.auto_update_unsupported_reason);
+        1
+      } else {
+        printLn("Downloading and verifying SHA-256 checksum...");
+        match requestApplyDaemonUpdateWith(
+          svc, cfg, false, true, false, None, () -> false,
+          () -> (),
+          (binPath: String) -> printLn("Updated loom binary atomically at " + binPath + "."),
+          defaultReleaseTransport(cfg.dataDir),
+        ) {
+          Ok(_) -> {
+            printLn("Successfully updated to " + formatVersionTag(status.latest_version) + ". Restart `loom serve` if running.");
+            0
+          },
+          Err(e) -> {
+            eprintLn("Update failed: " + e);
+            1
+          },
+        }
+      }
+    }
+  }
+}

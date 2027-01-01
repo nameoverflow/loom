@@ -9,7 +9,7 @@ description: 当用户询问 Loom 的使用、配置（loom.toml）、部署、C
 
 ## `loom.toml`
 
-- 顶层：`provider`, `model`, `decide_model`, `thinking_level`, `worker_model`, `worker_thinking_level`, `default_worker_backend`, `search_cli`, `cli_worker_timeout_ms`, `context_soft_cap`, `cache_ttl_ms`, `cold_cache_token_threshold`, `handover_digest_wait_ms`, `max_tool_output_bytes`, `notify_macos`, `notify_webhook`, `ui_lang`, `auth_token`, `allowed_web_origins`, `preview_origin`。
+- 顶层：`provider`, `model`, `decide_model`, `thinking_level`, `worker_model`, `worker_thinking_level`, `default_worker_backend`, `search_cli`, `cli_worker_timeout_ms`, `context_soft_cap`, `cache_ttl_ms`, `cold_cache_token_threshold`, `handover_digest_wait_ms`, `max_tool_output_bytes`, `notify_macos`, `notify_webhook`, `ui_lang`, `auth_token`, `allowed_web_origins`, `preview_origin`, `check_updates`, `auto_update_daemon`, `check_interval_hours`, `release_repo`。
 - 数组段：`accounts`（`enabled_models`/`machine`/`home`/`fallback`/`priority`/`max_concurrent_sessions`/`billed_per_use`/`env`）, `im_channels`（`default_space`/`allow_all`/`allowed_chat_ids`）, `mcp_servers`, `external_memories`, `external_skills`, `usage_pricing`。
 - `[vault]`（`enabled`, `default_provider`）/`[[vault.providers]]`（`bitwarden`/`command`/`local`）：`default_require_approval`, `allow_all`, `folders`/`collections`, `session_env`（`BW_SESSION`）, `session_keychain_service`, `path`, `keychain_service`, `key_env`/`key_file`。
 - `[browser]`：`cdp_url`, `allow_remote_cdp`, `timeout_ms`, `chrome_bin`, `profile_dir`, `headless`, `max_fps`（env：`LOOM_BROWSER_CDP_URL`/`LOOM_CHROME_BIN`）。
@@ -18,7 +18,7 @@ description: 当用户询问 Loom 的使用、配置（loom.toml）、部署、C
 ## `~/.loom` 目录
 
 - 记忆/交接：`WORKSPACE_MEMORY.md`, `HANDOVER.md`, `handovers/gen-*.md`, `spaces.json`, `spaces/<id>/{MEMORY,HANDOVER}.md`, `sessions/router*.handover_snapshot.md`。
-- 数据/运行：`topics/<id>.json`, `spaces/<id>/todos.json`, `tasks/<id>.json`, `sessions/*.jsonl`（含 `router*.meta.json`）, `cards.json`, `im_bindings.json`, `jobs/`, `workspaces/`, `artifacts/`, `usage/`, `notifications.jsonl`, `skills/<id>/SKILL.md`, `homes/<id>/`, `runners/`, `runtime/pair.sock`, `logs/loom.stderr.log`, `dev_reload.json`。
+- 数据/运行：`topics/<id>.json`, `spaces/<id>/todos.json`, `tasks/<id>.json`, `sessions/*.jsonl`（含 `router*.meta.json`）, `cards.json`, `im_bindings.json`, `jobs/`, `workspaces/`, `artifacts/`, `usage/`, `notifications.jsonl`, `skills/<id>/SKILL.md`, `homes/<id>/`, `runners/`, `runtime/pair.sock`, `logs/loom.stderr.log`, `dev_reload.json`, `update_state.json`。
 - 身份/凭证：`identity/{node.key,node.pq.key,node.json}`+`devices.json`（一并备份，勿拷他机在线运行）, `cloud_cli.json`, `vault/{local.enc,grants.json,policy.json}`（`0600`）, `browser/profile/`。
 
 ## CLI 与 IM 命令
@@ -37,6 +37,7 @@ loom accounts [--refresh|--probe-pi] | account login <id> [--mode M] | wechat-lo
 loom jobs | job <notify <msg>|log <jid> [n]|stop <jid>> | trigger-tick | handover [note] | skills | memory
 loom vault <list [--provider P --host H --query Q]|test|local <list|set|delete> ...>
 loom watch-ci [--repo R] (--pr N|--sha S) [--interval 30] [--timeout 1800] [--wait-all]
+loom update [--check] | version
 ```
 
 IM（N:1 绑 Space）：`/help` `/status` `/accounts` `/tasks` `/cancel <tid>` `/bind <tid>` `/unbind` `/handover [note]`。

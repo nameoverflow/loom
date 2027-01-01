@@ -1,0 +1,502 @@
+/// Comprehensive backend tests for Release Update Notifications & `loomd` Auto-Update (`update_test`):
+/// 1. SemVer parsing & strict comparison (parity between `update_kernel` & `loom_wire`)
+/// 2. Platform asset mapping & fail-closed `SHA256SUMS` parsing / verification
+/// 3. Auto-update eligibility gate (`shouldAutoUpdateDaemon`: opt-in, dev-mode, busy, failed-version backoff)
+/// 4. Mock GitHub Release API + ETag 304 caching + 403/network silent degradation + persistence
+/// 5. Fail-closed SHA-256 tamper rejection, missing SHA256SUMS rejection, and atomic binary replacement
+/// 6. `loom dev` protection & busy `pending_idle` queueing -> idle promotion
+/// 7. HTTP API routes (`/api/update/status`, `/api/update/config`, `/api/update/dismiss`, `/api/update/apply`)
+
+use std.conc.{AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake}
+use std.control.{any, len}
+use std.option.{Option, Some, None}
+use std.path.{pathJoin}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strContains, strTrim}
+use sys.fs.{fileExists, mkdirAll, readDir, readFile, removeDirAll, writeFile}
+use sys.time.{monotonicNanos}
+use crypto_sdr.{sha256Hex}
+use json_sdr.{parse as jsonParse}
+use web_sdr.test.{testClient, testGet, testPostJson}
+use test_support.{testRespJson}
+use loom_wire.{UpdateStatusDto, isNewerVersion as wireIsNewerVersion, wireFromVal}
+use types.*
+use store.{ConfigPatch, emptyConfigPatch, ensureLayout, loadConfig, saveEditableConfig}
+use update_kernel.{
+  AutoUpdatePendingIdle, AutoUpdateProceed, AutoUpdateSkip, formatVersionTag,
+  isDevOrDirtyVersion, isNewerVersion, isValidSha256Hex, parseSemVer,
+  parseSha256SumsForAsset, releaseAssetForTarget, shouldAutoUpdateDaemon,
+  verifySha256Match,
+}
+use update.{
+  ReleaseHttpResponse, RelHttpNetErr, RelHttpNotModified, RelHttpOk, RelHttpStatusErr,
+  ReleaseTransport, checkForUpdatesWith, dismissUpdateVersion, getUpdateStatus,
+  loadPersistedUpdateState, markUpdateDevMode, newUpdateServiceWithTarget,
+  parseGitHubReleaseJson, requestApplyDaemonUpdateWith, tickUpdateAutoApplyWith,
+  updateReleaseConfig,
+}
+use webui.{buildWebRouter, newWebState}
+
+def freshDir(name: String): String =
+  "/tmp/loom_update_test_" + name + "_" + intToStr(monotonicNanos())
+
+def mockReleaseJson(tag: String, binUrl: String, sumsUrl: String): String =
+  "{"
+  + "\"tag_name\":\"" + tag + "\","
+  + "\"html_url\":\"https://github.com/nameoverflow/loom/releases/tag/" + tag + "\","
+  + "\"body\":\"## Highlights\\n- Dual-end release updater\\n- SHA-256 verification\","
+  + "\"published_at\":\"2027-01-01T12:00:00Z\","
+  + "\"draft\":false,"
+  + "\"assets\":["
+  + "{\"name\":\"loom-darwin-arm64\",\"browser_download_url\":\"" + binUrl + "\"},"
+  + "{\"name\":\"loom-linux-x86_64\",\"browser_download_url\":\"" + binUrl + "\"},"
+  + "{\"name\":\"loom-linux-arm64\",\"browser_download_url\":\"" + binUrl + "\"},"
+  + "{\"name\":\"Loom-windows-x86_64.exe\",\"browser_download_url\":\"" + binUrl + "\"},"
+  + (if (sumsUrl != "") "{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"" + sumsUrl + "\"}" else "{\"name\":\"notes.txt\",\"browser_download_url\":\"https://example.invalid/notes.txt\"}")
+  + "]}"
+
+def testSemVerParsingAndComparison(): Void = {
+  // Basic upgrades, equality, and downgrades
+  assert(isNewerVersion("0.2.1", "v0.2.2"));
+  assert(isNewerVersion("v0.2.1", "0.3.0"));
+  assert(isNewerVersion("v0.9.9", "v1.0.0"));
+  assert(!isNewerVersion("v0.2.1", "0.2.1"));
+  assert(!isNewerVersion("0.2.2", "v0.2.1"));
+  assert(!isNewerVersion("1.0.0", "0.9.9"));
+
+  // Prerelease ordering per SemVer 2.0
+  assert(isNewerVersion("v0.2.2-rc.1", "v0.2.2"));
+  assert(!isNewerVersion("v0.2.2", "v0.2.2-rc.1"));
+  assert(isNewerVersion("v0.2.2-alpha.1", "v0.2.2-alpha.2"));
+  assert(isNewerVersion("v0.2.2-alpha.2", "v0.2.2-alpha.10"));
+  assert(isNewerVersion("v0.2.2-alpha.1", "v0.2.2-beta.1"));
+  assert(isNewerVersion("v0.2.2-1", "v0.2.2-alpha"));
+  assert(!isNewerVersion("v0.2.2-rc.1", "v0.2.2-rc.1"));
+
+  // Empty, dev, dirty, and malformed versions are strictly ignored (fail-closed)
+  assert(isDevOrDirtyVersion(""));
+  assert(isDevOrDirtyVersion("   "));
+  assert(isDevOrDirtyVersion("dev"));
+  assert(isDevOrDirtyVersion("v0.2.1-dev"));
+  assert(isDevOrDirtyVersion("0.2.1-dirty"));
+  assert(isDevOrDirtyVersion("0.2.1+dirty"));
+  assert(isDevOrDirtyVersion("v0.2.1-dev.42"));
+  assert(!isNewerVersion("", "v0.2.2"));
+  assert(!isNewerVersion("v0.2.1", ""));
+  assert(!isNewerVersion("dev", "v0.2.2"));
+  assert(!isNewerVersion("v0.2.1-dev", "v0.2.2"));
+  assert(!isNewerVersion("v0.2.1-dirty", "v0.2.2"));
+  assert(!isNewerVersion("v0.2.1", "v0.2.2-dev"));
+  assert(!isNewerVersion("0.2", "0.2.2"));
+  assert(!isNewerVersion("1.2.3.4", "2.0.0"));
+  assert(!isNewerVersion("01.2.3", "2.0.0"));
+  assert(parseSemVer("v0.2.1") != None);
+  assert(formatVersionTag("0.2.1") == "v0.2.1");
+  assert(formatVersionTag("v0.2.2-rc.1") == "v0.2.2-rc.1");
+
+  // Exact parity between `src/update_kernel` and `loom_wire.release_version_kernel`
+  let pairs = [
+    ("0.2.1", "v0.2.2"),
+    ("v0.2.1", "0.2.1"),
+    ("v0.2.2-rc.1", "v0.2.2"),
+    ("v0.2.2", "v0.2.2-rc.1"),
+    ("v0.2.1-dev", "v0.2.2"),
+    ("0.2.1-dirty", "0.2.2"),
+    ("", "v0.2.2"),
+    ("v0.2.2-alpha.2", "v0.2.2-alpha.10"),
+  ];
+  for pair in pairs {
+    match pair {
+      (a, b) -> assert(isNewerVersion(a, b) == wireIsNewerVersion(a, b)),
+    }
+  };
+  printLn("PASS: testSemVerParsingAndComparison")
+}
+
+def testAssetMappingAndSha256SumsFailClosed(): Void = {
+  assert(releaseAssetForTarget("macos", "arm64") == Some("loom-darwin-arm64"));
+  assert(releaseAssetForTarget("darwin", "aarch64") == Some("loom-darwin-arm64"));
+  assert(releaseAssetForTarget("linux", "x86_64") == Some("loom-linux-x86_64"));
+  assert(releaseAssetForTarget("linux", "amd64") == Some("loom-linux-x86_64"));
+  assert(releaseAssetForTarget("linux", "arm64") == Some("loom-linux-arm64"));
+  assert(releaseAssetForTarget("windows", "x86_64") == Some("Loom-windows-x86_64.exe"));
+  assert(releaseAssetForTarget("freebsd", "x86_64") == None);
+  assert(releaseAssetForTarget("macos", "x86_64") == None);
+
+  let h1 = sha256Hex("binary-payload-v0.2.2");
+  let h2 = sha256Hex("other-binary");
+  assert(isValidSha256Hex(h1));
+  assert(!isValidSha256Hex("abc"));
+  assert(!isValidSha256Hex(strSlice(h1, 0, 63) + "z"));
+
+  // Standard two-space, binary `*`, and `./` formats
+  let sums = h2 + "  loom-linux-x86_64\n" + h1 + " *./loom-darwin-arm64\r\n";
+  let parsed = parseSha256SumsForAsset(sums, "loom-darwin-arm64");
+  assert(parsed == Some(h1));
+  assert(verifySha256Match(parsed, h1));
+  assert(!verifySha256Match(parsed, h2));
+  assert(!verifySha256Match(None, h1));
+  assert(!verifySha256Match(parsed, "short"));
+
+  // Missing asset -> None
+  assert(parseSha256SumsForAsset(sums, "loom-linux-arm64") == None);
+  assert(parseSha256SumsForAsset(sums, "") == None);
+
+  // Conflicting duplicate entries for the same asset -> fail-closed None!
+  let conflictingSums = h1 + "  loom-darwin-arm64\n" + h2 + "  loom-darwin-arm64\n";
+  assert(parseSha256SumsForAsset(conflictingSums, "loom-darwin-arm64") == None);
+
+  printLn("PASS: testAssetMappingAndSha256SumsFailClosed")
+}
+
+def testAutoUpdateSafetyGate(): Void = {
+  // Disabled -> skip
+  assert(shouldAutoUpdateDaemon(false, false, false, "0.2.1", "v0.2.2", "") == AutoUpdateSkip);
+  // `loom dev` mode -> skip even when enabled and idle
+  assert(shouldAutoUpdateDaemon(true, true, false, "0.2.1", "v0.2.2", "") == AutoUpdateSkip);
+  // Same or older version -> skip
+  assert(shouldAutoUpdateDaemon(true, false, false, "0.2.2", "v0.2.2", "") == AutoUpdateSkip);
+  assert(shouldAutoUpdateDaemon(true, false, false, "0.2.1-dev", "v0.2.2", "") == AutoUpdateSkip);
+  // Failed version anti-loop backoff -> skip same version, allow newer version!
+  assert(shouldAutoUpdateDaemon(true, false, false, "0.2.1", "v0.2.2", "v0.2.2") == AutoUpdateSkip);
+  assert(shouldAutoUpdateDaemon(true, false, false, "0.2.1", "v0.2.3", "v0.2.2") == AutoUpdateProceed);
+  // Busy with running tasks -> pending_idle
+  assert(shouldAutoUpdateDaemon(true, false, true, "0.2.1", "v0.2.2", "") == AutoUpdatePendingIdle);
+  // Enabled + non-dev + idle + newer + not failed -> proceed!
+  assert(shouldAutoUpdateDaemon(true, false, false, "0.2.1", "v0.2.2", "") == AutoUpdateProceed);
+  printLn("PASS: testAutoUpdateSafetyGate")
+}
+
+def testMockGitHubCheckEtagAndSilentDegrade(): Void = {
+  let dir = freshDir("github_etag");
+  let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
+  let cfg = loadConfig(dir);
+  assert(cfg.checkUpdates == true);
+  assert(cfg.autoUpdateDaemon == false);
+  assert(cfg.checkIntervalHours == 6);
+  assert(cfg.releaseRepo == "nameoverflow/loom");
+
+  let svc = newUpdateServiceWithTarget(dir, "0.2.1", false, "macos", "arm64");
+  let seenEtag = cell "";
+  let mode = cell 0;
+  let transport = ReleaseTransport {
+    fetchRelease: (_url: String, etag: String, _ua: String) -> {
+      seenEtag <- etag;
+      if (@mode == 0) {
+        RelHttpOk {
+          body: mockReleaseJson("v0.2.2", "https://example.invalid/bin", "https://example.invalid/SHA256SUMS"),
+          etag: "W/\"etag-v022\"",
+        }
+      } else if (@mode == 1) {
+        RelHttpNotModified
+      } else {
+        RelHttpStatusErr { status: 403, detail: "API rate limit exceeded" }
+      }
+    },
+    downloadFile: (_url: String, _dst: String, _ua: String) -> Err("unused"),
+  };
+
+  // 1. Initial check -> 200 OK + ETag saved
+  let st1 = checkForUpdatesWith(svc, cfg, 1798000001000, false, transport);
+  assert(@seenEtag == "");
+  assert(st1.latest_version == "v0.2.2");
+  assert(st1.daemon_update_available == true);
+  assert(st1.status == "available");
+  assert(st1.last_checked_at_ms == 1798000001000);
+  assert(strContains(st1.release_notes, "SHA-256 verification"));
+  let p1 = loadPersistedUpdateState(dir);
+  assert(p1.etag == "W/\"etag-v022\"");
+
+  // 2. Second check -> sends cached If-None-Match ETag and handles 304 Not Modified cleanly
+  mode <- 1;
+  let st2 = checkForUpdatesWith(svc, cfg, 1798000002000, true, transport);
+  assert(@seenEtag == "W/\"etag-v022\"");
+  assert(st2.latest_version == "v0.2.2");
+  assert(st2.daemon_update_available == true);
+  assert(st2.last_checked_at_ms == 1798000002000);
+  assert(st2.last_error == "");
+
+  // 3. Background silent check hitting 403 rate limit -> degrades quietly without losing cached release or setting error
+  mode <- 2;
+  let st3 = checkForUpdatesWith(svc, cfg, 1798000003000, true, transport);
+  assert(st3.latest_version == "v0.2.2");
+  assert(st3.daemon_update_available == true);
+  assert(st3.last_error == "");
+
+  // 4. Manual check hitting 403 -> records last_error cleanly while keeping cached release
+  let st4 = checkForUpdatesWith(svc, cfg, 1798000004000, false, transport);
+  assert(strContains(st4.last_error, "403"));
+  assert(st4.latest_version == "v0.2.2");
+
+  // 5. Persist config patch into loom.toml and verify reload
+  let cfgUpdated = match updateReleaseConfig(svc, Some(false), Some(true), Some(12)) {
+    Ok(d) -> d,
+    Err(e) -> panic(e),
+  };
+  assert(cfgUpdated.check_updates == false);
+  assert(cfgUpdated.auto_update_enabled == true);
+  assert(cfgUpdated.check_interval_hours == 12);
+  let reloadedCfg = loadConfig(dir);
+  assert(reloadedCfg.checkUpdates == false);
+  assert(reloadedCfg.autoUpdateDaemon == true);
+  assert(reloadedCfg.checkIntervalHours == 12);
+
+  let _ = removeDirAll(dir);
+  printLn("PASS: testMockGitHubCheckEtagAndSilentDegrade")
+}
+
+def testSha256TamperRejectionAndAtomicSwap(): Void = {
+  let dir = freshDir("sha_and_swap");
+  let binDir = pathJoin(dir, "bin");
+  let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
+  let _ = match mkdirAll(binDir) { Ok(_) -> (), Err(e) -> panic(e) };
+  let targetBin = pathJoin(binDir, "loom");
+  let origContent = "#!/bin/sh\necho old-v0.2.1\n";
+  let newContent = "#!/bin/sh\necho new-v0.2.2\n";
+  let tamperedContent = "#!/bin/sh\necho evil-tampered\n";
+  let _ = match writeFile(targetBin, origContent) { Ok(_) -> (), Err(e) -> panic(e) };
+
+  let goodHash = sha256Hex(newContent);
+  let goodSums = goodHash + "  loom-darwin-arm64\n";
+  let serveTampered = atomicNew(1);
+  let transport = ReleaseTransport {
+    fetchRelease: (_url: String, _etag: String, _ua: String) -> RelHttpOk {
+      body: mockReleaseJson("v0.2.2", "mock://bin/loom-darwin-arm64", "mock://bin/SHA256SUMS"),
+      etag: "etag-1",
+    },
+    downloadFile: (url: String, dst: String, _ua: String) -> {
+      if (strContains(url, "SHA256SUMS")) {
+        writeFile(dst, goodSums)
+      } else if (atomicLoad(serveTampered) != 0) {
+        writeFile(dst, tamperedContent)
+      } else {
+        writeFile(dst, newContent)
+      }
+    },
+  };
+
+  let cfg = loadConfig(dir);
+  let svc = newUpdateServiceWithTarget(dir, "0.2.1", false, "macos", "arm64");
+  let _ = checkForUpdatesWith(svc, cfg, 1798000010000, false, transport);
+
+  // 1. Tampered binary MUST be rejected fail-closed, temps cleaned, original binary untouched!
+  let restarted: MVar String = mvarNew("");
+  let readRestarted = () -> {
+    let v = mvarTake(restarted);
+    mvarPut(restarted, v);
+    v
+  };
+  let setRestarted = (p: String) -> {
+    let _ = mvarTake(restarted);
+    mvarPut(restarted, p)
+  };
+  let badRes = requestApplyDaemonUpdateWith(
+    svc, cfg, true, true, false, Some(targetBin),
+    () -> false, () -> (), setRestarted, transport,
+  );
+  match badRes {
+    Ok(_) -> panic("tampered binary must fail SHA-256 verification"),
+    Err(e) -> assert(strContains(e, "SHA-256 mismatch")),
+  };
+  assert(readRestarted() == "");
+  assert(match readFile(targetBin) { Ok(s) -> s == origContent, Err(_) -> false });
+  // Ensure zero leftover `.tmp` files in `binDir`
+  match readDir(binDir) {
+    Ok(entries) -> assert(!any(entries, (nm: String) -> strContains(nm, ".tmp"))),
+    Err(e) -> panic(e),
+  };
+  let pFail = loadPersistedUpdateState(dir);
+  assert(pFail.lastFailedVersion == "v0.2.2");
+
+  // Auto-update tick must NOT loop on failed version `v0.2.2`!
+  let cfgAuto = LoomConfig { ..cfg, autoUpdateDaemon: true };
+  assert(!tickUpdateAutoApplyWith(
+    svc, cfgAuto, () -> false, Some(targetBin), false,
+    () -> (), setRestarted, transport,
+  ));
+  assert(readRestarted() == "");
+
+  // 2. Valid SHA-256 manual retry -> atomically replaces target binary and invokes restart hook!
+  atomicStore(serveTampered, 0);
+  let okRes = requestApplyDaemonUpdateWith(
+    svc, cfg, true, true, false, Some(targetBin),
+    () -> false, () -> (), setRestarted, transport,
+  );
+  match okRes {
+    Err(e) -> panic("expected valid SHA-256 apply to succeed: " + e),
+    Ok(dto) -> {
+      assert(dto.status == "restarting");
+      assert(dto.last_error == "")
+    },
+  };
+  assert(readRestarted() == targetBin);
+  assert(match readFile(targetBin) { Ok(s) -> s == newContent, Err(_) -> false });
+  match readDir(binDir) {
+    Ok(entries) -> assert(!any(entries, (nm: String) -> strContains(nm, ".tmp"))),
+    Err(e) -> panic(e),
+  };
+
+  // 3. Missing SHA256SUMS asset in release -> fail-closed abort!
+  let dirNoSums = freshDir("no_sums");
+  let _ = match ensureLayout(dirNoSums) { Ok(_) -> (), Err(e) -> panic(e) };
+  let noSumsTransport = ReleaseTransport {
+    fetchRelease: (_url: String, _etag: String, _ua: String) -> RelHttpOk {
+      body: mockReleaseJson("v0.2.3", "mock://bin/loom-darwin-arm64", ""),
+      etag: "etag-nosums",
+    },
+    downloadFile: (_url: String, _dst: String, _ua: String) -> panic("must not download without SHA256SUMS"),
+  };
+  let svcNoSums = newUpdateServiceWithTarget(dirNoSums, "0.2.1", false, "macos", "arm64");
+  let _ = checkForUpdatesWith(svcNoSums, loadConfig(dirNoSums), 1798000015000, false, noSumsTransport);
+  match requestApplyDaemonUpdateWith(
+    svcNoSums, loadConfig(dirNoSums), true, true, false, Some(targetBin),
+    () -> false, () -> (), (_: String) -> (), noSumsTransport,
+  ) {
+    Ok(_) -> panic("missing SHA256SUMS must fail closed"),
+    Err(e) -> assert(strContains(e, "SHA256SUMS")),
+  };
+
+  let _ = removeDirAll(dir);
+  let _ = removeDirAll(dirNoSums);
+  printLn("PASS: testSha256TamperRejectionAndAtomicSwap")
+}
+
+def testDevModeProtectionAndPendingIdleQueue(): Void = {
+  let dir = freshDir("dev_and_idle");
+  let binDir = pathJoin(dir, "bin");
+  let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
+  let _ = match mkdirAll(binDir) { Ok(_) -> (), Err(e) -> panic(e) };
+  let targetBin = pathJoin(binDir, "loom");
+  let newContent = "#!/bin/sh\necho idle-updated-v0.2.2\n";
+  let _ = match writeFile(targetBin, "old") { Ok(_) -> (), Err(e) -> panic(e) };
+  let goodSums = sha256Hex(newContent) + "  loom-linux-x86_64\n";
+
+  let transport = ReleaseTransport {
+    fetchRelease: (_url: String, _etag: String, _ua: String) -> RelHttpOk {
+      body: mockReleaseJson("v0.2.2", "mock://bin/loom-linux-x86_64", "mock://bin/SHA256SUMS"),
+      etag: "etag-idle",
+    },
+    downloadFile: (url: String, dst: String, _ua: String) ->
+      if (strContains(url, "SHA256SUMS")) writeFile(dst, goodSums) else writeFile(dst, newContent),
+  };
+
+  let cfg0 = loadConfig(dir);
+  let cfgAuto = LoomConfig { ..cfg0, autoUpdateDaemon: true };
+
+  // 1. `loom dev` mode strictly blocks both manual apply and auto-update
+  let devSvc = newUpdateServiceWithTarget(dir, "0.2.1", true, "linux", "x86_64");
+  let devStatus = checkForUpdatesWith(devSvc, cfgAuto, 1798000020000, false, transport);
+  assert(!devStatus.auto_update_supported);
+  assert(strContains(devStatus.auto_update_unsupported_reason, "loom dev"));
+  match requestApplyDaemonUpdateWith(
+    devSvc, cfgAuto, true, true, false, Some(targetBin),
+    () -> false, () -> (), (_: String) -> (), transport,
+  ) {
+    Ok(_) -> panic("loom dev mode must reject update apply"),
+    Err(e) -> assert(strContains(e, "loom dev")),
+  };
+  assert(!tickUpdateAutoApplyWith(
+    devSvc, cfgAuto, () -> false, Some(targetBin), false,
+    () -> (), (_: String) -> (), transport,
+  ));
+  assert(match readFile(targetBin) { Ok(s) -> s == "old", Err(_) -> false });
+
+  // 2. Non-dev daemon with busy task -> enters `pending_idle` and waits cleanly until idle!
+  let prodSvc = newUpdateServiceWithTarget(dir, "0.2.1", false, "linux", "x86_64");
+  let _ = checkForUpdatesWith(prodSvc, cfgAuto, 1798000021000, false, transport);
+  let busy = atomicNew(1);
+  let restarted: MVar String = mvarNew("");
+  let readRestarted = () -> {
+    let v = mvarTake(restarted);
+    mvarPut(restarted, v);
+    v
+  };
+  let setRestarted = (p: String) -> {
+    let _ = mvarTake(restarted);
+    mvarPut(restarted, p)
+  };
+
+  // Auto tick while busy -> transitions to `pending_idle`, does NOT replace binary yet
+  assert(!tickUpdateAutoApplyWith(
+    prodSvc, cfgAuto, () -> atomicLoad(busy) != 0, Some(targetBin), false,
+    () -> (), setRestarted, transport,
+  ));
+  let stPending = getUpdateStatus(prodSvc, cfgAuto);
+  assert(stPending.status == "pending_idle");
+  assert(stPending.pending_apply == true);
+  assert(readRestarted() == "");
+  assert(match readFile(targetBin) { Ok(s) -> s == "old", Err(_) -> false });
+
+  // Tasks finish (`busy = false`) -> next idle tick downloads, verifies SHA-256, swaps, restarts!
+  atomicStore(busy, 0);
+  assert(tickUpdateAutoApplyWith(
+    prodSvc, cfgAuto, () -> atomicLoad(busy) != 0, Some(targetBin), false,
+    () -> (), setRestarted, transport,
+  ));
+  let stDone = getUpdateStatus(prodSvc, cfgAuto);
+  assert(stDone.status == "restarting");
+  assert(stDone.pending_apply == false);
+  assert(readRestarted() == targetBin);
+  assert(match readFile(targetBin) { Ok(s) -> s == newContent, Err(_) -> false });
+
+  let _ = removeDirAll(dir);
+  printLn("PASS: testDevModeProtectionAndPendingIdleQueue")
+}
+
+def testUpdateHttpApiEndpoints(): Void = {
+  let dir = freshDir("http_api");
+  let _ = match ensureLayout(dir) { Ok(_) -> (), Err(e) -> panic(e) };
+  let st = newWebState(dir, false);
+  markUpdateDevMode(st.updateSvc, true);
+  let router = match buildWebRouter(st) { Ok(r) -> r, Err(e) -> panic(e) };
+  let client = testClient(router);
+
+  // 1. GET /api/update/status
+  let r0 = testGet(client, "/api/update/status");
+  assert(r0.status == 200);
+  let dto0: UpdateStatusDto = match testRespJson(r0) {
+    Ok(x) -> x,
+    Err(e) -> panic("decode status failed: " + e.message),
+  };
+  assert(dto0.check_updates == true);
+  assert(dto0.auto_update_enabled == false);
+  assert(dto0.auto_update_supported == false);
+  assert(strTrim(dto0.daemon_version) != "");
+
+  // 2. POST /api/update/config persists auto_update_daemon
+  let r1 = testPostJson(client, "/api/update/config", "{\"auto_update_daemon\":true,\"check_updates\":true}");
+  assert(r1.status == 200);
+  let dto1: UpdateStatusDto = match testRespJson(r1) {
+    Ok(x) -> x,
+    Err(e) -> panic("decode config failed: " + e.message),
+  };
+  assert(dto1.auto_update_enabled == true);
+  assert(loadConfig(dir).autoUpdateDaemon == true);
+
+  // 3. POST /api/update/dismiss persists dismissed_version
+  let r2 = testPostJson(client, "/api/update/dismiss", "{\"version\":\"v0.2.9\"}");
+  assert(r2.status == 200);
+  let dto2: UpdateStatusDto = match testRespJson(r2) {
+    Ok(x) -> x,
+    Err(e) -> panic("decode dismiss failed: " + e.message),
+  };
+  assert(dto2.dismissed_version == "v0.2.9");
+  assert(loadPersistedUpdateState(dir).dismissedVersion == "v0.2.9");
+
+  // 4. POST /api/update/apply in `loom dev` mode returns 400 cleanly
+  let r3 = testPostJson(client, "/api/update/apply", "{\"wait_for_idle\":true}");
+  assert(r3.status == 400);
+
+  let _ = removeDirAll(dir);
+  printLn("PASS: testUpdateHttpApiEndpoints")
+}
+
+pub def main(): Void = {
+  testSemVerParsingAndComparison();
+  testAssetMappingAndSha256SumsFailClosed();
+  testAutoUpdateSafetyGate();
+  testMockGitHubCheckEtagAndSilentDegrade();
+  testSha256TamperRejectionAndAtomicSwap();
+  testDevModeProtectionAndPendingIdleQueue();
+  testUpdateHttpApiEndpoints()
+}
