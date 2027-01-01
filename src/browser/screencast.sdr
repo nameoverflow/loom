@@ -134,6 +134,8 @@ data ActiveScreencast {
   pendingControlId: AtomicInt,
   controlAckId: AtomicInt,
   controlAckOk: AtomicInt,
+  pendingEvalId: AtomicInt,
+  evalResultFlag: AtomicInt,
   nextRpcId: AtomicInt,
   maxFps: Int,
   minIntervalMs: Int,
@@ -316,6 +318,68 @@ def sendCdpCommandAwait(s: ActiveScreencast, method: String, params: Value, time
   };
   mvarPut(s.controlLock, ());
   res
+}
+
+def sendCdpEvalBoolAwait(s: ActiveScreencast, expression: String, timeoutMs: Int): Bool = {
+  let _ = mvarTake(s.controlLock);
+  let res = if (atomicLoad(s.stopFlag) != 0) {
+    false
+  } else {
+    let id = atomicAdd(s.nextRpcId, 1) + 1;
+    let payload = jsonStringify(VObj([
+      ("id", VInt(id)),
+      ("method", VStr("Runtime.evaluate")),
+      ("params", VObj([
+        ("expression", VStr(expression)),
+        ("returnByValue", VBool(true)),
+      ])),
+    ]));
+    atomicStore(s.evalResultFlag, -1);
+    atomicStore(s.pendingEvalId, id);
+    match randomBytes(4) {
+      Err(_) -> {
+        atomicStore(s.pendingEvalId, 0);
+        false
+      },
+      Ok(mask) -> {
+        let _ = mvarTake(s.writeLock);
+        let sendRes = wsClientFrame(s.ws, payload, false, mask);
+        mvarPut(s.writeLock, ());
+        match sendRes {
+          Err(_) -> {
+            atomicStore(s.pendingEvalId, 0);
+            false
+          },
+          Ok(_) -> {
+            let deadline = monotonicMs() + timeoutMs;
+            for () {
+              if (atomicLoad(s.stopFlag) == 0 && atomicLoad(s.evalResultFlag) < 0 && monotonicMs() < deadline) {
+                sleepMs(8);
+                continue()
+              }
+            };
+            let flag = atomicLoad(s.evalResultFlag);
+            atomicStore(s.pendingEvalId, 0);
+            flag == 1
+          },
+        }
+      },
+    }
+  };
+  mvarPut(s.controlLock, ());
+  res
+}
+
+def activeScreencastForTarget(targetIdOpt: String): Option ActiveScreencast = {
+  let cur = mvarTake(activeScreencastBox);
+  mvarPut(activeScreencastBox, cur);
+  match cur {
+    Some(s) if (atomicLoad(s.stopFlag) == 0) -> {
+      let want = strTrim(targetIdOpt);
+      if (want == "" || s.targetId == "" || want == s.targetId) Some(s) else None
+    },
+    _ -> None,
+  }
 }
 
 def sendStopScreencastBestEffort(s: ActiveScreencast, notifyCdp: Bool): Void = {
@@ -510,6 +574,19 @@ def startScreencastReaderLoop(s: ActiveScreencast): Void = {
                   atomicStore(s.controlAckOk, if (hasErr) 0 else 1);
                   atomicStore(s.controlAckId, respId)
                 };
+                if (respId > 0 && respId == atomicLoad(s.pendingEvalId)) {
+                  let isTrue = match valField(frame, "result") {
+                    Some(rv) -> match valField(rv, "result") {
+                      Some(inner) -> match valField(inner, "value") {
+                        Some(VBool(true)) -> true,
+                        _ -> false,
+                      },
+                      None -> false,
+                    },
+                    None -> false,
+                  };
+                  atomicStore(s.evalResultFlag, if (isTrue) 1 else 0)
+                };
                 if (respId > 0 && respId == atomicLoad(s.screenshotInFlightId)) {
                   atomicStore(s.screenshotInFlightId, 0);
                   match valField(frame, "result") {
@@ -678,6 +755,8 @@ pub def startBrowserScreencastWithOptions(
         pendingControlId: atomicNew(0),
         controlAckId: atomicNew(0),
         controlAckOk: atomicNew(0),
+        pendingEvalId: atomicNew(0),
+        evalResultFlag: atomicNew(-1),
         nextRpcId: atomicNew(@(cli.nextId) + 10),
         maxFps: effFps,
         minIntervalMs: effMinInterval,
@@ -903,6 +982,141 @@ def withPageCdp(bcfg: BrowserConfig, targetIdOpt: String, fn: (CdpClient) -> Res
   res
 }
 
+def editableActiveElementJs(): String =
+  "(() => { try { let el = document.activeElement; for (let i = 0; i < 4 && el && el.tagName === 'IFRAME'; i++) { try { const d = el.contentDocument; if (!d) break; el = d.activeElement; } catch (_) { return false; } } if (!el) return false; if (el.isContentEditable) return true; const t = el.tagName; if (t === 'TEXTAREA' || t === 'SELECT') return true; if (t === 'INPUT') { const ty = (el.type || 'text').toLowerCase(); return !['button','submit','reset','checkbox','radio','file','image','hidden','range','color'].includes(ty); } return false; } catch (_) { return false; } })()"
+
+def checkEditableOnCdp(cli: CdpClient): Bool =
+  match cdpSendCommand(cli, "Runtime.evaluate", VObj([
+    ("expression", VStr(editableActiveElementJs())),
+    ("returnByValue", VBool(true)),
+  ])) {
+    Ok(ev) -> match valField(ev, "result") {
+      Some(r) -> match valField(r, "value") {
+        Some(VBool(true)) -> true,
+        _ -> false,
+      },
+      None -> false,
+    },
+    Err(_) -> false,
+  }
+
+/// Dispatch mouse click/move/down/up/wheel via CDP `Input.dispatchMouseEvent`,
+/// reusing the active screencast WebSocket when available to cut per-tap/scroll latency.
+/// Returns `Ok(true)` when a `click` landed on an editable element (read-only check, best-effort).
+pub def browserDispatchMouseWithFeedback(
+  bcfg: BrowserConfig,
+  targetIdOpt: String,
+  actionRaw: String,
+  x: Float,
+  y: Float,
+  buttonRaw: String,
+  deltaX: Float,
+  deltaY: Float,
+  clickCountRaw: Int
+): Result Bool String = {
+  let act = toLowerAscii(strTrim(actionRaw));
+  let btn = {
+    let b = toLowerAscii(strTrim(buttonRaw));
+    if (b == "right" || b == "middle") b else "left"
+  };
+  let clicks = if (clickCountRaw >= 1 && clickCountRaw <= 3) clickCountRaw else 1;
+  let fastOpt = if (act == "click" || act == "move" || act == "wheel") {
+    match activeScreencastForTarget(targetIdOpt) {
+      None -> None,
+      Some(s) -> if (act == "click") {
+        match sendCdpFrameLocked(s, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mouseMoved")), ("x", VFloat(x)), ("y", VFloat(y)),
+        ])) {
+          Err(_) -> None,
+          Ok(_) -> match sendCdpFrameLocked(s, "Input.dispatchMouseEvent", VObj([
+            ("type", VStr("mousePressed")), ("x", VFloat(x)), ("y", VFloat(y)),
+            ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+          ])) {
+            Err(_) -> None,
+            Ok(_) -> match sendCdpFrameLocked(s, "Input.dispatchMouseEvent", VObj([
+              ("type", VStr("mouseReleased")), ("x", VFloat(x)), ("y", VFloat(y)),
+              ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+            ])) {
+              Err(_) -> None,
+              Ok(_) -> {
+                atomicStore(s.lastActivityMonoMs, monotonicMs());
+                Some(sendCdpEvalBoolAwait(s, editableActiveElementJs(), 250))
+              },
+            },
+          },
+        }
+      } else if (act == "move") {
+        match sendCdpCommandAwait(s, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mouseMoved")), ("x", VFloat(x)), ("y", VFloat(y)),
+        ]), 500) {
+          Ok(true) -> {
+            atomicStore(s.lastActivityMonoMs, monotonicMs());
+            Some(false)
+          },
+          _ -> None,
+        }
+      } else {
+        match sendCdpCommandAwait(s, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mouseWheel")), ("x", VFloat(x)), ("y", VFloat(y)),
+          ("deltaX", VFloat(deltaX)), ("deltaY", VFloat(deltaY)),
+        ]), 1000) {
+          Ok(true) -> {
+            atomicStore(s.lastActivityMonoMs, monotonicMs());
+            Some(false)
+          },
+          _ -> None,
+        }
+      },
+    }
+  } else {
+    None
+  };
+  match fastOpt {
+    Some(editable) -> Ok(editable),
+    None -> withPageCdp(bcfg, targetIdOpt, (cli: CdpClient) -> {
+      if (act == "click") {
+        let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mouseMoved")), ("x", VFloat(x)), ("y", VFloat(y)),
+        ]))?;
+        let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mousePressed")), ("x", VFloat(x)), ("y", VFloat(y)),
+          ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+        ]))?;
+        let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mouseReleased")), ("x", VFloat(x)), ("y", VFloat(y)),
+          ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+        ]))?;
+        Ok(checkEditableOnCdp(cli))
+      } else if (act == "move") {
+        let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mouseMoved")), ("x", VFloat(x)), ("y", VFloat(y)),
+        ]))?;
+        Ok(false)
+      } else if (act == "down") {
+        let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mousePressed")), ("x", VFloat(x)), ("y", VFloat(y)),
+          ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+        ]))?;
+        Ok(false)
+      } else if (act == "up") {
+        let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mouseReleased")), ("x", VFloat(x)), ("y", VFloat(y)),
+          ("button", VStr(btn)), ("clickCount", VInt(clicks)),
+        ]))?;
+        Ok(false)
+      } else if (act == "wheel") {
+        let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
+          ("type", VStr("mouseWheel")), ("x", VFloat(x)), ("y", VFloat(y)),
+          ("deltaX", VFloat(deltaX)), ("deltaY", VFloat(deltaY)),
+        ]))?;
+        Ok(false)
+      } else {
+        Err("unsupported mouse action `" + actionRaw + "` (expected click|move|down|up|wheel)")
+      }
+    }),
+  }
+}
+
 /// Dispatch mouse click/move/down/up/wheel directly via CDP `Input.dispatchMouseEvent`.
 pub def browserDispatchMouseWithConfig(
   bcfg: BrowserConfig,
@@ -914,55 +1128,11 @@ pub def browserDispatchMouseWithConfig(
   deltaX: Float,
   deltaY: Float,
   clickCountRaw: Int
-): Result Void String = {
-  let act = toLowerAscii(strTrim(actionRaw));
-  let btn = {
-    let b = toLowerAscii(strTrim(buttonRaw));
-    if (b == "right" || b == "middle") b else "left"
-  };
-  let clicks = if (clickCountRaw >= 1 && clickCountRaw <= 3) clickCountRaw else 1;
-  withPageCdp(bcfg, targetIdOpt, (cli: CdpClient) -> {
-    if (act == "click") {
-      let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
-        ("type", VStr("mouseMoved")), ("x", VFloat(x)), ("y", VFloat(y)),
-      ]))?;
-      let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
-        ("type", VStr("mousePressed")), ("x", VFloat(x)), ("y", VFloat(y)),
-        ("button", VStr(btn)), ("clickCount", VInt(clicks)),
-      ]))?;
-      let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
-        ("type", VStr("mouseReleased")), ("x", VFloat(x)), ("y", VFloat(y)),
-        ("button", VStr(btn)), ("clickCount", VInt(clicks)),
-      ]))?;
-      Ok(())
-    } else if (act == "move") {
-      let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
-        ("type", VStr("mouseMoved")), ("x", VFloat(x)), ("y", VFloat(y)),
-      ]))?;
-      Ok(())
-    } else if (act == "down") {
-      let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
-        ("type", VStr("mousePressed")), ("x", VFloat(x)), ("y", VFloat(y)),
-        ("button", VStr(btn)), ("clickCount", VInt(clicks)),
-      ]))?;
-      Ok(())
-    } else if (act == "up") {
-      let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
-        ("type", VStr("mouseReleased")), ("x", VFloat(x)), ("y", VFloat(y)),
-        ("button", VStr(btn)), ("clickCount", VInt(clicks)),
-      ]))?;
-      Ok(())
-    } else if (act == "wheel") {
-      let _ = cdpSendCommand(cli, "Input.dispatchMouseEvent", VObj([
-        ("type", VStr("mouseWheel")), ("x", VFloat(x)), ("y", VFloat(y)),
-        ("deltaX", VFloat(deltaX)), ("deltaY", VFloat(deltaY)),
-      ]))?;
-      Ok(())
-    } else {
-      Err("unsupported mouse action `" + actionRaw + "` (expected click|move|down|up|wheel)")
-    }
-  })
-}
+): Result Void String =
+  match browserDispatchMouseWithFeedback(bcfg, targetIdOpt, actionRaw, x, y, buttonRaw, deltaX, deltaY, clickCountRaw) {
+    Ok(_) -> Ok(()),
+    Err(e) -> Err(e),
+  }
 
 def keyCodeForName(key: String): (String, Int) =
   if (key == "Enter") ("Enter", 13)
