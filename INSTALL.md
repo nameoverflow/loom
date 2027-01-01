@@ -2,7 +2,7 @@
 
 Loom ships as a **single native binary** with zero Docker, zero Node.js runtime, and zero Electron. The WebUI is embedded directly inside the binary.
 
-> **Latest release (`v0.2.3`)**: Prebuilt binaries, desktop apps, and Android APK are published at [github.com/nameoverflow/loom/releases/tag/v0.2.3](https://github.com/nameoverflow/loom/releases/tag/v0.2.3) — `Loom-macos-arm64.dmg` / `.zip`, `loom-darwin-arm64`, `loom-linux-x86_64`, `loom-linux-arm64`, `Loom-windows-x86_64.exe`, and `Loom-android-arm64.apk` (Android 9+ / ARM64) with `SHA256SUMS`. The iOS app is available on **[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**.
+> **Latest release (`v0.2.4`)**: Prebuilt binaries, desktop apps, and Android APK are published at [github.com/nameoverflow/loom/releases/tag/v0.2.4](https://github.com/nameoverflow/loom/releases/tag/v0.2.4) — `Loom-macos-arm64.dmg` / `.zip`, `loom-darwin-arm64`, `loom-linux-x86_64`, `loom-linux-arm64`, `Loom-windows-x86_64.exe`, and `Loom-android-arm64.apk` (Android 9+ / ARM64) with `SHA256SUMS`. The iOS app is available on **[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**.
 
 ---
 
@@ -28,7 +28,7 @@ You can also use the mirrored URL: `curl -fsSL https://loomd.dev/install.sh | sh
 | --- | --- | --- |
 | `--dry-run` / `-n` | off | Print detected OS/arch, asset URL, checksum URL, and target path without downloading |
 | `--dir <path>` / `LOOM_INSTALL_DIR` | `~/.local/bin` | Installation directory |
-| `--version <tag>` / `LOOM_VERSION` | `latest` | Pin a release tag (e.g. `v0.2.3`) |
+| `--version <tag>` / `LOOM_VERSION` | `latest` | Pin a release tag (e.g. `v0.2.4`) |
 | `LOOM_REPO` | `nameoverflow/loom` | Override GitHub repository slug |
 | `LOOM_RELEASE_BASE_URL` | GitHub Releases | Mirror or local HTTP base URL for air-gapped / CI testing |
 
