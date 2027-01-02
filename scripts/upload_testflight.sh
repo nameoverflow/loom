@@ -484,10 +484,10 @@ HOME="$SIGN_HOME" codesign --force --sign "$SIGN_ID" \
 echo "==> Running App Store pre-flight compliance checks..."
 codesign --verify --deep --strict "$SIGNED_APP"
 
-python3 - "$SIGNED_APP" "$IOS_DIR/Assets.xcassets/AppIcon.appiconset/AppIcon-Default.png" "$TEAM_ID" "$BUNDLE_ID" <<'PY'
-import json, os, plistlib, struct, subprocess, sys
+python3 - "$SIGNED_APP" "$IOS_DIR/Assets.xcassets/AppIcon.appiconset/AppIcon-Default.png" "$TEAM_ID" "$BUNDLE_ID" "$SDK_VERSION" <<'PY'
+import json, os, plistlib, re, struct, subprocess, sys
 
-app_path, icon1024_src, team_id, bid = sys.argv[1:5]
+app_path, icon1024_src, team_id, bid, expected_sdk = sys.argv[1:6]
 
 assets_car = os.path.join(app_path, "Assets.car")
 assert os.path.isfile(assets_car), "Missing Assets.car in app bundle!"
@@ -533,7 +533,18 @@ exports_out = subprocess.check_output(["xcrun", "dyld_info", "-exports", os.path
 for req_sym in ("_carafe_init", "_carafe_step_frame", "_carafe_on_lifecycle", "_carafe_on_open_url"):
     assert req_sym in exports_out, f"Missing required dynamic export {req_sym} in Loom Mach-O (strip -x broken?)"
 
-print(f"    OK {bid} v{info['CFBundleShortVersionString']} (build {info['CFBundleVersion']}), Assets.car=OK, Privacy=OK, Entitlements=OK, Exports=OK")
+otool_out = subprocess.check_output(["xcrun", "otool", "-l", os.path.join(app_path, "Loom")], text=True)
+m_bv = re.search(r"cmd LC_BUILD_VERSION.*?(?=Load command|\Z)", otool_out, re.S)
+assert m_bv, "Missing LC_BUILD_VERSION load command in Loom Mach-O"
+m_sdk = re.search(r"^\s*sdk\s+([0-9.]+)\s*$", m_bv.group(0), re.M)
+assert m_sdk, "Missing sdk field in LC_BUILD_VERSION"
+actual_sdk = m_sdk.group(1)
+assert actual_sdk == expected_sdk, (
+    f"Mach-O LC_BUILD_VERSION sdk={actual_sdk} != active iphoneos SDK {expected_sdk} "
+    f"(check /Applications/Xcode.app symlink and DEVELOPER_DIR)"
+)
+
+print(f"    OK {bid} v{info['CFBundleShortVersionString']} (build {info['CFBundleVersion']}), SDK={actual_sdk}, Assets.car=OK, Privacy=OK, Entitlements=OK, Exports=OK")
 PY
 
 # 9. Package .ipa (and preserve matching dSYM bundle alongside IPA for crash symbolication)
@@ -553,6 +564,21 @@ IPA_SIZE_HR="$(du -h "$OUTPUT_IPA" | awk '{print $1}')"
 echo "✓ App Store Distribution IPA ready: $OUTPUT_IPA ($IPA_SIZE_HR)"
 
 # 10. Validate and/or upload via xcrun altool
+run_altool() {
+  local action="$1"
+  local log_file="$TMP_DIR/altool_${action}.log"
+  set +e
+  HOME="$SIGN_HOME" xcrun altool "--${action}" -f "$OUTPUT_IPA" -t ios \
+    --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER_ID" 2>&1 | tee "$log_file"
+  local rc="${PIPESTATUS[0]}"
+  set -e
+  # Xcode 26 altool can exit 0 even after printing VERIFY FAILED / Validation failed (409).
+  if [[ "$rc" -ne 0 ]] || grep -qE "VERIFY FAILED|UPLOAD FAILED|Validation failed|STATE_ERROR\.VALIDATION_ERROR|ERROR: \[altool\.|ERROR: \[ContentDelivery\." "$log_file"; then
+    echo "error: xcrun altool --${action} failed (exit=${rc})" >&2
+    exit 1
+  fi
+}
+
 if [[ "$DO_VALIDATE" -eq 1 || "$DO_UPLOAD" -eq 1 ]]; then
   if [[ -z "$API_KEY_ID" || -z "$API_ISSUER_ID" || ! -f "$API_KEY_PATH" ]]; then
     echo "error: --validate / --upload requires valid ASC API Key (found key='$API_KEY_ID', path='$API_KEY_PATH', issuer='$API_ISSUER_ID')." >&2
@@ -560,14 +586,12 @@ if [[ "$DO_VALIDATE" -eq 1 || "$DO_UPLOAD" -eq 1 ]]; then
   fi
   if [[ "$DO_VALIDATE" -eq 1 ]]; then
     echo "==> Validating IPA with App Store Connect (xcrun altool --validate-app)..."
-    HOME="$SIGN_HOME" xcrun altool --validate-app -f "$OUTPUT_IPA" -t ios \
-      --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER_ID"
+    run_altool "validate-app"
     echo "✓ App Store Connect validation passed!"
   fi
   if [[ "$DO_UPLOAD" -eq 1 ]]; then
     echo "==> Uploading IPA to App Store Connect / TestFlight (xcrun altool --upload-app)..."
-    HOME="$SIGN_HOME" xcrun altool --upload-app -f "$OUTPUT_IPA" -t ios \
-      --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER_ID"
+    run_altool "upload-app"
     echo "✓ Upload to App Store Connect / TestFlight succeeded!"
   fi
 fi
