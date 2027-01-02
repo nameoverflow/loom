@@ -13,7 +13,7 @@ if (canvas) {
   const progressFill = document.getElementById('film-progress-fill');
   const timeLabel = document.getElementById('film-time');
   const chapters = Array.from(document.querySelectorAll('.film-ch'));
-  const chapterStarts = [0, 6.0, 13.0, 19.0, 24.5];
+  const chapterStarts = [0, 11.5, 21.5, 30.0, 38.5];
 
   function fmt(sec) {
     const s = Math.max(0, Math.floor(sec || 0));
@@ -23,7 +23,7 @@ if (canvas) {
   }
 
   function syncUI(st) {
-    const dur = st.durationSec || 30;
+    const dur = st.durationSec || 45;
     const cur = st.timeSec || 0;
     const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
     if (progressFill) progressFill.style.width = `${pct.toFixed(2)}%`;

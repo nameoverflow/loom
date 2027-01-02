@@ -351,7 +351,7 @@ export function mountZoetropeCanvas(canvas, mod, options = {}) {
 
   const ctx = canvas.getContext('2d', { alpha: false });
   const fps = typeof mod.compositionFps === 'function' ? mod.compositionFps() : 60;
-  const totalFrames = typeof mod.compositionDurationFrames === 'function' ? mod.compositionDurationFrames() : 1800;
+  const totalFrames = typeof mod.compositionDurationFrames === 'function' ? mod.compositionDurationFrames() : 2700;
   const durationSec = totalFrames / fps;
   const loop = options.loop !== false;
   const reducedMotion = !!(
@@ -361,7 +361,7 @@ export function mountZoetropeCanvas(canvas, mod, options = {}) {
 
   let playing = options.autoplay !== undefined ? !!options.autoplay : !reducedMotion;
   let theme = options.theme === 'dark' ? 1 : 0;
-  let timeMs = Math.max(0, Math.round((options.initialTimeSec ?? (reducedMotion ? 6.2 : 0)) * 1000));
+  let timeMs = Math.max(0, Math.round((options.initialTimeSec ?? (reducedMotion ? 10.5 : 0)) * 1000));
   let lastRenderedKey = '';
   let rafId = 0;
   let lastTick = 0;
