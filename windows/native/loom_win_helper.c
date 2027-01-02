@@ -25,6 +25,9 @@
 #include <bcrypt.h>
 #include <iphlpapi.h>
 #include <shellapi.h>
+#include <commdlg.h>
+#include <objbase.h>
+#include <wincodec.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -626,5 +629,147 @@ LOOM_WIN_API int32_t loom_win_spawn_detached(
     free(wcmd);
     free(wwd);
     free(wlog);
+    return rc;
+}
+
+// ============================================================================
+// Image Pasteboard (PNG + CF_DIB via WIC) & Save File Dialog (`GetSaveFileNameW`)
+// ============================================================================
+
+LOOM_WIN_API int32_t loom_win_copy_image_to_pasteboard(const char *path_c) {
+    if (!path_c || !*path_c) return -1;
+    wchar_t *wp = win_u8_to_w(path_c);
+    if (!wp) return -1;
+
+    HANDLE hf = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) { free(wp); return -1; }
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 8 || fsz.QuadPart > 64 * 1024 * 1024) {
+        CloseHandle(hf);
+        free(wp);
+        return -1;
+    }
+    DWORD sz = (DWORD)fsz.QuadPart;
+    uint8_t *png = (uint8_t *)malloc(sz);
+    DWORD rd = 0;
+    BOOL okRead = png && ReadFile(hf, png, sz, &rd, NULL) && rd == sz;
+    CloseHandle(hf);
+    if (!okRead) { free(png); free(wp); return -1; }
+
+    // Decode to bottom-up 32bpp BGRA CF_DIB via WIC for universal legacy Win32 app compatibility.
+    HGLOBAL hDib = NULL;
+    HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IWICImagingFactory *wic = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wic)) && wic) {
+        IWICBitmapDecoder *dec = NULL;
+        if (SUCCEEDED(wic->lpVtbl->CreateDecoderFromFilename(wic, wp, NULL, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) && dec) {
+            IWICBitmapFrameDecode *frame = NULL;
+            if (SUCCEEDED(dec->lpVtbl->GetFrame(dec, 0, &frame)) && frame) {
+                IWICFormatConverter *conv = NULL;
+                if (SUCCEEDED(wic->lpVtbl->CreateFormatConverter(wic, &conv)) && conv) {
+                    if (SUCCEEDED(conv->lpVtbl->Initialize(conv, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) {
+                        UINT w = 0, h = 0;
+                        if (SUCCEEDED(conv->lpVtbl->GetSize(conv, &w, &h)) && w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+                            UINT stride = w * 4;
+                            SIZE_T pxBytes = (SIZE_T)stride * (SIZE_T)h;
+                            uint8_t *topDown = (uint8_t *)malloc(pxBytes);
+                            if (topDown) {
+                                if (SUCCEEDED(conv->lpVtbl->CopyPixels(conv, NULL, stride, (UINT)pxBytes, topDown))) {
+                                    SIZE_T total = sizeof(BITMAPINFOHEADER) + pxBytes;
+                                    hDib = GlobalAlloc(GMEM_MOVEABLE, total);
+                                    if (hDib) {
+                                        uint8_t *dst = (uint8_t *)GlobalLock(hDib);
+                                        if (dst) {
+                                            BITMAPINFOHEADER *bi = (BITMAPINFOHEADER *)dst;
+                                            memset(bi, 0, sizeof(*bi));
+                                            bi->biSize = sizeof(BITMAPINFOHEADER);
+                                            bi->biWidth = (LONG)w;
+                                            bi->biHeight = (LONG)h; // positive = bottom-up DIB
+                                            bi->biPlanes = 1;
+                                            bi->biBitCount = 32;
+                                            bi->biCompression = BI_RGB;
+                                            bi->biSizeImage = (DWORD)pxBytes;
+                                            uint8_t *dibPx = dst + sizeof(BITMAPINFOHEADER);
+                                            for (UINT y = 0; y < h; y++) {
+                                                memcpy(dibPx + (SIZE_T)y * stride, topDown + (SIZE_T)(h - 1 - y) * stride, stride);
+                                            }
+                                            GlobalUnlock(hDib);
+                                        } else {
+                                            GlobalFree(hDib);
+                                            hDib = NULL;
+                                        }
+                                    }
+                                }
+                                free(topDown);
+                            }
+                        }
+                    }
+                    conv->lpVtbl->Release(conv);
+                }
+                frame->lpVtbl->Release(frame);
+            }
+            dec->lpVtbl->Release(dec);
+        }
+        wic->lpVtbl->Release(wic);
+    }
+    if (SUCCEEDED(hrCom)) CoUninitialize();
+    free(wp);
+
+    HGLOBAL hPng = GlobalAlloc(GMEM_MOVEABLE, sz);
+    if (hPng) {
+        void *dst = GlobalLock(hPng);
+        if (dst) { memcpy(dst, png, sz); GlobalUnlock(hPng); }
+        else { GlobalFree(hPng); hPng = NULL; }
+    }
+    free(png);
+
+    int32_t rc = -1;
+    if (OpenClipboard(NULL)) {
+        EmptyClipboard();
+        UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+        int placed = 0;
+        if (pngFmt && hPng && SetClipboardData(pngFmt, hPng)) { hPng = NULL; placed = 1; }
+        if (hDib && SetClipboardData(CF_DIB, hDib)) { hDib = NULL; placed = 1; }
+        CloseClipboard();
+        if (placed) rc = 0;
+    }
+    if (hPng) GlobalFree(hPng);
+    if (hDib) GlobalFree(hDib);
+    return rc;
+}
+
+LOOM_WIN_API int32_t loom_win_save_file_dialog(const char *src_path_c, const char *suggested_name_c) {
+    if (!src_path_c || !*src_path_c) return -1;
+    wchar_t *wsrc = win_u8_to_w(src_path_c);
+    if (!wsrc) return -1;
+
+    wchar_t fileBuf[MAX_PATH];
+    memset(fileBuf, 0, sizeof(fileBuf));
+    if (suggested_name_c && *suggested_name_c) {
+        wchar_t *wsug = win_u8_to_w(suggested_name_c);
+        if (wsug) {
+            wcsncpy(fileBuf, wsug, MAX_PATH - 1);
+            fileBuf[MAX_PATH - 1] = L'\0';
+            free(wsug);
+        }
+    }
+    if (fileBuf[0] == L'\0') wcscpy(fileBuf, L"loom-quote.png");
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter = L"PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"png";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    int32_t rc = -1;
+    if (GetSaveFileNameW(&ofn)) {
+        rc = CopyFileW(wsrc, fileBuf, FALSE) ? 0 : -1;
+    } else {
+        rc = (CommDlgExtendedError() == 0) ? 1 : -1; // 1 == user cancelled
+    }
+    free(wsrc);
     return rc;
 }
