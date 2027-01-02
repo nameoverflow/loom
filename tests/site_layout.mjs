@@ -1,4 +1,4 @@
-// Serve site/ or cf-site/build/ locally, then run node tests/site_layout.mjs <url>.
+// Serve site/ locally, then run node tests/site_layout.mjs <url>.
 import assert from "node:assert/strict";
 import { chromium, webkit, devices } from "playwright";
 

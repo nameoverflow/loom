@@ -48,7 +48,7 @@ Environment variables:
 Examples:
   curl -fsSL https://loomd.dev/install.sh | sh
   curl -fsSL https://loomd.dev/install.sh | sh -s -- --dry-run
-  LOOM_VERSION=v0.2.0 curl -fsSL https://loomd.dev/install.sh | sh
+  LOOM_VERSION=v0.2.5 curl -fsSL https://loomd.dev/install.sh | sh
 EOF
 }
 
