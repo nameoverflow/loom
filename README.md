@@ -46,7 +46,7 @@ loom init && loom serve
 ## Four things Loom gets right
 
 ### 1. One thread, every coding CLI in parallel
-Drop a bug fix, a refactor, and a PR review into the same running conversation. Loom dispatches isolated background workers across the CLIs you already pay for (`claude`, `codex`, `agy`, `pi`, `grok`, `opencode`, `dsh`, plus optional `anthropic` / `openai` API fallback), groups related work into Topics and Tasks, and only interrupts you with an inline card when a call actually needs a human. Have Claude write the patch and Codex review it. Open follow-ups are tracked as first-class **Space-level Todos** (`spaces/<id>/todos.json`, `todo_manage`) that auto-resolve when linked tasks or cards finish, surface `[stale]` reminders after 14 days instead of silently expiring, and can be launched with one click (**Do now**).
+Drop a bug fix, a refactor, and a PR review into the same running conversation. Loom dispatches isolated background workers across the CLIs you already pay for (`claude`, `codex`, `agy`, `pi`, `grok`, `opencode`, `dsh`, plus optional `anthropic` / `openai` API fallback), groups related work into Topics and Tasks, and only interrupts you with an inline card when a call actually needs a human. Have Claude write the patch and Codex review it. Open follow-ups are tracked as first-class **Space-level Todos** that auto-resolve when linked tasks or cards finish, surface `[stale]` reminders after 14 days instead of silently expiring, and can be launched with one click (**Do now**).
 
 ### 2. Blind-fill Vault and real account isolation
 Most wrappers read your host logins silently and dump tokens into agent environments. Loom flips that:
@@ -55,10 +55,10 @@ Most wrappers read your host logins silently and dump tokens into agent environm
 - **Secrets agents cannot read.** Store tokens in the built-in encrypted local vault (`AES-256-GCM`), Bitwarden, or a custom command provider. Agents see metadata only; the host injects values strictly when the target domain matches `allowed_hosts`.
 
 ### 3. Single binary, plain files, E2EE from your pocket
-No Docker Compose, no Electron, no database to migrate. Everything lives under `~/.loom` as human-readable files you can grep, back up, or version control. Leave `loom serve` bound to `127.0.0.1` and run `loom pair` for a 5-minute single-use invite that connects [app.loomd.dev](https://app.loomd.dev), the native iOS app (**[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**), the native **[Android ARM64 APK](https://github.com/nameoverflow/loom/releases/latest/download/Loom-android-arm64.apk)**, or the macOS/Windows desktop apps over end-to-end encrypted WebRTC/QUIC. When both devices run **Tailscale**, Loom discovers `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, and `*.ts.net` MagicDNS in pure Sidra and races a direct QUIC path (400 ms probe cap) with automatic fallback to LAN/P2P or encrypted **tiered Cloud Relay** (`standard` / `pro` / `owner` allowlist — or your own isolated accountless `loom-relay`). Prefer chat? Pair personal WeChat (`loom wechat-login`, QR scan, no public IP), Telegram, Slack, Feishu/Lark, or WeCom and approve cards on the move. Common commands (`/status`, `/tasks`, `/cancel`, `/bind`) run with zero tokens.
+No Docker Compose, no Electron, no database to migrate. Everything lives under `~/.loom` as human-readable files you can grep, back up, or version control. Leave `loom serve` bound to `127.0.0.1` and run `loom pair` for a 5-minute single-use invite that connects [app.loomd.dev](https://app.loomd.dev), the native iOS app (**[Public TestFlight](https://testflight.apple.com/join/wK3v6jbJ)**), the native **[Android ARM64 APK](https://github.com/nameoverflow/loom/releases/latest/download/Loom-android-arm64.apk)**, or the macOS/Windows desktop apps over end-to-end encrypted WebRTC/QUIC. When both devices run **Tailscale**, Loom automatically races a zero-config direct QUIC path before falling back to LAN/P2P, optional **Loom Cloud encrypted relay** (Free 5 MiB / Pro 50 MiB), or your own accountless self-hosted `loom-relay`. Prefer chat? Pair personal WeChat (`loom wechat-login`, QR scan, no public IP), Telegram, Slack, Feishu/Lark, or WeCom and approve cards on the move. Common commands (`/status`, `/tasks`, `/cancel`, `/bind`) run with zero tokens.
 
 ### 4. Engineered for reliability, not vibes
-Loom is written in [Sidra](https://github.com/sidra-lang/sidra.sdr) with an embedded 120Hz [Carafe](https://github.com/sidra-lang/carafe) WasmGC UI. Its core state machines (task lifecycle, queues, handshakes, vault access, recovery, todos, Tailscale discovery, relay rate limits) are formally verified with Z3 via `sidra verify` — 169 backend functions / 228 obligations, `wire/` 106 / 157, `relay/` 14 / 14, plus 13 bounded model-checking protocol specs.
+Loom is written in [Sidra](https://github.com/sidra-lang/sidra.sdr) with an embedded 120Hz [Carafe](https://github.com/sidra-lang/carafe) WasmGC UI. Its core state machines (task lifecycle, queues, handshakes, vault access, recovery, todos, Tailscale discovery, relay rate limits) are formally verified with Z3 via `sidra verify` — 289 verified functions / 399 proof obligations across the daemon, wire protocol, and relay, plus 13 bounded model-checking protocol specs.
 
 ---
 
@@ -108,7 +108,7 @@ home = "homes/codex-review"
 | `loom pair` / `loom devices` | Create 5-min E2EE invites or revoke paired devices |
 | `loom chat [msg]` | Talk to the router from the terminal |
 | `loom tasks` / `show <id>` / `send <id> <msg>` | Inspect or follow up on background tasks |
-| `loom accounts` / `account-login <id>` | Manage isolated CLI profiles |
+| `loom accounts` / `loom account login <id>` | Manage isolated CLI profiles |
 | `loom vault list` / `local <list\|set\|delete>` | Inspect metadata or manage encrypted local secrets |
 | `loom wechat-login [name]` | Pair personal WeChat via QR scan |
 | `loom service install \| status \| uninstall` | Manage the macOS LaunchAgent |
