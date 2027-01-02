@@ -12,7 +12,7 @@ use std.codec.{VArr, VInt, VObj, VStr}
 use std.conc.{
   Actor, AtomicInt, Chan, MVar, actorAsk, actorSpawn,
   atomicAdd, atomicLoad, atomicNew, atomicStore,
-  chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, spawn,
+  chanClose, chanRecv, chanSend, chanUnbounded, mvarNew, mvarPut, mvarRead, mvarTake, mvarTryTake, spawn,
 }
 use std.control.{contains, forEach, any, filter, foldl, len, map}
 use std.hash.{Hash}
@@ -541,6 +541,19 @@ pub def spaceRunStateRestorePhaseDisplay(
 ): SpaceRunState =
   spaceRunStateRestorePhaseDisplayKey(rs, effKind, "", "", status, restoredPhaseSinceMs, fallbackTs)
 
+/// Deferred Router model-switch handover queued while `chatLock` is held by an active turn.
+pub data PendingModelSwitch {
+  prevModel: String,
+  nextModel: String,
+} : Eq
+
+/// Snapshot of deferred handover work drained atomically under `chatLock`.
+pub data PendingSpaceHandoverBatch {
+  modelSwitch: Option PendingModelSwitch,
+  manualNote: Option String,
+  resetSession: Bool,
+} : Eq
+
 data SpaceRuntimeState {
   sessionLock: MVar Void,
   chatLock: MVar Void,
@@ -554,6 +567,10 @@ data SpaceRuntimeState {
   turnTopicCtx: Cell (Option SpaceTurnTopicCtx),
   turnUsers: Cell (List TurnUserMsg),
   claimedUserSeqs: Cell (List Int),
+  pendingModelSwitch: Cell (Option PendingModelSwitch),
+  pendingManualNote: Cell (Option String),
+  pendingSessionReset: Cell Bool,
+  handoverDrainActive: Cell Bool,
 }
 
 data TaskRuntimeState {
@@ -668,6 +685,10 @@ def newSpaceRuntimeState(): SpaceRuntimeState = SpaceRuntimeState {
   turnTopicCtx: cell None,
   turnUsers: cell Nil,
   claimedUserSeqs: cell Nil,
+  pendingModelSwitch: cell None,
+  pendingManualNote: cell None,
+  pendingSessionReset: cell false,
+  handoverDrainActive: cell false,
 }
 
 def newTaskRuntimeState(): TaskRuntimeState = TaskRuntimeState {
@@ -1374,6 +1395,128 @@ pub def spaceChatLockFor(hub: RuntimeHub, spaceId: String): MVar Void = {
 /// Per-Space turn serialization lock so different Spaces run concurrently while one Space stays ordered.
 pub def withSpaceChatLock(hub: RuntimeHub, spaceId: String, f: () -> a): a =
   withMVarLock(spaceChatLockFor(hub, spaceId), f)
+
+/// Non-blocking variant of `withSpaceChatLock`. Returns `None` immediately when an active Router turn
+/// holds the Space lock (used by HTTP config/model/handover endpoints to avoid blocking requests).
+pub def tryWithSpaceChatLock(hub: RuntimeHub, spaceId: String, f: () -> a): Option a = {
+  let mu = spaceChatLockFor(hub, spaceId);
+  match mvarTryTake(mu) {
+    None -> None,
+    Some(()) -> {
+      let res = f();
+      mvarPut(mu, ());
+      Some(res)
+    },
+  }
+}
+
+/// Queue and coalesce a deferred Router model-switch handover while `chatLock` is held.
+/// Returns `(queued, shouldSpawnDrainer)`.
+pub def enqueuePendingModelSwitch(
+  hub: RuntimeHub,
+  spaceId: String,
+  prevModel: String,
+  nextModel: String
+): (Bool, Bool) = {
+  let sid = normalizeSpaceId(spaceId);
+  actorAsk(hub.stateActor, (st: HubState) -> {
+    let sp = getOrCreateSpace(st, sid);
+    let effPrev = match @(sp.pendingModelSwitch) {
+      Some(p) -> p.prevModel,
+      None -> prevModel,
+    };
+    sp.pendingModelSwitch <- Some(PendingModelSwitch {
+      prevModel: effPrev,
+      nextModel: nextModel,
+    });
+    if (!@(sp.handoverDrainActive)) {
+      sp.handoverDrainActive <- true;
+      (true, true)
+    } else {
+      (true, false)
+    }
+  })
+}
+
+/// Queue a deferred manual handover while `chatLock` is held (coalesces to the latest note).
+/// Returns `true` when the caller should spawn the single-flight drainer.
+pub def enqueuePendingManualHandover(hub: RuntimeHub, spaceId: String, note: String): Bool = {
+  let sid = normalizeSpaceId(spaceId);
+  actorAsk(hub.stateActor, (st: HubState) -> {
+    let sp = getOrCreateSpace(st, sid);
+    sp.pendingManualNote <- Some(note);
+    if (!@(sp.handoverDrainActive)) {
+      sp.handoverDrainActive <- true;
+      true
+    } else {
+      false
+    }
+  })
+}
+
+/// Queue a deferred persistent CLI session reset (e.g. thinking-level change while a turn is active).
+/// Returns `true` when the caller should spawn the single-flight drainer.
+pub def enqueuePendingSessionReset(hub: RuntimeHub, spaceId: String): Bool = {
+  let sid = normalizeSpaceId(spaceId);
+  actorAsk(hub.stateActor, (st: HubState) -> {
+    let sp = getOrCreateSpace(st, sid);
+    sp.pendingSessionReset <- true;
+    if (!@(sp.handoverDrainActive)) {
+      sp.handoverDrainActive <- true;
+      true
+    } else {
+      false
+    }
+  })
+}
+
+/// Fast check whether any deferred handover or session reset is queued for `spaceId`.
+pub def hasPendingSpaceHandover(hub: RuntimeHub, spaceId: String): Bool = {
+  let sid = normalizeSpaceId(spaceId);
+  actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+    None -> false,
+    Some(sp) -> {
+      let hasMs = match @(sp.pendingModelSwitch) { Some(_) -> true, None -> false };
+      let hasMn = match @(sp.pendingManualNote) { Some(_) -> true, None -> false };
+      hasMs || hasMn || @(sp.pendingSessionReset)
+    },
+  })
+}
+
+/// Atomically drain queued handover/reset items for `spaceId` (caller must hold `chatLock`).
+pub def takePendingSpaceHandover(hub: RuntimeHub, spaceId: String): PendingSpaceHandoverBatch = {
+  let sid = normalizeSpaceId(spaceId);
+  actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+    None -> PendingSpaceHandoverBatch { modelSwitch: None, manualNote: None, resetSession: false },
+    Some(sp) -> {
+      let ms = @(sp.pendingModelSwitch);
+      let mn = @(sp.pendingManualNote);
+      let rs = @(sp.pendingSessionReset);
+      sp.pendingModelSwitch <- None;
+      sp.pendingManualNote <- None;
+      sp.pendingSessionReset <- false;
+      PendingSpaceHandoverBatch { modelSwitch: ms, manualNote: mn, resetSession: rs }
+    },
+  })
+}
+
+/// Complete one drainer pass; returns `true` if new items arrived and the drainer should loop again.
+pub def finishSpaceHandoverDrain(hub: RuntimeHub, spaceId: String): Bool = {
+  let sid = normalizeSpaceId(spaceId);
+  actorAsk(hub.stateActor, (st: HubState) -> match mapGet(st.spaces, sid) {
+    None -> false,
+    Some(sp) -> {
+      let hasMs = match @(sp.pendingModelSwitch) { Some(_) -> true, None -> false };
+      let hasMn = match @(sp.pendingManualNote) { Some(_) -> true, None -> false };
+      if (hasMs || hasMn || @(sp.pendingSessionReset)) {
+        true
+      } else {
+        sp.handoverDrainActive <- false;
+        false
+      }
+    },
+  })
+}
 
 /// Execute `f` while holding the exclusive execution lock for `taskId`.
 pub def withTaskLock(hub: RuntimeHub, taskId: String, f: () -> a): a = {
@@ -4159,6 +4302,17 @@ pub def disposePersistentSession(hub: RuntimeHub, key: String): Bool =
     None -> false,
     Some(h) -> {
       disposePersistentHandle(h);
+      true
+    },
+  }
+
+/// Evict the persistent CLI session synchronously and terminate/reap its subprocess on a background thread
+/// so HTTP config/model/handover requests never stall on `SIGTERM`/wait/socket teardown.
+pub def disposePersistentSessionAsync(hub: RuntimeHub, key: String): Bool =
+  match takePersistentSession(hub, key) {
+    None -> false,
+    Some(h) -> {
+      let _ = spawn(() -> disposePersistentHandle(h));
       true
     },
   }
