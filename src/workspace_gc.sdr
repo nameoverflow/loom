@@ -1,0 +1,1183 @@
+/// General-purpose Workspace & Legacy-Worktree disk hygiene (`workspace_gc`).
+///
+/// Decoupled from Task/Git domain models: inspects scratch workspaces under `<dataDir>/workspaces`
+/// (and optional legacy `<dataDir>/worktrees`) purely for safe disk reclamation:
+/// - Uniformly treats `Done`, `Failed`, and `Cancelled` as terminal via `workspace_gc_kernel`.
+/// - Preserves active tasks (`Running` / `Waiting` / `NeedsInput`), the 2h warm `--resume` window,
+///   and any workspace containing uncommitted dirty git changes.
+/// - Politely runs `git worktree remove` + `git worktree prune` before deleting any workspace
+///   containing `.git` `gitdir:` pointer files so target repos never accumulate `prunable` entries.
+/// - Applies tiered size TTL (`>100 MiB` -> 3d, normal -> 14d) plus global soft-cap LRU eviction
+///   (default 20 GiB, oldest clean terminal workspaces first).
+/// - Safely retires clean & merged (or dangling) legacy `~/.loom/worktrees/*` directories.
+
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.control.{any, filter, foldl, forEach, len}
+use std.list.{listRev}
+use std.map.{Map, mapGet, mapInsert, mapNew}
+use std.path.{pathJoin}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strSplitChar, strStartsWith, strTrim}
+use sys.fs.{fileExists, fileMtimeMs, fileSize, isDir, readDir, readFile, removeDir, removeDirAll}
+use sys.proc.{Exited, Output, cmdCwd, cmdEnv, cmdOwnGroup, command, runTimeout}
+use orphan_reaper.{taskStatusCode}
+use store.{listTasks}
+use task_lifecycle_kernel.{taskStatusIsTerminalCode}
+use types.*
+use util.{sortBy, strCompare, stripSidraThreadEnv, takeFirstN}
+use workspace_gc_kernel.{
+  effectiveGcTtls, legacyWorktreeGcActionCode, legacyWorktreeShouldReclaimCode,
+  lruRemainingBytesAfterEvict, lruShouldEvictNext, workspaceGcActionCode,
+  workspaceGcShouldReclaimCode,
+}
+
+/// Default 2h warm `--resume` protection window (matches `router.warmTaskWindowMs()`).
+pub def defaultWarmWindowMs(): Int = 7200000
+
+/// Default heavy workspace threshold (`100 MiB`).
+pub def defaultHeavyThresholdBytes(): Int = 104857600
+
+/// Default heavy workspace TTL (`3 days`).
+pub def defaultHeavyTtlMs(): Int = 259200000
+
+/// Default normal workspace TTL (`14 days`).
+pub def defaultNormalTtlMs(): Int = 1209600000
+
+/// Default global `<dataDir>/workspaces` soft cap (`20 GiB`).
+pub def defaultSoftCapBytes(): Int = 21474836480
+
+/// Configurable policy for `runWorkspaceGc`.
+pub data WorkspaceGcOptions {
+  dryRun: Bool,
+  warmWindowMs: Int,
+  heavyThresholdBytes: Int,
+  heavyTtlMs: Int,
+  normalTtlMs: Int,
+  softCapBytes: Int,
+  includeLegacyWorktrees: Bool,
+} : Eq
+
+/// Production defaults (`dryRun = false`, `2h` warm, `>100 MiB` 3d, normal 14d, `20 GiB` cap).
+pub def defaultWorkspaceGcOptions(): WorkspaceGcOptions = WorkspaceGcOptions {
+  dryRun: false,
+  warmWindowMs: defaultWarmWindowMs(),
+  heavyThresholdBytes: defaultHeavyThresholdBytes(),
+  heavyTtlMs: defaultHeavyTtlMs(),
+  normalTtlMs: defaultNormalTtlMs(),
+  softCapBytes: defaultSoftCapBytes(),
+  includeLegacyWorktrees: true,
+}
+
+/// Closed ADT mirroring `workspace_gc_kernel.workspaceGcActionCode`.
+pub data WorkspaceGcDecision {
+  GcKeepActive,
+  GcKeepDirty,
+  GcKeepWarm,
+  GcKeepWithinTtl,
+  GcReclaimArchived,
+  GcReclaimExpiredHeavy,
+  GcReclaimExpiredNormal,
+  GcReclaimLruCap,
+} : Eq
+
+/// Closed ADT mirroring `workspace_gc_kernel.legacyWorktreeGcActionCode`.
+pub data LegacyWorktreeGcDecision {
+  LegacyKeepActive,
+  LegacyKeepNonWorktree,
+  LegacyKeepDirty,
+  LegacyKeepUnmerged,
+  LegacyReclaimClean,
+  LegacyReclaimDangling,
+} : Eq
+
+/// Embedded temporary git worktree discovered inside a workspace directory.
+pub data EmbeddedWorktree {
+  worktreeDir: String,
+  gitDir: String,
+  commonGitDir: String,
+  repoExists: Bool,
+} : Eq
+
+/// Per-workspace GC audit entry.
+pub data WorkspaceGcEntry {
+  taskId: String,
+  wsDir: String,
+  statusLabel: String,
+  archived: Bool,
+  isOrphanDir: Bool,
+  updatedAtMs: Int,
+  ageMs: Int,
+  sizeBytes: Int,
+  worktreeCount: Int,
+  decision: WorkspaceGcDecision,
+  reclaimed: Bool,
+} : Eq
+
+/// Per-entry legacy `~/.loom/worktrees/<name>` GC audit record.
+pub data LegacyWorktreeGcEntry {
+  name: String,
+  path: String,
+  commonGitDir: String,
+  branch: String,
+  sizeBytes: Int,
+  decision: LegacyWorktreeGcDecision,
+  reclaimed: Bool,
+} : Eq
+
+/// Full report returned by `runWorkspaceGc`.
+pub data WorkspaceGcReport {
+  dryRun: Bool,
+  warmWindowMs: Int,
+  heavyThresholdBytes: Int,
+  heavyTtlMs: Int,
+  normalTtlMs: Int,
+  softCapBytes: Int,
+  workspaces: List WorkspaceGcEntry,
+  legacyWorktrees: List LegacyWorktreeGcEntry,
+  totalWorkspaceBytes: Int,
+  reclaimableWorkspaceCount: Int,
+  reclaimableWorkspaceBytes: Int,
+  reclaimedWorkspaceCount: Int,
+  reclaimedWorkspaceBytes: Int,
+  totalLegacyBytes: Int,
+  reclaimableLegacyCount: Int,
+  reclaimableLegacyBytes: Int,
+  reclaimedLegacyCount: Int,
+  reclaimedLegacyBytes: Int,
+  detachedWorktrees: Int,
+  prunedRepos: Int,
+}
+
+def decisionFromCode(code: Int): WorkspaceGcDecision =
+  if (code == 0) GcKeepActive
+  else if (code == 1) GcKeepDirty
+  else if (code == 2) GcKeepWarm
+  else if (code == 3) GcKeepWithinTtl
+  else if (code == 4) GcReclaimArchived
+  else if (code == 5) GcReclaimExpiredHeavy
+  else if (code == 6) GcReclaimExpiredNormal
+  else GcReclaimLruCap
+
+def decisionToCode(d: WorkspaceGcDecision): Int = match d {
+  GcKeepActive -> 0,
+  GcKeepDirty -> 1,
+  GcKeepWarm -> 2,
+  GcKeepWithinTtl -> 3,
+  GcReclaimArchived -> 4,
+  GcReclaimExpiredHeavy -> 5,
+  GcReclaimExpiredNormal -> 6,
+  GcReclaimLruCap -> 7,
+}
+
+def decisionReasonLabel(d: WorkspaceGcDecision): String = match d {
+  GcKeepActive -> "active",
+  GcKeepDirty -> "dirty",
+  GcKeepWarm -> "warm<2h",
+  GcKeepWithinTtl -> "within-ttl",
+  GcReclaimArchived -> "archived",
+  GcReclaimExpiredHeavy -> "heavy>3d",
+  GcReclaimExpiredNormal -> "expired",
+  GcReclaimLruCap -> "lru-cap",
+}
+
+def legacyDecisionFromCode(code: Int): LegacyWorktreeGcDecision =
+  if (code == 0) LegacyKeepActive
+  else if (code == 1) LegacyKeepNonWorktree
+  else if (code == 2) LegacyKeepDirty
+  else if (code == 3) LegacyKeepUnmerged
+  else if (code == 4) LegacyReclaimClean
+  else LegacyReclaimDangling
+
+def legacyDecisionToCode(d: LegacyWorktreeGcDecision): Int = match d {
+  LegacyKeepActive -> 0,
+  LegacyKeepNonWorktree -> 1,
+  LegacyKeepDirty -> 2,
+  LegacyKeepUnmerged -> 3,
+  LegacyReclaimClean -> 4,
+  LegacyReclaimDangling -> 5,
+}
+
+def stripTrailingSlash(p: String): String = {
+  let s = strTrim(p);
+  let n = strLen(s);
+  if (n <= 1) {
+    s
+  } else {
+    let end = for (i = n) {
+      if (i > 1 && strByteAt(s, i - 1) == 47) continue(i - 1) else i
+    };
+    strSlice(s, 0, end)
+  }
+}
+
+def firstLineTrimmed(raw: String): String = {
+  let t = strTrim(raw);
+  let n = strLen(t);
+  let nl = for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(t, i);
+      if (c == 10 || c == 13) i else continue(i + 1)
+    } else {
+      n
+    }
+  };
+  strTrim(strSlice(t, 0, nl))
+}
+
+/// Extract `<commonGitDir>` from a git worktree's `gitdir:` path (`<commonGitDir>/worktrees/<name>`).
+pub def extractCommonGitDirFromWorktreeGitDir(gitDir: String): Option String = {
+  let clean = stripTrailingSlash(gitDir);
+  let needle = "/worktrees/";
+  let n = strLen(clean);
+  let nn = strLen(needle);
+  if (n <= nn) {
+    None
+  } else {
+    let lastIdx = for (i = 0, best = -1) {
+      if (i + nn <= n) {
+        let eq = for (j = 0, ok = true) {
+          if (j < nn && ok) {
+            continue(j + 1, strByteAt(clean, i + j) == strByteAt(needle, j))
+          } else {
+            ok
+          }
+        };
+        continue(i + 1, if (eq) i else best)
+      } else {
+        best
+      }
+    };
+    if (lastIdx > 0) Some(strSlice(clean, 0, lastIdx)) else None
+  }
+}
+
+def runGitNoLocks(cwdOpt: Option String, gitArgs: List String, timeoutMs: Int): Option String = {
+  let base = cmdEnv(cmdOwnGroup(command("git", gitArgs), true), [("GIT_OPTIONAL_LOCKS", "0")]);
+  let withCwd = match cwdOpt {
+    Some(d) -> cmdCwd(base, d),
+    None -> base,
+  };
+  let cmd = stripSidraThreadEnv(withCwd);
+  match runTimeout(cmd, timeoutMs) {
+    Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> Some(stdout),
+    _ -> None,
+  }
+}
+
+/// Parse `<dir>/.git` as a worktree `gitdir:` pointer file (returns `None` for normal `.git` directories or non-git dirs).
+pub def parseWorktreeGitFile(dir: String): Option String = {
+  let dotGit = pathJoin(dir, ".git");
+  if (!fileExists(dotGit) || isDir(dotGit)) {
+    None
+  } else {
+    match readFile(dotGit) {
+      Err(_) -> None,
+      Ok(raw) -> {
+        let line = firstLineTrimmed(raw);
+        if (strStartsWith(line, "gitdir:")) {
+          let target = strTrim(strSlice(line, 7, strLen(line)));
+          if (target == "") None
+          else if (strStartsWith(target, "/")) Some(stripTrailingSlash(target))
+          else Some(stripTrailingSlash(pathJoin(dir, target)))
+        } else {
+          None
+        }
+      },
+    }
+  }
+}
+
+def resolveWorktreeCommonGitDir(wtDir: String, resolvedGitDir: String): Option String = {
+  if (isDir(resolvedGitDir)) {
+    match runGitNoLocks(Some(wtDir), ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4000) {
+      Some(out) -> {
+        let p = stripTrailingSlash(out);
+        if (p != "" && isDir(p)) Some(p) else extractCommonGitDirFromWorktreeGitDir(resolvedGitDir)
+      },
+      None -> extractCommonGitDirFromWorktreeGitDir(resolvedGitDir),
+    }
+  } else {
+    extractCommonGitDirFromWorktreeGitDir(resolvedGitDir)
+  }
+}
+
+def isSkipScanChildDir(name: String): Bool =
+  name == ".git"
+  || name == "node_modules"
+  || name == ".sdrbuild"
+  || name == "target"
+  || name == "build"
+  || name == "dist"
+  || name == ".venv"
+  || name == "__pycache__"
+
+def findEmbeddedWorktreesRec(dir: String, depth: Int, acc: Cell (List EmbeddedWorktree)): Void = {
+  match parseWorktreeGitFile(dir) {
+    Some(gitDir) -> {
+      let common = match resolveWorktreeCommonGitDir(dir, gitDir) {
+        Some(c) -> c,
+        None -> "",
+      };
+      acc <- Cons(EmbeddedWorktree {
+        worktreeDir: stripTrailingSlash(dir),
+        gitDir: gitDir,
+        commonGitDir: common,
+        repoExists: common != "" && isDir(common),
+      }, @acc)
+    },
+    None -> {
+      // Stop recursing inside a full `.git` repository clone.
+      if (!isDir(pathJoin(dir, ".git")) && depth < 2) {
+        match readDir(dir) {
+          Err(_) -> (),
+          Ok(names) -> forEach(names, (name: String) -> {
+            if (!isSkipScanChildDir(name)) {
+              let child = pathJoin(dir, name);
+              if (isDir(child)) {
+                findEmbeddedWorktreesRec(child, depth + 1, acc)
+              }
+            }
+          }),
+        }
+      }
+    },
+  }
+}
+
+/// Discover embedded git worktrees (`.git` `gitdir:` pointer files) inside `rootDir` (depth `<= 2`).
+pub def findEmbeddedWorktrees(rootDir: String): List EmbeddedWorktree = {
+  let clean = stripTrailingSlash(rootDir);
+  if (clean == "" || !isDir(clean)) {
+    Nil
+  } else {
+    let acc: Cell (List EmbeddedWorktree) = cell Nil;
+    findEmbeddedWorktreesRec(clean, 0, acc);
+    listRev(@acc)
+  }
+}
+
+def dirHasDirtyGitTree(dir: String): Bool =
+  match runGitNoLocks(Some(dir), ["status", "--porcelain"], 6000) {
+    Some(out) -> strTrim(out) != "",
+    // Fail-closed on live git repos: if status check fails/times out, protect from auto-deletion.
+    None -> true,
+  }
+
+def scanDirtyGitRec(dir: String, depth: Int, foundDirty: Cell Bool): Void = {
+  if (!@foundDirty) {
+    match parseWorktreeGitFile(dir) {
+      Some(gitDir) -> {
+        let common = match resolveWorktreeCommonGitDir(dir, gitDir) {
+          Some(c) -> c,
+          None -> "",
+        };
+        if (common != "" && isDir(common) && isDir(gitDir)) {
+          if (dirHasDirtyGitTree(dir)) {
+            foundDirty <- true
+          }
+        }
+      },
+      None -> {
+        if (isDir(pathJoin(dir, ".git"))) {
+          if (dirHasDirtyGitTree(dir)) {
+            foundDirty <- true
+          }
+        } else if (depth < 2) {
+          match readDir(dir) {
+            Err(_) -> (),
+            Ok(names) -> forEach(names, (name: String) -> {
+              if (!@foundDirty && !isSkipScanChildDir(name)) {
+                let child = pathJoin(dir, name);
+                if (isDir(child)) {
+                  scanDirtyGitRec(child, depth + 1, foundDirty)
+                }
+              }
+            }),
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Return `true` when `wsDir` (depth `<= 2`) contains any live git worktree or repository
+/// with uncommitted changes (or whose `git status --porcelain` check fails).
+pub def workspaceHasDirtyGitRepo(wsDir: String): Bool = {
+  let clean = stripTrailingSlash(wsDir);
+  if (clean == "" || !isDir(clean)) {
+    false
+  } else {
+    let dirty = cell false;
+    scanDirtyGitRec(clean, 0, dirty);
+    @dirty
+  }
+}
+
+def pushUniqueString(acc: Cell (List String), v: String): Void = {
+  if (v != "" && !any(@acc, (x: String) -> x == v)) {
+    acc <- Cons(v, @acc)
+  }
+}
+
+/// Politely detach any embedded git worktrees (`git worktree remove --force` + `git worktree prune`)
+/// before deleting `wsDir`, preventing `prunable` metadata residue in target repositories.
+/// Returns `Ok((detachedWorktreesCount, prunedReposCount))`.
+pub def removeWorkspaceSafe(wsDir: String): Result (Int, Int) String = {
+  let clean = stripTrailingSlash(wsDir);
+  if (clean == "" || clean == "/") {
+    Err("refusing to remove invalid workspace path: " + wsDir)
+  } else if (!isDir(clean)) {
+    Ok((0, 0))
+  } else {
+    let wts = findEmbeddedWorktrees(clean);
+    let detached = cell 0;
+    let reposToPrune: Cell (List String) = cell Nil;
+    forEach(wts, (wt: EmbeddedWorktree) -> {
+      if (wt.repoExists) {
+        pushUniqueString(reposToPrune, wt.commonGitDir);
+        match runGitNoLocks(None, ["--git-dir=" + wt.commonGitDir, "worktree", "remove", "--force", "--", wt.worktreeDir], 15000) {
+          Some(_) -> detached <- @detached + 1,
+          None -> (),
+        }
+      }
+    });
+    let rmRes = removeDirAll(clean);
+    let pruned = cell 0;
+    forEach(listRev(@reposToPrune), (repoGitDir: String) -> {
+      if (isDir(repoGitDir)) {
+        match runGitNoLocks(None, ["--git-dir=" + repoGitDir, "worktree", "prune"], 15000) {
+          Some(_) -> pruned <- @pruned + 1,
+          None -> (),
+        }
+      }
+    });
+    match rmRes {
+      Ok(_) -> Ok((@detached, @pruned)),
+      Err(e) -> Err(e),
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Directory Byte Measurement (`du -k -d 1` batch + bounded fallback)
+// ---------------------------------------------------------------------------
+
+def parseDuKbOutput(stdout: String): Map String Int = {
+  let m: Map String Int = mapNew();
+  let lines = strSplitChar(stdout, '\n');
+  forEach(lines, (rawLine: String) -> {
+    let line = strTrim(rawLine);
+    let n = strLen(line);
+    if (n > 0) {
+      let sepIdx = for (i = 0) {
+        if (i < n) {
+          let c = strByteAt(line, i);
+          if (c == 9 || c == 32) i else continue(i + 1)
+        } else {
+          -1
+        }
+      };
+      if (sepIdx > 0 && sepIdx + 1 < n) {
+        match parseInt(strSlice(line, 0, sepIdx)) {
+          Ok(kb) if (kb >= 0) -> {
+            let p = stripTrailingSlash(strTrim(strSlice(line, sepIdx + 1, n)));
+            if (p != "") {
+              mapInsert(m, p, kb * 1024)
+            }
+          },
+          _ -> (),
+        }
+      }
+    }
+  });
+  m
+}
+
+def measureImmediateSubdirBytes(parentDir: String, timeoutMs: Int): Map String Int = {
+  let clean = stripTrailingSlash(parentDir);
+  if (clean == "" || !isDir(clean)) {
+    mapNew()
+  } else {
+    let cmd = stripSidraThreadEnv(cmdOwnGroup(command("du", ["-k", "-d", "1", "--", clean]), true));
+    match runTimeout(cmd, timeoutMs) {
+      Ok(Some(Output { status: _, stdout, stderr: _ })) -> parseDuKbOutput(stdout),
+      _ -> mapNew(),
+    }
+  }
+}
+
+def walkDirBytesBoundedRec(dir: String, depth: Int, entriesLeft: Cell Int, total: Cell Int): Void = {
+  if (@entriesLeft > 0) {
+    match readDir(dir) {
+      Err(_) -> (),
+      Ok(names) -> forEach(names, (name: String) -> {
+        if (@entriesLeft > 0) {
+          entriesLeft <- @entriesLeft - 1;
+          let full = pathJoin(dir, name);
+          if (isDir(full)) {
+            if (depth < 6) {
+              walkDirBytesBoundedRec(full, depth + 1, entriesLeft, total)
+            }
+          } else {
+            match fileSize(full) {
+              Some(sz) if (sz > 0) -> total <- @total + sz,
+              _ -> (),
+            }
+          }
+        }
+      }),
+    }
+  }
+}
+
+def measureSingleDirBytes(dir: String): Int = {
+  let clean = stripTrailingSlash(dir);
+  if (clean == "" || !isDir(clean)) {
+    0
+  } else {
+    let cmd = stripSidraThreadEnv(cmdOwnGroup(command("du", ["-sk", "--", clean]), true));
+    match runTimeout(cmd, 15000) {
+      Ok(Some(Output { status: _, stdout, stderr: _ })) -> {
+        let m = parseDuKbOutput(stdout);
+        match mapGet(m, clean) {
+          Some(sz) -> sz,
+          None -> {
+            let entriesLeft = cell 20000;
+            let total = cell 0;
+            walkDirBytesBoundedRec(clean, 0, entriesLeft, total);
+            @total
+          },
+        }
+      },
+      _ -> {
+        let entriesLeft = cell 20000;
+        let total = cell 0;
+        walkDirBytesBoundedRec(clean, 0, entriesLeft, total);
+        @total
+      },
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy `~/.loom/worktrees/*` Inspection & Safe Retirement
+// ---------------------------------------------------------------------------
+
+def currentGitBranch(wtDir: String): String =
+  match runGitNoLocks(Some(wtDir), ["rev-parse", "--abbrev-ref", "HEAD"], 4000) {
+    Some(out) -> strTrim(out),
+    None -> "",
+  }
+
+def worktreeHasUnmergedCommits(wtDir: String, branch: String): Bool = {
+  let logArgs = if (branch != "" && branch != "HEAD") {
+    ["log", "HEAD", "--not", "--remotes", "--tags", "--exclude=" + branch, "--branches", "-n", "1", "--oneline"]
+  } else {
+    ["log", "HEAD", "--not", "--branches", "--remotes", "--tags", "-n", "1", "--oneline"]
+  };
+  match runGitNoLocks(Some(wtDir), logArgs, 6000) {
+    Some(out) -> strTrim(out) != "",
+    // Fail-closed: if git log check fails, treat as unmerged so we never drop commits.
+    None -> true,
+  }
+}
+
+def isPathReferencedByActiveTasks(entryName: String, entryPath: String, activeTasks: List TaskRecord): Bool =
+  any(activeTasks, (t: TaskRecord) -> {
+    let wd = stripTrailingSlash(t.workdir);
+    let ws = stripTrailingSlash(t.workspaceDir);
+    t.id == entryName
+      || wd == entryPath
+      || (wd != "" && strStartsWith(wd, entryPath + "/"))
+      || ws == entryPath
+  })
+
+def scanAndCleanLegacyWorktrees(
+  dataDir: String,
+  activeTasks: List TaskRecord,
+  dryRun: Bool,
+  detachedAcc: Cell Int,
+  prunedRepos: Cell (List String)
+): List LegacyWorktreeGcEntry = {
+  let legacyRoot = stripTrailingSlash(pathJoin(dataDir, "worktrees"));
+  if (!isDir(legacyRoot)) {
+    Nil
+  } else {
+    let sizeMap = measureImmediateSubdirBytes(legacyRoot, 90000);
+    let entriesRev: Cell (List LegacyWorktreeGcEntry) = cell Nil;
+    match readDir(legacyRoot) {
+      Err(_) -> (),
+      Ok(names) -> {
+        let sortedNames = sortBy(names, (a: String, b: String) -> strCompare(a, b) < 0);
+        forEach(sortedNames, (name: String) -> {
+          if (!strStartsWith(name, ".")) {
+            let full = stripTrailingSlash(pathJoin(legacyRoot, name));
+            if (isDir(full)) {
+              let sz = match mapGet(sizeMap, full) {
+                Some(b) -> b,
+                None -> measureSingleDirBytes(full),
+              };
+              let refActive = isPathReferencedByActiveTasks(name, full, activeTasks);
+              let ptrOpt = parseWorktreeGitFile(full);
+              let hasPtr = match ptrOpt { Some(_) -> true, None -> false };
+              let (commonDir, repoExists, branch, dirty, unmerged) = if (!refActive) {
+                match ptrOpt {
+                  None -> ("", false, "", false, false),
+                  Some(gitDir) -> {
+                    let c = match resolveWorktreeCommonGitDir(full, gitDir) {
+                      Some(cd) -> cd,
+                      None -> "",
+                    };
+                    let exists = c != "" && isDir(c) && isDir(gitDir);
+                    if (!exists) {
+                      (c, false, "", false, false)
+                    } else {
+                      let isDirty = dirHasDirtyGitTree(full);
+                      let br = currentGitBranch(full);
+                      let isUnmerged = if (isDirty) false else worktreeHasUnmergedCommits(full, br);
+                      (c, true, br, isDirty, isUnmerged)
+                    }
+                  },
+                }
+              } else {
+                ("", false, "", false, false)
+              };
+              let code = legacyWorktreeGcActionCode(refActive, hasPtr, repoExists, dirty, unmerged);
+              let dec = legacyDecisionFromCode(code);
+              let reclaimed = cell false;
+              if (legacyWorktreeShouldReclaimCode(code) && !dryRun) {
+                if (repoExists && commonDir != "") {
+                  pushUniqueString(prunedRepos, commonDir);
+                  match runGitNoLocks(None, ["--git-dir=" + commonDir, "worktree", "remove", "--force", "--", full], 15000) {
+                    Some(_) -> detachedAcc <- @detachedAcc + 1,
+                    None -> (),
+                  };
+                  match removeDirAll(full) {
+                    Ok(_) -> {
+                      reclaimed <- true;
+                      if (strStartsWith(branch, "loom/")) {
+                        // Safe lowercase `-d`: Git refuses deletion if branch is not merged.
+                        let _ = runGitNoLocks(None, ["--git-dir=" + commonDir, "branch", "-d", branch], 8000);
+                        ()
+                      }
+                    },
+                    Err(_) -> (),
+                  }
+                } else {
+                  match removeDirAll(full) {
+                    Ok(_) -> reclaimed <- true,
+                    Err(_) -> (),
+                  }
+                }
+              };
+              entriesRev <- Cons(LegacyWorktreeGcEntry {
+                name: name,
+                path: full,
+                commonGitDir: commonDir,
+                branch: branch,
+                sizeBytes: sz,
+                decision: dec,
+                reclaimed: @reclaimed,
+              }, @entriesRev)
+            }
+          }
+        })
+      },
+    };
+    if (!dryRun) {
+      // Remove empty legacy `worktrees/` directory if completely drained.
+      let _ = removeDir(legacyRoot);
+      ()
+    };
+    listRev(@entriesRev)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Two-Pass Verified Workspace GC Engine
+// ---------------------------------------------------------------------------
+
+data WsCandidate {
+  taskId: String,
+  wsDir: String,
+  statusCode: Int,
+  statusLabel: String,
+  archived: Bool,
+  isOrphanDir: Bool,
+  updatedAtMs: Int,
+  ageMs: Int,
+  sizeBytes: Int,
+}
+
+def collectWorkspaceCandidates(
+  dataDir: String,
+  allTasks: List TaskRecord,
+  activeTasks: List TaskRecord,
+  currentMs: Int,
+  sizeMap: Map String Int
+): List WsCandidate = {
+  let wsRoot = stripTrailingSlash(pathJoin(dataDir, "workspaces"));
+  // Deduplicate by normalized workspace path; if two records ever share a path, active status wins.
+  let byPath: Map String WsCandidate = mapNew();
+  let orderRev: Cell (List String) = cell Nil;
+  forEach(allTasks, (t: TaskRecord) -> {
+    let ws = stripTrailingSlash(t.workspaceDir);
+    if (ws != "" && isDir(ws)) {
+      let sc = taskStatusCode(t.status);
+      let age = if (t.updatedAtMs > 0 && currentMs > t.updatedAtMs) currentMs - t.updatedAtMs else 0;
+      let sz = match mapGet(sizeMap, ws) {
+        Some(b) -> b,
+        None -> measureSingleDirBytes(ws),
+      };
+      let cand = WsCandidate {
+        taskId: t.id,
+        wsDir: ws,
+        statusCode: sc,
+        statusLabel: taskStatusLabel(t.status),
+        archived: t.archived,
+        isOrphanDir: false,
+        updatedAtMs: t.updatedAtMs,
+        ageMs: age,
+        sizeBytes: sz,
+      };
+      match mapGet(byPath, ws) {
+        None -> {
+          mapInsert(byPath, ws, cand);
+          orderRev <- Cons(ws, @orderRev)
+        },
+        Some(prev) -> {
+          if (!taskStatusIsTerminalCode(sc) && taskStatusIsTerminalCode(prev.statusCode)) {
+            mapInsert(byPath, ws, cand)
+          }
+        },
+      }
+    }
+  });
+  // Also discover orphaned workspace directories under `<dataDir>/workspaces/` without a TaskRecord.
+  if (isDir(wsRoot)) {
+    match readDir(wsRoot) {
+      Err(_) -> (),
+      Ok(names) -> forEach(names, (name: String) -> {
+        if (!strStartsWith(name, ".")) {
+          let full = stripTrailingSlash(pathJoin(wsRoot, name));
+          if (isDir(full)) {
+            match mapGet(byPath, full) {
+              Some(_) -> (),
+              None -> {
+                let refActive = isPathReferencedByActiveTasks(name, full, activeTasks);
+                let sc = if (refActive) 0 else 3;
+                let mtime = match fileMtimeMs(full) {
+                  Ok(m) -> m,
+                  Err(_) -> currentMs,
+                };
+                let age = if (mtime > 0 && currentMs > mtime) currentMs - mtime else 0;
+                let sz = match mapGet(sizeMap, full) {
+                  Some(b) -> b,
+                  None -> measureSingleDirBytes(full),
+                };
+                let cand = WsCandidate {
+                  taskId: name,
+                  wsDir: full,
+                  statusCode: sc,
+                  statusLabel: if (refActive) "active-ref" else "orphan",
+                  archived: false,
+                  isOrphanDir: true,
+                  updatedAtMs: mtime,
+                  ageMs: age,
+                  sizeBytes: sz,
+                };
+                mapInsert(byPath, full, cand);
+                orderRev <- Cons(full, @orderRev)
+              },
+            }
+          }
+        }
+      }),
+    }
+  };
+  let outRev: Cell (List WsCandidate) = cell Nil;
+  forEach(listRev(@orderRev), (p: String) -> match mapGet(byPath, p) {
+    Some(c) -> outRev <- Cons(c, @outRev),
+    None -> (),
+  });
+  listRev(@outRev)
+}
+
+/// Run workspace & legacy worktree GC according to `opts` (supports both `dryRun = true`
+/// audit and live cleanup).
+pub def runWorkspaceGc(dataDir: String, currentMs: Int, opts: WorkspaceGcOptions): WorkspaceGcReport = {
+  let effWarm = if (opts.warmWindowMs >= 0) opts.warmWindowMs else defaultWarmWindowMs();
+  let effHeavyThresh = if (opts.heavyThresholdBytes > 0) opts.heavyThresholdBytes else defaultHeavyThresholdBytes();
+  let effHeavyInit = if (opts.heavyTtlMs >= effWarm) opts.heavyTtlMs else effWarm;
+  let effNormalInit = if (defaultNormalTtlMs() >= effHeavyInit) defaultNormalTtlMs() else effHeavyInit;
+  let (warmMs, heavyMs, normalMs) = effectiveGcTtls(opts.normalTtlMs, effWarm, effHeavyInit, effNormalInit);
+  let softCap = if (opts.softCapBytes >= 0) opts.softCapBytes else 0;
+
+  let allTasks = listTasks(dataDir);
+  let activeTasks = filter(allTasks, (t: TaskRecord) -> !taskStatusIsTerminalCode(taskStatusCode(t.status)));
+  let wsRoot = stripTrailingSlash(pathJoin(dataDir, "workspaces"));
+  let sizeMap = measureImmediateSubdirBytes(wsRoot, 180000);
+  let candidates = collectWorkspaceCandidates(dataDir, allTasks, activeTasks, currentMs, sizeMap);
+
+  // Pass 1: evaluate TTL & archive eligibility via verified `workspaceGcActionCode`
+  // (lazily running `git status` only when an entry would otherwise be reclaimed).
+  let pass1Map: Map String Int = mapNew();
+  let totalWsBytes = cell 0;
+  let projectedKeptBytes = cell 0;
+  let lruPoolRev: Cell (List WsCandidate) = cell Nil;
+
+  forEach(candidates, (c: WsCandidate) -> {
+    totalWsBytes <- @totalWsBytes + c.sizeBytes;
+    let needsDirtyCheckNow =
+      taskStatusIsTerminalCode(c.statusCode)
+      && (c.archived
+        || (c.ageMs >= warmMs
+          && ((c.sizeBytes > effHeavyThresh && c.ageMs >= heavyMs) || c.ageMs >= normalMs)));
+    let dirty = if (needsDirtyCheckNow) workspaceHasDirtyGitRepo(c.wsDir) else false;
+    let code = workspaceGcActionCode(
+      c.statusCode,
+      c.archived,
+      c.ageMs,
+      c.sizeBytes,
+      dirty,
+      warmMs,
+      effHeavyThresh,
+      heavyMs,
+      normalMs,
+      false
+    );
+    mapInsert(pass1Map, c.wsDir, code);
+    if (!workspaceGcShouldReclaimCode(code)) {
+      projectedKeptBytes <- @projectedKeptBytes + c.sizeBytes;
+      if (code == 3) {
+        lruPoolRev <- Cons(c, @lruPoolRev)
+      }
+    }
+  });
+
+  // Pass 2: global disk soft-cap LRU eviction (oldest clean terminal workspaces past warm window first).
+  if (lruShouldEvictNext(@projectedKeptBytes, softCap)) {
+    let oldestFirst = sortBy(listRev(@lruPoolRev), (a: WsCandidate, b: WsCandidate) ->
+      if (a.updatedAtMs != b.updatedAtMs) a.updatedAtMs < b.updatedAtMs
+      else strCompare(a.taskId, b.taskId) < 0
+    );
+    let remaining = cell @projectedKeptBytes;
+    forEach(oldestFirst, (c: WsCandidate) -> {
+      if (lruShouldEvictNext(@remaining, softCap)) {
+        let dirty = workspaceHasDirtyGitRepo(c.wsDir);
+        let code = workspaceGcActionCode(
+          c.statusCode,
+          c.archived,
+          c.ageMs,
+          c.sizeBytes,
+          dirty,
+          warmMs,
+          effHeavyThresh,
+          heavyMs,
+          normalMs,
+          true
+        );
+        mapInsert(pass1Map, c.wsDir, code);
+        if (workspaceGcShouldReclaimCode(code)) {
+          remaining <- lruRemainingBytesAfterEvict(@remaining, c.sizeBytes)
+        }
+      }
+    })
+  };
+
+  // Pass 3: build final entries & execute polite safe removals when `!opts.dryRun`.
+  let wsEntriesRev: Cell (List WorkspaceGcEntry) = cell Nil;
+  let reclaimableWsCount = cell 0;
+  let reclaimableWsBytes = cell 0;
+  let reclaimedWsCount = cell 0;
+  let reclaimedWsBytes = cell 0;
+  let detachedTotal = cell 0;
+  let prunedTotal = cell 0;
+
+  forEach(candidates, (c: WsCandidate) -> {
+    let code = match mapGet(pass1Map, c.wsDir) {
+      Some(v) -> v,
+      None -> 0,
+    };
+    let dec = decisionFromCode(code);
+    let shouldReclaim = workspaceGcShouldReclaimCode(code);
+    let wtCount = if (shouldReclaim) len(findEmbeddedWorktrees(c.wsDir)) else 0;
+    let didReclaim = cell false;
+    if (shouldReclaim) {
+      reclaimableWsCount <- @reclaimableWsCount + 1;
+      reclaimableWsBytes <- @reclaimableWsBytes + c.sizeBytes;
+      if (!opts.dryRun) {
+        match removeWorkspaceSafe(c.wsDir) {
+          Ok((det, prn)) -> {
+            didReclaim <- true;
+            reclaimedWsCount <- @reclaimedWsCount + 1;
+            reclaimedWsBytes <- @reclaimedWsBytes + c.sizeBytes;
+            detachedTotal <- @detachedTotal + det;
+            prunedTotal <- @prunedTotal + prn
+          },
+          Err(_) -> (),
+        }
+      }
+    };
+    wsEntriesRev <- Cons(WorkspaceGcEntry {
+      taskId: c.taskId,
+      wsDir: c.wsDir,
+      statusLabel: c.statusLabel,
+      archived: c.archived,
+      isOrphanDir: c.isOrphanDir,
+      updatedAtMs: c.updatedAtMs,
+      ageMs: c.ageMs,
+      sizeBytes: c.sizeBytes,
+      worktreeCount: wtCount,
+      decision: dec,
+      reclaimed: @didReclaim,
+    }, @wsEntriesRev)
+  });
+
+  // Legacy `~/.loom/worktrees/*` audit / safe retirement.
+  let legacyPrunedRepos: Cell (List String) = cell Nil;
+  let legacyEntries = if (opts.includeLegacyWorktrees) {
+    scanAndCleanLegacyWorktrees(dataDir, activeTasks, opts.dryRun, detachedTotal, legacyPrunedRepos)
+  } else {
+    Nil
+  };
+  if (!opts.dryRun) {
+    forEach(listRev(@legacyPrunedRepos), (repoGitDir: String) -> {
+      if (isDir(repoGitDir)) {
+        match runGitNoLocks(None, ["--git-dir=" + repoGitDir, "worktree", "prune"], 15000) {
+          Some(_) -> prunedTotal <- @prunedTotal + 1,
+          None -> (),
+        }
+      }
+    })
+  };
+
+  let totalLegacyBytes = cell 0;
+  let reclaimableLegCount = cell 0;
+  let reclaimableLegBytes = cell 0;
+  let reclaimedLegCount = cell 0;
+  let reclaimedLegBytes = cell 0;
+  forEach(legacyEntries, (e: LegacyWorktreeGcEntry) -> {
+    totalLegacyBytes <- @totalLegacyBytes + e.sizeBytes;
+    if (legacyWorktreeShouldReclaimCode(legacyDecisionToCode(e.decision))) {
+      reclaimableLegCount <- @reclaimableLegCount + 1;
+      reclaimableLegBytes <- @reclaimableLegBytes + e.sizeBytes;
+      if (e.reclaimed) {
+        reclaimedLegCount <- @reclaimedLegCount + 1;
+        reclaimedLegBytes <- @reclaimedLegBytes + e.sizeBytes
+      }
+    }
+  });
+
+  WorkspaceGcReport {
+    dryRun: opts.dryRun,
+    warmWindowMs: warmMs,
+    heavyThresholdBytes: effHeavyThresh,
+    heavyTtlMs: heavyMs,
+    normalTtlMs: normalMs,
+    softCapBytes: softCap,
+    workspaces: listRev(@wsEntriesRev),
+    legacyWorktrees: legacyEntries,
+    totalWorkspaceBytes: @totalWsBytes,
+    reclaimableWorkspaceCount: @reclaimableWsCount,
+    reclaimableWorkspaceBytes: @reclaimableWsBytes,
+    reclaimedWorkspaceCount: @reclaimedWsCount,
+    reclaimedWorkspaceBytes: @reclaimedWsBytes,
+    totalLegacyBytes: @totalLegacyBytes,
+    reclaimableLegacyCount: @reclaimableLegCount,
+    reclaimableLegacyBytes: @reclaimableLegBytes,
+    reclaimedLegacyCount: @reclaimedLegCount,
+    reclaimedLegacyBytes: @reclaimedLegBytes,
+    detachedWorktrees: @detachedTotal,
+    prunedRepos: @prunedTotal,
+  }
+}
+
+/// Backwards-compatible workspace GC entry point called by `daemon.gcStaleWorkspaces`.
+/// Returns the number of reclaimed workspace directories.
+pub def gcStaleWorkspacesWithDefaults(dataDir: String, currentMs: Int, maxAgeMs: Int): Int = {
+  let report = runWorkspaceGc(dataDir, currentMs, WorkspaceGcOptions {
+    ..defaultWorkspaceGcOptions(),
+    normalTtlMs: maxAgeMs,
+  });
+  report.reclaimedWorkspaceCount
+}
+
+// ---------------------------------------------------------------------------
+// Human-Readable Formatting for `loom gc [--dry-run]`
+// ---------------------------------------------------------------------------
+
+/// Format byte sizes cleanly (`B`, `KiB`, `MiB`, `GiB`).
+pub def formatBytesHuman(bytes: Int): String = {
+  let b = if (bytes < 0) 0 else bytes;
+  let kib = 1024;
+  let mib = 1048576;
+  let gib = 1073741824;
+  if (b >= gib) {
+    let tenths = (b * 10) / gib;
+    intToStr(tenths / 10) + "." + intToStr(tenths % 10) + " GiB"
+  } else if (b >= mib) {
+    let tenths = (b * 10) / mib;
+    intToStr(tenths / 10) + "." + intToStr(tenths % 10) + " MiB"
+  } else if (b >= kib) {
+    intToStr(b / kib) + " KiB"
+  } else {
+    intToStr(b) + " B"
+  }
+}
+
+def formatDurationShort(ms: Int): String = {
+  let m = if (ms < 0) 0 else ms;
+  let dayMs = 86400000;
+  let hourMs = 3600000;
+  let minMs = 60000;
+  if (m >= dayMs) intToStr(m / dayMs) + "d"
+  else if (m >= hourMs) intToStr(m / hourMs) + "h"
+  else intToStr(m / minMs) + "m"
+}
+
+/// Format a `WorkspaceGcReport` for `loom gc [--dry-run]` CLI output.
+pub def formatWorkspaceGcReport(r: WorkspaceGcReport): String = {
+  let b = bytesNew();
+  let header = if (r.dryRun) {
+    "Loom Workspace GC (dry-run — no files deleted)\n"
+  } else {
+    "Loom Workspace GC\n"
+  };
+  let _ = bytesPushStr(b, header);
+  let _ = bytesPushStr(b, "Policy: warm=");
+  let _ = bytesPushStr(b, formatDurationShort(r.warmWindowMs));
+  let _ = bytesPushStr(b, ", heavy>");
+  let _ = bytesPushStr(b, formatBytesHuman(r.heavyThresholdBytes));
+  let _ = bytesPushStr(b, " TTL=");
+  let _ = bytesPushStr(b, formatDurationShort(r.heavyTtlMs));
+  let _ = bytesPushStr(b, ", normal TTL=");
+  let _ = bytesPushStr(b, formatDurationShort(r.normalTtlMs));
+  let _ = bytesPushStr(b, ", soft-cap=");
+  let _ = bytesPushStr(b, if (r.softCapBytes > 0) formatBytesHuman(r.softCapBytes) else "off");
+  let _ = bytesPushStr(b, "\n\n");
+
+  // Workspace category totals
+  let activeN = cell 0; let activeB = cell 0;
+  let warmN = cell 0; let warmB = cell 0;
+  let dirtyN = cell 0; let dirtyB = cell 0;
+  let keptTtlN = cell 0; let keptTtlB = cell 0;
+  let archN = cell 0; let archB = cell 0;
+  let heavyN = cell 0; let heavyB = cell 0;
+  let expN = cell 0; let expB = cell 0;
+  let lruN = cell 0; let lruB = cell 0;
+
+  forEach(r.workspaces, (e: WorkspaceGcEntry) -> match e.decision {
+    GcKeepActive -> { activeN <- @activeN + 1; activeB <- @activeB + e.sizeBytes },
+    GcKeepDirty -> { dirtyN <- @dirtyN + 1; dirtyB <- @dirtyB + e.sizeBytes },
+    GcKeepWarm -> { warmN <- @warmN + 1; warmB <- @warmB + e.sizeBytes },
+    GcKeepWithinTtl -> { keptTtlN <- @keptTtlN + 1; keptTtlB <- @keptTtlB + e.sizeBytes },
+    GcReclaimArchived -> { archN <- @archN + 1; archB <- @archB + e.sizeBytes },
+    GcReclaimExpiredHeavy -> { heavyN <- @heavyN + 1; heavyB <- @heavyB + e.sizeBytes },
+    GcReclaimExpiredNormal -> { expN <- @expN + 1; expB <- @expB + e.sizeBytes },
+    GcReclaimLruCap -> { lruN <- @lruN + 1; lruB <- @lruB + e.sizeBytes },
+  });
+
+  let _ = bytesPushStr(b, "Workspaces: ");
+  let _ = bytesPushStr(b, intToStr(len(r.workspaces)));
+  let _ = bytesPushStr(b, " dirs (");
+  let _ = bytesPushStr(b, formatBytesHuman(r.totalWorkspaceBytes));
+  let _ = bytesPushStr(b, ")\n");
+  let _ = bytesPushStr(b, "  - Active (kept):         " + intToStr(@activeN) + " (" + formatBytesHuman(@activeB) + ")\n");
+  let _ = bytesPushStr(b, "  - Warm <2h (kept):       " + intToStr(@warmN) + " (" + formatBytesHuman(@warmB) + ")\n");
+  let _ = bytesPushStr(b, "  - Dirty git (protected): " + intToStr(@dirtyN) + " (" + formatBytesHuman(@dirtyB) + ")\n");
+  let _ = bytesPushStr(b, "  - Within TTL (kept):     " + intToStr(@keptTtlN) + " (" + formatBytesHuman(@keptTtlB) + ")\n");
+  let verb = if (r.dryRun) "Reclaimable" else "Reclaimed";
+  let _ = bytesPushStr(b, "  - " + verb + ":           " + intToStr(if (r.dryRun) r.reclaimableWorkspaceCount else r.reclaimedWorkspaceCount)
+    + " (" + formatBytesHuman(if (r.dryRun) r.reclaimableWorkspaceBytes else r.reclaimedWorkspaceBytes) + ")"
+    + " [archived=" + intToStr(@archN) + ", heavy=" + intToStr(@heavyN)
+    + ", expired=" + intToStr(@expN) + ", lru=" + intToStr(@lruN) + "]\n");
+
+  // Top 10 largest reclaimable workspaces
+  let reclaimList = filter(r.workspaces, (e: WorkspaceGcEntry) -> workspaceGcShouldReclaimCode(decisionToCode(e.decision)));
+  let topReclaim = takeFirstN(
+    sortBy(reclaimList, (a: WorkspaceGcEntry, b: WorkspaceGcEntry) -> a.sizeBytes > b.sizeBytes),
+    10
+  );
+  match topReclaim {
+    Nil -> (),
+    Cons(_, _) -> {
+      let _ = bytesPushStr(b, "\nTop " + (if (r.dryRun) "reclaimable" else "reclaimed") + " workspaces:\n");
+      forEach(topReclaim, (e: WorkspaceGcEntry) -> {
+        let wtTag = if (e.worktreeCount > 0) " [wt=" + intToStr(e.worktreeCount) + "]" else "";
+        let _ = bytesPushStr(b, "  " + formatBytesHuman(e.sizeBytes) + "  " + e.taskId
+          + "  (" + e.statusLabel + ", age=" + formatDurationShort(e.ageMs)
+          + ", " + decisionReasonLabel(e.decision) + ")" + wtTag + "\n");
+        ()
+      })
+    },
+  };
+
+  // Protected dirty workspaces (up to 10 largest)
+  let dirtyList = filter(r.workspaces, (e: WorkspaceGcEntry) -> e.decision == GcKeepDirty);
+  let topDirty = takeFirstN(
+    sortBy(dirtyList, (a: WorkspaceGcEntry, b: WorkspaceGcEntry) -> a.sizeBytes > b.sizeBytes),
+    10
+  );
+  match topDirty {
+    Nil -> (),
+    Cons(_, _) -> {
+      let _ = bytesPushStr(b, "\nProtected dirty workspaces (uncommitted git changes):\n");
+      forEach(topDirty, (e: WorkspaceGcEntry) -> {
+        let _ = bytesPushStr(b, "  " + formatBytesHuman(e.sizeBytes) + "  " + e.taskId
+          + "  (" + e.statusLabel + ", age=" + formatDurationShort(e.ageMs) + ")\n");
+        ()
+      })
+    },
+  };
+
+  // Legacy worktrees section (only if present)
+  match r.legacyWorktrees {
+    Nil -> (),
+    Cons(_, _) -> {
+      let legActN = cell 0; let legActB = cell 0;
+      let legDirN = cell 0; let legDirB = cell 0;
+      let legUnmN = cell 0; let legUnmB = cell 0;
+      let legNonN = cell 0; let legNonB = cell 0;
+      let legClnN = cell 0; let legClnB = cell 0;
+      let legDngN = cell 0; let legDngB = cell 0;
+      forEach(r.legacyWorktrees, (e: LegacyWorktreeGcEntry) -> match e.decision {
+        LegacyKeepActive -> { legActN <- @legActN + 1; legActB <- @legActB + e.sizeBytes },
+        LegacyKeepDirty -> { legDirN <- @legDirN + 1; legDirB <- @legDirB + e.sizeBytes },
+        LegacyKeepUnmerged -> { legUnmN <- @legUnmN + 1; legUnmB <- @legUnmB + e.sizeBytes },
+        LegacyKeepNonWorktree -> { legNonN <- @legNonN + 1; legNonB <- @legNonB + e.sizeBytes },
+        LegacyReclaimClean -> { legClnN <- @legClnN + 1; legClnB <- @legClnB + e.sizeBytes },
+        LegacyReclaimDangling -> { legDngN <- @legDngN + 1; legDngB <- @legDngB + e.sizeBytes },
+      });
+      let _ = bytesPushStr(b, "\nLegacy worktrees (`~/.loom/worktrees`): " + intToStr(len(r.legacyWorktrees))
+        + " dirs (" + formatBytesHuman(r.totalLegacyBytes) + ")\n");
+      let _ = bytesPushStr(b, "  - " + verb + " (clean+merged=" + intToStr(@legClnN) + ", dangling=" + intToStr(@legDngN) + "): "
+        + intToStr(if (r.dryRun) r.reclaimableLegacyCount else r.reclaimedLegacyCount)
+        + " (" + formatBytesHuman(if (r.dryRun) r.reclaimableLegacyBytes else r.reclaimedLegacyBytes) + ")\n");
+      let _ = bytesPushStr(b, "  - Protected active:      " + intToStr(@legActN) + " (" + formatBytesHuman(@legActB) + ")\n");
+      let _ = bytesPushStr(b, "  - Protected dirty:       " + intToStr(@legDirN) + " (" + formatBytesHuman(@legDirB) + ")\n");
+      let _ = bytesPushStr(b, "  - Protected unmerged:    " + intToStr(@legUnmN) + " (" + formatBytesHuman(@legUnmB) + ")\n");
+      if (@legNonN > 0) {
+        let _ = bytesPushStr(b, "  - Skipped non-worktree:  " + intToStr(@legNonN) + " (" + formatBytesHuman(@legNonB) + ")\n");
+        ()
+      }
+    },
+  };
+
+  let totalBefore = r.totalWorkspaceBytes + r.totalLegacyBytes;
+  if (r.dryRun) {
+    let totalReclaim = r.reclaimableWorkspaceBytes + r.reclaimableLegacyBytes;
+    let totalAfter = if (totalBefore > totalReclaim) totalBefore - totalReclaim else 0;
+    let _ = bytesPushStr(b, "\nDry-run summary: would reclaim " + intToStr(r.reclaimableWorkspaceCount)
+      + " workspace(s) + " + intToStr(r.reclaimableLegacyCount) + " legacy worktree(s) (~"
+      + formatBytesHuman(totalReclaim) + " total), leaving ~" + formatBytesHuman(totalAfter) + ".");
+    ()
+  } else {
+    let totalFreed = r.reclaimedWorkspaceBytes + r.reclaimedLegacyBytes;
+    let _ = bytesPushStr(b, "\nGC complete: reclaimed " + intToStr(r.reclaimedWorkspaceCount)
+      + " workspace(s) + " + intToStr(r.reclaimedLegacyCount) + " legacy worktree(s) (~"
+      + formatBytesHuman(totalFreed) + " freed), detached " + intToStr(r.detachedWorktrees)
+      + " git worktree(s), pruned " + intToStr(r.prunedRepos) + " repo(s).");
+    ()
+  };
+  bytesToString(b)
+}

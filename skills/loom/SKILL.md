@@ -37,7 +37,7 @@ loom accounts [--refresh|--probe-pi] | account login <id> [--mode M] | wechat-lo
 loom jobs | job <notify <msg>|log <jid> [n]|stop <jid>> | trigger-tick | handover [note] | skills | memory
 loom vault <list [--provider P --host H --query Q]|test|local <list|set|delete> ...>
 loom watch-ci [--repo R] (--pr N|--sha S) [--interval 30] [--timeout 1800] [--wait-all]
-loom update [--check] [--from-app <path>] | version
+loom gc [--dry-run] [--cap-mb N] | update [--check] [--from-app <path>] | version
 ```
 
 IM（N:1 绑 Space）：`/help` `/status` `/accounts` `/tasks` `/cancel <tid>` `/bind <tid>` `/unbind` `/handover [note]`。

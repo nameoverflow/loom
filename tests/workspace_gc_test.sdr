@@ -1,0 +1,397 @@
+/// Unit and integration tests for `workspace_gc_kernel`, `workspace_gc`,
+/// `humanDeleteTask` polite worktree removal, legacy `~/.loom/worktrees/*` cleanup,
+/// and Router/Worker Git concurrency prompt hygiene.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.control.{any}
+use std.path.{pathJoin}
+use std.str.{strContains, strTrim}
+use sys.fs.{fileExists, isDir, mkdirAll, removeDirAll, writeFile, writeFileAtomic}
+use sys.proc.{Exited, Output, cmdCwd, command, runTimeout}
+use cli_worker.{buildWorkerContextPreambleForRecord}
+use daemon.{gcStaleWorkspaces}
+use router.{buildRouterStaticSystemPrompt, humanDeleteTask}
+use runtime.{newStandaloneHub, shutdownHub}
+use store.{ensureLayout, ensureTaskWorkspace, loadConfig, saveTask}
+use test_support.{freshDir}
+use types.*
+use workspace_gc.{
+  GcKeepActive, GcKeepDirty, GcKeepWarm, GcKeepWithinTtl, GcReclaimArchived,
+  GcReclaimExpiredHeavy, GcReclaimExpiredNormal, GcReclaimLruCap,
+  LegacyKeepActive, LegacyKeepDirty, LegacyKeepNonWorktree, LegacyKeepUnmerged,
+  LegacyReclaimClean, LegacyReclaimDangling,
+  WorkspaceGcEntry, WorkspaceGcOptions, defaultWorkspaceGcOptions,
+  extractCommonGitDirFromWorktreeGitDir, findEmbeddedWorktrees, formatBytesHuman,
+  formatWorkspaceGcReport, removeWorkspaceSafe, runWorkspaceGc, workspaceHasDirtyGitRepo,
+}
+use workspace_gc_kernel.{
+  effectiveGcTtls, legacyWorktreeGcActionCode, legacyWorktreeShouldReclaimCode,
+  lruRemainingBytesAfterEvict, lruShouldEvictNext, workspaceGcActionCode,
+  workspaceGcShouldReclaimCode,
+}
+
+def assert(cond: Bool, msg: String): Void =
+  if (!cond) {
+    panic("ASSERTION FAILED: " + msg)
+  }
+
+def runGitOk(dir: String, gitArgs: List String): String = {
+  let cmd = cmdCwd(command("git", gitArgs), dir);
+  match runTimeout(cmd, 15000) {
+    Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> stdout,
+    Ok(Some(Output { status: _, stdout, stderr })) ->
+      panic("git failed in " + dir + ": " + stdout + "\n" + stderr),
+    _ -> panic("git failed/timed out in " + dir),
+  }
+}
+
+def initTempGitRepo(repoDir: String): Void = {
+  let _ = mkdirAll(repoDir);
+  let _ = runGitOk(repoDir, ["init", "-b", "main"]);
+  let _ = runGitOk(repoDir, ["config", "user.email", "test@loomd.dev"]);
+  let _ = runGitOk(repoDir, ["config", "user.name", "Loom Test"]);
+  let _ = writeFile(pathJoin(repoDir, "README.md"), "hello\n");
+  let _ = runGitOk(repoDir, ["add", "."]);
+  let _ = runGitOk(repoDir, ["commit", "-m", "initial commit"]);
+  ()
+}
+
+def writeSizedFile(path: String, sizeBytes: Int): Void = {
+  let b = bytesNew();
+  for (i = 0) {
+    if (i < sizeBytes) {
+      bytesPushByte(b, 65);
+      continue(i + 1)
+    }
+  };
+  match writeFile(path, bytesToString(b)) {
+    Ok(_) -> (),
+    Err(e) -> panic("writeSizedFile failed: " + e),
+  }
+}
+
+def testKernelDecisionsAndHelpers(): Void = {
+  let warm = 7200000; // 2h
+  let heavyThresh = 104857600; // 100 MiB
+  let heavyTtl = 259200000; // 3d
+  let normalTtl = 1209600000; // 14d
+
+  // 1. Active states (Running=0, Waiting=1, NeedsInput=2) are NEVER reclaimed.
+  assert(workspaceGcActionCode(0, true, normalTtl * 2, heavyThresh * 5, false, warm, heavyThresh, heavyTtl, normalTtl, true) == 0, "running never reclaimed");
+  assert(workspaceGcActionCode(1, true, normalTtl * 2, heavyThresh * 5, false, warm, heavyThresh, heavyTtl, normalTtl, true) == 0, "waiting never reclaimed");
+  assert(workspaceGcActionCode(2, true, normalTtl * 2, heavyThresh * 5, false, warm, heavyThresh, heavyTtl, normalTtl, true) == 0, "needs_input never reclaimed");
+
+  // 2. TaskFailed (4) is uniformly terminal like Done (3) & Cancelled (5).
+  assert(workspaceGcActionCode(4, false, normalTtl, 1024, false, warm, heavyThresh, heavyTtl, normalTtl, false) == 6, "failed expires at normal TTL");
+  assert(workspaceGcActionCode(4, false, heavyTtl, heavyThresh + 1, false, warm, heavyThresh, heavyTtl, normalTtl, false) == 5, "heavy failed expires at 3d TTL");
+  assert(workspaceGcActionCode(4, true, 1000, 1024, false, warm, heavyThresh, heavyTtl, normalTtl, false) == 4, "archived clean failed reclaimed");
+
+  // 3. Dirty worktree always protected even if archived/expired/LRU.
+  assert(workspaceGcActionCode(3, true, normalTtl * 3, heavyThresh * 10, true, warm, heavyThresh, heavyTtl, normalTtl, true) == 1, "dirty done protected");
+  assert(workspaceGcActionCode(4, false, normalTtl * 3, heavyThresh * 10, true, warm, heavyThresh, heavyTtl, normalTtl, true) == 1, "dirty failed protected");
+
+  // 4. Warm 2h window protects non-archived heavy/LRU terminal tasks.
+  assert(workspaceGcActionCode(3, false, warm - 1, heavyThresh * 10, false, warm, heavyThresh, heavyTtl, normalTtl, true) == 2, "warm window protected");
+  assert(workspaceGcActionCode(3, false, warm, 1024, false, warm, heavyThresh, heavyTtl, normalTtl, false) == 3, "past warm kept within TTL");
+  assert(workspaceGcActionCode(3, false, warm, 1024, false, warm, heavyThresh, heavyTtl, normalTtl, true) == 7, "past warm evicted under LRU cap");
+
+  // 5. Reclaim helper + LRU arithmetic + TTL clamping.
+  assert(!workspaceGcShouldReclaimCode(0) && !workspaceGcShouldReclaimCode(1) && !workspaceGcShouldReclaimCode(2) && !workspaceGcShouldReclaimCode(3), "keep codes");
+  assert(workspaceGcShouldReclaimCode(4) && workspaceGcShouldReclaimCode(5) && workspaceGcShouldReclaimCode(6) && workspaceGcShouldReclaimCode(7), "reclaim codes");
+  assert(lruShouldEvictNext(100, 50) && !lruShouldEvictNext(50, 50) && !lruShouldEvictNext(100, 0), "lru cap trigger");
+  assert(lruRemainingBytesAfterEvict(100, 40) == 60 && lruRemainingBytesAfterEvict(30, 50) == 0, "lru saturating subtract");
+  match effectiveGcTtls(3600000, warm, heavyTtl, normalTtl) {
+    (w, h, n) -> assert(w == 3600000 && h == 3600000 && n == 3600000, "small caller maxAgeMs clamps warm/heavy cleanly"),
+  };
+
+  // 6. Legacy worktree kernel decisions.
+  assert(legacyWorktreeGcActionCode(true, true, true, false, false) == 0, "legacy active protected");
+  assert(legacyWorktreeGcActionCode(false, false, false, false, false) == 1, "legacy non-worktree skipped");
+  assert(legacyWorktreeGcActionCode(false, true, true, true, false) == 2, "legacy dirty protected");
+  assert(legacyWorktreeGcActionCode(false, true, true, false, true) == 3, "legacy unmerged protected");
+  assert(legacyWorktreeGcActionCode(false, true, true, false, false) == 4, "legacy clean merged reclaimed");
+  assert(legacyWorktreeGcActionCode(false, true, false, false, false) == 5, "legacy dangling reclaimed");
+  assert(legacyWorktreeShouldReclaimCode(4) && legacyWorktreeShouldReclaimCode(5) && !legacyWorktreeShouldReclaimCode(2), "legacy reclaim predicate");
+
+  // 7. Pure helper checks.
+  assert(extractCommonGitDirFromWorktreeGitDir("/Users/me/repo/.git/worktrees/wt1") == Some("/Users/me/repo/.git"), "extract common git dir");
+  assert(extractCommonGitDirFromWorktreeGitDir("/Users/me/repo/.git") == None, "no worktrees segment");
+  assert(formatBytesHuman(512) == "512 B", "bytes fmt");
+  assert(formatBytesHuman(2048) == "2 KiB", "kib fmt");
+  assert(formatBytesHuman(104857600) == "100.0 MiB", "mib fmt");
+  printLn("PASS: testKernelDecisionsAndHelpers")
+}
+
+def testTaskFailedTieredTtlWarmAndLruGc(): Void = {
+  let dir = freshDir("ws_gc_tiered_lru");
+  let _ = ensureLayout(dir);
+  let now = 2000000000000;
+  let hour = 3600000;
+  let day = 86400000;
+
+  let makeTaskWs = (id: String, st: TaskStatus, archived: Bool, ageMs: Int, payloadBytes: Int) -> {
+    let ws = match ensureTaskWorkspace(dir, id) { Ok(p) -> p, Err(e) -> panic(e) };
+    if (payloadBytes > 0) {
+      writeSizedFile(pathJoin(ws, "blob.bin"), payloadBytes)
+    };
+    let updated = now - ageMs;
+    let t0 = newJobTask(id, "Task " + id, "body", CliWorker("echo ok"), dir, updated);
+    let t1 = TaskRecord {
+      ..withTaskWorkspace(t0, ws, updated),
+      status: st,
+      archived: archived,
+      updatedAtMs: updated,
+    };
+    let _ = saveTask(dir, t1);
+    ws
+  };
+
+  // Active running task (very old, heavy): MUST be kept.
+  let wsActive = makeTaskWs("t-active", TaskRunning, false, 30 * day, 80000);
+  // Warm done task (30m old, heavy): MUST be kept (inside 2h warm window).
+  let wsWarm = makeTaskWs("t-warm", TaskDone, false, 30 * 60000, 80000);
+  // Failed task (15d old, light): MUST be reclaimed (closes TaskFailed leak!).
+  let wsFailedOld = makeTaskWs("t-failed-old", TaskFailed("boom"), false, 15 * day, 2000);
+  // Heavy failed task (4d old, > heavyThreshold 40 KiB): MUST be reclaimed at 3d heavy TTL!
+  let wsFailedHeavy = makeTaskWs("t-failed-heavy", TaskFailed("oom"), false, 4 * day, 80000);
+  // Light done task (5d old, <= 40 KiB): KEPT under normal TTL (until 14d), oldest LRU candidate.
+  let wsLightOldest = makeTaskWs("t-light-oldest", TaskDone, false, 5 * day, 16000);
+  // Light done task (1d old, <= 40 KiB): KEPT under normal TTL, newer LRU candidate.
+  let wsLightNewer = makeTaskWs("t-light-newer", TaskDone, false, 1 * day, 16000);
+
+  // 1. Dry-run with heavyThreshold=40 KiB, softCap=0 (off): previews failed-old & failed-heavy without deleting anything!
+  let optsDry = WorkspaceGcOptions {
+    dryRun: true,
+    warmWindowMs: 2 * hour,
+    heavyThresholdBytes: 40000,
+    heavyTtlMs: 3 * day,
+    normalTtlMs: 14 * day,
+    softCapBytes: 0,
+    includeLegacyWorktrees: false,
+  };
+  let dryRep = runWorkspaceGc(dir, now, optsDry);
+  assert(dryRep.reclaimableWorkspaceCount == 2, "dry-run finds failed-old + failed-heavy");
+  assert(dryRep.reclaimedWorkspaceCount == 0, "dry-run deletes nothing");
+  assert(isDir(wsFailedOld) && isDir(wsFailedHeavy), "dry-run preserves dirs on disk");
+  let formatted = formatWorkspaceGcReport(dryRep);
+  assert(strContains(formatted, "dry-run"), "formatted report shows dry-run");
+  assert(strContains(formatted, "t-failed-heavy"), "formatted report lists heavy failed task");
+
+  // 2. Live run with tight softCap so LRU evicts `wsLightOldest` (5d) while keeping `wsActive`, `wsWarm`, and `wsLightNewer` (1d).
+  // After active (~80 KiB) + warm (~80 KiB) + lightNewer (~16 KiB) = ~176 KiB, setting cap = 180 KiB forces evicting oldest (lightOldest)
+  // so remaining drops from ~192 KiB -> ~176 KiB <= 180 KiB!
+  let optsLive = WorkspaceGcOptions {
+    ..optsDry,
+    dryRun: false,
+    softCapBytes: 185000,
+  };
+  let liveRep = runWorkspaceGc(dir, now, optsLive);
+  assert(liveRep.reclaimedWorkspaceCount == 3, "reclaims failed-old + failed-heavy + lru light-oldest");
+  assert(isDir(wsActive), "active task workspace preserved");
+  assert(isDir(wsWarm), "warm <2h task workspace preserved");
+  assert(!isDir(wsFailedOld), "expired TaskFailed workspace reclaimed");
+  assert(!isDir(wsFailedHeavy), "heavy 4d TaskFailed workspace reclaimed");
+  assert(!isDir(wsLightOldest), "oldest clean terminal workspace evicted by LRU cap");
+  assert(isDir(wsLightNewer), "newer clean terminal workspace kept once under cap");
+  assert(any(liveRep.workspaces, (e: WorkspaceGcEntry) -> e.taskId == "t-light-oldest" && e.decision == GcReclaimLruCap), "tagged lru-cap");
+  assert(any(liveRep.workspaces, (e: WorkspaceGcEntry) -> e.taskId == "t-failed-heavy" && e.decision == GcReclaimExpiredHeavy), "tagged heavy>3d");
+  assert(any(liveRep.workspaces, (e: WorkspaceGcEntry) -> e.taskId == "t-failed-old" && e.decision == GcReclaimExpiredNormal), "tagged expired");
+
+  let _ = removeDirAll(dir);
+  printLn("PASS: testTaskFailedTieredTtlWarmAndLruGc")
+}
+
+def testEmbeddedWorktreePoliteRemovalDirtyProtectionAndDeleteTask(): Void = {
+  let dir = freshDir("ws_gc_embedded_wt");
+  let _ = ensureLayout(dir);
+  let repoDir = pathJoin(dir, "target-repo");
+  initTempGitRepo(repoDir);
+  let hub = newStandaloneHub();
+  let cfg = loadConfig(dir);
+  let now = 2000000000000;
+  let day = 86400000;
+
+  // Workspace 1: expired clean embedded worktree -> GC must run `worktree remove` + `prune` leaving 0 prunable!
+  let wsClean = match ensureTaskWorkspace(dir, "t-wt-clean") { Ok(p) -> p, Err(e) -> panic(e) };
+  let wtClean = pathJoin(wsClean, "wt");
+  let _ = runGitOk(repoDir, ["worktree", "add", "--detach", wtClean, "HEAD"]);
+  let tClean = TaskRecord {
+    ..withTaskWorkspace(newJobTask("t-wt-clean", "Clean WT", "body", CliWorker("echo ok"), repoDir, now - 20 * day), wsClean, now - 20 * day),
+    status: TaskFailed("err"),
+    updatedAtMs: now - 20 * day,
+  };
+  let _ = saveTask(dir, tClean);
+
+  // Workspace 2: expired DIRTY embedded worktree -> GC must protect it (`GcKeepDirty`)!
+  let wsDirty = match ensureTaskWorkspace(dir, "t-wt-dirty") { Ok(p) -> p, Err(e) -> panic(e) };
+  let wtDirty = pathJoin(wsDirty, "wt");
+  let _ = runGitOk(repoDir, ["worktree", "add", "--detach", wtDirty, "HEAD"]);
+  let _ = writeFile(pathJoin(wtDirty, "README.md"), "uncommitted edit\n");
+  let tDirty = TaskRecord {
+    ..withTaskWorkspace(newJobTask("t-wt-dirty", "Dirty WT", "body", CliWorker("echo ok"), repoDir, now - 20 * day), wsDirty, now - 20 * day),
+    status: TaskDone,
+    archived: true,
+    updatedAtMs: now - 20 * day,
+  };
+  let _ = saveTask(dir, tDirty);
+
+  // Workspace 3: task explicitly deleted via `humanDeleteTask` -> must politely remove worktree + prune!
+  let wsDel = match ensureTaskWorkspace(dir, "t-wt-del") { Ok(p) -> p, Err(e) -> panic(e) };
+  let wtDel = pathJoin(wsDel, "wt");
+  let _ = runGitOk(repoDir, ["worktree", "add", "--detach", wtDel, "HEAD"]);
+  let tDel = TaskRecord {
+    ..withTaskWorkspace(newJobTask("t-wt-del", "Del WT", "body", CliWorker("echo ok"), repoDir, now - 60000), wsDel, now - 60000),
+    status: TaskDone,
+    updatedAtMs: now - 60000,
+  };
+  let _ = saveTask(dir, tDel);
+
+  assert(len(findEmbeddedWorktrees(wsClean)) == 1, "detects embedded worktree");
+  assert(!workspaceHasDirtyGitRepo(wsClean), "clean worktree not dirty");
+  assert(workspaceHasDirtyGitRepo(wsDirty), "dirty worktree detected");
+
+  // Run GC via backwards-compatible `daemon.gcStaleWorkspaces`.
+  let cleaned = gcStaleWorkspaces(dir, now, 14 * day);
+  assert(cleaned == 1, "only clean expired worktree reclaimed");
+  assert(!isDir(wsClean), "clean expired workspace deleted");
+  assert(isDir(wsDirty), "dirty archived/expired workspace protected");
+  assert(isDir(wsDel), "fresh non-archived workspace kept");
+
+  // Explicit `humanDeleteTask` deletes `wsDel` cleanly with zero prunable residue.
+  match humanDeleteTask(cfg, hub, "t-wt-del") {
+    Ok(_) -> (),
+    Err(e) -> panic("humanDeleteTask failed: " + e),
+  };
+  assert(!isDir(wsDel), "deleted task workspace gone");
+
+  // Target repo must have ZERO prunable worktrees (only main repo + wsDirty remain).
+  let wtList = runGitOk(repoDir, ["worktree", "list", "--porcelain"]);
+  assert(!strContains(wtList, "prunable"), "target repo must have zero prunable worktrees: " + wtList);
+  assert(!strContains(wtList, "t-wt-clean"), "cleaned worktree unregistered");
+  assert(!strContains(wtList, "t-wt-del"), "deleted worktree unregistered");
+  assert(strContains(wtList, "t-wt-dirty"), "dirty worktree still intact");
+
+  // Explicit `removeWorkspaceSafe` cleans the dirty one when tearing down test.
+  let _ = removeWorkspaceSafe(wsDirty);
+  let wtListFinal = runGitOk(repoDir, ["worktree", "list", "--porcelain"]);
+  assert(!strContains(wtListFinal, "prunable"), "zero prunable after final removal");
+
+  shutdownHub(hub);
+  let _ = removeDirAll(dir);
+  printLn("PASS: testEmbeddedWorktreePoliteRemovalDirtyProtectionAndDeleteTask")
+}
+
+def testLegacyWorktreesSafeRetirement(): Void = {
+  let dir = freshDir("ws_gc_legacy_wt");
+  let _ = ensureLayout(dir);
+  let repoDir = pathJoin(dir, "repo");
+  initTempGitRepo(repoDir);
+  let legacyRoot = pathJoin(dir, "worktrees");
+  let _ = mkdirAll(legacyRoot);
+  let now = 2000000000000;
+
+  // 1. Clean & merged legacy `loom/clean-merged` worktree -> RECLAIM + `branch -d`.
+  let wtClean = pathJoin(legacyRoot, "clean-merged");
+  let _ = runGitOk(repoDir, ["worktree", "add", "-b", "loom/clean-merged", wtClean, "main"]);
+
+  // 2. Dirty legacy worktree -> PROTECT.
+  let wtDirty = pathJoin(legacyRoot, "dirty-old");
+  let _ = runGitOk(repoDir, ["worktree", "add", "-b", "loom/dirty-old", wtDirty, "main"]);
+  let _ = writeFile(pathJoin(wtDirty, "README.md"), "dirty change\n");
+
+  // 3. Clean but unmerged commit on `loom/unmerged-old` -> PROTECT.
+  let wtUnmerged = pathJoin(legacyRoot, "unmerged-old");
+  let _ = runGitOk(repoDir, ["worktree", "add", "-b", "loom/unmerged-old", wtUnmerged, "main"]);
+  let _ = writeFile(pathJoin(wtUnmerged, "new_work.txt"), "unmerged commit\n");
+  let _ = runGitOk(wtUnmerged, ["add", "new_work.txt"]);
+  let _ = runGitOk(wtUnmerged, ["commit", "-m", "unmerged work"]);
+
+  // 4. Active task referencing `active-wt` -> PROTECT.
+  let wtActive = pathJoin(legacyRoot, "active-wt");
+  let _ = runGitOk(repoDir, ["worktree", "add", "-b", "loom/active-wt", wtActive, "main"]);
+  let tActive = newJobTask("t-uses-legacy", "Active Legacy", "body", CliWorker("echo ok"), wtActive, now);
+  let _ = saveTask(dir, tActive);
+
+  // 5. Dangling `.git` pointer (deleted repo) -> RECLAIM.
+  let wtDangling = pathJoin(legacyRoot, "dangling-wt");
+  let _ = mkdirAll(wtDangling);
+  let _ = writeFileAtomic(pathJoin(wtDangling, ".git"), "gitdir: /nonexistent/deleted-repo/.git/worktrees/dangling-wt\n");
+
+  // 6. Plain non-worktree directory -> SKIP.
+  let plainDir = pathJoin(legacyRoot, "plain-notes");
+  let _ = mkdirAll(plainDir);
+  let _ = writeFile(pathJoin(plainDir, "keep.txt"), "hello");
+
+  // Dry-run first: must find 2 reclaimable (clean-merged + dangling) and touch nothing.
+  let dryRep = runWorkspaceGc(dir, now, WorkspaceGcOptions {
+    ..defaultWorkspaceGcOptions(),
+    dryRun: true,
+    includeLegacyWorktrees: true,
+  });
+  assert(dryRep.reclaimableLegacyCount == 2, "dry-run finds 2 reclaimable legacy worktrees");
+  assert(dryRep.reclaimedLegacyCount == 0, "dry-run deletes 0 legacy worktrees");
+  assert(isDir(wtClean) && isDir(wtDangling), "dry-run preserves legacy dirs");
+
+  // Live run: reclaims clean-merged + dangling, protects dirty/unmerged/active/plain.
+  let liveRep = runWorkspaceGc(dir, now, WorkspaceGcOptions {
+    ..defaultWorkspaceGcOptions(),
+    dryRun: false,
+    includeLegacyWorktrees: true,
+  });
+  assert(liveRep.reclaimedLegacyCount == 2, "live run reclaims 2 legacy worktrees");
+  assert(!isDir(wtClean), "clean merged legacy worktree removed");
+  assert(!isDir(wtDangling), "dangling legacy worktree removed");
+  assert(isDir(wtDirty), "dirty legacy worktree preserved");
+  assert(isDir(wtUnmerged), "unmerged legacy worktree preserved");
+  assert(isDir(wtActive), "active-referenced legacy worktree preserved");
+  assert(isDir(plainDir), "non-worktree dir preserved");
+
+  // Verify `loom/clean-merged` branch was cleanly deleted and repo has 0 prunable entries.
+  let branches = runGitOk(repoDir, ["branch", "--list", "loom/*"]);
+  assert(!strContains(branches, "loom/clean-merged"), "merged loom/* branch deleted via -d");
+  assert(strContains(branches, "loom/unmerged-old"), "unmerged loom/* branch preserved");
+  let wtList = runGitOk(repoDir, ["worktree", "list", "--porcelain"]);
+  assert(!strContains(wtList, "prunable"), "zero prunable legacy worktrees: " + wtList);
+
+  let _ = removeDirAll(dir);
+  printLn("PASS: testLegacyWorktreesSafeRetirement")
+}
+
+def testGitConcurrencyPromptHygiene(): Void = {
+  let dir = freshDir("ws_gc_prompt_hygiene");
+  let _ = ensureLayout(dir);
+  let cfg = loadConfig(dir);
+
+  // Router static system prompt (both CLI and HTTP modes).
+  let rCli = buildRouterStaticSystemPrompt(true);
+  let rHttp = buildRouterStaticSystemPrompt(false);
+  assert(strContains(rCli, "worktree add --detach"), "router CLI prompt recommends git worktree add --detach");
+  assert(strContains(rHttp, ".git/objects"), "router HTTP prompt explains immutable .git/objects");
+  assert(strContains(rCli, "--no-local"), "router prompt bans git clone --no-local");
+  assert(strContains(rCli, "cp -r"), "router prompt bans cp -r repo copying");
+
+  // Worker preamble: ambiguous `create a worktree/directory as needed` must be gone.
+  let wsDir = pathJoin(dir, "workspaces/t-hygiene");
+  let t0 = withTaskWorkspace(
+    newJobTask("t-hygiene", "Hygiene", "do work", CliWorker("agy"), "/tmp/some-repo", 1000),
+    wsDir,
+    1000
+  );
+  let preamble = buildWorkerContextPreambleForRecord(cfg, t0, "do work");
+  assert(!strContains(preamble, "create a worktree/directory as needed"), "ambiguous worktree/directory wording removed");
+  assert(strContains(preamble, "git worktree add --detach"), "worker preamble recommends lightweight detached worktree");
+  assert(strContains(preamble, ".git/objects"), "worker preamble explains immutable .git/objects");
+  assert(strContains(preamble, "--no-local"), "worker preamble forbids git clone --no-local");
+  assert(strContains(preamble, "read-only inspection"), "worker preamble clarifies read-only/non-Git needs no copy");
+
+  let _ = removeDirAll(dir);
+  printLn("PASS: testGitConcurrencyPromptHygiene")
+}
+
+pub def main(): Void = {
+  testKernelDecisionsAndHelpers();
+  testTaskFailedTieredTtlWarmAndLruGc();
+  testEmbeddedWorktreePoliteRemovalDirtyProtectionAndDeleteTask();
+  testLegacyWorktreesSafeRetirement();
+  testGitConcurrencyPromptHygiene()
+}
