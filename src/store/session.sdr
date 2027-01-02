@@ -12,7 +12,7 @@ use std.map.{Map, mapEntries, mapGet, mapInsert, mapLen, mapNew, mapRemove}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strEndsWith, strJoin, strSplitChar, strStartsWith, strTrim}
 use std.vec.{Vec, vecGet, vecLen, vecNew, vecPush, vecSet, vecToList, vecWithCap}
-use sys.fs.{Mmap, fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, mmapByteAt, mmapFindByteSet16, mmapLen, mmapSliceToString, readDir, readFile, withMmap, writeFileAtomic}
+use sys.fs.{Mmap, fileExists, fileMtimeMs, fileSize, isDir, mkdirAll, mmapByteAt, mmapFindByteSet16, mmapLen, mmapSliceToString, readDir, readFile, removeFile, withMmap, writeFileAtomic}
 use sys.time.{monotonicMs}
 use sys.io.{eprintLn}
 use json_sdr.{parse as jsonParse, stringify as jsonStringify}
@@ -24,7 +24,7 @@ use model_aliases.{canonicalModelIdentity}
 use search_bm25.{SearchNeedle, asciiByteEqLower}
 use util.{listFilterMap, strCompare, takeFirstN, toLowerAscii, utf8SafeCut}
 use handover.{estimateEntryTokenUnits, estimateLiveTokens, historySearchRanked, listAppendOne}
-use store.io.{appendFileJsonlLine, ensureLayout, loadJsonValue, objGet, saveJsonPrettyFile, valBool, valField, valInt, valStr, valStrList}
+use store.io.{appendFileJsonlLine, appendFileRaw, ensureLayout, loadJsonValue, objGet, saveJsonPrettyFile, valBool, valField, valInt, valStr, valStrList}
 use vault.redact.{redactActiveSecrets}
 
 // ---------------------------------------------------------------------------
@@ -170,6 +170,11 @@ pub def sessionFilePath(dataDir: String, sessionId: String): String =
 
 pub def sessionMetaPath(dataDir: String, sessionId: String): String =
   pathJoin(pathJoin(dataDir, "sessions"), sessionId + ".meta.json")
+
+/// Append-only sidecar log storing incremental topic tag patches (`add`/`remove`/`remap`)
+/// so tagging messages never rewrites multi-MB `<sessionId>.jsonl` transcripts.
+pub def sessionTopicsPatchPath(dataDir: String, sessionId: String): String =
+  pathJoin(pathJoin(dataDir, "sessions"), sessionId + ".topics.jsonl")
 
 data SessionMetaDisk {
   routerTargetModel: String,
@@ -914,12 +919,16 @@ data CachedSession {
   sessionId: String,
   fileSize: Cell Int,
   mtimeMs: Cell Int,
+  patchFileSize: Cell Int,
+  patchMtimeMs: Cell Int,
+  patchEndsWithNewline: Cell Bool,
   metaSize: Cell Int,
   metaMtimeMs: Cell Int,
   metaModel: Cell String,
   metaTokens: Cell Int,
   metaCallAt: Cell Int,
   entries: Vec TranscriptEntry,
+  seqToIdx: Map Int Int,
   generation: Cell Int,
   compactedThrough: Cell Int,
   lastAssistantTsMs: Cell Int,
@@ -999,6 +1008,9 @@ def buildCachedSessionFromEntries(
   sessionId: String,
   sz: Int,
   mt: Int,
+  patchSz: Int,
+  patchMt: Int,
+  patchEndsNl: Bool,
   metaSz: Int,
   metaMt: Int,
   metaModel: String,
@@ -1010,6 +1022,7 @@ def buildCachedSessionFromEntries(
   nowMono: Int
 ): CachedSession = {
   let v: Vec TranscriptEntry = vecWithCap(len(entriesList) + 16);
+  let seqIdx: Map Int Int = mapNew();
   let gen = cell 1;
   let comp = cell 0;
   let lastAsst = cell 0;
@@ -1017,8 +1030,11 @@ def buildCachedSessionFromEntries(
   let prevSq = cell 0;
   let mono = cell true;
   let hasTc = cell false;
+  let idx = cell 0;
   forEach(entriesList, (e: TranscriptEntry) -> {
     vecPush(v, e);
+    if (e.seq > 0) { mapInsert(seqIdx, e.seq, @idx) };
+    idx <- @idx + 1;
     if (e.generation > @gen) { gen <- e.generation };
     comp <- parseHandoverCompactedThrough(e, @comp);
     if (e.role == RoleAssistant && e.tsMs > @lastAsst) { lastAsst <- e.tsMs };
@@ -1033,12 +1049,16 @@ def buildCachedSessionFromEntries(
     sessionId: sessionId,
     fileSize: cell sz,
     mtimeMs: cell mt,
+    patchFileSize: cell patchSz,
+    patchMtimeMs: cell patchMt,
+    patchEndsWithNewline: cell patchEndsNl,
     metaSize: cell metaSz,
     metaMtimeMs: cell metaMt,
     metaModel: cell metaModel,
     metaTokens: cell metaTokens,
     metaCallAt: cell metaCallAt,
     entries: v,
+    seqToIdx: seqIdx,
     generation: gen,
     compactedThrough: comp,
     lastAssistantTsMs: lastAsst,
@@ -1114,6 +1134,7 @@ def cachedSessionAppendEntryInActor(cs: CachedSession, e: TranscriptEntry, newSz
     }
   };
   vecPush(cs.entries, e);
+  if (e.seq > 0) { mapInsert(cs.seqToIdx, e.seq, n) };
   if (e.generation > @(cs.generation)) { cs.generation <- e.generation };
   let oldComp = @(cs.compactedThrough);
   let newComp = parseHandoverCompactedThrough(e, oldComp);
@@ -1179,7 +1200,133 @@ def parseRawSessionEntries(raw: String): (List TranscriptEntry, Bool) = {
   (listRev(entriesRev), endsNl)
 }
 
+def mergeUniqueTopicIdsLocal(existing: List String, added: List String): (List String, Bool) = {
+  let outRev = cell listRev(existing);
+  let changed = cell false;
+  forEach(added, (raw: String) -> {
+    let tid = strTrim(raw);
+    if (tid != "" && !contains(@outRev, tid)) {
+      outRev <- Cons(tid, @outRev);
+      changed <- true
+    }
+  });
+  (listRev(@outRev), @changed)
+}
+
+def applyTopicRemapToIds(tids: List String, src: String, dst: String): (List String, Bool) = {
+  if (!contains(tids, src)) {
+    (tids, false)
+  } else {
+    let nextRev: Cell (List String) = cell Nil;
+    forEach(tids, (tid: String) -> {
+      let mapped = if (tid == src) dst else tid;
+      if (mapped != "" && !contains(@nextRev, mapped)) {
+        nextRev <- Cons(mapped, @nextRev)
+      }
+    });
+    (listRev(@nextRev), true)
+  }
+}
+
+def applyTopicPatchRawToVec(v: Vec TranscriptEntry, seqToIdx: Map Int Int, patchRaw: String): Bool = {
+  let changed = cell false;
+  for rawLn in strSplitChar(patchRaw, '\n') {
+    let ln = strTrim(rawLn);
+    if (ln != "") {
+      match jsonParse(ln) {
+        Ok(pv) -> {
+          let op = valStr(pv, "op", "");
+          if (op == "add") {
+            let sq = valInt(pv, "seq", 0);
+            let addIds = valStrList(pv, "topic_ids");
+            if (sq > 0) match mapGet(seqToIdx, sq) {
+              Some(idx) -> match vecGet(v, idx) {
+                Some(e) -> {
+                  let (merged, didCh) = mergeUniqueTopicIdsLocal(e.topicIds, addIds);
+                  if (didCh) {
+                    vecSet(v, idx, TranscriptEntry { ..e, topicIds: merged });
+                    changed <- true
+                  }
+                },
+                None -> (),
+              },
+              None -> (),
+            }
+          } else if (op == "remove") {
+            let sq = valInt(pv, "seq", 0);
+            let dropIds = listFilterMap(valStrList(pv, "topic_ids"), (s: String) -> {
+              let t = strTrim(s);
+              if (t != "") Some(t) else None
+            });
+            if (sq > 0) match (dropIds, mapGet(seqToIdx, sq)) {
+              (Cons(_, _), Some(idx)) -> match vecGet(v, idx) {
+                Some(e) -> {
+                  let kept = filter(e.topicIds, (tid: String) -> !contains(dropIds, tid));
+                  if (len(kept) != len(e.topicIds)) {
+                    vecSet(v, idx, TranscriptEntry { ..e, topicIds: kept });
+                    changed <- true
+                  }
+                },
+                None -> (),
+              },
+              _ -> (),
+            }
+          } else if (op == "remap") {
+            let src = strTrim(valStr(pv, "from", ""));
+            let dst = strTrim(valStr(pv, "to", ""));
+            if (src != "" && src != dst) {
+              let n = vecLen(v);
+              for (i = 0) {
+                if (i < n) {
+                  match vecGet(v, i) {
+                    Some(e) -> {
+                      let (mapped, didCh) = applyTopicRemapToIds(e.topicIds, src, dst);
+                      if (didCh) {
+                        vecSet(v, i, TranscriptEntry { ..e, topicIds: mapped });
+                        changed <- true
+                      }
+                    },
+                    None -> (),
+                  };
+                  continue(i + 1)
+                }
+              }
+            }
+          }
+        },
+        Err(_) -> (),
+      }
+    }
+  };
+  @changed
+}
+
+def readPatchSlice(patchPath: String, startOff: Int, totalSz: Int): Result (String, Bool) String =
+  if (totalSz <= 0 || startOff >= totalSz) {
+    Ok(("", true))
+  } else if (startOff <= 0) {
+    match readFile(patchPath) {
+      Ok(raw) -> Ok((raw, strLen(raw) == 0 || strEndsWith(raw, "\n"))),
+      Err(e) -> Err(e),
+    }
+  } else {
+    match withMmap(patchPath, (mm) -> {
+      let mLen = mmapLen(mm);
+      if (startOff >= mLen) {
+        ("", true)
+      } else {
+        let slice = mmapSliceToString(mm, startOff, mLen - startOff);
+        let endsNl = mLen == 0 || mmapByteAt(mm, mLen - 1) == 10;
+        (slice, endsNl)
+      }
+    }) {
+      Ok(pair) -> Ok(pair),
+      Err(e) -> Err(e),
+    }
+  }
+
 /// Ensure the hot session cache contains an up-to-date snapshot of `(dataDir, sessionId)`.
+/// Checks `<sessionId>.jsonl`, `<sessionId>.topics.jsonl` (incremental tail replay!), and `<sessionId>.meta.json`.
 /// Returns `true` if the session file exists and is cached, `false` if absent/empty.
 def ensureSessionCached(dataDir: String, sessionId: String): Bool = {
   let p = sessionFilePath(dataDir, sessionId);
@@ -1192,16 +1339,26 @@ def ensureSessionCached(dataDir: String, sessionId: String): Bool = {
     });
     false
   } else {
+    let pp = sessionTopicsPatchPath(dataDir, sessionId);
+    let (ppSz, ppMt) = statFileStamp(pp);
     let metaP = sessionMetaPath(dataDir, sessionId);
     let (metaSz, metaMt) = statFileStamp(metaP);
     let nowMono = monotonicMs();
-    // 0 = miss, 1 = full hit, 2 = entries hit & meta stale
-    let hitKind = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+    // (hitKind, oldPpSz): 0=full miss/reload, 1=full hit, 2=meta stale, 3=patch tail grew
+    let (hitKind, oldPpSz) = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
       Some(cs) if (@(cs.fileSize) == sz && @(cs.mtimeMs) == mt) -> {
         cs.lastAccessMonoMs <- nowMono;
-        if (@(cs.metaSize) == metaSz && @(cs.metaMtimeMs) == metaMt) 1 else 2
+        let curPpSz = @(cs.patchFileSize);
+        let curPpMt = @(cs.patchMtimeMs);
+        if (curPpSz == ppSz && curPpMt == ppMt) {
+          if (@(cs.metaSize) == metaSz && @(cs.metaMtimeMs) == metaMt) (1, curPpSz) else (2, curPpSz)
+        } else if (ppSz >= 0 && ((curPpSz < 0 && ppSz > 0) || (curPpSz >= 0 && ppSz >= curPpSz))) {
+          (3, curPpSz)
+        } else {
+          (0, curPpSz)
+        }
       },
-      _ -> 0,
+      _ -> (0, -1),
     });
     if (hitKind == 1) {
       true
@@ -1222,20 +1379,75 @@ def ensureSessionCached(dataDir: String, sessionId: String): Bool = {
         None -> (),
       });
       true
+    } else if (hitKind == 3) {
+      let startOff = if (oldPpSz > 0) oldPpSz else 0;
+      match readPatchSlice(pp, startOff, ppSz) {
+        Err(_) -> false,
+        Ok((patchTail, endsNl)) -> {
+          let needMeta = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+            Some(cs) if (@(cs.fileSize) == sz && @(cs.mtimeMs) == mt && @(cs.patchFileSize) == oldPpSz) -> {
+              let didCh = if (patchTail != "") applyTopicPatchRawToVec(cs.entries, cs.seqToIdx, patchTail) else false;
+              cs.patchFileSize <- ppSz;
+              cs.patchMtimeMs <- ppMt;
+              cs.patchEndsWithNewline <- endsNl;
+              if (didCh) {
+                cs.entriesListCache <- None;
+                let nv = @(st.nextVersion) + 1;
+                st.nextVersion <- nv;
+                cs.contentVersion <- nv
+              };
+              cs.lastAccessMonoMs <- nowMono;
+              @(cs.metaSize) != metaSz || @(cs.metaMtimeMs) != metaMt
+            },
+            _ -> false,
+          });
+          if (needMeta) {
+            let (metaModel, metaTokens, metaCallAt) = loadSessionMeta(dataDir, sessionId);
+            let _ = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+              Some(cs) -> {
+                cs.metaSize <- metaSz;
+                cs.metaMtimeMs <- metaMt;
+                cs.metaModel <- metaModel;
+                cs.metaTokens <- metaTokens;
+                cs.metaCallAt <- metaCallAt;
+                let nv = @(st.nextVersion) + 1;
+                st.nextVersion <- nv;
+                cs.contentVersion <- nv
+              },
+              None -> (),
+            });
+            ()
+          };
+          true
+        },
+      }
     } else {
       match readFile(p) {
         Err(_) -> false,
         Ok(raw) -> {
           let (entriesList, endsNl) = parseRawSessionEntries(raw);
+          let (patchRaw, patchEndsNl) = if (ppSz > 0) {
+            match readFile(pp) {
+              Ok(pr) -> (pr, strLen(pr) == 0 || strEndsWith(pr, "\n")),
+              Err(_) -> ("", true),
+            }
+          } else {
+            ("", true)
+          };
           let (metaModel, metaTokens, metaCallAt) = loadSessionMeta(dataDir, sessionId);
           let _ = actorAsk(actor, (st: SessionCacheState) -> {
             evictOldestCachedSessionIfNeeded(st, p);
             let nv = @(st.nextVersion) + 1;
             st.nextVersion <- nv;
             let cs = buildCachedSessionFromEntries(
-              p, sessionId, sz, mt, metaSz, metaMt, metaModel, metaTokens, metaCallAt,
+              p, sessionId, sz, mt, ppSz, ppMt, patchEndsNl,
+              metaSz, metaMt, metaModel, metaTokens, metaCallAt,
               entriesList, endsNl, nv, nowMono
             );
+            if (patchRaw != "") {
+              let didCh = applyTopicPatchRawToVec(cs.entries, cs.seqToIdx, patchRaw);
+              if (didCh) { cs.entriesListCache <- None }
+            };
             mapInsert(st.sessions, p, cs)
           });
           true
@@ -1685,6 +1897,53 @@ pub def querySessionAroundSeq(
   }
 }
 
+/// Reverse-scan the hot session cache's `Vec TranscriptEntry` from newest to oldest,
+/// collecting up to `limit` matching `RoleUser` directory items and exiting immediately
+/// once `limit + 1` matches confirm `hasMore = true` (zero list conversion or full reversal).
+pub def querySessionDirectory(
+  dataDir: String,
+  sessionId: String,
+  beforeSeq: Int,
+  qLower: String,
+  limit: Int,
+  previewFn: (String) -> String
+): (List (Int, Int, String), Bool, Int) = {
+  if (limit <= 0 || !ensureSessionCached(dataDir, sessionId)) {
+    (Nil, false, 0)
+  } else {
+    let hasQuery = strLen(qLower) > 0;
+    let p = sessionFilePath(dataDir, sessionId);
+    let actor = getSessionCacheActor();
+    actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+      None -> (Nil, false, 0),
+      Some(cs) -> {
+        let v = cs.entries;
+        for (i = vecLen(v) - 1, outRev = Nil, cnt = 0, lastSeq = 0) {
+          if (i >= 0) {
+            match vecGet(v, i) {
+              Some(e) if (e.role == RoleUser && e.seq > 0 && (beforeSeq == 0 || e.seq < beforeSeq)) -> {
+                let preview = previewFn(e.content);
+                if (strLen(preview) > 0 && (!hasQuery || strContains(toLowerAscii(preview), qLower))) {
+                  if (cnt < limit) {
+                    continue(i - 1, Cons((e.seq, e.tsMs, preview), outRev), cnt + 1, e.seq)
+                  } else {
+                    (listRev(outRev), true, lastSeq)
+                  }
+                } else {
+                  continue(i - 1, outRev, cnt, lastSeq)
+                }
+              },
+              _ -> continue(i - 1, outRev, cnt, lastSeq),
+            }
+          } else {
+            (listRev(outRev), false, 0)
+          }
+        }
+      },
+    })
+  }
+}
+
 /// Query visible session entries within `[minSeq, maxSeq]` directly from the hot in-memory cache
 /// (zero disk I/O after `querySessionPaged`) so incremental `/api/state` ETag calculation scans
 /// the exact same loaded window of `loom://task/<id>` references as the initial full page load.
@@ -2041,21 +2300,60 @@ pub def appendSessionEntryWithCursor(
   Ok(entry)
 }
 
-def mergeUniqueTopicIds(existing: List String, added: List String): (List String, Bool) = {
-  let outRev = cell listRev(existing);
-  let changed = cell false;
-  forEach(added, (raw: String) -> {
-    let tid = strTrim(raw);
-    if (tid != "" && !contains(@outRev, tid)) {
-      outRev <- Cons(tid, @outRev);
-      changed <- true
-    }
+def mergeUniqueTopicIds(existing: List String, added: List String): (List String, Bool) =
+  mergeUniqueTopicIdsLocal(existing, added)
+
+def appendTopicPatchLines(
+  dataDir: String,
+  sessionId: String,
+  preSz: Int,
+  preMt: Int,
+  prePpSz: Int,
+  prePpMt: Int,
+  prePpEndsNl: Bool,
+  patchLines: List String,
+  applyInCache: (CachedSession) -> Void
+): Result Bool String = {
+  let _ = ensureLayout(dataDir)?;
+  let p = sessionFilePath(dataDir, sessionId);
+  let pp = sessionTopicsPatchPath(dataDir, sessionId);
+  let buf = bytesNew();
+  if (prePpSz > 0 && !prePpEndsNl) {
+    let _ = bytesPushByte(buf, 10);
+    ()
+  };
+  for ln in patchLines {
+    let _ = bytesPushStr(buf, ln);
+    let _ = bytesPushByte(buf, 10);
+    ()
+  };
+  let _ = appendFileRaw(pp, bytesToString(buf))?;
+  let (newPpSz, newPpMt) = statFileStamp(pp);
+  let nowMono = monotonicMs();
+  let actor = getSessionCacheActor();
+  let _ = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+    Some(cs) if (@(cs.fileSize) == preSz && @(cs.mtimeMs) == preMt && @(cs.patchFileSize) == prePpSz && @(cs.patchMtimeMs) == prePpMt) -> {
+      applyInCache(cs);
+      cs.patchFileSize <- newPpSz;
+      cs.patchMtimeMs <- newPpMt;
+      cs.patchEndsWithNewline <- true;
+      let nv = @(st.nextVersion) + 1;
+      st.nextVersion <- nv;
+      cs.contentVersion <- nv;
+      cs.lastAccessMonoMs <- nowMono;
+      cs.entriesListCache <- None
+    },
+    Some(_) -> {
+      let _ = mapRemove(st.sessions, p);
+      ()
+    },
+    None -> (),
   });
-  (listRev(@outRev), @changed)
+  Ok(true)
 }
 
-/// Apply a batched map of `(seq, addTopicIds)` updates to `<sessionId>.jsonl` in a single atomic rewrite
-/// (only rewriting disk when at least one entry actually changes) and updating the hot session cache in-place.
+/// Apply a batched map of `(seq, addTopicIds)` updates via true `O_APPEND` to `<sessionId>.topics.jsonl`
+/// (zero read/rewrite of `<sessionId>.jsonl`) and update the hot session cache in-place.
 /// Caller should hold `spaceSessionLock`.
 pub def batchUpdateSessionEntryTopicIds(
   dataDir: String,
@@ -2074,95 +2372,64 @@ pub def batchUpdateSessionEntryTopicIds(
     },
     _ -> (),
   });
-  if (mapLen(seqMap) == 0) {
+  if (mapLen(seqMap) == 0 || !ensureSessionCached(dataDir, sessionId)) {
     Ok(false)
   } else {
+    let mergedUpdates: List (Int, List String) = vecToList(mapEntries(seqMap));
     let p = sessionFilePath(dataDir, sessionId);
-    if (!fileExists(p)) {
-      Ok(false)
-    } else {
-      let (preSz, preMt) = statFileStamp(p);
-      let raw = readFile(p)?;
-      let outBuf = bytesNew();
-      let changed = cell false;
-      let updatedEntriesRev: Cell (List (Int, List String)) = cell Nil;
-      forEach(strSplitChar(raw, '\n'), (rawLn: String) -> {
-        let ln = strTrim(rawLn);
-        if (ln != "") {
-          let outLine = match jsonParse(ln) {
-            Ok(v) -> match decodeEntry(v) {
-              Some(e) -> match mapGet(seqMap, e.seq) {
-                Some(addIds) -> {
-                  let (merged, didChange) = mergeUniqueTopicIds(e.topicIds, addIds);
-                  if (didChange) {
-                    changed <- true;
-                    updatedEntriesRev <- Cons((e.seq, merged), @updatedEntriesRev);
-                    jsonStringify(encodeEntry(TranscriptEntry { ..e, topicIds: merged }))
-                  } else {
-                    ln
-                  }
-                },
-                None -> ln,
+    let actor = getSessionCacheActor();
+    let plan = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+      None -> None,
+      Some(cs) -> {
+        let patchLinesRev: Cell (List String) = cell Nil;
+        let cacheUpdatesRev: Cell (List (Int, List String)) = cell Nil;
+        for (sq, addIds) in mergedUpdates {
+          match mapGet(cs.seqToIdx, sq) {
+            Some(idx) -> match vecGet(cs.entries, idx) {
+              Some(e) -> {
+                let (merged, didCh) = mergeUniqueTopicIds(e.topicIds, addIds);
+                if (didCh) {
+                  let newOnly = filter(merged, (tid: String) -> !contains(e.topicIds, tid));
+                  let line = jsonStringify(VObj([
+                    ("op", VStr("add")),
+                    ("seq", VInt(sq)),
+                    ("topic_ids", VArr(map(newOnly, VStr))),
+                  ]));
+                  patchLinesRev <- Cons(line, @patchLinesRev);
+                  cacheUpdatesRev <- Cons((idx, merged), @cacheUpdatesRev)
+                }
               },
-              None -> ln,
+              None -> (),
             },
-            Err(_) -> ln,
-          };
-          let _ = bytesPushStr(outBuf, outLine);
-          let _ = bytesPushStr(outBuf, "\n");
-          ()
+            None -> (),
+          }
+        };
+        match @patchLinesRev {
+          Nil -> None,
+          _ -> Some((
+            @(cs.fileSize), @(cs.mtimeMs), @(cs.patchFileSize), @(cs.patchMtimeMs), @(cs.patchEndsWithNewline),
+            listRev(@patchLinesRev), listRev(@cacheUpdatesRev)
+          )),
         }
-      });
-      if (@changed) {
-        let _ = writeFileAtomic(p, bytesToString(outBuf))?;
-        let (newSz, newMt) = statFileStamp(p);
-        let updatedList = listRev(@updatedEntriesRev);
-        let nowMono = monotonicMs();
-        let actor = getSessionCacheActor();
-        let _ = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
-          Some(cs) if (@(cs.fileSize) == preSz && @(cs.mtimeMs) == preMt) -> {
-            let updMap: Map Int (List String) = mapNew();
-            forEach(updatedList, (pair: (Int, List String)) -> match pair {
-              (sq, tids) -> mapInsert(updMap, sq, tids),
-            });
-            let n = vecLen(cs.entries);
-            for (i = 0) {
-              if (i < n) {
-                match vecGet(cs.entries, i) {
-                  Some(e) -> match mapGet(updMap, e.seq) {
-                    Some(newTids) -> vecSet(cs.entries, i, TranscriptEntry { ..e, topicIds: newTids }),
-                    None -> (),
-                  },
-                  None -> (),
-                };
-                continue(i + 1)
-              }
-            };
-            cs.fileSize <- newSz;
-            cs.mtimeMs <- newMt;
-            cs.endsWithNewline <- true;
-            let nv = @(st.nextVersion) + 1;
-            st.nextVersion <- nv;
-            cs.contentVersion <- nv;
-            cs.lastAccessMonoMs <- nowMono;
-            cs.entriesListCache <- None
-          },
-          Some(_) -> {
-            let _ = mapRemove(st.sessions, p);
-            ()
-          },
-          None -> (),
-        });
-        Ok(true)
-      } else {
-        Ok(false)
-      }
+      },
+    });
+    match plan {
+      None -> Ok(false),
+      Some((preSz, preMt, prePpSz, prePpMt, prePpEndsNl, patchLines, cacheUpdates)) ->
+        appendTopicPatchLines(dataDir, sessionId, preSz, preMt, prePpSz, prePpMt, prePpEndsNl, patchLines, (cs: CachedSession) -> {
+          for (idx, newTids) in cacheUpdates {
+            match vecGet(cs.entries, idx) {
+              Some(e) -> vecSet(cs.entries, idx, TranscriptEntry { ..e, topicIds: newTids }),
+              None -> (),
+            }
+          }
+        }),
     }
   }
 }
 
-/// Tag specific transcript sequence numbers in `<sessionId>.jsonl` with additional `topic_ids`
-/// (atomically rewriting only when at least one entry actually changes). Caller should hold `spaceSessionLock`.
+/// Tag specific transcript sequence numbers with additional `topic_ids` via append-only patch log.
+/// Caller should hold `spaceSessionLock`.
 pub def updateSessionEntryTopicIds(
   dataDir: String,
   sessionId: String,
@@ -2171,8 +2438,8 @@ pub def updateSessionEntryTopicIds(
 ): Result Bool String =
   batchUpdateSessionEntryTopicIds(dataDir, sessionId, map(targetSeqs, (sq: Int) -> (sq, addTopicIds)))
 
-/// Remove specific `topic_ids` from the given transcript sequence numbers in `<sessionId>.jsonl`
-/// (atomically rewriting only when at least one entry actually changes). Caller should hold `spaceSessionLock`.
+/// Remove specific `topic_ids` from the given transcript sequence numbers via append-only patch log.
+/// Caller should hold `spaceSessionLock`.
 pub def removeSessionEntryTopicIds(
   dataDir: String,
   sessionId: String,
@@ -2186,52 +2453,67 @@ pub def removeSessionEntryTopicIds(
   match (targetSeqs, cleanDrop) {
     (Nil, _) -> Ok(false),
     (_, Nil) -> Ok(false),
-    _ -> {
+    _ -> if (!ensureSessionCached(dataDir, sessionId)) {
+      Ok(false)
+    } else {
       let p = sessionFilePath(dataDir, sessionId);
-      if (!fileExists(p)) {
-        Ok(false)
-      } else {
-        let targetMap: Map Int Bool = mapNew();
-        forEach(targetSeqs, (sq: Int) -> mapInsert(targetMap, sq, true));
-        let raw = readFile(p)?;
-        let outBuf = bytesNew();
-        let changed = cell false;
-        forEach(strSplitChar(raw, '\n'), (rawLn: String) -> {
-          let ln = strTrim(rawLn);
-          if (ln != "") {
-            let outLine = match jsonParse(ln) {
-              Ok(v) -> match decodeEntry(v) {
-                Some(e) if (match mapGet(targetMap, e.seq) { Some(true) -> true, _ -> false }) -> {
-                  let kept = filter(e.topicIds, (tid: String) -> !contains(cleanDrop, tid));
-                  if (len(kept) != len(e.topicIds)) {
-                    changed <- true;
-                    jsonStringify(encodeEntry(TranscriptEntry { ..e, topicIds: kept }))
-                  } else {
-                    ln
-                  }
+      let actor = getSessionCacheActor();
+      let plan = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+        None -> None,
+        Some(cs) -> {
+          let patchLinesRev: Cell (List String) = cell Nil;
+          let cacheUpdatesRev: Cell (List (Int, List String)) = cell Nil;
+          let seenSeq: Map Int Bool = mapNew();
+          for sq in targetSeqs {
+            if (sq > 0 && mapGet(seenSeq, sq) == None) {
+              mapInsert(seenSeq, sq, true);
+              match mapGet(cs.seqToIdx, sq) {
+                Some(idx) -> match vecGet(cs.entries, idx) {
+                  Some(e) -> {
+                    let kept = filter(e.topicIds, (tid: String) -> !contains(cleanDrop, tid));
+                    if (len(kept) != len(e.topicIds)) {
+                      let dropped = filter(e.topicIds, (tid: String) -> contains(cleanDrop, tid));
+                      let line = jsonStringify(VObj([
+                        ("op", VStr("remove")),
+                        ("seq", VInt(sq)),
+                        ("topic_ids", VArr(map(dropped, VStr))),
+                      ]));
+                      patchLinesRev <- Cons(line, @patchLinesRev);
+                      cacheUpdatesRev <- Cons((idx, kept), @cacheUpdatesRev)
+                    }
+                  },
+                  None -> (),
                 },
-                _ -> ln,
-              },
-              Err(_) -> ln,
-            };
-            let _ = bytesPushStr(outBuf, outLine);
-            let _ = bytesPushStr(outBuf, "\n");
-            ()
+                None -> (),
+              }
+            }
+          };
+          match @patchLinesRev {
+            Nil -> None,
+            _ -> Some((
+              @(cs.fileSize), @(cs.mtimeMs), @(cs.patchFileSize), @(cs.patchMtimeMs), @(cs.patchEndsWithNewline),
+              listRev(@patchLinesRev), listRev(@cacheUpdatesRev)
+            )),
           }
-        });
-        if (@changed) {
-          let _ = writeFileAtomic(p, bytesToString(outBuf))?;
-          invalidateSessionCache(dataDir, sessionId);
-          Ok(true)
-        } else {
-          Ok(false)
-        }
+        },
+      });
+      match plan {
+        None -> Ok(false),
+        Some((preSz, preMt, prePpSz, prePpMt, prePpEndsNl, patchLines, cacheUpdates)) ->
+          appendTopicPatchLines(dataDir, sessionId, preSz, preMt, prePpSz, prePpMt, prePpEndsNl, patchLines, (cs: CachedSession) -> {
+            for (idx, newTids) in cacheUpdates {
+              match vecGet(cs.entries, idx) {
+                Some(e) -> vecSet(cs.entries, idx, TranscriptEntry { ..e, topicIds: newTids }),
+                None -> (),
+              }
+            }
+          }),
       }
     },
   }
 }
 
-/// Remap or remove a topic ID across all entries in `<sessionId>.jsonl` (used by `merge_into` or topic deletion).
+/// Remap or remove a topic ID across all entries via append-only patch log (used by `merge_into` or topic deletion).
 /// When `toTopicId == ""`, removes `fromTopicId`; otherwise replaces it with `toTopicId` (deduplicated).
 pub def remapSessionEntryTopicId(
   dataDir: String,
@@ -2241,49 +2523,101 @@ pub def remapSessionEntryTopicId(
 ): Result Bool String = {
   let src = strTrim(fromTopicId);
   let dst = strTrim(toTopicId);
-  if (src == "" || src == dst) {
+  if (src == "" || src == dst || !ensureSessionCached(dataDir, sessionId)) {
     Ok(false)
   } else {
     let p = sessionFilePath(dataDir, sessionId);
-    if (!fileExists(p)) {
-      Ok(false)
-    } else {
-      let raw = readFile(p)?;
-      let outBuf = bytesNew();
-      let changed = cell false;
-      forEach(strSplitChar(raw, '\n'), (rawLn: String) -> {
-        let ln = strTrim(rawLn);
-        if (ln != "") {
-          let outLine = match jsonParse(ln) {
-            Ok(v) -> match decodeEntry(v) {
-              Some(e) if (contains(e.topicIds, src)) -> {
-                let nextRev: Cell (List String) = cell Nil;
-                forEach(e.topicIds, (tid: String) -> {
-                  let mapped = if (tid == src) dst else tid;
-                  if (mapped != "" && !contains(@nextRev, mapped)) {
-                    nextRev <- Cons(mapped, @nextRev)
-                  }
-                });
-                changed <- true;
-                jsonStringify(encodeEntry(TranscriptEntry { ..e, topicIds: listRev(@nextRev) }))
-              },
-              _ -> ln,
-            },
-            Err(_) -> ln,
-          };
-          let _ = bytesPushStr(outBuf, outLine);
-          let _ = bytesPushStr(outBuf, "\n");
-          ()
+    let actor = getSessionCacheActor();
+    let plan = actorAsk(actor, (st: SessionCacheState) -> match mapGet(st.sessions, p) {
+      None -> None,
+      Some(cs) -> {
+        let hasMatch = for (i = 0, n = vecLen(cs.entries)) {
+          if (i < n) {
+            match vecGet(cs.entries, i) {
+              Some(e) if (contains(e.topicIds, src)) -> true,
+              _ -> continue(i + 1, n),
+            }
+          } else {
+            false
+          }
+        };
+        if (!hasMatch) {
+          None
+        } else {
+          let line = jsonStringify(VObj([
+            ("op", VStr("remap")),
+            ("from", VStr(src)),
+            ("to", VStr(dst)),
+          ]));
+          Some((@(cs.fileSize), @(cs.mtimeMs), @(cs.patchFileSize), @(cs.patchMtimeMs), @(cs.patchEndsWithNewline), line))
         }
-      });
-      if (@changed) {
-        let _ = writeFileAtomic(p, bytesToString(outBuf))?;
-        invalidateSessionCache(dataDir, sessionId);
-        Ok(true)
-      } else {
-        Ok(false)
-      }
+      },
+    });
+    match plan {
+      None -> Ok(false),
+      Some((preSz, preMt, prePpSz, prePpMt, prePpEndsNl, line)) ->
+        appendTopicPatchLines(dataDir, sessionId, preSz, preMt, prePpSz, prePpMt, prePpEndsNl, [line], (cs: CachedSession) -> {
+          let n = vecLen(cs.entries);
+          for (i = 0) {
+            if (i < n) {
+              match vecGet(cs.entries, i) {
+                Some(e) -> {
+                  let (mapped, didCh) = applyTopicRemapToIds(e.topicIds, src, dst);
+                  if (didCh) { vecSet(cs.entries, i, TranscriptEntry { ..e, topicIds: mapped }) }
+                },
+                None -> (),
+              };
+              continue(i + 1)
+            }
+          }
+        }),
     }
+  }
+}
+
+/// Fold any pending `<sessionId>.topics.jsonl` patches back into `<sessionId>.jsonl` atomically
+/// and delete the sidecar file. Optional compaction helper; normal tagging stays pure O(1) append.
+pub def compactSessionTopicPatches(dataDir: String, sessionId: String): Result Bool String = {
+  let p = sessionFilePath(dataDir, sessionId);
+  let pp = sessionTopicsPatchPath(dataDir, sessionId);
+  if (!fileExists(p) || !fileExists(pp)) {
+    Ok(false)
+  } else {
+    let raw = readFile(p)?;
+    let patchRaw = readFile(pp)?;
+    let (entriesList, _) = parseRawSessionEntries(raw);
+    let v: Vec TranscriptEntry = vecWithCap(len(entriesList) + 16);
+    let seqIdx: Map Int Int = mapNew();
+    for (i = 0, cur = entriesList) {
+      match cur {
+        Nil -> (),
+        Cons(e, rest) -> {
+          vecPush(v, e);
+          if (e.seq > 0) { mapInsert(seqIdx, e.seq, i) };
+          continue(i + 1, rest)
+        },
+      }
+    };
+    let _ = applyTopicPatchRawToVec(v, seqIdx, patchRaw);
+    let outBuf = bytesNew();
+    let n = vecLen(v);
+    for (i = 0) {
+      if (i < n) {
+        match vecGet(v, i) {
+          Some(e) -> {
+            let _ = bytesPushStr(outBuf, jsonStringify(encodeEntry(e)));
+            let _ = bytesPushByte(outBuf, 10);
+            ()
+          },
+          None -> (),
+        };
+        continue(i + 1)
+      }
+    };
+    let _ = writeFileAtomic(p, bytesToString(outBuf))?;
+    let _ = removeFile(pp);
+    invalidateSessionCache(dataDir, sessionId);
+    Ok(true)
   }
 }
 
