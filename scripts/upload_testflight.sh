@@ -71,6 +71,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "$OUTPUT_IPA" ]]; then
+  case "$OUTPUT_IPA" in
+    /*) ;;
+    *) OUTPUT_IPA="$(pwd)/$OUTPUT_IPA" ;;
+  esac
+fi
+
 # Resolve real macOS HOME when invoked inside a Loom worker with an overridden HOME.
 SIGN_HOME="$HOME"
 if [[ ! -f "$SIGN_HOME/Library/Keychains/login.keychain-db" ]]; then
@@ -137,7 +144,7 @@ PY
   }
 fi
 
-SIGN_LABEL="$(HOME="$SIGN_HOME" security find-identity -v -p codesigning | grep -F "$SIGN_ID" | head -n 1 | sed 's/^[[:space:]]*//')"
+SIGN_LABEL="$(HOME="$SIGN_HOME" security find-identity -v -p codesigning | grep -F "$SIGN_ID" | head -n 1 | sed 's/^[[:space:]]*//' || true)"
 echo "==> Distribution Identity: ${SIGN_LABEL:-$SIGN_ID}"
 
 # 2. Locate and validate App Store Distribution Provisioning Profile for ${TEAM_ID}.${BUNDLE_ID}
@@ -248,11 +255,16 @@ BUILD_VER="$BUILD_OVERRIDE"
 if [[ -z "$BUILD_VER" ]]; then
   LOCAL_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$IOS_DIR/Info.plist")"
   if [[ -n "$API_KEY_ID" && -n "$API_ISSUER_ID" && -f "$API_KEY_PATH" ]]; then
+    REQUIRE_ASC_BUILD=0
+    if [[ "$DO_VALIDATE" -eq 1 || "$DO_UPLOAD" -eq 1 ]]; then
+      REQUIRE_ASC_BUILD=1
+    fi
     BUILD_VER="$(
-      python3 - "$API_KEY_ID" "$API_ISSUER_ID" "$API_KEY_PATH" "$APP_ID" "$LOCAL_BUILD" <<'PY'
+      python3 - "$API_KEY_ID" "$API_ISSUER_ID" "$API_KEY_PATH" "$APP_ID" "$LOCAL_BUILD" "$REQUIRE_ASC_BUILD" <<'PY'
 import base64, json, subprocess, sys, time, urllib.error, urllib.request
 
-key_id, issuer_id, key_path, app_id, local_build = sys.argv[1:6]
+key_id, issuer_id, key_path, app_id, local_build, require_asc_s = sys.argv[1:7]
+require_asc = require_asc_s == "1"
 try:
     local_num = int(local_build)
 except ValueError:
@@ -270,26 +282,38 @@ def der_to_raw_ecdsa(der):
     s = der[idx + 2 : idx + 2 + s_len]
     return r.lstrip(b"\x00").rjust(32, b"\x00") + s.lstrip(b"\x00").rjust(32, b"\x00")
 
-try:
-    now = int(time.time())
-    hdr = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
-    pld = b64u(json.dumps({"iss": issuer_id, "iat": now, "exp": now + 300, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
-    der_sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=f"{hdr}.{pld}".encode())
-    token = f"{hdr}.{pld}.{b64u(der_to_raw_ecdsa(der_sig))}"
-    req = urllib.request.Request(
-        f"https://api.appstoreconnect.apple.com/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=50",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode())
-    max_remote = 0
-    for item in data.get("data", []):
-        v = item.get("attributes", {}).get("version", "")
-        if v.isdigit():
-            max_remote = max(max_remote, int(v))
-    print(max(local_num, max_remote + 1))
-except Exception:
-    print(local_num)
+last_err = None
+for attempt in range(1, 4):
+    try:
+        now = int(time.time())
+        hdr = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+        pld = b64u(json.dumps({"iss": issuer_id, "iat": now, "exp": now + 300, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+        der_sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=f"{hdr}.{pld}".encode())
+        token = f"{hdr}.{pld}.{b64u(der_to_raw_ecdsa(der_sig))}"
+        req = urllib.request.Request(
+            f"https://api.appstoreconnect.apple.com/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=50",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode())
+        max_remote = 0
+        for item in data.get("data", []):
+            v = item.get("attributes", {}).get("version", "")
+            if v.isdigit():
+                max_remote = max(max_remote, int(v))
+        next_build = max(local_num, max_remote + 1)
+        print(f"==> ASC remote max build for app {app_id}: {max_remote} -> next build: {next_build}", file=sys.stderr)
+        print(next_build)
+        sys.exit(0)
+    except Exception as exc:
+        last_err = exc
+        if attempt < 3:
+            time.sleep(3)
+
+if require_asc:
+    raise SystemExit(f"error: failed to query App Store Connect for latest build number: {last_err}")
+print(f"WARN: ASC build query failed ({last_err}); falling back to local CFBundleVersion={local_num}", file=sys.stderr)
+print(local_num)
 PY
     )"
   else
