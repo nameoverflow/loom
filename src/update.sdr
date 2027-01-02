@@ -1,42 +1,61 @@
-/// `loomd` Release Update Checker, Fail-Closed SHA-256 Verifier, Atomic Self-Updater,
+/// `loomd` Release Update Checker, Fail-Closed SHA-256 & Trust Verifier,
+/// Atomic Self-Updater with `.prev` Dual Auto-Rollback, Local Bundle Hot-Sync,
 /// and `loom update` CLI command (`update`).
 ///
 /// All core decisions (SemVer comparison, platform asset mapping, SHA256SUMS parsing &
-/// fail-closed hash matching, dev-mode / busy / failed-version auto-update gating, and
-/// phase transitions) delegate directly to the formally verified `update_kernel` module.
+/// fail-closed hash matching, download progress math, boot-crash rollback predicate,
+/// five-layer local bundle sync security gate, dev-mode / failed-version auto-update gating,
+/// and phase transitions) delegate directly to the formally verified `update_kernel` module.
 
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
-use std.codec.{Value, VArr, VBool, VInt, VObj, VStr}
-use std.conc.{Chan, MVar, chanSend, mvarNew, mvarPut, mvarTake, spawn}
-use std.control.{any, findMap, foldl, map}
+use std.codec.{Value, VArr, VBool, VInt, VNull, VObj, VStr}
+use std.conc.{AtomicInt, Chan, MVar, atomicLoad, atomicNew, atomicStore, chanSend, mvarNew, mvarPut, mvarRead, mvarTake, spawn}
+use std.control.{any, findMap, foldl, forEach, map}
 use std.list.{listAppend, listRev}
 use std.option.{Option, Some, None}
 use std.path.{pathDirname, pathJoin}
 use std.result.{Result, Ok, Err}
-use std.str.{intToStr, parseInt, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use sys.env.{args, exePath, getEnv, hostArch, hostOs}
-use sys.fs.{chmod, fileExists, mkdirAll, readFile, removeFile, renameFile, writeFileAtomic}
+use sys.fs.{
+  chmod, fileExists, fileSize, isDir, mkdirAll, readDir, readFile, readFileBytes,
+  removeFile, renameFile, writeFileAtomic, writeFileBytes,
+}
 use sys.io.{eprintLn}
-use sys.proc.{Exited, Output, Signaled, cmdOwnGroup, command, runTimeout}
-use sys.time.{monotonicNanos, nowMs, sleepMs}
+use sys.proc.{
+  Child, Exited, Null, Output, Piped, SigKill, SigTerm, Signaled,
+  childSignal, childStderr, childTryWait, childWaitTimeout, cmdOwnGroup, cmdStdio, command,
+  pipeClose, pipeRead, runTimeout, spawn as procSpawn,
+}
+use sys.time.{monotonicMs, monotonicNanos, nowMs, sleepMs}
 use crypto_box.{fileDigest}
 use crypto_sdr.{hexEncode}
-use json_sdr.{parse as jsonParse, stringifyPretty as jsonStringifyPretty}
-use loom_wire.{UpdateStatusDto, loomReleaseVersion, valArr}
+use json_sdr.{parse as jsonParse, stringify as jsonStringify, stringifyPretty as jsonStringifyPretty}
+use loom_wire.{UpdateStatusDto, loomReleaseVersion, valArr, wireFromVal}
 use types.*
 use store.{ensureLayout, listOpenTasks, loadConfig, saveEditableConfig, ConfigPatch, emptyConfigPatch, valBool, valField, valInt, valStr}
 use runtime.{RuntimeHub, bumpHubVersion, detachHubOnDrain, hubDevBusySnapshot}
+use shim.{copyExecutableAtomic}
+use codesign.{verifyCandidateMatchesRunningTrust}
 use dev_supervisor.{execReplaceSelf, readDevReloadStatus}
+use dev_tools.{httpRequestTool}
 use util.{stripSidraThreadEnv, toLowerAscii, utf8SafeCut}
 use update_kernel.{
   AutoUpdateProceed, AutoUpdateSkip, UpdateMachineState, UpdatePhase,
   UpdApplying, UpdAvailable, UpdChecking, UpdDownloading, UpdError, UpdIdle,
-  UpdRestarting, UpdVerifying, formatVersionTag, isNewerVersion, parseSha256SumsForAsset,
-  releaseAssetForTarget, shouldAutoUpdateDaemon, updateMachineApplyDone, updateMachineCheckDone,
+  UpdRestarting, UpdVerifying, computeDownloadPercent, decideServerLocalSyncGate,
+  formatVersionTag, isCanonicalLocalBundleBinPath, isInstalledAppBundlePath,
+  isNewerVersion, isPosixModeNonGroupWorldWritable, isTrustedOwnerUid,
+  parseSha256SumsForAsset, releaseAssetForTarget, shouldAutoUpdateDaemon,
+  shouldRollbackBootCutover, updateMachineApplyDone, updateMachineCheckDone,
   updateMachineDownloadDone, updateMachineInit, updateMachineRequestApply,
-  updateMachineSetAutoEnabled, updateMachineSetDevMode, updateMachineStartCheck,
-  updateMachineVerifyDone, updatePhaseLabel, verifySha256Match,
+  updateMachineRequestLocalSync, updateMachineSetAutoEnabled, updateMachineSetDevMode,
+  updateMachineStartCheck, updateMachineVerifyDone, updatePhaseLabel, verifySha256Match,
+  verifySmokeVersionOutput,
 }
+
+extern "getuid" def c_update_getuid(): Int32
+extern "symlink" def c_update_symlink(target: String, linkPath: String): Int32
 
 // ---------------------------------------------------------------------------
 // Version & Dev-Mode Helpers
@@ -111,8 +130,20 @@ pub def hasActiveRunningTasks(hub: RuntimeHub, dataDir: String): Bool = {
 }
 
 // ---------------------------------------------------------------------------
-// Persisted Update State (`<dataDir>/update_state.json`)
+// Persisted Update State (`<dataDir>/update_state.json`) & Boot Cutover Guard
 // ---------------------------------------------------------------------------
+
+/// Persisted transaction record written before `execv` and cleared once the new `loomd`
+/// successfully binds its HTTP listener. If startup crashes twice before readiness, the
+/// early boot guard restores `prevBin` -> `targetBin` and blocks auto-update loops on `toVersion`.
+pub data PendingCutover {
+  fromVersion: String,
+  toVersion: String,
+  targetBin: String,
+  prevBin: String,
+  startedAtMs: Int,
+  bootAttempts: Int,
+} : Eq
 
 pub data PersistedUpdateState {
   repo: String,
@@ -126,6 +157,9 @@ pub data PersistedUpdateState {
   dismissedVersion: String,
   lastFailedVersion: String,
   lastError: String,
+  pendingCutover: Option PendingCutover,
+  justUpdatedFrom: String,
+  justUpdatedAtMs: Int,
 } : Eq
 
 pub def emptyPersistedUpdateState(): PersistedUpdateState = PersistedUpdateState {
@@ -140,6 +174,9 @@ pub def emptyPersistedUpdateState(): PersistedUpdateState = PersistedUpdateState
   dismissedVersion: "",
   lastFailedVersion: "",
   lastError: "",
+  pendingCutover: None,
+  justUpdatedFrom: "",
+  justUpdatedAtMs: 0,
 }
 
 pub def updateStatePath(dataDir: String): String =
@@ -157,6 +194,39 @@ def decodeAssetsValue(v: Value): List (String, String) = {
     if (nm != "" && u != "") Cons((nm, u), acc) else acc
   });
   listRev(rev)
+}
+
+def encodePendingCutover(pcOpt: Option PendingCutover): Value = match pcOpt {
+  None -> VNull,
+  Some(pc) -> VObj([
+    ("from_version", VStr(pc.fromVersion)),
+    ("to_version", VStr(pc.toVersion)),
+    ("target_bin", VStr(pc.targetBin)),
+    ("prev_bin", VStr(pc.prevBin)),
+    ("started_at_ms", VInt(pc.startedAtMs)),
+    ("boot_attempts", VInt(pc.bootAttempts)),
+  ]),
+}
+
+def decodePendingCutover(v: Value): Option PendingCutover = match valField(v, "pending_cutover") {
+  Some(VObj(fs)) -> {
+    let obj = VObj(fs);
+    let toVer = strTrim(valStr(obj, "to_version", ""));
+    let targetBin = strTrim(valStr(obj, "target_bin", ""));
+    if (toVer == "" || targetBin == "") {
+      None
+    } else {
+      Some(PendingCutover {
+        fromVersion: strTrim(valStr(obj, "from_version", "")),
+        toVersion: toVer,
+        targetBin: targetBin,
+        prevBin: strTrim(valStr(obj, "prev_bin", "")),
+        startedAtMs: valInt(obj, "started_at_ms", 0),
+        bootAttempts: valInt(obj, "boot_attempts", 0),
+      })
+    }
+  },
+  _ -> None,
 }
 
 pub def loadPersistedUpdateState(dataDir: String): PersistedUpdateState = {
@@ -180,6 +250,9 @@ pub def loadPersistedUpdateState(dataDir: String): PersistedUpdateState = {
           dismissedVersion: strTrim(valStr(v, "dismissed_version", "")),
           lastFailedVersion: strTrim(valStr(v, "last_failed_version", "")),
           lastError: valStr(v, "last_error", ""),
+          pendingCutover: decodePendingCutover(v),
+          justUpdatedFrom: strTrim(valStr(v, "just_updated_from", "")),
+          justUpdatedAtMs: valInt(v, "just_updated_at_ms", 0),
         },
       },
     }
@@ -200,12 +273,73 @@ pub def savePersistedUpdateState(dataDir: String, st: PersistedUpdateState): Res
     ("dismissed_version", VStr(st.dismissedVersion)),
     ("last_failed_version", VStr(st.lastFailedVersion)),
     ("last_error", VStr(st.lastError)),
+    ("pending_cutover", encodePendingCutover(st.pendingCutover)),
+    ("just_updated_from", VStr(st.justUpdatedFrom)),
+    ("just_updated_at_ms", VInt(st.justUpdatedAtMs)),
   ])) + "\n";
   writeFileAtomic(updateStatePath(dataDir), payload)
 }
 
+/// Core testable boot crash-loop rollback guard driven by verified `shouldRollbackBootCutover`.
+/// Returns `true` iff a rollback was triggered.
+pub def evaluateBootPendingCutoverWith(
+  dataDir: String,
+  onRestoreAndExec: (String, String) -> Result Void String
+): Bool = {
+  let st = loadPersistedUpdateState(dataDir);
+  match st.pendingCutover {
+    None -> false,
+    Some(pc) -> {
+      let prevExists = pc.prevBin != "" && fileExists(pc.prevBin);
+      if (shouldRollbackBootCutover(true, pc.bootAttempts, prevExists)) {
+        let msg = "Automatic rollback to " + formatVersionTag(pc.fromVersion)
+          + " after repeated startup failure of " + formatVersionTag(pc.toVersion);
+        let rolled = PersistedUpdateState {
+          ..st,
+          pendingCutover: None,
+          lastFailedVersion: pc.toVersion,
+          lastError: msg,
+        };
+        let _ = savePersistedUpdateState(dataDir, rolled);
+        match onRestoreAndExec(pc.prevBin, pc.targetBin) {
+          Ok(()) -> true,
+          Err(e) -> {
+            eprintLn("[update] rollback restore failed: " + e);
+            true
+          },
+        }
+      } else {
+        let nextPc = PendingCutover { ..pc, bootAttempts: pc.bootAttempts + 1 };
+        let _ = savePersistedUpdateState(dataDir, PersistedUpdateState { ..st, pendingCutover: Some(nextPc) });
+        false
+      }
+    },
+  }
+}
+
+/// Early startup guard called before `loom serve` initializes config/server.
+/// Increments `pending_cutover.boot_attempts`; after 2 consecutive startup failures before
+/// HTTP readiness, atomically restores `.prev` back to `target_bin`, records `last_failed_version`,
+/// and re-execs into the healthy previous binary on POSIX.
+pub def handleBootPendingCutoverGuard(dataDir: String, origArgs: List String): Void = {
+  let _ = evaluateBootPendingCutoverWith(dataDir, (prevBin: String, targetBin: String) -> {
+    eprintLn("[update] Detected repeated boot crash during cutover; rolling back " + targetBin + " from " + prevBin);
+    let _ = restorePrevBinaryAtomic(prevBin, targetBin)?;
+    if (hostOs() != "windows") {
+      let execArgs = match origArgs {
+        Cons(_, rest) -> Cons(targetBin, rest),
+        Nil -> [targetBin],
+      };
+      execReplaceSelf(targetBin, execArgs)
+    } else {
+      Ok(())
+    }
+  });
+  ()
+}
+
 // ---------------------------------------------------------------------------
-// GitHub Release API Parsing & Pluggable HTTP Transport
+// GitHub Release API Parsing & Pluggable Streaming HTTP Transport
 // ---------------------------------------------------------------------------
 
 pub data ParsedRelease {
@@ -264,15 +398,15 @@ pub data ReleaseHttpResponse {
   RelHttpNetErr(String),
 } : Eq
 
-/// Pluggable transport record so production uses `curl` while unit tests inject pure mocks.
+/// Pluggable transport record so production uses streaming `curl` while unit tests inject pure mocks.
+/// `downloadFile(url, dstPath, userAgent, onProgress)` calls `onProgress(gotBytes, totalBytes)`.
 pub data ReleaseTransport {
   fetchRelease: (String, String, String) -> ReleaseHttpResponse,
-  downloadFile: (String, String, String) -> Result Void String,
+  downloadFile: (String, String, String, (Int, Int) -> Void) -> Result Void String,
 }
 
 def extractEtagFromHeaders(rawHeaders: String): String = {
   let lines = strSplitChar(rawHeaders, '\n');
-  // In case of redirects, take the LAST ETag header seen.
   foldl(lines, "", (best: String, line: String) -> {
     let t = strTrim(line);
     match strIndexOfByte(t, 58, 0) {
@@ -287,6 +421,40 @@ def extractEtagFromHeaders(rawHeaders: String): String = {
       _ -> best,
     }
   })
+}
+
+/// Extract `Content-Length` from the LAST HTTP `200` response header block in `rawHeaders`
+/// (ignoring earlier `301`/`302` redirect blocks). Returns `0` when unknown.
+pub def extractLast200ContentLength(rawHeaders: String): Int = {
+  let lines = strSplitChar(rawHeaders, '\n');
+  let (_, bestLen) = foldl(lines, (false, 0), (acc: (Bool, Int), line: String) -> {
+    let (in200, best) = acc;
+    let t = strTrim(line);
+    if (t == "") {
+      (false, best)
+    } else if (strStartsWith(toLowerAscii(t), "http/")) {
+      let is200 = strContains(t, " 200");
+      (is200, if (is200) 0 else best)
+    } else if (in200) {
+      match strIndexOfByte(t, 58, 0) {
+        Some(idx) if (idx > 0) -> {
+          let k = toLowerAscii(strTrim(strSlice(t, 0, idx)));
+          if (k == "content-length") {
+            match parseInt(strTrim(strSlice(t, idx + 1, strLen(t)))) {
+              Ok(n) if (n > 0) -> (true, n),
+              _ -> (true, best),
+            }
+          } else {
+            (true, best)
+          }
+        },
+        _ -> (true, best),
+      }
+    } else {
+      (false, best)
+    }
+  });
+  bestLen
 }
 
 def releaseTempBase(dataDir: String, tag: String): String = {
@@ -350,32 +518,132 @@ pub def fetchReleaseViaCurl(dataDir: String, url: String, etag: String, userAgen
   res
 }
 
-/// Download a release artifact directly to `dstPath` via `curl`.
-pub def downloadFileViaCurl(url: String, dstPath: String, userAgent: String): Result Void String = {
+def drainCurlStderr(child: Child, errTail: MVar String, done: AtomicInt): Void = {
+  match childStderr(child) {
+    None -> (),
+    Some(pipe) -> {
+      for () {
+        match pipeRead(pipe, 4096) {
+          Ok(chunk) if (chunk != "") -> {
+            let cur = mvarTake(errTail) + chunk;
+            let n = strLen(cur);
+            mvarPut(errTail, if (n <= 2048) cur else strSlice(cur, n - 2048, n));
+            continue()
+          },
+          _ -> (),
+        }
+      };
+      pipeClose(pipe)
+    },
+  };
+  atomicStore(done, 1)
+}
+
+/// Stream-download a release artifact via `curl`, polling disk bytes every 200ms,
+/// extracting `Content-Length` from the last HTTP 200 response block, and aborting
+/// cleanly if bytes fail to grow for 60 consecutive seconds (stall timeout).
+pub def downloadFileWithProgressViaCurl(
+  dataDir: String,
+  url: String,
+  dstPath: String,
+  userAgent: String,
+  onProgress: (Int, Int) -> Void
+): Result Void String = {
+  let hdrPath = releaseTempBase(dataDir, "dlhdr") + ".hdr";
   let fullArgs = [
-    "-fsSL",
+    "-fL",
+    "-sS",
     "--max-redirs", "5",
     "--connect-timeout", "15",
-    "--max-time", "180",
+    "--max-time", "300",
+    "-D", hdrPath,
     "-H", "User-Agent: " + userAgent,
     "-o", dstPath,
     url,
   ];
-  let cmd = stripSidraThreadEnv(cmdOwnGroup(command("curl", fullArgs), true));
-  match runTimeout(cmd, 190000) {
+  let cmd = stripSidraThreadEnv(cmdStdio(cmdOwnGroup(command("curl", fullArgs), true), Null, Null, Piped));
+  let res = match procSpawn(cmd) {
     Err(e) -> Err("curl download failed to start: " + e),
-    Ok(None) -> Err("download timed out"),
-    Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> Ok(()),
-    Ok(Some(Output { status: Exited(c), stdout: _, stderr })) ->
-      Err("download failed (curl exit=" + intToStr(c) + "): " + strTrim(stderr)),
-    Ok(Some(Output { status: Signaled(sig), stdout: _, stderr: _ })) ->
-      Err("download interrupted by signal " + intToStr(sig)),
-  }
+    Ok(child) -> {
+      let errTail = mvarNew("");
+      let errDone = atomicNew(0);
+      let _ = spawn(() -> drainCurlStderr(child, errTail, errDone));
+      let startMono = monotonicMs();
+      let stallTimeoutMs = 60000;
+      let maxTotalMs = 310000;
+      let outRes = for (lastGot = 0, lastTotal = 0, lastGrowthMono = startMono) {
+        match childTryWait(child) {
+          Err(e) -> Err("curl waitpid failed: " + e),
+          Ok(Some(Exited(0))) -> {
+            let hdrs = match readFile(hdrPath) { Ok(s) -> s, Err(_) -> "" };
+            let total = extractLast200ContentLength(hdrs);
+            let finalGot = match fileSize(dstPath) { Some(sz) -> sz, None -> lastGot };
+            let effTotal = if (total > 0) total else finalGot;
+            onProgress(finalGot, effTotal);
+            Ok(())
+          },
+          Ok(Some(Exited(c))) -> {
+            let until = monotonicMs() + 200;
+            for () {
+              if (atomicLoad(errDone) == 0 && monotonicMs() < until) {
+                sleepMs(5);
+                continue()
+              }
+            };
+            let detail = strTrim(mvarRead(errTail));
+            Err("download failed (curl exit=" + intToStr(c) + ")" + (if (detail != "") ": " + detail else ""))
+          },
+          Ok(Some(Signaled(sig))) ->
+            Err("download interrupted by signal " + intToStr(sig)),
+          Ok(None) -> {
+            let nowM = monotonicMs();
+            let hdrs = match readFile(hdrPath) { Ok(s) -> s, Err(_) -> "" };
+            let total = extractLast200ContentLength(hdrs);
+            let got = match fileSize(dstPath) { Some(sz) -> sz, None -> 0 };
+            if (got != lastGot || total != lastTotal) {
+              onProgress(got, total)
+            };
+            let nextGrowth = if (got > lastGot) nowM else lastGrowthMono;
+            if (nowM - nextGrowth >= stallTimeoutMs) {
+              let _ = childSignal(child, SigTerm);
+              match childWaitTimeout(child, 500) {
+                Ok(Some(_)) -> (),
+                _ -> {
+                  let _ = childSignal(child, SigKill);
+                  let _ = childWaitTimeout(child, 500);
+                  ()
+                },
+              };
+              Err("download stalled (no progress for 60s)")
+            } else if (nowM - startMono >= maxTotalMs) {
+              let _ = childSignal(child, SigTerm);
+              match childWaitTimeout(child, 500) {
+                Ok(Some(_)) -> (),
+                _ -> {
+                  let _ = childSignal(child, SigKill);
+                  let _ = childWaitTimeout(child, 500);
+                  ()
+                },
+              };
+              Err("download timed out")
+            } else {
+              sleepMs(200);
+              continue(got, total, nextGrowth)
+            }
+          },
+        }
+      };
+      outRes
+    },
+  };
+  if (fileExists(hdrPath)) { let _ = removeFile(hdrPath); () };
+  res
 }
 
 pub def defaultReleaseTransport(dataDir: String): ReleaseTransport = ReleaseTransport {
   fetchRelease: (url: String, etag: String, ua: String) -> fetchReleaseViaCurl(dataDir, url, etag, ua),
-  downloadFile: (url: String, dst: String, ua: String) -> downloadFileViaCurl(url, dst, ua),
+  downloadFile: (url: String, dst: String, ua: String, onProgress: (Int, Int) -> Void) ->
+    downloadFileWithProgressViaCurl(dataDir, url, dst, ua, onProgress),
 }
 
 pub def releaseLatestApiUrl(repo: String): String = {
@@ -392,7 +660,7 @@ pub def releaseLatestApiUrl(repo: String): String = {
 }
 
 // ---------------------------------------------------------------------------
-// File Digest & Atomic Executable Replacement
+// File Digest, Security Metadata, Pre-Flight Smoke & Atomic Executable Swap
 // ---------------------------------------------------------------------------
 
 /// Compute lowercase 64-hex SHA-256 digest of a file on disk.
@@ -401,6 +669,30 @@ pub def computeFileSha256Hex(path: String): Result String String =
     Ok(raw) -> Ok(hexEncode(raw)),
     Err(e) -> Err("failed computing SHA-256 of " + path + ": " + e),
   }
+
+/// Resolve canonical symlink-free realpath on POSIX (returns `None` when missing).
+pub def resolveRealPath(path: String): Option String = {
+  let p = strTrim(path);
+  if (p == "") {
+    None
+  } else if (hostOs() == "windows") {
+    if (fileExists(p)) Some(p) else None
+  } else {
+    let tryCmd = (prog: String, argv: List String) ->
+      match runTimeout(stripSidraThreadEnv(cmdOwnGroup(command(prog, argv), true)), 3000) {
+        Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) if (strTrim(stdout) != "") ->
+          Some(strTrim(stdout)),
+        _ -> None,
+      };
+    match tryCmd("/bin/realpath", [p]) {
+      Some(r) -> Some(r),
+      None -> match tryCmd("realpath", [p]) {
+        Some(r) -> Some(r),
+        None -> tryCmd("python3", ["-c", "import os,sys; p=sys.argv[1]; print(os.path.realpath(p)) if os.path.exists(p) else sys.exit(1)", p]),
+      },
+    }
+  }
+}
 
 /// Resolve the real filesystem path of the currently executing `loom` binary.
 pub def resolveCurrentExecutablePath(): Result String String = {
@@ -416,14 +708,134 @@ pub def resolveCurrentExecutablePath(): Result String String = {
   } else if (hostOs() == "windows") {
     Ok(candidate)
   } else {
-    match runTimeout(stripSidraThreadEnv(cmdOwnGroup(command("python3", ["-c", "import os,sys; print(os.path.realpath(sys.argv[1]))", candidate]), true)), 3000) {
-      Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) if (strTrim(stdout) != "") -> Ok(strTrim(stdout)),
-      _ -> Ok(candidate),
+    match resolveRealPath(candidate) {
+      Some(r) -> Ok(r),
+      None -> Ok(candidate),
     }
   }
 }
 
-/// Atomically replace `targetPath` with freshly downloaded `stagedPath` (must be in same directory).
+def parseOctalInt(raw: String): Option Int = {
+  let s = strTrim(raw);
+  let n = strLen(s);
+  if (n == 0 || n > 12) {
+    None
+  } else {
+    for (i = 0, acc = 0, ok = true) {
+      if (!ok) {
+        None
+      } else if (i < n) {
+        let b = strByteAt(s, i) & 255;
+        if (b >= 48 && b <= 55) continue(i + 1, acc * 8 + (b - 48), true)
+        else continue(n, acc, false)
+      } else {
+        Some(acc)
+      }
+    }
+  }
+}
+
+/// Query `(uid, posixMode)` for `path` on POSIX (`None` on failure or Windows).
+def statUidAndMode(path: String): Option (Int, Int) =
+  if (hostOs() == "windows" || !fileExists(path)) {
+    None
+  } else {
+    let cmd = if (hostOs() == "macos") {
+      command("/usr/bin/stat", ["-f", "%u %OLp", path])
+    } else {
+      command("stat", ["-c", "%u %a", path])
+    };
+    match runTimeout(stripSidraThreadEnv(cmdOwnGroup(cmd, true)), 3000) {
+      Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+        let parts = strSplitChar(strTrim(stdout), ' ');
+        match parts {
+          Cons(uidStr, Cons(modeStr, _)) ->
+            match (parseInt(strTrim(uidStr)), parseOctalInt(strTrim(modeStr))) {
+              (Ok(uid), Some(mode)) if (uid >= 0 && mode >= 0) -> Some((uid, mode)),
+              _ -> None,
+            },
+          _ -> None,
+        }
+      },
+      _ -> None,
+    }
+  }
+
+def isSymlinkPath(path: String): Bool =
+  if (hostOs() == "windows") {
+    false
+  } else {
+    match runTimeout(stripSidraThreadEnv(cmdOwnGroup(command("/bin/test", ["-L", path]), true)), 2000) {
+      Ok(Some(Output { status: Exited(0), stdout: _, stderr: _ })) -> true,
+      _ -> false,
+    }
+  }
+
+/// True iff `path` is a symlink pointing into a Sidra source checkout (`sidra.toml` in parent
+/// or grandparent dir, e.g. `~/.local/bin/loom -> ~/code/loom/build/loom`).
+/// Mirror CLI alignment strictly skips dev source symlinks so local development is never disturbed.
+pub def isDevSourceSymlink(path: String): Bool =
+  if (!isSymlinkPath(path)) {
+    false
+  } else {
+    match resolveRealPath(path) {
+      None -> false,
+      Some(realP) -> {
+        let d1 = pathDirname(realP);
+        let d2 = pathDirname(d1);
+        fileExists(pathJoin(d1, "sidra.toml")) || fileExists(pathJoin(d2, "sidra.toml"))
+      },
+    }
+  }
+
+/// Check that `realPath` is owned by the current UID or `root` (`0`) via verified `isTrustedOwnerUid`.
+def checkCandidateUidTrusted(realPath: String): Bool =
+  if (hostOs() == "windows") {
+    true
+  } else {
+    match statUidAndMode(realPath) {
+      Some((uid, _)) -> {
+        let curUid = i32ToInt(c_update_getuid());
+        if (curUid >= 0) isTrustedOwnerUid(uid, curUid) else false
+      },
+      None -> false,
+    }
+  }
+
+/// Check that `realPath` and its parent directory are NOT group- or world-writable (`(mode & 0o022) == 0`).
+def checkCandidatePathModeSafeForAuto(realPath: String): Bool =
+  if (hostOs() == "windows") {
+    true
+  } else {
+    let dirPath = pathDirname(realPath);
+    match (statUidAndMode(realPath), statUidAndMode(dirPath)) {
+      (Some((_, fMode)), Some((_, dMode))) ->
+        isPosixModeNonGroupWorldWritable(fMode) && isPosixModeNonGroupWorldWritable(dMode),
+      _ -> false,
+    }
+  }
+
+/// Execute pre-flight smoke self-test `<binPath> --version` and verify stdout matches `expectedVersion`.
+pub def runBinaryVersionSmokeCheck(binPath: String, expectedVersion: String): Result Void String = {
+  let cmd = stripSidraThreadEnv(cmdOwnGroup(command(binPath, ["--version"]), true));
+  match runTimeout(cmd, 5000) {
+    Err(e) -> Err("pre-flight smoke check failed to start: " + e),
+    Ok(None) -> Err("pre-flight smoke check timed out after 5s"),
+    Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) ->
+      if (verifySmokeVersionOutput(stdout, expectedVersion)) {
+        Ok(())
+      } else {
+        Err("pre-flight smoke check version mismatch: expected " + formatVersionTag(expectedVersion)
+          + ", got `" + strTrim(stdout) + "`")
+      },
+    Ok(Some(Output { status: Exited(c), stdout: _, stderr })) ->
+      Err("pre-flight smoke check exited with code " + intToStr(c) + ": " + strTrim(stderr)),
+    Ok(Some(Output { status: Signaled(sig), stdout: _, stderr: _ })) ->
+      Err("pre-flight smoke check killed by signal " + intToStr(sig)),
+  }
+}
+
+/// Atomically replace `targetPath` with freshly staged `stagedPath` (must be in same directory).
 /// - Unix (macOS / Linux): `chmod 0755` on `stagedPath` then atomic `renameFile(stagedPath, targetPath)`
 ///   (macOS arm64 safe: replaces directory entry with a new inode without touching mapped code pages).
 /// - Windows: moves live executable to `<targetPath>.old`, then renames `stagedPath` into `targetPath`
@@ -466,6 +878,179 @@ pub def replaceExecutableAtomic(stagedPath: String, targetPath: String): Result 
     }
   }
 
+/// Atomically restore `.prev` backup over `targetPath` using a fresh inode (macOS arm64 safe).
+pub def restorePrevBinaryAtomic(prevPath: String, targetPath: String): Result Void String = {
+  if (!fileExists(prevPath)) {
+    Err("rollback backup not found: " + prevPath)
+  } else {
+    let raw = readFileBytes(prevPath)?;
+    let binDir = pathDirname(targetPath);
+    let _ = mkdirAll(binDir);
+    let tmp = pathJoin(binDir, ".loom.rollback-" + intToStr(monotonicNanos()) + ".new");
+    match writeFileBytes(tmp, raw) {
+      Err(e) -> {
+        let _ = removeFile(tmp);
+        Err(e)
+      },
+      Ok(()) -> match replaceExecutableAtomic(tmp, targetPath) {
+        Ok(()) -> Ok(()),
+        Err(e) -> {
+          let _ = removeFile(tmp);
+          Err(e)
+        },
+      },
+    }
+  }
+}
+
+def mirrorBundledMacFrameworks(srcBundleBin: String, targetBinPath: String): Void =
+  if (hostOs() == "macos") {
+    let p2 = pathDirname(pathDirname(srcBundleBin));
+    let p3 = pathDirname(p2);
+    let fw2 = if (strLen(p2) > 0) pathJoin(p2, "Frameworks") else "";
+    let fw3 = if (strLen(p3) > 0) pathJoin(p3, "Frameworks") else "";
+    let srcFw = if (strLen(fw3) > 0 && isDir(fw3)) fw3 else fw2;
+    if (strLen(srcFw) > 0 && isDir(srcFw)) {
+      let dstRoot = pathDirname(pathDirname(targetBinPath));
+      let dstFw = pathJoin(dstRoot, "Frameworks");
+      let _ = mkdirAll(dstFw);
+      match readDir(srcFw) {
+        Ok(entries) -> forEach(entries, (name: String) -> {
+          if (strEndsWith(name, ".dylib")) {
+            let _ = copyExecutableAtomic(pathJoin(srcFw, name), pathJoin(dstFw, name));
+            ()
+          }
+        }),
+        Err(_) -> (),
+      }
+    }
+  }
+
+/// Best-effort mirror alignment across `[~/.loom/bin/loom, ~/.local/bin/loom]`:
+/// - Never touches symlinks pointing into a Sidra source checkout (`isDevSourceSymlink`).
+/// - Atomically mirrors the new binary onto an existing regular sibling executable.
+/// - Creates `~/.local/bin/loom -> ~/.loom/bin/loom` symlink when `~/.local/bin` is in `$PATH`
+///   and absent, so desktop-only users get `loom` in terminal automatically.
+pub def syncMirrorCliPaths(primaryBinPath: String, sourceBundlePathOpt: Option String): Void = {
+  match sourceBundlePathOpt {
+    Some(srcBundle) -> mirrorBundledMacFrameworks(srcBundle, primaryBinPath),
+    None -> (),
+  };
+  if (hostOs() != "windows") {
+    match getEnv("HOME") {
+      Some(rawHome) if (strTrim(rawHome) != "") -> {
+        let home = strTrim(rawHome);
+        let loomBin = pathJoin(home, ".loom/bin/loom");
+        let localBin = pathJoin(home, ".local/bin/loom");
+        let primaryReal = match resolveRealPath(primaryBinPath) { Some(r) -> r, None -> primaryBinPath };
+        let pathEnv = match getEnv("PATH") { Some(p) -> p, None -> "" };
+        forEach([loomBin, localBin], (cand: String) -> {
+          let candReal = match resolveRealPath(cand) { Some(r) -> r, None -> cand };
+          if (cand != primaryBinPath && candReal != primaryReal && !isDevSourceSymlink(cand)) {
+            if (fileExists(cand) && !isSymlinkPath(cand) && !isDir(cand)) {
+              let _ = copyExecutableAtomic(primaryBinPath, cand);
+              ()
+            } else if (!fileExists(cand) && !isSymlinkPath(cand) && primaryBinPath == loomBin && cand == localBin) {
+              let localDir = pathDirname(localBin);
+              if (strContains(pathEnv, localDir)) {
+                let _ = mkdirAll(localDir);
+                let _ = c_update_symlink(primaryBinPath, localBin);
+                ()
+              }
+            }
+          }
+        })
+      },
+      _ -> (),
+    }
+  }
+}
+
+/// Unified atomic stage -> trust check -> pre-flight smoke check -> `.prev` backup -> atomic swap
+/// -> mirror CLI alignment pipeline shared by GitHub self-update and `Loom.app` local sync.
+///
+/// Guarantees:
+/// 1. Writes raw bytes to a brand-new same-directory `.new` inode (never modifies live binaries
+///    in place, never re-signs ad-hoc, naturally preserves notarized Apple signatures and strips
+///    `com.apple.quarantine`).
+/// 2. Enforces macOS `TeamIdentifier` + `dev.loomd.cli` anti-downgrade trust check when the running
+///    daemon carries a real Apple Team ID.
+/// 3. Runs `<stagedBin> --version` smoke check against `expectedVersion` before touching `targetBinPath`.
+/// 4. Creates a zero-gap independent-inode `<targetBinPath>.prev` backup before atomic `rename`.
+/// Returns `Ok(prevBinPath)` on success and cleans up staged temps on every error path.
+pub def stageVerifyAndSwapExecutable(
+  srcPath: String,
+  targetBinPath: String,
+  expectedVersion: String,
+  runningExeForTrustCheck: String,
+  sourceBundleForDylibs: Option String,
+  syncMirrors: Bool
+): Result String String = {
+  let binDir = pathDirname(targetBinPath);
+  let _ = mkdirAll(binDir)?;
+  let raw = readFileBytes(srcPath)?;
+  let stagedBin = pathJoin(binDir, ".loom.stage-" + intToStr(monotonicNanos()) + ".new");
+  let cleanupStaged = () -> {
+    if (fileExists(stagedBin)) {
+      let _ = removeFile(stagedBin);
+      ()
+    }
+  };
+  match writeFileBytes(stagedBin, raw) {
+    Err(e) -> {
+      cleanupStaged();
+      Err("failed staging executable: " + e)
+    },
+    Ok(()) -> {
+      let chmodRes = if (hostOs() != "windows") chmod(stagedBin, 0o755) else Ok(());
+      match chmodRes {
+        Err(e) -> {
+          cleanupStaged();
+          Err("failed setting staged executable mode: " + e)
+        },
+        Ok(()) -> match verifyCandidateMatchesRunningTrust(runningExeForTrustCheck, stagedBin) {
+          Err(e) -> {
+            cleanupStaged();
+            Err(e)
+          },
+          Ok(()) -> match runBinaryVersionSmokeCheck(stagedBin, expectedVersion) {
+            Err(e) -> {
+              cleanupStaged();
+              Err(e)
+            },
+            Ok(()) -> {
+              let prevBin = targetBinPath + ".prev";
+              let backupRes = if (fileExists(targetBinPath)) {
+                copyExecutableAtomic(targetBinPath, prevBin)
+              } else {
+                Ok(())
+              };
+              match backupRes {
+                Err(e) -> {
+                  cleanupStaged();
+                  Err("failed backing up previous binary to .prev: " + e)
+                },
+                Ok(()) -> match replaceExecutableAtomic(stagedBin, targetBinPath) {
+                  Err(e) -> {
+                    cleanupStaged();
+                    Err(e)
+                  },
+                  Ok(()) -> {
+                    if (syncMirrors) {
+                      syncMirrorCliPaths(targetBinPath, sourceBundleForDylibs)
+                    };
+                    Ok(prevBin)
+                  },
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
 /// Best-effort cleanup of leftover `.old` Windows executable on startup.
 pub def cleanupWindowsOldBinary(): Void =
   if (hostOs() == "windows") {
@@ -490,6 +1075,9 @@ data UpdateRuntime {
   persisted: PersistedUpdateState,
   inFlight: Bool,
   lastError: String,
+  downloadBytes: Int,
+  downloadTotalBytes: Int,
+  downloadPercent: Int,
 }
 
 pub data UpdateService {
@@ -524,6 +1112,9 @@ pub def newUpdateServiceWithTarget(
       persisted: persisted,
       inFlight: false,
       lastError: persisted.lastError,
+      downloadBytes: 0,
+      downloadTotalBytes: 0,
+      downloadPercent: -1,
     }),
     pendingExecPath: mvarNew(None),
   }
@@ -538,6 +1129,43 @@ pub def markUpdateDevMode(svc: UpdateService, isDevMode: Bool): Void = {
   mvarPut(svc.stateLock, UpdateRuntime { ..cur, machine: nextM })
 }
 
+pub def isUpdateDevMode(svc: UpdateService): Bool = {
+  let cur = mvarTake(svc.stateLock);
+  let d = cur.machine.isDevMode;
+  mvarPut(svc.stateLock, cur);
+  d
+}
+
+/// Called once `startServer` successfully binds its HTTP port: clears `pending_cutover` and
+/// records `just_updated_from` / `just_updated_at_ms` for the 10-minute post-cutover banner.
+pub def settlePendingCutoverOnReady(svc: UpdateService, tsNowMs: Int): Void = {
+  let cur = mvarTake(svc.stateLock);
+  match cur.persisted.pendingCutover {
+    None -> mvarPut(svc.stateLock, cur),
+    Some(pc) -> {
+      let upgraded = isNewerVersion(pc.fromVersion, svc.currentVersion);
+      let nextPersisted = PersistedUpdateState {
+        ..cur.persisted,
+        pendingCutover: None,
+        lastFailedVersion: if (upgraded) "" else cur.persisted.lastFailedVersion,
+        lastError: if (upgraded) "" else cur.persisted.lastError,
+        justUpdatedFrom: if (upgraded) pc.fromVersion else cur.persisted.justUpdatedFrom,
+        justUpdatedAtMs: if (upgraded) tsNowMs else cur.persisted.justUpdatedAtMs,
+      };
+      let _ = savePersistedUpdateState(svc.dataDir, nextPersisted);
+      let hasNewer = isNewerVersion(svc.currentVersion, nextPersisted.latestVersion);
+      let failedBefore = nextPersisted.lastFailedVersion != "" && nextPersisted.lastFailedVersion == nextPersisted.latestVersion;
+      let nextM = updateMachineCheckDone(cur.machine, hasNewer, failedBefore);
+      mvarPut(svc.stateLock, UpdateRuntime {
+        ..cur,
+        machine: nextM,
+        persisted: nextPersisted,
+        lastError: nextPersisted.lastError,
+      })
+    },
+  }
+}
+
 pub def recordPendingExecRestart(svc: UpdateService, binPath: String): Void = {
   let _ = mvarTake(svc.pendingExecPath);
   mvarPut(svc.pendingExecPath, Some(binPath))
@@ -549,9 +1177,18 @@ pub def consumePendingExecRestart(svc: UpdateService): Option String = {
   v
 }
 
+def justUpdatedBannerWindowMs(): Int = 600000
+
 def buildStatusDtoLocked(svc: UpdateService, cfg: LoomConfig, rt: UpdateRuntime): UpdateStatusDto = {
   let (supported, unsupReason) = autoUpdateSupportInfo(rt.machine.isDevMode, svc.hostOsName, svc.hostArchName);
   let newer = isNewerVersion(svc.currentVersion, rt.persisted.latestVersion);
+  let now = nowMs();
+  let showJustUpdated =
+    rt.persisted.justUpdatedFrom != ""
+    && rt.persisted.justUpdatedAtMs > 0
+    && now >= rt.persisted.justUpdatedAtMs
+    && (now - rt.persisted.justUpdatedAtMs) <= justUpdatedBannerWindowMs()
+    && isNewerVersion(rt.persisted.justUpdatedFrom, svc.currentVersion);
   UpdateStatusDto {
     daemon_version: svc.currentVersion,
     latest_version: rt.persisted.latestVersion,
@@ -570,6 +1207,12 @@ def buildStatusDtoLocked(svc: UpdateService, cfg: LoomConfig, rt: UpdateRuntime)
     last_checked_at_ms: rt.persisted.lastCheckedAtMs,
     dismissed_version: rt.persisted.dismissedVersion,
     pending_apply: false,
+    is_dev_mode: rt.machine.isDevMode,
+    download_bytes: rt.downloadBytes,
+    download_total_bytes: rt.downloadTotalBytes,
+    download_percent: rt.downloadPercent,
+    just_updated_from: if (showJustUpdated) rt.persisted.justUpdatedFrom else "",
+    just_updated_at_ms: if (showJustUpdated) rt.persisted.justUpdatedAtMs else 0,
   }
 }
 
@@ -583,7 +1226,7 @@ pub def getUpdateStatus(svc: UpdateService, cfg: LoomConfig): UpdateStatusDto = 
 }
 
 /// Update `check_updates` / `auto_update_daemon` / `check_interval_hours` in `loom.toml`
-/// and synchronize in-memory `UpdateService` state.
+/// and synchronize in-memory `UpdateService` state (`release_repo` is intentionally immutable over HTTP).
 pub def updateReleaseConfig(
   svc: UpdateService,
   checkUpdatesOpt: Option Bool,
@@ -621,9 +1264,6 @@ pub def dismissUpdateVersion(svc: UpdateService, cfg: LoomConfig, version: Strin
 }
 
 /// Perform one Release check using `transport`.
-/// - When `silent == true` (background periodic check), network / 403 / rate-limit errors degrade
-///   quietly without overwriting cached release metadata or flooding errors.
-/// - When `silent == false` (manual `POST /api/update/check` or CLI), errors are recorded in `last_error`.
 pub def checkForUpdatesWith(
   svc: UpdateService,
   cfg: LoomConfig,
@@ -675,6 +1315,7 @@ pub def checkForUpdatesWith(
           let prevFailed = cur1.persisted.lastFailedVersion;
           let keepFailed = if (prevFailed == newTag) prevFailed else "";
           let p = PersistedUpdateState {
+            ..cur1.persisted,
             repo: cfg.releaseRepo,
             etag: if (etag != "") etag else cur1.persisted.etag,
             latestVersion: newTag,
@@ -683,7 +1324,6 @@ pub def checkForUpdatesWith(
             publishedAt: rel.publishedAt,
             assets: rel.assets,
             lastCheckedAtMs: tsNowMs,
-            dismissedVersion: cur1.persisted.dismissedVersion,
             lastFailedVersion: keepFailed,
             lastError: "",
           };
@@ -765,7 +1405,7 @@ pub def checkForUpdates(svc: UpdateService, cfg: LoomConfig, tsNowMs: Int, silen
   checkForUpdatesWith(svc, cfg, tsNowMs, silent, defaultReleaseTransport(svc.dataDir))
 
 // ---------------------------------------------------------------------------
-// Fail-Closed Download, SHA-256 Verify, Atomic Replace & Restart
+// Fail-Closed Download, SHA-256 Verify, Stage/Smoke/Swap & Local Bundle Sync
 // ---------------------------------------------------------------------------
 
 def lookupAssetUrl(assets: List (String, String), targetName: String): Option String =
@@ -793,13 +1433,39 @@ def setApplyErrorLocked(
     persisted: p,
     inFlight: false,
     lastError: errMsg,
+    downloadBytes: 0,
+    downloadTotalBytes: 0,
+    downloadPercent: -1,
   }
 }
 
-/// Core synchronous fail-closed download -> SHA-256 verify -> atomic binary replace pipeline.
+def updateDownloadProgress(
+  svc: UpdateService,
+  lastBumpedPct: AtomicInt,
+  gotBytes: Int,
+  totalBytes: Int,
+  onPhaseChange: () -> Void
+): Void = {
+  let pct = computeDownloadPercent(gotBytes, totalBytes);
+  let cur = mvarTake(svc.stateLock);
+  mvarPut(svc.stateLock, UpdateRuntime {
+    ..cur,
+    downloadBytes: if (gotBytes >= 0) gotBytes else 0,
+    downloadTotalBytes: if (totalBytes >= 0) totalBytes else 0,
+    downloadPercent: pct,
+  });
+  let prevBumped = atomicLoad(lastBumpedPct);
+  let shouldBump =
+    (pct >= 0 && (prevBumped < 0 || pct == 100 || (pct - prevBumped) >= 2))
+    || (pct < 0 && prevBumped == -2 && gotBytes > 0);
+  if (shouldBump) {
+    atomicStore(lastBumpedPct, if (pct >= 0) pct else -1);
+    onPhaseChange()
+  }
+}
+
+/// Core synchronous fail-closed download -> SHA-256 verify -> stage/trust/smoke/swap pipeline.
 /// Assumes `svc` is already in `UpdDownloading` with `inFlight == true`.
-/// Never blocks on running tasks: relies on `loom dev`'s non-destructive `detachHubOnDrain`
-/// hot-swap restart so running `loom-shim` Workers keep executing continuously.
 def runDownloadVerifyApplySync(
   svc: UpdateService,
   cfg: LoomConfig,
@@ -807,6 +1473,8 @@ def runDownloadVerifyApplySync(
   binUrl: String,
   sumsUrl: String,
   targetBinPath: String,
+  runningExePath: String,
+  syncMirrors: Bool,
   targetVersion: String,
   onPhaseChange: () -> Void,
   onRestart: String -> Void,
@@ -818,15 +1486,18 @@ def runDownloadVerifyApplySync(
   let tmpBin = pathJoin(binDir, ".loom-update-bin-" + stamp + ".tmp");
   let tmpSums = pathJoin(binDir, ".loom-update-sums-" + stamp + ".tmp");
   let ua = "loomd/" + svc.currentVersion;
+  let lastBumpedPct = atomicNew(-2);
 
   let cleanupTemps = () -> {
     if (fileExists(tmpBin)) { let _ = removeFile(tmpBin); () };
     if (fileExists(tmpSums)) { let _ = removeFile(tmpSums); () }
   };
 
-  let dlRes = match (transport.downloadFile)(sumsUrl, tmpSums, ua) {
+  let dlRes = match (transport.downloadFile)(sumsUrl, tmpSums, ua, (_: Int, _: Int) -> ()) {
     Err(e) -> Err("failed downloading SHA256SUMS: " + e),
-    Ok(()) -> match (transport.downloadFile)(binUrl, tmpBin, ua) {
+    Ok(()) -> match (transport.downloadFile)(binUrl, tmpBin, ua, (got: Int, total: Int) ->
+      updateDownloadProgress(svc, lastBumpedPct, got, total, onPhaseChange)
+    ) {
       Err(e) -> Err("failed downloading " + assetName + ": " + e),
       Ok(()) -> Ok(()),
     },
@@ -886,7 +1557,16 @@ def runDownloadVerifyApplySync(
               mvarPut(svc.stateLock, UpdateRuntime { ..curA, machine: mAfterVerify });
               onPhaseChange();
               if (fileExists(tmpSums)) { let _ = removeFile(tmpSums); () };
-              match replaceExecutableAtomic(tmpBin, targetBinPath) {
+              let swapRes = stageVerifyAndSwapExecutable(
+                tmpBin,
+                targetBinPath,
+                targetVersion,
+                runningExePath,
+                None,
+                syncMirrors,
+              );
+              if (fileExists(tmpBin)) { let _ = removeFile(tmpBin); () };
+              match swapRes {
                 Err(repErr) -> {
                   cleanupTemps();
                   let curR = mvarTake(svc.stateLock);
@@ -896,13 +1576,22 @@ def runDownloadVerifyApplySync(
                   onPhaseChange();
                   Err(repErr)
                 },
-                Ok(()) -> {
+                Ok(prevBinPath) -> {
                   let curOk = mvarTake(svc.stateLock);
                   let mRestart = updateMachineApplyDone(curOk.machine, true);
+                  let pc = PendingCutover {
+                    fromVersion: svc.currentVersion,
+                    toVersion: targetVersion,
+                    targetBin: targetBinPath,
+                    prevBin: prevBinPath,
+                    startedAtMs: nowMs(),
+                    bootAttempts: 0,
+                  };
                   let pClean = PersistedUpdateState {
                     ..curOk.persisted,
                     lastFailedVersion: "",
                     lastError: "",
+                    pendingCutover: Some(pc),
                   };
                   let _ = savePersistedUpdateState(svc.dataDir, pClean);
                   let nextRt = UpdateRuntime {
@@ -935,12 +1624,6 @@ def runDownloadVerifyApplySync(
 }
 
 /// Request applying the latest cached release to `loomd` via zero-downtime hot-swap.
-/// - Respects `!isDevMode`, asset availability, `SHA256SUMS` presence, and failed-version backoff.
-/// - Never blocks on running tasks: detaches live `loom-shim` runners non-destructively so
-///   the updated `loomd` re-attaches seamlessly on boot.
-/// - When `asyncRun == true` (HTTP API / background scheduler), returns immediately once in
-///   `downloading` and runs download/verify/apply/hot-swap on a background thread.
-/// - When `asyncRun == false` (CLI & synchronous unit tests), completes synchronously.
 pub def requestApplyDaemonUpdateWith(
   svc: UpdateService,
   cfg: LoomConfig,
@@ -983,9 +1666,12 @@ pub def requestApplyDaemonUpdateWith(
               Err("release " + latest + " is missing SHA256SUMS (fail-closed abort)")
             },
             (Some(binUrl), Some(sumsUrl)) -> {
-              let targetBinRes = match targetBinPathOpt {
-                Some(p) -> Ok(p),
-                None -> resolveCurrentExecutablePath(),
+              let (targetBinRes, runningExePath, syncMirrors) = match targetBinPathOpt {
+                Some(p) -> (Ok(p), "", false),
+                None -> match resolveCurrentExecutablePath() {
+                  Ok(p) -> (Ok(p), p, true),
+                  Err(e) -> (Err(e), "", false),
+                },
               };
               match targetBinRes {
                 Err(e) -> {
@@ -1001,6 +1687,9 @@ pub def requestApplyDaemonUpdateWith(
                         machine: nextM,
                         inFlight: true,
                         lastError: "",
+                        downloadBytes: 0,
+                        downloadTotalBytes: 0,
+                        downloadPercent: -1,
                       };
                       let dto = buildStatusDtoLocked(svc, cfg, nextRt);
                       mvarPut(svc.stateLock, nextRt);
@@ -1008,16 +1697,16 @@ pub def requestApplyDaemonUpdateWith(
                       if (asyncRun) {
                         let _ = spawn(() -> {
                           let _ = runDownloadVerifyApplySync(
-                            svc, cfg, assetName, binUrl, sumsUrl, targetBinPath, latest,
-                            onPhaseChange, onRestart, transport,
+                            svc, cfg, assetName, binUrl, sumsUrl, targetBinPath, runningExePath,
+                            syncMirrors, latest, onPhaseChange, onRestart, transport,
                           );
                           ()
                         });
                         Ok(dto)
                       } else {
                         runDownloadVerifyApplySync(
-                          svc, cfg, assetName, binUrl, sumsUrl, targetBinPath, latest,
-                          onPhaseChange, onRestart, transport,
+                          svc, cfg, assetName, binUrl, sumsUrl, targetBinPath, runningExePath,
+                          syncMirrors, latest, onPhaseChange, onRestart, transport,
                         )
                       }
                     },
@@ -1026,6 +1715,171 @@ pub def requestApplyDaemonUpdateWith(
                       Err("update cannot be applied in current state")
                     },
                   }
+                },
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Loopback-only local bundle hot-sync (`POST /api/update/sync-local`):
+/// Zero-network ~80ms upgrade of the running `loomd` from a co-located newer `Loom.app` bundle,
+/// enforced by five defense-in-depth security gates wired through verified `decideServerLocalSyncGate`.
+pub def requestApplyLocalBundleSyncWith(
+  svc: UpdateService,
+  cfg: LoomConfig,
+  bundleBinPathRaw: String,
+  expectedVersionRaw: String,
+  autoTriggered: Bool,
+  targetBinPathOpt: Option String,
+  runningExeOverrideOpt: Option String,
+  onPhaseChange: () -> Void,
+  onRestart: String -> Void
+): Result UpdateStatusDto String = {
+  let bundlePath = strTrim(bundleBinPathRaw);
+  let expectedVer = strTrim(expectedVersionRaw);
+  let cur0 = mvarTake(svc.stateLock);
+  let mSynced = updateMachineSetAutoEnabled(cur0.machine, cfg.autoUpdateDaemon);
+  if (mSynced.isDevMode) {
+    mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+    Err("local bundle sync is disabled in loom dev mode")
+  } else if (cur0.inFlight) {
+    let dto = buildStatusDtoLocked(svc, cfg, UpdateRuntime { ..cur0, machine: mSynced });
+    mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+    Ok(dto)
+  } else if (bundlePath == "" || expectedVer == "") {
+    mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+    Err("bundle_bin_path and expected_version are required")
+  } else {
+    let realPathOpt = resolveRealPath(bundlePath);
+    match realPathOpt {
+      None -> {
+        mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+        Err("bundle binary not found: " + bundlePath)
+      },
+      Some(realCandPath) -> {
+        let pathValid = isCanonicalLocalBundleBinPath(realCandPath) && !isDir(realCandPath);
+        let pathSafeForAuto =
+          isInstalledAppBundlePath(realCandPath) && checkCandidatePathModeSafeForAuto(realCandPath);
+        let uidTrusted = checkCandidateUidTrusted(realCandPath);
+        let hasNewer = isNewerVersion(svc.currentVersion, expectedVer);
+        let (targetBinRes, runningExePath, syncMirrors) = match targetBinPathOpt {
+          Some(p) -> (
+            Ok(p),
+            match runningExeOverrideOpt { Some(r) -> r, None -> "" },
+            false,
+          ),
+          None -> match resolveCurrentExecutablePath() {
+            Ok(p) -> (
+              Ok(p),
+              match runningExeOverrideOpt { Some(r) -> r, None -> p },
+              true,
+            ),
+            Err(e) -> (Err(e), "", false),
+          },
+        };
+        let codesignOk = match verifyCandidateMatchesRunningTrust(runningExePath, realCandPath) {
+          Ok(()) -> true,
+          Err(_) -> false,
+        };
+        let smokePreOk = match runBinaryVersionSmokeCheck(realCandPath, expectedVer) {
+          Ok(()) -> true,
+          Err(_) -> false,
+        };
+        let gateOk = decideServerLocalSyncGate(
+          mSynced.isDevMode,
+          pathValid,
+          pathSafeForAuto,
+          autoTriggered,
+          uidTrusted,
+          codesignOk,
+          hasNewer,
+          smokePreOk,
+        );
+        if (!gateOk) {
+          mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+          if (!pathValid) Err("bundle_bin_path is not a canonical Loom app bundle binary")
+          else if (autoTriggered && !pathSafeForAuto) Err("auto local sync requires an installed app bundle in a non-writable directory (drag Loom.app into /Applications first)")
+          else if (!uidTrusted) Err("bundle binary owner UID is not trusted")
+          else if (!hasNewer) Err("running loomd (" + formatVersionTag(svc.currentVersion) + ") is already up to date with " + formatVersionTag(expectedVer))
+          else if (!codesignOk) Err("bundle binary failed macOS TeamIdentifier codesign verification")
+          else Err("bundle binary failed --version smoke verification for " + formatVersionTag(expectedVer))
+        } else {
+          match targetBinRes {
+            Err(e) -> {
+              mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+              Err(e)
+            },
+            Ok(targetBinPath) -> {
+              let mVerifying = updateMachineRequestLocalSync(mSynced, hasNewer);
+              let mApplying = updateMachineVerifyDone(mVerifying, true);
+              match mApplying.phase {
+                UpdApplying -> {
+                  mvarPut(svc.stateLock, UpdateRuntime {
+                    ..cur0,
+                    machine: mApplying,
+                    inFlight: true,
+                    lastError: "",
+                    downloadBytes: 0,
+                    downloadTotalBytes: 0,
+                    downloadPercent: 100,
+                  });
+                  onPhaseChange();
+                  match stageVerifyAndSwapExecutable(
+                    realCandPath,
+                    targetBinPath,
+                    expectedVer,
+                    runningExePath,
+                    Some(realCandPath),
+                    syncMirrors,
+                  ) {
+                    Err(repErr) -> {
+                      let curR = mvarTake(svc.stateLock);
+                      let nextM = updateMachineApplyDone(curR.machine, false);
+                      let nextRt = setApplyErrorLocked(svc, curR, nextM, expectedVer, repErr);
+                      mvarPut(svc.stateLock, nextRt);
+                      onPhaseChange();
+                      Err(repErr)
+                    },
+                    Ok(prevBinPath) -> {
+                      let curOk = mvarTake(svc.stateLock);
+                      let mRestart = updateMachineApplyDone(curOk.machine, true);
+                      let pc = PendingCutover {
+                        fromVersion: svc.currentVersion,
+                        toVersion: expectedVer,
+                        targetBin: targetBinPath,
+                        prevBin: prevBinPath,
+                        startedAtMs: nowMs(),
+                        bootAttempts: 0,
+                      };
+                      let pClean = PersistedUpdateState {
+                        ..curOk.persisted,
+                        lastFailedVersion: "",
+                        lastError: "",
+                        pendingCutover: Some(pc),
+                      };
+                      let _ = savePersistedUpdateState(svc.dataDir, pClean);
+                      let nextRt = UpdateRuntime {
+                        ..curOk,
+                        machine: mRestart,
+                        persisted: pClean,
+                        inFlight: false,
+                        lastError: "",
+                      };
+                      let dto = buildStatusDtoLocked(svc, cfg, nextRt);
+                      mvarPut(svc.stateLock, nextRt);
+                      onPhaseChange();
+                      onRestart(targetBinPath);
+                      Ok(dto)
+                    },
+                  }
+                },
+                _ -> {
+                  mvarPut(svc.stateLock, UpdateRuntime { ..cur0, machine: mSynced });
+                  Err("local bundle sync blocked by update state machine")
                 },
               }
             },
@@ -1055,8 +1909,8 @@ pub def waitBriefNonShimFlush(hub: RuntimeHub, maxWaitMs: Int): Void = {
 /// Perform the non-destructive drain handoff (exact parity with `handleDevDrain` in `loom dev`):
 /// 1. Briefly lets any single non-shim turn/handover flush (0ms when only `loom-shim` agents run).
 /// 2. Calls `detachHubOnDrain(hub)` BEFORE signaling `drainCh` so `isHubDraining(hub)` is `true`
-///    and every running `loom-shim` Worker/Router is detached without `SigTerm`, ready for
-///    `reattachShimRunnersOnStartup` when the updated `loomd` boots.
+///    and every running `loom-shim` Worker/Router/BgJob is detached without `SigTerm`, ready for
+///    seamless re-attachment when the updated `loomd` boots.
 pub def executeNonDestructiveUpdateDrain(
   svc: UpdateService,
   hub: RuntimeHub,
@@ -1077,7 +1931,6 @@ pub def executeNonDestructiveUpdateDrain(
 }
 
 /// Trigger a non-destructive hot-swap drain + restart after an update binary has been atomically swapped in.
-/// Identical to `loom dev`'s `handleDevDrain`: detaches running `loom-shim` runners without killing them.
 pub def triggerGracefulUpdateRestart(
   svc: UpdateService,
   hub: RuntimeHub,
@@ -1136,22 +1989,48 @@ pub def tickUpdateAutoApplyWith(
 }
 
 /// Complete self-restart after `startWebServerWithOptions` finishes draining and closes listening sockets.
+/// On ALL POSIX platforms (including `launchd` and `systemd`), performs same-PID in-place `execv`
+/// (`<150ms` cutover, zero 10s `ThrottleInterval` penalty). If `execv` fails, immediately rolls back
+/// `.prev` -> `binPath`, records `last_failed_version`, and re-execs the previous healthy binary.
 pub def finishPendingUpdateRestartIfRequested(svc: UpdateService): Void =
   match consumePendingExecRestart(svc) {
     None -> (),
     Some(binPath) -> {
-      if (isManagedByServiceSupervisor()) {
-        printLn("[update] Replaced binary at " + binPath + "; exiting cleanly for service manager restart.")
-      } else if (hostOs() != "windows") {
+      if (hostOs() != "windows") {
         let origArgs = args();
         let execArgs = match origArgs {
           Cons(_, rest) -> Cons(binPath, rest),
           Nil -> [binPath],
         };
-        printLn("[update] Re-executing updated loomd binary: " + binPath);
+        printLn("[update] Re-executing updated loomd binary in-place (same PID): " + binPath);
         match execReplaceSelf(binPath, execArgs) {
           Ok(()) -> (),
-          Err(e) -> eprintLn("[update] execv restart failed: " + e),
+          Err(e) -> {
+            eprintLn("[update] execv restart failed: " + e + "; attempting immediate .prev rollback...");
+            let prevBin = binPath + ".prev";
+            if (fileExists(prevBin)) {
+              let st = loadPersistedUpdateState(svc.dataDir);
+              let failedVer = match st.pendingCutover {
+                Some(pc) -> pc.toVersion,
+                None -> st.latestVersion,
+              };
+              match restorePrevBinaryAtomic(prevBin, binPath) {
+                Ok(()) -> {
+                  let _ = savePersistedUpdateState(svc.dataDir, PersistedUpdateState {
+                    ..st,
+                    pendingCutover: None,
+                    lastFailedVersion: failedVer,
+                    lastError: "execv failed (" + e + "); rolled back to previous binary",
+                  });
+                  match execReplaceSelf(binPath, execArgs) {
+                    Ok(()) -> (),
+                    Err(e2) -> eprintLn("[update] rollback execv also failed: " + e2),
+                  }
+                },
+                Err(re) -> eprintLn("[update] failed restoring .prev rollback backup: " + re),
+              }
+            }
+          },
         }
       } else {
         printLn("[update] Replaced binary at " + binPath + "; restart loom to run the new version.")
@@ -1160,64 +2039,283 @@ pub def finishPendingUpdateRestartIfRequested(svc: UpdateService): Void =
   }
 
 // ---------------------------------------------------------------------------
-// CLI Subcommand: `loom update [--check]`
+// CLI Subcommand: `loom update [--check] [--from-app <bundleBinPath>]`
 // ---------------------------------------------------------------------------
 
+def cliLoopbackOrigin(): String = {
+  let port = match getEnv("PORT") {
+    Some(p) -> match parseInt(strTrim(p)) {
+      Ok(n) if (n > 0 && n <= 65535) -> n,
+      _ -> 7420,
+    },
+    None -> 7420,
+  };
+  "http://127.0.0.1:" + intToStr(port)
+}
+
+def cliAuthHeaders(cfg: LoomConfig): List (String, String) = {
+  let base = [("Content-Type", "application/json")];
+  let tok = strTrim(cfg.authToken);
+  if (tok != "") Cons(("Authorization", "Bearer " + tok), base) else base
+}
+
+/// Probe whether a live `loomd` is listening on local loopback; returns `Some((origin, daemonVer, devMode))`.
+def probeRunningLocalDaemon(origin: String): Option (String, String, Bool) =
+  match httpRequestTool("GET", origin + "/api/health", Nil, "", 1500) {
+    Ok(raw) -> match jsonParse(raw) {
+      Ok(v) if (valBool(v, "ok", false)) ->
+        Some((origin, strTrim(valStr(v, "daemonVersion", "")), valBool(v, "devMode", false))),
+      _ -> None,
+    },
+    Err(_) -> None,
+  }
+
+def pollLiveDaemonHotCutover(
+  origin: String,
+  hdrs: List (String, String),
+  targetVersion: String
+): Result String String = {
+  let deadline = monotonicMs() + 240000;
+  for (lastLine = "") {
+    if (monotonicMs() >= deadline) {
+      Err("timed out waiting for running loomd to complete hot-swap to " + formatVersionTag(targetVersion))
+    } else {
+      match probeRunningLocalDaemon(origin) {
+        Some((_, curVer, _)) if (curVer != "" && !isNewerVersion(curVer, targetVersion)) ->
+          Ok(curVer),
+        _ -> {
+          let nextLine = match httpRequestTool("GET", origin + "/api/update/status", hdrs, "", 3000) {
+            Ok(raw) -> match jsonParse(raw) {
+              Ok(v) -> {
+                let decoded: Result UpdateStatusDto std.codec.DecodeErr = wireFromVal(v);
+                match decoded {
+                  Ok(dto) -> {
+                    if (dto.status == "error") {
+                      "ERR:" + (if (dto.last_error != "") dto.last_error else "daemon update failed")
+                    } else if (dto.status == "downloading" && dto.download_percent >= 0) {
+                      let msg = "Downloading... " + intToStr(dto.download_percent) + "%";
+                      if (msg != lastLine) printLn(msg);
+                      msg
+                    } else if (dto.status != "" && dto.status != lastLine) {
+                      printLn("Status: " + dto.status + "...");
+                      dto.status
+                    } else {
+                      lastLine
+                    }
+                  },
+                  Err(_) -> lastLine,
+                }
+              },
+              Err(_) -> lastLine,
+            },
+            Err(_) -> lastLine,
+          };
+          if (strStartsWith(nextLine, "ERR:")) {
+            Err(strSlice(nextLine, 4, strLen(nextLine)))
+          } else {
+            sleepMs(400);
+            continue(nextLine)
+          }
+        },
+      }
+    }
+  }
+}
+
+def extractVersionFromBinary(binPath: String): Result String String =
+  match runTimeout(stripSidraThreadEnv(cmdOwnGroup(command(binPath, ["--version"]), true)), 5000) {
+    Ok(Some(Output { status: Exited(0), stdout, stderr: _ })) -> {
+      let t = strTrim(stdout);
+      if (strStartsWith(t, "loom ")) Ok(strTrim(strSlice(t, 5, strLen(t))))
+      else Err("unexpected --version output from " + binPath + ": " + t)
+    },
+    Ok(Some(Output { status: _, stdout: _, stderr })) ->
+      Err("failed probing version of " + binPath + ": " + strTrim(stderr)),
+    Ok(None) -> Err("timed out probing version of " + binPath),
+    Err(e) -> Err("failed spawning " + binPath + ": " + e),
+  }
+
 pub def runUpdateCliCommand(cfg: LoomConfig, uArgs: List String): Int = {
-  let (checkOnly, showHelp) = for (cur = uArgs, chk = false, hlp = false) {
+  let (checkOnly, showHelp, fromAppOpt) = for (cur = uArgs, chk = false, hlp = false, fromApp: Option String = None) {
     match cur {
-      Nil -> (chk, hlp),
-      Cons("--check", rest) -> continue(rest, true, hlp),
-      Cons("-c", rest) -> continue(rest, true, hlp),
-      Cons("--help", rest) -> continue(rest, chk, true),
-      Cons("-h", rest) -> continue(rest, chk, true),
-      Cons(_, rest) -> continue(rest, chk, hlp),
+      Nil -> (chk, hlp, fromApp),
+      Cons("--check", rest) -> continue(rest, true, hlp, fromApp),
+      Cons("-c", rest) -> continue(rest, true, hlp, fromApp),
+      Cons("--from-app", Cons(p, rest)) -> continue(rest, chk, hlp, Some(strTrim(p))),
+      Cons("--help", rest) -> continue(rest, chk, true, fromApp),
+      Cons("-h", rest) -> continue(rest, chk, true, fromApp),
+      Cons(_, rest) -> continue(rest, chk, hlp, fromApp),
     }
   };
   if (showHelp) {
-    printLn("Usage: loom update [--check]");
-    printLn("  --check    Check GitHub Releases for a newer version without installing");
+    printLn("Usage: loom update [--check] [--from-app <Loom.app/Contents/MacOS/loomd>]");
+    printLn("  --check              Check GitHub Releases for a newer version without installing");
+    printLn("  --from-app <path>    Zero-network hot-sync running loomd from a local Loom.app bundle");
     0
   } else {
-    let isDev = detectDaemonDevMode(cfg.dataDir, false);
-    let svc = newUpdateService(cfg.dataDir, isDev);
-    printLn("Checking " + cfg.releaseRepo + " for updates (current: " + formatVersionTag(svc.currentVersion) + ")...");
-    let status = checkForUpdates(svc, cfg, nowMs(), false);
-    if (status.last_error != "") {
-      eprintLn("Update check failed: " + status.last_error);
-      1
-    } else if (!status.daemon_update_available) {
-      let latestDisp = if (status.latest_version != "") formatVersionTag(status.latest_version) else formatVersionTag(status.daemon_version);
-      printLn("Loom is up to date (" + formatVersionTag(status.daemon_version) + ", latest: " + latestDisp + ").");
-      0
-    } else {
-      printLn("New release available: " + formatVersionTag(status.latest_version));
-      if (status.release_url != "") {
-        printLn("Release URL: " + status.release_url)
-      };
-      if (checkOnly) {
-        0
-      } else if (!status.auto_update_supported) {
-        eprintLn("Cannot apply update: " + status.auto_update_unsupported_reason);
-        1
-      } else {
-        printLn("Downloading and verifying SHA-256 checksum...");
-        match requestApplyDaemonUpdateWith(
-          svc, cfg, true, false, None,
-          () -> (),
-          (binPath: String) -> printLn("Updated loom binary atomically at " + binPath + "."),
-          defaultReleaseTransport(cfg.dataDir),
-        ) {
-          Ok(_) -> {
-            printLn("Successfully updated to " + formatVersionTag(status.latest_version) + ". Restart `loom serve` if running.");
-            0
-          },
-          Err(e) -> {
-            eprintLn("Update failed: " + e);
+    let origin = cliLoopbackOrigin();
+    let hdrs = cliAuthHeaders(cfg);
+    match fromAppOpt {
+      Some(bundleBin) -> match extractVersionFromBinary(bundleBin) {
+        Err(e) -> {
+          eprintLn("Update failed: " + e);
+          1
+        },
+        Ok(expectedVer) -> match probeRunningLocalDaemon(origin) {
+          Some((_, _, true)) -> {
+            eprintLn("Cannot apply update: running loomd is in loom dev mode.");
             1
           },
+          Some((_, _, false)) -> {
+            printLn("Syncing running loomd at " + origin + " from " + bundleBin + " (" + formatVersionTag(expectedVer) + ")...");
+            let body = jsonStringify(VObj([
+              ("bundle_bin_path", VStr(bundleBin)),
+              ("expected_version", VStr(expectedVer)),
+              ("auto_triggered", VBool(false)),
+            ]));
+            match httpRequestTool("POST", origin + "/api/update/sync-local", hdrs, body, 15000) {
+              Err(e) -> {
+                eprintLn("Local sync request failed: " + e);
+                1
+              },
+              Ok(_) -> match pollLiveDaemonHotCutover(origin, hdrs, expectedVer) {
+                Ok(newVer) -> {
+                  printLn("Hot-swapped running loomd to " + formatVersionTag(newVer) + " (zero downtime).");
+                  0
+                },
+                Err(e) -> {
+                  eprintLn("Update failed: " + e);
+                  1
+                },
+              },
+            }
+          },
+          None -> match resolveCurrentExecutablePath() {
+            Err(e) -> {
+              eprintLn("Update failed: " + e);
+              1
+            },
+            Ok(targetBin) -> match stageVerifyAndSwapExecutable(bundleBin, targetBin, expectedVer, targetBin, Some(bundleBin), true) {
+              Ok(_) -> {
+                printLn("Updated loom binary atomically at " + targetBin + " to " + formatVersionTag(expectedVer) + ".");
+                0
+              },
+              Err(e) -> {
+                eprintLn("Update failed: " + e);
+                1
+              },
+            },
+          },
+        },
+      },
+      None -> {
+        // When a local `loomd` daemon is running, drive it directly so the update swaps its exact
+        // executable, aligns mirror CLI paths, and executes a zero-downtime same-PID `execv` cutover.
+        let liveDaemonOpt = if (checkOnly) None else probeRunningLocalDaemon(origin);
+        match liveDaemonOpt {
+          Some((_, _, true)) -> {
+            eprintLn("Cannot apply update: running loomd is in loom dev mode.");
+            1
+          },
+          Some((_, curVer, false)) -> {
+            printLn("Detected running loomd at " + origin + (if (curVer != "") " (" + formatVersionTag(curVer) + ")" else "") + "; checking for updates...");
+            match httpRequestTool("POST", origin + "/api/update/check", hdrs, "{}", 25000) {
+              Err(e) -> {
+                eprintLn("Update check via running loomd failed: " + e);
+                1
+              },
+              Ok(raw) -> match jsonParse(raw) {
+                Err(e) -> {
+                  eprintLn("Invalid response from loomd: " + e);
+                  1
+                },
+                Ok(v) -> {
+                  let decoded: Result UpdateStatusDto std.codec.DecodeErr = wireFromVal(v);
+                  match decoded {
+                    Err(e) -> {
+                      eprintLn("Invalid update status payload: " + e.message);
+                      1
+                    },
+                    Ok(status) -> {
+                      if (status.last_error != "") {
+                        eprintLn("Update check failed: " + status.last_error);
+                        1
+                      } else if (!status.daemon_update_available) {
+                        let latestDisp = if (status.latest_version != "") formatVersionTag(status.latest_version) else formatVersionTag(status.daemon_version);
+                        printLn("Loom is up to date (" + formatVersionTag(status.daemon_version) + ", latest: " + latestDisp + ").");
+                        0
+                      } else if (!status.auto_update_supported) {
+                        eprintLn("Cannot apply update: " + status.auto_update_unsupported_reason);
+                        1
+                      } else {
+                        printLn("Triggering zero-downtime hot-swap to " + formatVersionTag(status.latest_version) + "...");
+                        match httpRequestTool("POST", origin + "/api/update/apply", hdrs, "{}", 15000) {
+                          Err(e) -> {
+                            eprintLn("Failed to start hot-swap update: " + e);
+                            1
+                          },
+                          Ok(_) -> match pollLiveDaemonHotCutover(origin, hdrs, status.latest_version) {
+                            Ok(newVer) -> {
+                              printLn("Hot-swapped running loomd to " + formatVersionTag(newVer) + " (zero downtime).");
+                              0
+                            },
+                            Err(e) -> {
+                              eprintLn("Update failed: " + e);
+                              1
+                            },
+                          },
+                        }
+                      }
+                    },
+                  }
+                },
+              },
+            }
+          },
+          None -> {
+            let isDev = detectDaemonDevMode(cfg.dataDir, false);
+            let svc = newUpdateService(cfg.dataDir, isDev);
+            printLn("Checking " + cfg.releaseRepo + " for updates (current: " + formatVersionTag(svc.currentVersion) + ")...");
+            let status = checkForUpdates(svc, cfg, nowMs(), false);
+            if (status.last_error != "") {
+              eprintLn("Update check failed: " + status.last_error);
+              1
+            } else if (!status.daemon_update_available) {
+              let latestDisp = if (status.latest_version != "") formatVersionTag(status.latest_version) else formatVersionTag(status.daemon_version);
+              printLn("Loom is up to date (" + formatVersionTag(status.daemon_version) + ", latest: " + latestDisp + ").");
+              0
+            } else {
+              printLn("New release available: " + formatVersionTag(status.latest_version));
+              if (status.release_url != "") {
+                printLn("Release URL: " + status.release_url)
+              };
+              if (checkOnly) {
+                0
+              } else if (!status.auto_update_supported) {
+                eprintLn("Cannot apply update: " + status.auto_update_unsupported_reason);
+                1
+              } else {
+                printLn("Downloading, verifying SHA-256 & signature, and running pre-flight smoke check...");
+                match requestApplyDaemonUpdateWith(
+                  svc, cfg, true, false, None,
+                  () -> (),
+                  (binPath: String) -> printLn("Updated loom binary atomically at " + binPath + "."),
+                  defaultReleaseTransport(cfg.dataDir),
+                ) {
+                  Ok(_) -> {
+                    printLn("Successfully updated to " + formatVersionTag(status.latest_version) + ".");
+                    0
+                  },
+                  Err(e) -> {
+                    eprintLn("Update failed: " + e);
+                    1
+                  },
+                }
+              }
+            }
+          },
         }
-      }
+      },
     }
   }
 }

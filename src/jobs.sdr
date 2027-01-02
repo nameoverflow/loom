@@ -10,7 +10,7 @@ use std.conc.{Chan, chanSend, spawn}
 use std.control.{forEach, filter, foldl, len}
 use std.list.{listAppend, listRev}
 use std.str.{intToStr, isDigitByte, strContains, strIndexOfByte, strJoin, strSplitChar, strStartsWith, strTrim}
-use sys.env.{exePath, getEnv}
+use sys.env.{exePath, getEnv, hostOs}
 use sys.fs.{Mmap, fileExists, fileSize, mmapByteAt, mmapLen, mmapSliceToString, readFile, withMmap, writeFileAtomic}
 use sys.proc.{
   Exited, Null, Signaled, childWait, cmdCwd, cmdEnv, cmdOwnGroup, cmdStdio, command,
@@ -27,10 +27,17 @@ use store.{
 }
 use vault.{sensitiveVaultEnvVars}
 use dev_tools.{httpRequestTool}
+use shim.{
+  ShimCtx, ShimCustom, ShimEvExit, ShimMeta, ShimProtoCustom, loadShimMeta, newUnixLineReader,
+  parseShimEventLine, removeRunnerFiles, runnerCtxPath, runnerMetaPath, runnerSockPath,
+  sanitizeRunnerId, saveShimCtx, shimAckDone, shimAttachStream, shimLogHasExitEvent,
+  shimStatus, spawnShimWrappedCommand, unixClose, unixReadNextLine,
+}
 use runtime.{
-  RuntimeHub, bumpHubVersion, consumeJobStoppedIntent, getServerApiEndpoint, hasLiveJobChild,
-  isHubShuttingDown, registerJobChild, sendHubEvent, setTaskProgress, shouldEmitJobCheckWatchdog,
-  shouldEmitJobErrorWatchdog, stopJobChild, unregisterJobChild, withIdLock, withTaskSessionLock,
+  RuntimeHub, bumpHubVersion, consumeJobStoppedIntent, getHubShimBin, getServerApiEndpoint,
+  hasLiveJobChild, isHubDraining, isHubShuttingDown, registerJobChild, registerJobShim,
+  sendHubEvent, setTaskProgress, shouldEmitJobCheckWatchdog, shouldEmitJobErrorWatchdog,
+  stopJobChild, unregisterJobChild, withIdLock, withTaskSessionLock,
 }
 
 def parentDirOfExe(p: String): String = {
@@ -123,6 +130,193 @@ pub def queryBgJobs(dataDir: String, taskIdFilter: String, includeFinished: Bool
     let statusOk = includeFinished || j.status == "running";
     taskOk && statusOk
   })
+}
+
+/// Canonical `loom-shim` runner ID for a background shell job (`job_<jobId>`).
+pub def bgJobRunnerId(jobId: String): String =
+  "job_" + sanitizeRunnerId(jobId)
+
+def finishBgJobProcess(
+  dataDir: String,
+  hub: RuntimeHub,
+  jobRec: BgJobRecord,
+  finalStatus: String,
+  code: Int,
+  eventChOpt: Option (Chan String)
+): Void = {
+  unregisterJobChild(hub, jobRec.id);
+  let wasStopped = consumeJobStoppedIntent(hub, jobRec.id);
+  if (!wasStopped) {
+    let endTs = nowMs();
+    let updated = BgJobRecord {
+      ..jobRec,
+      status: finalStatus,
+      exitCode: code,
+      updatedAtMs: endTs,
+      endedAtMs: endTs,
+    };
+    let _ = saveBgJob(dataDir, updated);
+    let _ = bumpHubVersion(hub);
+    let lp = if (jobRec.logPath != "") jobRec.logPath else bgJobLogPath(dataDir, jobRec.id);
+    let tail = match readFile(lp) {
+      Ok(raw) -> compactJobTail(raw, 12, 800),
+      Err(_) -> "",
+    };
+    let tid = strTrim(jobRec.taskId);
+    let taskTag = if (tid != "") " [task=" + tid + "]" else "";
+    let codeTag = if (code >= 0) " (exit=" + intToStr(code) + ")" else "";
+    let line = "[job] " + jobRec.id + " (" + jobRec.name + ") -> " + finalStatus + codeTag + taskTag
+      + (if (tail != "") ": " + tail else "");
+    let _ = appendNotification(dataDir, endTs, "job", line);
+    // When an event channel is wired, `dispatchWebEventLine` is the single writer
+    // to `task_<tid>.jsonl` (avoiding duplicate `RoleSystem` + `RoleUser` job entries).
+    match eventChOpt {
+      Some(ch) -> {
+        let _ = sendHubEvent(hub, ch, line);
+        ()
+      },
+      None -> {
+        if (tid != "") {
+          let _ = withTaskSessionLock(hub, tid, () -> {
+            let tsess = loadSession(dataDir, "task_" + tid);
+            appendSessionEntry(dataDir, tsess, plainEntry(
+              nextSeq(tsess.entries), endTs, tsess.generation, RoleSystem, line, "job_exit", jobRec.id
+            ))
+          });
+          let _ = bumpHubVersion(hub);
+          ()
+        }
+      },
+    }
+  }
+}
+
+def bgJobExitFromShimCodes(exitCode: Int, signal: Int): (String, Int) =
+  if (signal == 0 && exitCode == 0) ("exited", 0)
+  else if (signal != 0) ("failed", -1)
+  else ("failed", exitCode)
+
+def monitorShimBgJob(
+  dataDir: String,
+  hub: RuntimeHub,
+  jobRec: BgJobRecord,
+  runnerId: String,
+  sockP: String,
+  eventChOpt: Option (Chan String)
+): Void = {
+  match shimAttachStream(sockP, 0) {
+    Ok(stream) -> {
+      let reader = newUnixLineReader(stream);
+      let exitInfoOpt: Option (String, Int) = for () {
+        if (isHubDraining(hub) || isHubShuttingDown(hub)) {
+          None
+        } else {
+          match unixReadNextLine(reader) {
+            Ok(Some(line)) -> match parseShimEventLine(line) {
+              Some(ShimEvExit { offset: _, tsMs: _, exitCode, signal }) ->
+                Some(bgJobExitFromShimCodes(exitCode, signal)),
+              _ -> continue(),
+            },
+            _ -> None,
+          }
+        }
+      };
+      unixClose(stream);
+      if (!isHubDraining(hub) && !isHubShuttingDown(hub)) {
+        match exitInfoOpt {
+          Some((finalStatus, code)) -> {
+            let _ = shimAckDone(sockP, true);
+            removeRunnerFiles(dataDir, runnerId);
+            finishBgJobProcess(dataDir, hub, jobRec, finalStatus, code, eventChOpt)
+          },
+          None -> {
+            match shimStatus(sockP) {
+              Ok(st) if (!st.alive) -> {
+                let (fs, c) = bgJobExitFromShimCodes(st.exitCode, st.signal);
+                let _ = shimAckDone(sockP, true);
+                removeRunnerFiles(dataDir, runnerId);
+                finishBgJobProcess(dataDir, hub, jobRec, fs, c, eventChOpt)
+              },
+              _ -> match loadShimMeta(runnerMetaPath(dataDir, runnerId)) {
+                Some(m) if (!m.alive && (m.endedAtMs > 0 || shimLogHasExitEvent(m.logPath))) -> {
+                  let (fs, c) = bgJobExitFromShimCodes(m.exitCode, m.signal);
+                  removeRunnerFiles(dataDir, runnerId);
+                  finishBgJobProcess(dataDir, hub, jobRec, fs, c, eventChOpt)
+                },
+                _ -> finishBgJobProcess(dataDir, hub, jobRec, "failed", -1, eventChOpt),
+              },
+            }
+          },
+        }
+      }
+    },
+    Err(_) -> {
+      if (!isHubDraining(hub) && !isHubShuttingDown(hub)) {
+        match shimStatus(sockP) {
+          Ok(st) if (!st.alive) -> {
+            let (fs, c) = bgJobExitFromShimCodes(st.exitCode, st.signal);
+            let _ = shimAckDone(sockP, true);
+            removeRunnerFiles(dataDir, runnerId);
+            finishBgJobProcess(dataDir, hub, jobRec, fs, c, eventChOpt)
+          },
+          _ -> finishBgJobProcess(dataDir, hub, jobRec, "failed", -1, eventChOpt),
+        }
+      }
+    },
+  }
+}
+
+/// Re-attach all live (or exited-during-restart) `loom-shim`-hosted background jobs on startup
+/// BEFORE `recoverOrphanedBgJobsList` runs, returning the list of claimed runner IDs so stale
+/// runner cleanup never removes live job sockets/metadata.
+pub def reattachShimJobsOnStartup(
+  dataDir: String,
+  hub: RuntimeHub,
+  eventChOpt: Option (Chan String),
+  _tsMs: Int
+): List String = {
+  let claimedRev: Cell (List String) = cell Nil;
+  forEach(listBgJobs(dataDir), (j: BgJobRecord) -> {
+    if (j.status == "running") {
+      let rid = bgJobRunnerId(j.id);
+      let metaOpt = loadShimMeta(runnerMetaPath(dataDir, rid));
+      let sockP = match metaOpt {
+        Some(m) if (strTrim(m.sockPath) != "") -> strTrim(m.sockPath),
+        _ -> runnerSockPath(dataDir, rid),
+      };
+      match shimStatus(sockP) {
+        Ok(st) if (st.alive) -> {
+          registerJobShim(hub, j.id, sockP, st.childPid);
+          claimedRev <- Cons(rid, @claimedRev);
+          let _ = spawn(() -> monitorShimBgJob(dataDir, hub, j, rid, sockP, eventChOpt));
+          ()
+        },
+        Ok(st) -> {
+          let (fs, c) = bgJobExitFromShimCodes(st.exitCode, st.signal);
+          let _ = shimAckDone(sockP, true);
+          removeRunnerFiles(dataDir, rid);
+          finishBgJobProcess(dataDir, hub, j, fs, c, eventChOpt)
+        },
+        Err(_) -> match metaOpt {
+          Some(m) if (!m.alive && (m.endedAtMs > 0 || shimLogHasExitEvent(m.logPath))) -> {
+            let (fs, c) = bgJobExitFromShimCodes(m.exitCode, m.signal);
+            removeRunnerFiles(dataDir, rid);
+            finishBgJobProcess(dataDir, hub, j, fs, c, eventChOpt)
+          },
+          _ -> (),
+        },
+      }
+    }
+  });
+  let claimed = listRev(@claimedRev);
+  match claimed {
+    Nil -> (),
+    Cons(_, _) -> {
+      let _ = bumpHubVersion(hub);
+      ()
+    },
+  };
+  claimed
 }
 
 /// Start a persistent background shell job owned by `taskId` (or `""` for Router) in `spaceIdRaw`
@@ -229,80 +423,99 @@ pub def startBgJobEx(
     let baseCmd = stripChildEnvVars(baseCmd0, sensitiveVaultEnvVars(loadConfig(dataDir).vault));
     let finalCmd = if (effCwd != "") cmdCwd(baseCmd, effCwd) else baseCmd;
 
-    match procSpawn(finalCmd) {
-      Err(e) -> {
-        let failedRec = BgJobRecord {
-          ..jobRec,
-          status: "failed",
-          exitCode: -1,
-          updatedAtMs: nowMs(),
-          endedAtMs: nowMs(),
-        };
-        let _ = saveBgJob(dataDir, failedRec);
-        Err("failed to spawn background job: " + e)
-      },
-      Ok(child) -> {
-        registerJobChild(hub, jobId, child);
-        let _ = bumpHubVersion(hub);
-        let _ = spawn(() -> {
-          let waitRes = childWait(child);
-          // During graceful drain/hot-reload or shutdown, leave the job marked `"running"`
-          // on disk (and avoid calling `actorAsk` on a stopped stateActor) so the incoming
-          // Loom process deterministically reconciles it as interrupted and wakes its Task.
-          if (!isHubShuttingDown(hub)) {
-            unregisterJobChild(hub, jobId);
-            let wasStopped = consumeJobStoppedIntent(hub, jobId);
-            if (!wasStopped) {
-              let endTs = nowMs();
+    let shimBin = if (hostOs() != "windows") strTrim(getHubShimBin(hub)) else "";
+    if (shimBin != "") {
+      let rid = bgJobRunnerId(jobId);
+      match spawnShimWrappedCommand(shimBin, dataDir, rid, finalCmd) {
+        Err(e) -> {
+          let failedRec = BgJobRecord {
+            ..jobRec,
+            status: "failed",
+            exitCode: -1,
+            updatedAtMs: nowMs(),
+            endedAtMs: nowMs(),
+          };
+          let _ = saveBgJob(dataDir, failedRec);
+          Err("failed to spawn shim background job: " + e)
+        },
+        Ok((_, sockP, _, metaP)) -> {
+          let ctx = ShimCtx {
+            id: rid,
+            sessionKey: "bgjob:" + jobId,
+            kind: ShimCustom,
+            taskId: tid,
+            spaceId: effSpaceId,
+            cliName: "bgjob",
+            protocol: ShimProtoCustom,
+            accountId: "",
+            model: "",
+            thinkingLevel: "",
+            fingerprint: "",
+            remoteSessionId: "",
+            currentModelId: "",
+            logFilePath: logPath,
+            stateDirPath: "",
+            geminiDirPath: "",
+            savedOffset: 0,
+            nextReqId: 0,
+            sentMaxSeq: 0,
+            generation: 0,
+            promptVersion: "",
+            contextHash: "",
+            allowLocalImageRead: false,
+            useFallbackDef: false,
+            idleTtlMs: 0,
+            stallTimeoutMs: 0,
+            activeTurn: None,
+          };
+          let _ = saveShimCtx(runnerCtxPath(dataDir, rid), ctx);
+          let cPid = match loadShimMeta(metaP) {
+            Some(m) -> m.childPid,
+            None -> match shimStatus(sockP) {
+              Ok(st) -> st.childPid,
+              Err(_) -> 0,
+            },
+          };
+          registerJobShim(hub, jobId, sockP, cPid);
+          let _ = bumpHubVersion(hub);
+          let _ = spawn(() -> monitorShimBgJob(dataDir, hub, jobRec, rid, sockP, eventChOpt));
+          Ok(jobRec)
+        },
+      }
+    } else {
+      match procSpawn(finalCmd) {
+        Err(e) -> {
+          let failedRec = BgJobRecord {
+            ..jobRec,
+            status: "failed",
+            exitCode: -1,
+            updatedAtMs: nowMs(),
+            endedAtMs: nowMs(),
+          };
+          let _ = saveBgJob(dataDir, failedRec);
+          Err("failed to spawn background job: " + e)
+        },
+        Ok(child) -> {
+          registerJobChild(hub, jobId, child);
+          let _ = bumpHubVersion(hub);
+          let _ = spawn(() -> {
+            let waitRes = childWait(child);
+            // During graceful drain/hot-reload or shutdown, leave the job marked `"running"`
+            // on disk (and avoid calling `actorAsk` on a stopped stateActor) so the incoming
+            // Loom process deterministically reconciles it as interrupted and wakes its Task.
+            if (!isHubShuttingDown(hub) && !isHubDraining(hub)) {
               let (finalStatus, code) = match waitRes {
                 Ok(Exited(0)) -> ("exited", 0),
                 Ok(Exited(c)) -> ("failed", c),
                 Ok(Signaled(_)) -> ("failed", -1),
                 Err(_) -> ("failed", -1),
               };
-              let updated = BgJobRecord {
-                ..jobRec,
-                status: finalStatus,
-                exitCode: code,
-                updatedAtMs: endTs,
-                endedAtMs: endTs,
-              };
-              let _ = saveBgJob(dataDir, updated);
-              let _ = bumpHubVersion(hub);
-              let tail = match readFile(logPath) {
-                Ok(raw) -> compactJobTail(raw, 12, 800),
-                Err(_) -> "",
-              };
-              let taskTag = if (tid != "") " [task=" + tid + "]" else "";
-              let codeTag = if (code >= 0) " (exit=" + intToStr(code) + ")" else "";
-              let line = "[job] " + jobId + " (" + jobRec.name + ") -> " + finalStatus + codeTag + taskTag
-                + (if (tail != "") ": " + tail else "");
-              let _ = appendNotification(dataDir, endTs, "job", line);
-              // When an event channel is wired, `dispatchWebEventLine` is the single writer
-              // to `task_<tid>.jsonl` (avoiding duplicate `RoleSystem` + `RoleUser` job entries).
-              match eventChOpt {
-                Some(ch) -> {
-                  let _ = sendHubEvent(hub, ch, line);
-                  ()
-                },
-                None -> {
-                  if (tid != "") {
-                    let _ = withTaskSessionLock(hub, tid, () -> {
-                      let tsess = loadSession(dataDir, "task_" + tid);
-                      appendSessionEntry(dataDir, tsess, plainEntry(
-                        nextSeq(tsess.entries), endTs, tsess.generation, RoleSystem, line, "job_exit", jobId
-                      ))
-                    });
-                    let _ = bumpHubVersion(hub);
-                    ()
-                  }
-                },
-              }
+              finishBgJobProcess(dataDir, hub, jobRec, finalStatus, code, eventChOpt)
             }
-          }
-        });
-        Ok(jobRec)
-      },
+          });
+          Ok(jobRec)
+        },
+      }
     }
   }
 }

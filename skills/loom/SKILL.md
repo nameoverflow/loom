@@ -37,7 +37,7 @@ loom accounts [--refresh|--probe-pi] | account login <id> [--mode M] | wechat-lo
 loom jobs | job <notify <msg>|log <jid> [n]|stop <jid>> | trigger-tick | handover [note] | skills | memory
 loom vault <list [--provider P --host H --query Q]|test|local <list|set|delete> ...>
 loom watch-ci [--repo R] (--pr N|--sha S) [--interval 30] [--timeout 1800] [--wait-all]
-loom update [--check] | version
+loom update [--check] [--from-app <path>] | version
 ```
 
 IM（N:1 绑 Space）：`/help` `/status` `/accounts` `/tasks` `/cancel <tid>` `/bind <tid>` `/unbind` `/handover [note]`。
@@ -46,6 +46,6 @@ IM（N:1 绑 Space）：`/help` `/status` `/accounts` `/tasks` `/cancel <tid>` `
 
 - **Vault/浏览器**：Bitwarden 无 `folder`/`collection` 须 `allow_all = true` + `default_require_approval = true`（Face ID/Touch ID/WebUI 审批，可加 `policy.json` 白名单）；隔离 Cookie（≤64 KiB）到期续写 `local.enc` 后销毁，吊销则立即销毁不回写。
 - **PQ/配对/云**：Signaling v2、Relay v2、QUIC TLS 1.3 用 `ML-KEM-768+X25519`；`cloud` 不传私钥。离线查 WSS、UDP、`node.pq.key`；`relay` 支持 `LOOM_RELAY_TICKET_SECRET`/`PUBKEY` 与 `--state-file`。
-- **服务/热切**：`loom service status`, `/api/health`, `logs/loom.stderr.log`。`dev` 下 `shim` 会话不断活；非 shim 阻塞进 `pending_reload`（`POST /api/dev/reload` 强切）；仅失联转 `NeedsInput`。
+- **服务/热切/更新**：`loom service status`, `/api/health`, `logs/loom.stderr.log`。`dev` 与自更新下 Router/Worker/`loom_job_start` 均由 `loom-shim` 保活、同 PID `execv` 零中断热切（连续 2 次启动失败自动回滚 `.prev`）；`loom update` 自动驱动运行中 `loomd` 热切；macOS 拖入 `/Applications/Loom.app` 打开即 0 网络自动同步本机后台（`POST /api/update/sync-local`，跳过开发软链与 `loom dev`）。非 shim 阻塞进 `pending_reload`（`POST /api/dev/reload` 强切）；仅失联转 `NeedsInput`。
 - **模型/隔离**：查 `sessions/router*.meta.json`、`[router-model]`；`GET /api/models`、`POST /api/accounts/refresh`（`enabled_models=[]` 全关）。非 `machine`：`opencode` 加 `--standalone`，`dsh` 桌面 OAuth 设 `machine=true`，API key 不继承宿主机，`agy` 软链钥匙串防 `-60006`，`--probe-pi` 耗少量额度。
 - **直达/文档**：401 查 `auth_token`/`LOOM_AUTH_TOKEN`，跨域配 `allowed_web_origins`。Office/WPS 依赖 `uv` + `office-docs/scripts/office_doc.py`（旧格式需 `soffice`）。
