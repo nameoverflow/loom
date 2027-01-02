@@ -864,7 +864,7 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected macOS (Apple Silicon) · v0.2.4 · 20 MB .dmg'
+        note: 'Detected macOS (Apple Silicon) · v0.2.5 · 20 MB .dmg'
       },
       'macos-intel': {
         card: 'web',
@@ -888,7 +888,7 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected Windows (x86_64) · v0.2.4 · 22 MB standalone app'
+        note: 'Detected Windows (x86_64) · v0.2.5 · 22 MB standalone app'
       },
       ios: {
         card: 'ios',
@@ -912,7 +912,7 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected Android · v0.2.4 · 18 MB ARM64 .apk'
+        note: 'Detected Android · v0.2.5 · 18 MB ARM64 .apk'
       },
       linux: {
         card: 'linux',
@@ -924,7 +924,7 @@
         secondaryArrow: '↗',
         secondaryHref: WEB_APP_URL,
         showAll: true,
-        note: 'Detected Linux · One-line installer for x86_64 & arm64 (v0.2.4)'
+        note: 'Detected Linux · One-line installer for x86_64 & arm64 (v0.2.5)'
       },
       web: {
         card: 'web',
