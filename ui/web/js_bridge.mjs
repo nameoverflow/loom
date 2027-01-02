@@ -250,12 +250,6 @@ export async function loadLoomWeb(mjsUrl) {
       return _bridge.take(r);
     };
 
-    const callCore = (op, payload = {}) => {
-      const res = JSON.parse(mod.loom_web_call(op, JSON.stringify(payload)));
-      if (!res.ok) throw Object.assign(Error(res.msg || "protocol error"), { code: res.code || "IDENTITY" });
-      return res.val;
-    };
-
     class DirectError extends Error {
       constructor(code, message) { super(message); this.code = code; }
     }
@@ -309,7 +303,6 @@ export async function loadLoomWeb(mjsUrl) {
       _bridge,
       _core: mod,
       _invoke,
-      callCore,
       DirectError,
       P2pTransport,
       HttpTransport,
@@ -329,8 +322,6 @@ export async function loadLoomWeb(mjsUrl) {
       canonical: (v) => _invoke("pair.canonical", v),
       keyId: (prefix, ed) => _invoke("pair.keyId", prefix, ed),
       normalizeFallbackUrl: (raw) => _invoke("pair.normalizeFallbackUrl", raw),
-      normalizeRelayUrl: (raw) => _invoke("pair.normalizeRelayUrl", raw),
-      relayUrlValid: (raw) => _invoke("pair.relayUrlValid", raw),
       normalizeRelayUrls: (list) => _invoke("pair.normalizeRelayUrls", list),
       pairProofFresh: (proofRaw, nodeId, deviceId) => _invoke("pair.pairProofFresh", proofRaw, nodeId, deviceId),
       fallbackUrlValid: (raw) => _invoke("pair.fallbackUrlValid", raw),
@@ -344,13 +335,9 @@ export async function loadLoomWeb(mjsUrl) {
       sealBox: (x, info, aad, input) => _invoke("pair.sealBox", x, info, aad, input),
       openBox: (keys, info, aad, enc, ct) => _invoke("pair.openBox", keys, info, aad, enc, ct),
       installAnswer: (pc, sdp, signal) => _invoke("pair.installAnswer", pc, sdp, signal),
-      selectedPath: (pc) => _invoke("pair.selectedPath", pc),
       routeThreeTierWeb: (opts) => _invoke("pair.routeThreeTierWeb", opts),
-      probeDirectPeer: (opts) => _invoke("pair.probeDirectPeer", opts),
       pairWithRelayFallback: (opts) => _invoke("pair.pairWithRelayFallback", opts),
       connectPeer: (opts) => _invoke("pair.connectPeer", opts),
-      relayDirectPeer: (opts, relayUrl, timeoutMs = 8000) => _invoke("pair.relayDirectPeer", opts, relayUrl, timeoutMs),
-      relayMultiDirectPeer: (opts, relayUrls, timeoutMs = 8000) => _invoke("pair.relayMultiDirectPeer", opts, relayUrls, timeoutMs),
       relayPeer: (opts, timeoutMs = 10000) => _invoke("pair.relayPeer", opts, timeoutMs),
       fallbackHttpsPeer: (profile, keys, fbOrigin, signal, fetchImpl) => _invoke("pair.fallbackHttpsPeer", profile, keys, fbOrigin, signal, fetchImpl),
       storedKeys: () => _invoke("pair.storedKeys"),

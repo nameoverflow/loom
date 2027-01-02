@@ -11,18 +11,14 @@
 /// - **Loopback HTTP/1.1 Range Proxy (`127.0.0.1:0`)**:
 ///   Launches `AVPlayer` as soon as the first 256 KiB (`+faststart` `moov` + first GOP) hits disk,
 ///   serving `Range: bytes=0-1`, `0-65535`, and sequential reads straight from the write-through
-///   file (`readFdReadAt`), while far-ahead timeline scrubs (> 1 MiB ahead of sequential cursor)
+///   file (`withMmap`), while far-ahead timeline scrubs (> 1 MiB ahead of sequential cursor)
 ///   stream directly from upstream `Range: bytes=start-end` over QUIC / E2EE Relay / Direct HTTP /
 ///   Fallback HTTPS.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{
-  Bytes, bytesFromString, bytesLen, bytesNew, bytesPushByte, bytesPushStr,
-  bytesSliceToString, bytesToString, bytesZeroed
-}
 use std.conc.{
-  AtomicInt, MVar, atomicAdd, atomicCas, atomicLoad, atomicNew, atomicStore,
+  AtomicInt, MVar, atomicAdd, atomicLoad, atomicNew, atomicStore,
   mvarNew, mvarPut, mvarRead, mvarTake, spawn
 }
 use std.control.{filter}
@@ -30,20 +26,25 @@ use std.list.{listRev}
 use std.path.{pathJoin}
 use std.str.{intToStr, parseInt, strContains, strEndsWith, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
 use sys.fs.{
-  chmod, fileExists, fileMtimeMs, fileSize, mkdirAll, readDir,
-  readFdOpen, readFdReadAt, removeFile, renameFile
+  Mmap, chmod, fileExists, fileMtimeMs, fileSize, mkdirAll, mmapLen,
+  mmapSliceToString, readDir, removeFile, renameFile, withMmap
 }
 use sys.net.{
   TcpListener, TcpStream, tcpClose, tcpCloseListener, tcpConnectTimeout, tcpListen,
-  tcpListenerSetNonBlocking, tcpLocalPort, tcpReadBytes, tcpSetNoDelay,
-  tcpSetReadTimeout, tcpSetWriteTimeout, tcpTryAccept, tcpWriteBytes
+  tcpListenerSetNonBlocking, tcpLocalPort, tcpSetNoDelay,
+  tcpSetReadTimeout, tcpSetWriteTimeout, tcpTryAccept
 }
 use sys.io.{Ready, WouldBlock, IoErr}
 use sys.time.{monotonicMs, nowMs, sleepMs}
-use net.http.{HttpHeader, httpHeaderGet, parseHeadersList, parseStatusLine, parseUrl}
-use crypto_box.{randomBytes}
+use net.http.{HttpHeader, httpHeaderGet, parseHeadersList, parseUrl}
+use crypto_sdr.{constantTimeEq}
 use private_store.{withSink}
-use loom_apple.relay.{RelayLink, relayStreamExchange}
+use loom_apple.relay.{relayStreamExchange}
+use loom_wire.file_types.{mimeTypeFromName}
+use transport.http1_stream.{
+  buildHttp1RequestHead, h1ReadHeaderBlock, h1ReadResponseHead, h1StreamDecodedBody,
+  newHttp1Reader, randomHexToken16, streamWriteAllChunked
+}
 use transport.session.{
   Paired, QuicActive, RelayActive, FallbackActive, FallbackLink,
   buildFallbackRequestHeadersJson, currentActive, invalidate, isSilentResuming,
@@ -59,7 +60,7 @@ use transport.state.{
   asciiLowerStr, enqueueMainEvent, readState
 }
 use transport.cache.{artifactCacheFileName, sortCacheEntriesOldestFirst}
-use transport.media.{mediaStageRoot, normalizeArtifactOriginalPath}
+use transport.media.{mediaStageRoot}
 use platform_host.{hostTouchFile as appleTouchFile}
 
 // ============================================================================
@@ -184,37 +185,8 @@ pub def parseContentRangeTotalBytes(raw: String): Int = {
 // 2. Unified Disk LRU Media Cache (`<cacheRoot>/media/`, 256 MiB Cap)
 // ============================================================================
 
-def hexNibble(n: Int): Int = {
-  let d = n & 15;
-  if (d < 10) 48 + d else 87 + d
-}
-
-def randomHexToken16(): String = {
-  let out = bytesNew();
-  match randomBytes(16) {
-    Ok(raw) if (strLen(raw) == 16) -> {
-      for (i = 0) {
-        if (i < 16) {
-          let b = strByteAt(raw, i) & 255;
-          bytesPushByte(out, hexNibble(b >>> 4));
-          bytesPushByte(out, hexNibble(b & 15));
-          continue(i + 1)
-        }
-      }
-    },
-    _ -> {
-      let initSeed = nowMs() ^ (monotonicMs() << 11) ^ 514229;
-      for (i = 0, seed = initSeed) {
-        if (i < 32) {
-          let nextSeed = (seed * 1103515245 + 12345) & 2147483647;
-          bytesPushByte(out, hexNibble((nextSeed >>> 16) & 15));
-          continue(i + 1, nextSeed)
-        }
-      }
-    },
-  };
-  bytesToString(out)
-}
+def nextRandomMediaToken(): String =
+  randomHexToken16(intToStr(nowMs()) + "x" + intToStr(monotonicMs()))
 
 def extractSafeExtFrom(name: String): String = {
   let clean = match strIndexOfByte(name, 63, 0) {
@@ -247,20 +219,6 @@ def extractSafeExtFrom(name: String): String = {
     }
   }
 }
-
-def mimeTypeForExt(ext: String): String =
-  if (ext == "mp4" || ext == "m4v") "video/mp4"
-  else if (ext == "mov") "video/quicktime"
-  else if (ext == "webm") "video/webm"
-  else if (ext == "mkv") "video/x-matroska"
-  else if (ext == "mp3") "audio/mpeg"
-  else if (ext == "m4a") "audio/mp4"
-  else if (ext == "wav") "audio/wav"
-  else if (ext == "pdf") "application/pdf"
-  else if (ext == "png") "image/png"
-  else if (ext == "jpg" || ext == "jpeg") "image/jpeg"
-  else if (ext == "webp") "image/webp"
-  else "application/octet-stream"
 
 pub def mediaCacheDirOf(core: TransportCore): String = {
   let base = strTrim(readState(core).artifactCache.cacheDir);
@@ -380,34 +338,6 @@ pub def evictMediaDiskCacheLru(dir: String, maxBytes: Int): Void =
 // 3. Transport-Agnostic Streaming GET (Direct HTTP, QUIC, Relay, Fallback)
 // ============================================================================
 
-def findCrlfCrlf(s: String): Int = {
-  let n = strLen(s);
-  for (i = 0) {
-    if (i + 3 < n) {
-      if (strByteAt(s, i) == 13 && strByteAt(s, i + 1) == 10
-        && strByteAt(s, i + 2) == 13 && strByteAt(s, i + 3) == 10) {
-        i
-      } else {
-        continue(i + 1)
-      }
-    } else -1
-  }
-}
-
-def stripCr(s: String): String = {
-  let n = strLen(s);
-  if (n > 0 && strByteAt(s, n - 1) == 13) strSlice(s, 0, n - 1) else s
-}
-
-def writeAllTcpStr(conn: TcpStream, payload: String): Result Void String = {
-  let n = strLen(payload);
-  if (n <= 0) Ok(())
-  else {
-    let bs = bytesFromString(payload);
-    tcpWriteBytes(conn, bs, n)
-  }
-}
-
 /// Raw HTTP/1.1 streaming GET over plain `http://` (localhost / LAN direct) via `TcpStream`.
 /// Zero RAM buffering of large video files; respects `Authorization: Bearer` and `Range`.
 def directTcpStreamGet(
@@ -425,86 +355,51 @@ def directTcpStreamGet(
   let _ = tcpSetReadTimeout(tcp, 30000);
   let _ = tcpSetWriteTimeout(tcp, 15000);
   let hostHdr = if (u.port == 80) u.host else u.host + ":" + intToStr(u.port);
-  let reqBuf = bytesNew();
-  bytesPushStr(reqBuf, "GET " + path + " HTTP/1.1\r\n");
-  bytesPushStr(reqBuf, "Host: " + hostHdr + "\r\n");
-  bytesPushStr(reqBuf, "Accept-Encoding: identity\r\n");
-  bytesPushStr(reqBuf, "Connection: close\r\n");
-  if (strLen(apiToken) > 0) bytesPushStr(reqBuf, "Authorization: Bearer " + apiToken + "\r\n");
-  if (strLen(rangeHeader) > 0) bytesPushStr(reqBuf, "Range: " + rangeHeader + "\r\n");
-  bytesPushStr(reqBuf, "\r\n");
-  let res = match writeAllTcpStr(tcp, bytesToString(reqBuf)) {
+  let reqHdrs0 = [("Accept-Encoding", "identity")];
+  let reqHdrs1 = if (strLen(apiToken) > 0) Cons(("Authorization", "Bearer " + apiToken), reqHdrs0) else reqHdrs0;
+  let reqHdrs = if (strLen(rangeHeader) > 0) Cons(("Range", rangeHeader), reqHdrs1) else reqHdrs1;
+  let reqHead = buildHttp1RequestHead("GET", hostHdr, path, reqHdrs, 0);
+  let res = match streamWriteAllChunked(tcp, reqHead) {
     Err(e) -> Err(e),
     Ok(()) -> {
-      let rbuf = bytesZeroed(65536);
-      let (hdrAcc, readErr0) = for (hdrAcc = "") {
-        if (findCrlfCrlf(hdrAcc) >= 0) (hdrAcc, "")
-        else if (cancelled()) (hdrAcc, "")
-        else match tcpReadBytes(tcp, rbuf, 16384) {
-          Err(e) -> (hdrAcc, e),
-          Ok(n) ->
-            if (n <= 0) (hdrAcc, "unexpected EOF reading headers")
-            else {
-              let nextAcc = hdrAcc + bytesSliceToString(rbuf, 0, n);
-              if (strLen(nextAcc) > 16384) (nextAcc, "response headers too large")
-              else continue(nextAcc)
-            },
-        }
-      };
-      if (cancelled()) Err("cancelled")
-      else if (readErr0 != "") Err(readErr0)
-      else {
-        let b = findCrlfCrlf(hdrAcc);
-        let hdrBlock = strSlice(hdrAcc, 0, b);
-        let initBody = strSlice(hdrAcc, b + 4, strLen(hdrAcc));
-        match strSplitChar(hdrBlock, '\n') {
-          Nil -> Err("empty HTTP status line"),
-          Cons(stLine, hdrLines) -> match parseStatusLine(stripCr(stLine)) {
-            Err(e) -> Err(e),
-            Ok(code) -> {
-              let hs = parseHeadersList(hdrLines);
-              let cl = match httpHeaderGet(hs, "content-length") {
-                Some(v) -> match parseInt(strTrim(v)) { Ok(x) if (x >= 0) -> x, _ -> -1 },
-                None -> -1,
-              };
-              let crTotal = match httpHeaderGet(hs, "content-range") {
-                Some(v) -> parseContentRangeTotalBytes(v),
-                None -> -1,
-              };
-              let totalSize = if (crTotal > 0) crTotal else if (code == 200 && cl > 0) cl else -1;
-              let ct = match httpHeaderGet(hs, "content-type") {
-                Some(v) -> strTrim(v),
-                None -> "application/octet-stream",
-              };
-              if (!onHead(code, cl, totalSize, ct)) {
-                Ok(code)
-              } else {
-                let (initGot, initStopped) = if (strLen(initBody) > 0) {
-                  let take = if (cl >= 0 && strLen(initBody) > cl) strSlice(initBody, 0, cl) else initBody;
-                  (strLen(take), !onChunk(take))
-                } else (0, false);
-                let readErr = if (initStopped) "" else for (got = initGot) {
-                  if (cancelled() || (cl >= 0 && got >= cl)) ""
-                  else match tcpReadBytes(tcp, rbuf, 65536) {
-                    Err(e) -> e,
-                    Ok(n) ->
-                      if (n <= 0) {
-                        if (cl >= 0 && got < cl) "truncated HTTP body" else ""
-                      } else {
-                        let takeN = if (cl >= 0 && got + n > cl) cl - got else n;
-                        let piece = bytesSliceToString(rbuf, 0, takeN);
-                        let nextGot = got + takeN;
-                        if (takeN > 0 && !onChunk(piece)) "" else continue(nextGot)
-                      },
-                  }
-                };
+      let reader = newHttp1Reader(tcp);
+      match h1ReadResponseHead(reader, 16384) {
+        Err(e) -> if (cancelled()) Err("cancelled") else Err(e),
+        Ok((code, hs)) ->
+          if (cancelled()) Err("cancelled")
+          else {
+            let cl = match httpHeaderGet(hs, "content-length") {
+              Some(v) -> match parseInt(strTrim(v)) { Ok(x) if (x >= 0) -> x, _ -> -1 },
+              None -> -1,
+            };
+            let crTotal = match httpHeaderGet(hs, "content-range") {
+              Some(v) -> parseContentRangeTotalBytes(v),
+              None -> -1,
+            };
+            let totalSize = if (crTotal > 0) crTotal else if (code == 200 && cl > 0) cl else -1;
+            let ct = match httpHeaderGet(hs, "content-type") {
+              Some(v) -> strTrim(v),
+              None -> "application/octet-stream",
+            };
+            if (!onHead(code, cl, totalSize, ct)) {
+              Ok(code)
+            } else {
+              let stoppedEarly = cell false;
+              match h1StreamDecodedBody(reader, hs, code, "GET", piece -> {
                 if (cancelled()) Err("cancelled")
-                else if (readErr != "") Err(readErr)
-                else Ok(code)
+                else if (strLen(piece) > 0 && !onChunk(piece)) {
+                  stoppedEarly <- true;
+                  Err("__stop__")
+                } else {
+                  Ok(())
+                }
+              }) {
+                Ok(()) -> if (cancelled()) Err("cancelled") else Ok(code),
+                Err(_) if (@stoppedEarly) -> if (cancelled()) Err("cancelled") else Ok(code),
+                Err(e) -> if (cancelled()) Err("cancelled") else Err(e),
               }
-            },
+            }
           },
-        }
       }
     },
   };
@@ -1005,14 +900,13 @@ pub def attachOrStartMediaTransfer(
     None -> {
       let finalName = mediaCacheFileName(cleanPath, suggestedName);
       let finalPath = pathJoin(cacheDir, finalName);
-      let partPath = finalPath + "." + randomHexToken16() + ".part";
-      let ext = extractSafeExtFrom(finalName);
+      let partPath = finalPath + "." + nextRandomMediaToken() + ".part";
       let job = MediaTransferJob {
         cleanPath: cleanPath,
         suggestedName: suggestedName,
         partPath: partPath,
         finalPath: finalPath,
-        mimeType: mvarNew(mimeTypeForExt(ext)),
+        mimeType: mvarNew(mimeTypeFromName(finalName)),
         totalBytes: atomicNew(-1),
         downloadedBytes: atomicNew(0),
         status: atomicNew(0),
@@ -1075,48 +969,60 @@ pub def waitMediaTransferReady(
 // 5. Ephemeral Loopback HTTP/1.1 Range Streaming Proxy (`127.0.0.1:0`)
 // ============================================================================
 
-def readFileSliceFd(path: String, offset: Int, count: Int): Result String String = {
-  let fd = readFdOpen(path)?;
-  let buf = bytesZeroed(count);
-  match readFdReadAt(fd, offset, buf, count) {
-    Ok(n) -> Ok(if (n > 0) bytesSliceToString(buf, 0, n) else ""),
-    Err(e) -> Err(e),
-  }
-}
+/// Stream contiguous byte span `[startOff, endOff)` from `srcPath` via a single `withMmap`
+/// (zero repeated `open()`/`close()` syscalls across 64 KiB chunks).
+def streamLocalSpanMmap(
+  conn: TcpStream,
+  srcPath: String,
+  startOff: Int,
+  endOff: Int,
+  clientDead: AtomicInt,
+  proxyClosed: AtomicInt,
+  alive: AtomicInt,
+  lastActivityMs: AtomicInt
+): Result Int String =
+  withMmap(srcPath, (m: local Mmap) -> {
+    let mLen = mmapLen(m);
+    let spanEnd = if (endOff < mLen) endOff else mLen;
+    for (cur = startOff) {
+      if (cur < spanEnd
+        && atomicLoad(clientDead) == 0
+        && atomicLoad(proxyClosed) == 0
+        && atomicLoad(alive) != 0) {
+        atomicStore(lastActivityMs, monotonicMs());
+        let rem = spanEnd - cur;
+        let step = if (rem > 65536) 65536 else rem;
+        let chunk = mmapSliceToString(m, cur, step);
+        match streamWriteAllChunked(conn, chunk) {
+          Ok(()) -> continue(cur + step),
+          Err(_) -> {
+            atomicStore(clientDead, 1);
+            cur - startOff
+          },
+        }
+      } else {
+        cur - startOff
+      }
+    }
+  })
 
 def readHttpReqBlock(conn: TcpStream): Result (String, String, String) String = {
   let _ = tcpSetReadTimeout(conn, 10000);
-  let buf = bytesZeroed(4096);
-  let (acc, errMsg) = for (acc = "") {
-    if (findCrlfCrlf(acc) >= 0 || strLen(acc) > 16384) (acc, "")
-    else match tcpReadBytes(conn, buf, 4096) {
-      Err(e) -> (acc, e),
-      Ok(n) ->
-        if (n <= 0) (acc, "eof")
-        else continue(acc + bytesSliceToString(buf, 0, n)),
-    }
-  };
-  if (errMsg != "") Err(errMsg)
-  else {
-    let b = findCrlfCrlf(acc);
-    if (b < 0) Err("header too large")
-    else {
-      let hdrBlock = strSlice(acc, 0, b);
-      match strSplitChar(hdrBlock, '\n') {
-        Nil -> Err("empty request"),
-        Cons(reqLine, hdrLines) -> match strSplitChar(stripCr(reqLine), ' ') {
-          Cons(method, Cons(target, _)) -> {
-            let hs = parseHeadersList(hdrLines);
-            let rangeHdr = match httpHeaderGet(hs, "range") {
-              Some(v) -> strTrim(v),
-              None -> "",
-            };
-            Ok((method, target, rangeHdr))
-          },
-          _ -> Err("bad request line"),
-        },
-      }
-    }
+  let reader = newHttp1Reader(conn);
+  let hdrBlock = h1ReadHeaderBlock(reader, 16384)?;
+  match strSplitChar(hdrBlock, '\n') {
+    Nil -> Err("empty request"),
+    Cons(reqLine, hdrLines) -> match strSplitChar(strTrim(reqLine), ' ') {
+      Cons(method, Cons(target, _)) -> {
+        let hs = parseHeadersList(hdrLines);
+        let rangeHdr = match httpHeaderGet(hs, "range") {
+          Some(v) -> strTrim(v),
+          None -> "",
+        };
+        Ok((method, target, rangeHdr))
+      },
+      _ -> Err("bad request line"),
+    },
   }
 }
 
@@ -1136,16 +1042,21 @@ def handleProxyClient(
   match readHttpReqBlock(conn) {
     Err(_) -> (),
     Ok((method, target, rangeHdr)) -> {
-      let prefix = "/m/" + secret + "/";
-      if (!strStartsWith(target, prefix)) {
-        let _ = writeAllTcpStr(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      let authOk = if (strStartsWith(target, "/m/")) {
+        match strIndexOfByte(target, 47, 3) {
+          Some(slash2) -> strLen(secret) > 0 && constantTimeEq(strSlice(target, 3, slash2), secret),
+          None -> false,
+        }
+      } else false;
+      if (!authOk) {
+        let _ = streamWriteAllChunked(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         ()
-      } else if (method == "DELETE" && target == prefix + "close") {
+      } else if (method == "DELETE" && target == "/m/" + secret + "/close") {
         atomicStore(proxyClosed, 1);
-        let _ = writeAllTcpStr(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        let _ = streamWriteAllChunked(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
         ()
       } else if (method != "GET" && method != "HEAD") {
-        let _ = writeAllTcpStr(conn, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = streamWriteAllChunked(conn, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         ()
       } else {
         let mime = mvarRead(job.mimeType);
@@ -1153,20 +1064,20 @@ def handleProxyClient(
         let initSt = atomicLoad(job.status);
         if (total <= 0 || initSt == 3 || (initSt == 2 && !fileExists(job.finalPath))) {
           // Fail fast when upstream length is unknown or backing transfer was cancelled/failed
-          let _ = writeAllTcpStr(conn, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          let _ = streamWriteAllChunked(conn, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
           ()
         } else if (method == "HEAD") {
           let head = "HTTP/1.1 200 OK\r\nContent-Type: " + mime
             + "\r\nAccept-Ranges: bytes\r\nContent-Length: " + intToStr(total)
             + "\r\nConnection: close\r\n\r\n";
-          let _ = writeAllTcpStr(conn, head);
+          let _ = streamWriteAllChunked(conn, head);
           ()
         } else {
           let isRange = strLen(rangeHdr) > 0;
           let bounds = if (isRange) parseMediaByteRange(rangeHdr, total) else Some((0, total));
           match bounds {
             None -> {
-              let _ = writeAllTcpStr(conn, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */"
+              let _ = streamWriteAllChunked(conn, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */"
                 + intToStr(total) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
               ()
             },
@@ -1180,7 +1091,7 @@ def handleProxyClient(
                 + crLine
                 + "Content-Length: " + intToStr(count) + "\r\n"
                 + "Connection: close\r\n\r\n";
-              match writeAllTcpStr(conn, head) {
+              match streamWriteAllChunked(conn, head) {
                 Err(_) -> (),
                 Ok(()) -> {
                   let pos = cell start;
@@ -1193,29 +1104,25 @@ def handleProxyClient(
                       let st = atomicLoad(job.status);
                       let avail = mediaProxyLocalAvailBytes(st, atomicLoad(job.downloadedBytes), total);
                       if (@pos < avail) {
-                        let remLocal = avail - @pos;
-                        let remWant = targetEnd - @pos;
-                        let step0 = if (remLocal < remWant) remLocal else remWant;
-                        let step = if (step0 > 65536) 65536 else step0;
+                        let localEnd = if (avail < targetEnd) avail else targetEnd;
                         let srcPath = if (st == 1 && fileExists(job.finalPath)) job.finalPath
                           else if (fileExists(job.partPath)) job.partPath
                           else job.finalPath;
-                        match readFileSliceFd(srcPath, @pos, step) {
-                          Ok(chunk) if (strLen(chunk) > 0) -> {
+                        match streamLocalSpanMmap(conn, srcPath, @pos, localEnd, clientDead, proxyClosed, alive, lastActivityMs) {
+                          Ok(wrote) if (wrote > 0) -> {
                             localMisses <- 0;
-                            match writeAllTcpStr(conn, chunk) {
-                              Ok(()) -> pos <- @pos + strLen(chunk),
-                              Err(_) -> atomicStore(clientDead, 1),
-                            }
+                            pos <- @pos + wrote
                           },
                           _ -> {
-                            // Tolerate brief atomic rename transition (`partPath` -> `finalPath`),
-                            // but never spin forever if backing file vanished.
-                            localMisses <- @localMisses + 1;
-                            if (@localMisses >= 40) {
-                              atomicStore(clientDead, 1)
-                            } else {
-                              sleepMs(5)
+                            if (atomicLoad(clientDead) == 0 && atomicLoad(proxyClosed) == 0 && atomicLoad(alive) != 0) {
+                              // Tolerate brief atomic rename transition (`partPath` -> `finalPath`),
+                              // but never spin forever if backing file vanished.
+                              localMisses <- @localMisses + 1;
+                              if (@localMisses >= 40) {
+                                atomicStore(clientDead, 1)
+                              } else {
+                                sleepMs(5)
+                              }
                             }
                           },
                         }
@@ -1236,7 +1143,7 @@ def handleProxyClient(
                               atomicStore(lastActivityMs, monotonicMs());
                               let remWant = targetEnd - @pos;
                               let slice = if (strLen(chunk) > remWant) strSlice(chunk, 0, remWant) else chunk;
-                              match writeAllTcpStr(conn, slice) {
+                              match streamWriteAllChunked(conn, slice) {
                                 Ok(()) -> {
                                   pos <- @pos + strLen(slice);
                                   @pos < targetEnd
@@ -1279,7 +1186,7 @@ pub def startMediaRangeProxy(
   let listener = tcpListen("127.0.0.1", 0)?;
   let _ = tcpListenerSetNonBlocking(listener, true);
   let port = tcpLocalPort(listener);
-  let secret = randomHexToken16();
+  let secret = nextRandomMediaToken();
   let ext = extractSafeExtFrom(if (strLen(displayFileName) > 0) displayFileName else job.finalPath);
   let safeLeaf = "media." + (if (strLen(ext) > 0) ext else "mp4");
   let playUrl = "http://127.0.0.1:" + intToStr(port) + "/m/" + secret + "/" + safeLeaf;
@@ -1327,7 +1234,7 @@ pub def closeMediaRangeProxyUrl(playUrl: String): Void =
               match tcpConnectTimeout("127.0.0.1", u.port, 1000) {
                 Ok(conn) -> {
                   let _ = tcpSetWriteTimeout(conn, 1000);
-                  let _ = writeAllTcpStr(
+                  let _ = streamWriteAllChunked(
                     conn,
                     "DELETE " + closePath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
                   );

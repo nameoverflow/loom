@@ -1,0 +1,422 @@
+/// Unified Pure-Sidra HTTP/1.1 Streaming Wire Layer over `net.stream.ByteStream` (`transport.http1_stream`).
+///
+/// Works identically over `TcpStream`, `TlsStream`, and `QuicStream` with strictly O(B)
+/// cursor-based buffering (zero O(B²) string concatenation or full-buffer header rescanning).
+/// Single source of truth for HTTP/1.1 header framing, strict RFC 9112 chunked decoding,
+/// Content-Length / EOF body streaming, and loopback server request/response helpers.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{
+  Bytes, bytesFromString, bytesGet, bytesLen, bytesNew, bytesPushByte, bytesPushStr,
+  bytesSlice, bytesSliceToString, bytesToString, bytesWithCap, bytesWithPtr, bytesZeroed,
+}
+use std.str.{intToStr, parseInt, strContains, strSplitChar, strTrim}
+use sys.fs.{Mmap, mmapLen, mmapSliceToString, withMmap}
+use crypto_box.{randomBytes}
+use net.stream.{ByteStream, streamReadPtr, streamWritePtr}
+use net.http.{HttpHeader, httpHeaderGet, parseHeadersList, parseStatusLine}
+use loom_wire.control_plane.{asciiLowerStr}
+
+// ============================================================================
+// Generic O(B) Buffered Reader over Any `ByteStream` (`TcpStream` / `TlsStream` / `QuicStream`)
+// ============================================================================
+
+pub data Http1Reader s {
+  stream: s,
+  buf: Cell String,
+  pos: Cell Int,
+}
+
+pub def newHttp1Reader(stream: s): Http1Reader s = Http1Reader {
+  stream: stream,
+  buf: cell "",
+  pos: cell 0,
+}
+
+pub def (ByteStream s) => streamReadChunk(stream: s, maxBytes: Int): Result String String = {
+  let cap = if (maxBytes <= 0) 1 else if (maxBytes > 65536) 65536 else maxBytes;
+  let buf = bytesZeroed(cap);
+  let n = bytesWithPtr(buf, (p, _) -> streamReadPtr(stream, p, cap))?;
+  if (n <= 0) Ok("") else Ok(bytesSliceToString(buf, 0, n))
+}
+
+pub def (ByteStream s) => streamWriteAllChunked(stream: s, payload: String): Result Void String = {
+  let total = strLen(payload);
+  if (total == 0) Ok(())
+  else {
+    let raw = bytesFromString(payload);
+    for (off = 0) {
+      if (off >= total) Ok(())
+      else {
+        let sz = if (total - off > 65536) 65536 else total - off;
+        let part = if (off == 0 && sz == total) raw else bytesSlice(raw, off, off + sz);
+        bytesWithPtr(part, (p, _) -> streamWritePtr(stream, p, sz))?;
+        continue(off + sz)
+      }
+    }
+  }
+}
+
+pub def (ByteStream s) => h1ReadSome(r: Http1Reader s, maxBytes: Int): Result String String = {
+  let cur = @(r.buf);
+  let p = @(r.pos);
+  let avail = strLen(cur) - p;
+  if (avail > 0) {
+    let take = if (avail > maxBytes) maxBytes else avail;
+    let out = strSlice(cur, p, p + take);
+    let np = p + take;
+    if (np >= strLen(cur)) {
+      r.buf <- "";
+      r.pos <- 0
+    } else {
+      r.pos <- np
+    };
+    Ok(out)
+  } else {
+    streamReadChunk(r.stream, maxBytes)
+  }
+}
+
+/// Drain any leftover buffered bytes already read ahead after headers.
+pub def h1TakeLeftover(r: Http1Reader s): String = {
+  let cur = @(r.buf);
+  let p = @(r.pos);
+  r.buf <- "";
+  r.pos <- 0;
+  if (p < strLen(cur)) strSlice(cur, p, strLen(cur)) else ""
+}
+
+/// Read exact `count` bytes from `r` (or fewer if `allowShort` and EOF occurs).
+pub def (ByteStream s) => h1ReadExact(r: Http1Reader s, count: Int): Result String String = {
+  if (count <= 0) Ok("")
+  else {
+    let out = bytesWithCap(if (count > 65536) 65536 else count);
+    for (rem = count) {
+      if (rem <= 0) Ok(bytesToString(out))
+      else {
+        let piece = h1ReadSome(r, if (rem > 16384) 16384 else rem)?;
+        let gn = strLen(piece);
+        if (gn == 0) Err("unexpected EOF reading exact body bytes")
+        else {
+          bytesPushStr(out, piece);
+          continue(rem - gn)
+        }
+      }
+    }
+  }
+}
+
+/// Stream decoded HTTP/1.1 body into a single String up to `maxBytes` (0 = unlimited).
+pub def (ByteStream s) => h1ReadDecodedBody(
+  r: Http1Reader s,
+  headers: List HttpHeader,
+  statusCode: Int,
+  method: String,
+  maxBytes: Int
+): Result String String = {
+  let out = bytesNew();
+  let total = cell 0;
+  h1StreamDecodedBody(r, headers, statusCode, method, (chunk) -> {
+    let next = @total + strLen(chunk);
+    if (maxBytes > 0 && next > maxBytes) Err("HTTP body exceeded max limit")
+    else {
+      bytesPushStr(out, chunk);
+      total <- next;
+      Ok(())
+    }
+  })?;
+  Ok(bytesToString(out))
+}
+
+/// Read an HTTP/1.1 header block up to `\r\n\r\n` in strictly O(B) time, keeping trailing bytes buffered.
+pub def (ByteStream s) => h1ReadHeaderBlock(r: Http1Reader s, maxBytes: Int): Result String String = {
+  let limit = if (maxBytes > 0) maxBytes else 65536;
+  let acc = bytesWithCap(1024);
+  let leftover = h1TakeLeftover(r);
+  if (strLen(leftover) > 0) bytesPushStr(acc, leftover);
+  let endIdx = for (scanned = 0) {
+    let n = bytesLen(acc);
+    if (n > limit) -1
+    else {
+      let start = if (scanned >= 3) scanned - 3 else 0;
+      let hit = for (i = start) {
+        if (i + 3 < n) {
+          if (bytesGet(acc, i) == 13 && bytesGet(acc, i + 1) == 10
+            && bytesGet(acc, i + 2) == 13 && bytesGet(acc, i + 3) == 10) {
+            i + 4
+          } else continue(i + 1)
+        } else -1
+      };
+      if (hit >= 0) hit
+      else {
+        let chunk = streamReadChunk(r.stream, 4096)?;
+        if (strLen(chunk) == 0) Err("connection closed while reading HTTP headers")?;
+        bytesPushStr(acc, chunk);
+        continue(n)
+      }
+    }
+  };
+  if (endIdx < 0) {
+    Err("HTTP headers exceeded limit")
+  } else {
+    let total = bytesLen(acc);
+    let head = bytesSliceToString(acc, 0, endIdx);
+    if (endIdx < total) {
+      r.buf <- bytesSliceToString(acc, endIdx, total - endIdx);
+      r.pos <- 0
+    };
+    Ok(head)
+  }
+}
+
+/// Read a single `\n`-terminated line (stripping trailing `\r\n` or `\n`).
+pub def (ByteStream s) => h1ReadLine(r: Http1Reader s, maxLen: Int): Result (Option String) String = {
+  let acc = bytesNew();
+  for (total = 0) {
+    if (total > maxLen) {
+      Err("HTTP line exceeded limit")
+    } else {
+      let cur = @(r.buf);
+      let p = @(r.pos);
+      let n = strLen(cur);
+      if (p < n) {
+        let nl = for (i = p) {
+          if (i < n) {
+            if (strByteAt(cur, i) == 10) i else continue(i + 1)
+          } else -1
+        };
+        if (nl >= 0) {
+          let segEnd = if (nl > p && strByteAt(cur, nl - 1) == 13) nl - 1 else nl;
+          if (segEnd > p) bytesPushStr(acc, strSlice(cur, p, segEnd));
+          let np = nl + 1;
+          if (np >= n) {
+            r.buf <- "";
+            r.pos <- 0
+          } else {
+            r.pos <- np
+          };
+          let line = bytesToString(acc);
+          let ln = strLen(line);
+          let clean = if (ln > 0 && strByteAt(line, ln - 1) == 13) strSlice(line, 0, ln - 1) else line;
+          Ok(Some(clean))
+        } else {
+          bytesPushStr(acc, strSlice(cur, p, n));
+          r.buf <- "";
+          r.pos <- 0;
+          continue(total + (n - p))
+        }
+      } else {
+        let chunk = streamReadChunk(r.stream, 4096)?;
+        if (strLen(chunk) == 0) {
+          let tail = bytesToString(acc);
+          if (strLen(tail) == 0) Ok(None) else Ok(Some(tail))
+        } else {
+          r.buf <- chunk;
+          r.pos <- 0;
+          continue(total)
+        }
+      }
+    }
+  }
+}
+
+/// Parse an RFC 9112 chunk-size hex line (ignoring optional `;chunk-ext`).
+pub def parseHttpChunkSizeLine(rawLine: String): Result Int String = {
+  let trimmed = strTrim(rawLine);
+  let n = strLen(trimmed);
+  if (n == 0) Err("empty chunk size")
+  else {
+    for (i = 0, acc = 0) {
+      if (i < n) {
+        let b = strByteAt(trimmed, i) & 255;
+        if (b == 59 || b == 32 || b == 9) Ok(acc)
+        else {
+          let dig = if (b >= 48 && b <= 57) b - 48
+            else if (b >= 97 && b <= 102) b - 87
+            else if (b >= 65 && b <= 70) b - 55
+            else -1;
+          if (dig < 0 || acc > 134217727) Err("invalid hex chunk size: " + trimmed)
+          else continue(i + 1, acc * 16 + dig)
+        }
+      } else Ok(acc)
+    }
+  }
+}
+
+def (ByteStream s) => consumeChunkTrailers(r: Http1Reader s): Result Void String =
+  for (lines = 0) {
+    if (lines > 64) Ok(())
+    else match h1ReadLine(r, 8192)? {
+      None -> Ok(()),
+      Some("") -> Ok(()),
+      Some(_) -> continue(lines + 1),
+    }
+  }
+
+/// Parse an HTTP/1.1 response header block into `(statusCode, headers)`.
+pub def parseHttp1ResponseHead(headBlock: String): Result (Int, List HttpHeader) String =
+  match strSplitChar(headBlock, '\n') {
+    Nil -> Err("empty HTTP response"),
+    Cons(statusLine, hdrLines) -> {
+      let status = parseStatusLine(strTrim(statusLine))?;
+      Ok((status, parseHeadersList(hdrLines)))
+    },
+  }
+
+/// Read and parse an HTTP/1.1 response head (skipping any interim `1xx` responses).
+pub def (ByteStream s) => h1ReadResponseHead(r: Http1Reader s, maxBytes: Int): Result (Int, List HttpHeader) String =
+  for (interim = 0) {
+    let headBlock = h1ReadHeaderBlock(r, maxBytes)?;
+    let (status, hdrs) = parseHttp1ResponseHead(headBlock)?;
+    if (status >= 100 && status < 200 && status != 101 && interim < 8) {
+      continue(interim + 1)
+    } else {
+      Ok((status, hdrs))
+    }
+  }
+
+/// Stream decoded HTTP/1.1 response body chunks into `onChunk`.
+/// Strictly enforces RFC 9112 terminating `0\r\n` chunk and `Content-Length` truncation checks.
+pub def (ByteStream s) => h1StreamDecodedBody(
+  r: Http1Reader s,
+  headers: List HttpHeader,
+  statusCode: Int,
+  method: String,
+  onChunk: String -> Result Void String
+): Result Void String = {
+  let noBody = method == "HEAD" || statusCode == 204 || statusCode == 304 || (statusCode >= 100 && statusCode < 200);
+  if (noBody) {
+    Ok(())
+  } else {
+    let isChunked = match httpHeaderGet(headers, "transfer-encoding") {
+      Some(te) -> strContains(asciiLowerStr(te), "chunked"),
+      None -> false,
+    };
+    if (isChunked) {
+      for () {
+        match h1ReadLine(r, 4096)? {
+          None -> Err("unexpected EOF reading chunk size"),
+          Some(szLine) -> {
+            let sz = parseHttpChunkSizeLine(szLine)?;
+            if (sz == 0) {
+              let _ = consumeChunkTrailers(r);
+              Ok(())
+            } else {
+              for (rem = sz) {
+                if (rem > 0) {
+                  let piece = h1ReadSome(r, if (rem > 16384) 16384 else rem)?;
+                  let gn = strLen(piece);
+                  if (gn == 0) Err("unexpected EOF in chunk payload")?;
+                  onChunk(piece)?;
+                  continue(rem - gn)
+                }
+              };
+              let _ = h1ReadLine(r, 16)?;
+              continue()
+            }
+          },
+        }
+      }
+    } else match httpHeaderGet(headers, "content-length") {
+      Some(clStr) -> match parseInt(strTrim(clStr)) {
+        Ok(cl) if (cl >= 0) -> {
+          for (rem = cl) {
+            if (rem > 0) {
+              let piece = h1ReadSome(r, if (rem > 16384) 16384 else rem)?;
+              let gn = strLen(piece);
+              if (gn == 0) Err("unexpected EOF before Content-Length satisfied")?;
+              onChunk(piece)?;
+              continue(rem - gn)
+            }
+          };
+          Ok(())
+        },
+        _ -> for () {
+          let piece = h1ReadSome(r, 16384)?;
+          if (strLen(piece) == 0) Ok(())
+          else {
+            onChunk(piece)?;
+            continue()
+          }
+        },
+      },
+      None -> for () {
+        let piece = h1ReadSome(r, 16384)?;
+        if (strLen(piece) == 0) Ok(())
+        else {
+          onChunk(piece)?;
+          continue()
+        }
+      },
+    }
+  }
+}
+
+/// Build an HTTP/1.1 request header block with Host, Connection: close, filtered headers, and optional Content-Length.
+pub def buildHttp1RequestHead(
+  method: String,
+  hostHdr: String,
+  path: String,
+  headers: List (String, String),
+  bodyLen: Int
+): String = {
+  let out = bytesWithCap(256);
+  bytesPushStr(out, method + " " + path + " HTTP/1.1\r\n");
+  bytesPushStr(out, "Host: " + hostHdr + "\r\n");
+  bytesPushStr(out, "Connection: close\r\n");
+  for (k, v) in headers {
+    let kl = asciiLowerStr(k);
+    if (kl != "host" && kl != "connection" && kl != "content-length") {
+      bytesPushStr(out, k + ": " + v + "\r\n")
+    }
+  };
+  if (bodyLen > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
+    bytesPushStr(out, "Content-Length: " + intToStr(bodyLen) + "\r\n")
+  };
+  bytesPushStr(out, "\r\n");
+  bytesToString(out)
+}
+
+// ============================================================================
+// Shared Native File Slice, Hex & Random Token Helpers
+// ============================================================================
+
+/// Fast O(len) mmap file slice reader (zero byte-by-byte Sidra loop).
+pub def readFileSliceMmap(filePath: String, offset: Int, length: Int): Result String String =
+  if (offset < 0 || length < 0) Err("invalid file slice bounds")
+  else if (length == 0) Ok("")
+  else match withMmap(filePath, (m: local Mmap) -> {
+    let total = mmapLen(m);
+    if (offset >= total) ""
+    else {
+      let avail = total - offset;
+      let take = if (length < avail) length else avail;
+      mmapSliceToString(m, offset, take)
+    }
+  }) {
+    Ok(s) -> Ok(s),
+    Err(e) -> Err("file slice read failed: " + e),
+  }
+
+/// Encode raw binary `String` octets as lowercase hex.
+pub def hexEncodeRawStr(raw: String): String = {
+  let hex = "0123456789abcdef";
+  let n = strLen(raw);
+  let out = bytesWithCap(n * 2);
+  for (i = 0) {
+    if (i < n) {
+      let b = strByteAt(raw, i) & 255;
+      bytesPushByte(out, strByteAt(hex, (b >>> 4) & 15));
+      bytesPushByte(out, strByteAt(hex, b & 15));
+      continue(i + 1)
+    }
+  };
+  bytesToString(out)
+}
+
+/// Generate a 32-char random lowercase hex token (128-bit CSPRNG).
+pub def randomHexToken16(fallback: String): String = match randomBytes(16) {
+  Ok(raw) if (strLen(raw) >= 16) -> hexEncodeRawStr(strSlice(raw, 0, 16)),
+  _ -> fallback,
+}

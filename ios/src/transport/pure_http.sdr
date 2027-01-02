@@ -1,43 +1,46 @@
 /// Pure-Sidra redirect-safe HTTP/1.1, streaming SSE/NDJSON, and streaming SHA-256 file download
 /// over `net.tls` + `sys.net` (`transport.pure_http`).
 ///
-/// Shared across Android and POSIX hosts with zero Java/C HTTP stacks, reusing the exact same
-/// Cloudflare Access challenge detection (`transport.cf_detect`), error/abort codes (`0`, `-2`, `-401`),
-/// and SSE/stream sentinel codes (`1`, `0`, `-1`, `-2`, `-3`, `-401`, `-httpStatus`) as Apple `NSURLSession`.
+/// Shared across Android and POSIX hosts with zero Java/C HTTP stacks, reusing the unified
+/// `transport.http1_stream` wire layer over `net.stream.ByteStream`, Cloudflare Access challenge
+/// detection (`transport.cf_detect`), error/abort codes (`0`, `-2`, `-401`), and SSE/stream
+/// sentinel codes (`1`, `0`, `-1`, `-2`, `-3`, `-401`, `-httpStatus`).
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{
-  Bytes, bytesFromString, bytesNew, bytesPushByte, bytesPushStr, bytesSliceToString,
-  bytesToString, bytesWithCap, bytesZeroed,
-}
-use std.codec.{Value, VObj, VStr}
+use std.bytes.{bytesLen, bytesNew, bytesPushStr, bytesToString}
+use std.codec.{VObj, VStr}
 use std.conc.{
-  AtomicInt, CancelSource, Chan, MVar, WaitResult, Completed, Cancelled,
-  atomicAdd, atomicCas, atomicLoad, atomicNew, atomicStore,
+  AtomicInt, CancelSource, Chan, MVar, Completed, Cancelled,
+  atomicAdd, atomicLoad, atomicNew, atomicStore,
   cancelClose, cancelSourceWithTimeout, cancelToken,
   chanClose, chanIsClosed, chanNew, chanRecvCancel, chanSend, chanTryRecv,
   mvarNew, mvarPut, mvarRead, mvarTake, spawn,
 }
-use std.control.{filter}
+use std.control.{filter, len}
 use std.list.{listRev}
-use std.str.{intToStr, parseInt, strContains, strSplitChar, strStartsWith, strTrim}
-use sys.fs.{Mmap, fileExists, mmapByteAt, mmapLen, removeFile, renameFile, withMmap}
+use std.str.{intToStr, strContains, strTrim}
+use sys.fs.{fileExists, removeFile, renameFile}
 use sys.net.{
   ShutdownBoth, TcpStream,
-  tcpClose, tcpConnectTimeout, tcpReadBytes, tcpSetNoDelay, tcpSetReadTimeout,
-  tcpSetWriteTimeout, tcpShutdown, tcpWriteBytes,
+  tcpClose, tcpConnectTimeout, tcpSetNoDelay, tcpSetReadTimeout,
+  tcpSetWriteTimeout, tcpShutdown,
 }
 use json_sdr.{parse as jsonParse}
 use crypto_box.{fileDigest}
-use net.http.{HttpHeader, httpHeaderGet, parseHeadersList, parseStatusLine, parseUrl}
+use net.http.{HttpHeader, httpHeaderGet, parseUrl}
+use net.stream.{ByteStream}
 use net.tls.{
-  TlsStream, tlsClose, tlsConnectWithTimeout, tlsReadBytes, tlsSetReadTimeout,
-  tlsSetWriteTimeout, tlsShutdownTransport, tlsWriteBytes,
+  TlsStream, tlsClose, tlsConnectWithTimeout, tlsSetReadTimeout,
+  tlsSetWriteTimeout, tlsShutdownTransport,
 }
 use transport.cf_detect.{
   asciiLowerCf, bodyIsCfAccessHtml, cfChallengeSentinelStatus, detectCfChallenge,
   httpAbortedStatus, resolveRelativeUrl,
+}
+use transport.http1_stream.{
+  buildHttp1RequestHead, h1ReadResponseHead, h1StreamDecodedBody,
+  hexEncodeRawStr, newHttp1Reader, readFileSliceMmap, streamWriteAllChunked,
 }
 use transport.wire.{gzipDecompress}
 
@@ -46,7 +49,7 @@ extern "fwrite" def c_http_fwrite(buf: String, size: Int, count: Int, fp: Ptr): 
 extern "fclose" def c_http_fclose(fp: Ptr): Int32
 
 // ---------------------------------------------------------------------------
-// Unified Non-Blocking TCP / TLS Connection & Buffered Reader
+// Unified Non-Blocking TCP / TLS Connection & Generic `ByteStream` HTTP/1.1 Exchange
 // ---------------------------------------------------------------------------
 
 data PureConn {
@@ -77,28 +80,6 @@ def connSetTimeouts(c: PureConn, readMs: Int, writeMs: Int): Void = match c {
   },
 }
 
-def connReadChunk(c: PureConn, maxBytes: Int): Result String String = {
-  let cap = if (maxBytes <= 0) 1 else if (maxBytes > 65536) 65536 else maxBytes;
-  let buf = bytesZeroed(cap);
-  let n = match c {
-    ConnTcp(tcp) -> tcpReadBytes(tcp, buf, cap)?,
-    ConnTls(tls) -> tlsReadBytes(tls, buf, cap)?,
-  };
-  if (n <= 0) Ok("") else Ok(bytesSliceToString(buf, 0, n))
-}
-
-def connWriteAll(c: PureConn, payload: String): Result Void String = {
-  let n = strLen(payload);
-  if (n == 0) Ok(())
-  else {
-    let buf = bytesFromString(payload);
-    match c {
-      ConnTcp(tcp) -> tcpWriteBytes(tcp, buf, n),
-      ConnTls(tls) -> tlsWriteBytes(tls, buf, n),
-    }
-  }
-}
-
 def dialPureConn(scheme: String, host: String, port: Int, timeoutMs: Int): Result PureConn String = {
   let to = if (timeoutMs > 0) timeoutMs else 15000;
   if (scheme == "https") {
@@ -115,256 +96,49 @@ def dialPureConn(scheme: String, host: String, port: Int, timeoutMs: Int): Resul
   }
 }
 
-data HttpBufReader {
-  conn: PureConn,
-  buf: Cell String,
-  pos: Cell Int,
-}
-
-def newBufReader(conn: PureConn): HttpBufReader = HttpBufReader {
-  conn: conn,
-  buf: cell "",
-  pos: cell 0,
-}
-
-def brReadSome(r: HttpBufReader, maxBytes: Int): Result String String = {
-  let cur = @r.buf;
-  let p = @r.pos;
-  let avail = strLen(cur) - p;
-  if (avail > 0) {
-    let take = if (avail > maxBytes) maxBytes else avail;
-    let out = strSlice(cur, p, p + take);
-    let np = p + take;
-    if (np >= strLen(cur)) {
-      r.buf <- "";
-      r.pos <- 0
-    } else {
-      r.pos <- np
-    };
-    Ok(out)
-  } else {
-    connReadChunk(r.conn, maxBytes)
-  }
-}
-
-def brReadExact(r: HttpBufReader, count: Int): Result String String =
-  if (count <= 0) Ok("")
-  else {
-    let out = bytesWithCap(if (count > 65536) 65536 else count);
-    for (need = count) {
-      if (need > 0) {
-        let chunk = brReadSome(r, if (need > 16384) 16384 else need)?;
-        let got = strLen(chunk);
-        if (got == 0) Err("unexpected EOF while reading HTTP body")?;
-        bytesPushStr(out, chunk);
-        continue(need - got)
-      }
-    };
-    Ok(bytesToString(out))
-  }
-
-def brReadHeaderBlock(r: HttpBufReader, maxBytes: Int): Result String String = {
-  let limit = if (maxBytes > 0) maxBytes else 65536;
-  let acc = bytesNew();
-  let curInit = @r.buf;
-  let posInit = @r.pos;
-  if (posInit < strLen(curInit)) {
-    bytesPushStr(acc, strSlice(curInit, posInit, strLen(curInit)))
-  };
-  r.buf <- "";
-  r.pos <- 0;
-  let (full, endIdx) = for (cur = bytesToString(acc)) {
-    if (strLen(cur) <= limit) {
-      let n = strLen(cur);
-      let hit = for (i = 0) {
-        if (i + 3 < n) {
-          if (strByteAt(cur, i) == 13 && strByteAt(cur, i + 1) == 10
-            && strByteAt(cur, i + 2) == 13 && strByteAt(cur, i + 3) == 10) {
-            i + 4
-          } else continue(i + 1)
-        } else -1
-      };
-      if (hit >= 0) (cur, hit)
-      else {
-        let chunk = connReadChunk(r.conn, 4096)?;
-        if (strLen(chunk) == 0) Err("connection closed while reading HTTP headers")?;
-        continue(cur + chunk)
-      }
-    } else (cur, -1)
-  };
-  if (endIdx < 0) Err("HTTP response headers exceeded 64 KiB limit")
-  else {
-    let head = strSlice(full, 0, endIdx);
-    if (endIdx < strLen(full)) {
-      r.buf <- strSlice(full, endIdx, strLen(full));
-      r.pos <- 0
-    };
-    Ok(head)
-  }
-}
-
-/// Read a single `\n`-terminated line (stripping trailing `\r\n` or `\n`).
-def brReadLine(r: HttpBufReader, maxLen: Int): Result (Option String) String = {
-  let acc = bytesNew();
-  for (total = 0) {
-    if (total > maxLen) {
-      Err("HTTP line exceeded limit")
-    } else {
-      let cur = @r.buf;
-      let p = @r.pos;
-      let n = strLen(cur);
-      if (p < n) {
-        let nl = for (i = p) {
-          if (i < n) {
-            if (strByteAt(cur, i) == 10) i else continue(i + 1)
-          } else -1
-        };
-        if (nl >= 0) {
-          let segEnd = if (nl > p && strByteAt(cur, nl - 1) == 13) nl - 1 else nl;
-          if (segEnd > p) bytesPushStr(acc, strSlice(cur, p, segEnd));
-          let np = nl + 1;
-          if (np >= n) {
-            r.buf <- "";
-            r.pos <- 0
-          } else {
-            r.pos <- np
-          };
-          let line = bytesToString(acc);
-          let ln = strLen(line);
-          let clean = if (ln > 0 && strByteAt(line, ln - 1) == 13) strSlice(line, 0, ln - 1) else line;
-          Ok(Some(clean))
-        } else {
-          bytesPushStr(acc, strSlice(cur, p, n));
-          r.buf <- "";
-          r.pos <- 0;
-          continue(total + (n - p))
-        }
-      } else {
-        let chunk = connReadChunk(r.conn, 4096)?;
-        if (strLen(chunk) == 0) {
-          let tail = bytesToString(acc);
-          if (strLen(tail) == 0) Ok(None) else Ok(Some(tail))
-        } else {
-          r.buf <- chunk;
-          r.pos <- 0;
-          continue(total)
-        }
-      }
-    }
-  }
-}
-
-def parseChunkSizeLine(rawLine: String): Result Int String = {
-  let trimmed = strTrim(rawLine);
-  let n = strLen(trimmed);
-  if (n == 0) Err("empty chunk size")
-  else {
-    for (i = 0, acc = 0) {
-      if (i < n) {
-        let b = strByteAt(trimmed, i) & 255;
-        if (b == 59 || b == 32 || b == 9) Ok(acc)
-        else {
-          let dig = if (b >= 48 && b <= 57) b - 48
-            else if (b >= 97 && b <= 102) b - 87
-            else if (b >= 65 && b <= 70) b - 55
-            else -1;
-          if (dig < 0 || acc > 134217727) Err("invalid hex chunk size: " + trimmed)
-          else continue(i + 1, acc * 16 + dig)
-        }
-      } else Ok(acc)
-    }
-  }
-}
-
-def consumeChunkTrailers(r: HttpBufReader): Result Void String =
-  for (lines = 0) {
-    if (lines > 64) Ok(())
-    else match brReadLine(r, 8192)? {
-      None -> Ok(()),
-      Some("") -> Ok(()),
-      Some(_) -> continue(lines + 1),
-    }
-  }
-
-/// Stream decoded HTTP body chunks into `onChunk`. Returns `Ok(())` on clean EOF.
-def streamDecodedHttpBody(
-  r: HttpBufReader,
-  headers: List HttpHeader,
-  statusCode: Int,
+/// Generic HTTP/1.1 exchange over any `ByteStream` (`TcpStream` or `TlsStream`).
+/// Writes request head + optional body, reads the response head, and invokes `onHead(status, headers)`.
+/// When `onHead` returns `Ok(Some(onChunk))`, streams the decoded HTTP/1.1 body into `onChunk`.
+/// When `onHead` returns `Ok(None)`, skips body reads (e.g. redirects, CF challenges, SSE errors).
+def (ByteStream s) => runHttp1Exchange(
+  stream: s,
   method: String,
-  onChunk: String -> Result Void String
-): Result Void String = {
-  let noBody = method == "HEAD" || statusCode == 204 || statusCode == 304 || (statusCode >= 100 && statusCode < 200);
-  if (noBody) {
-    Ok(())
+  reqHead: String,
+  sendBody: String,
+  onHead: (Int, List HttpHeader) -> Result (Option (String -> Result Void String)) String
+): Result (Int, List HttpHeader) String = {
+  let hasBody = strLen(sendBody) > 0;
+  if (hasBody && strLen(sendBody) <= 65536) {
+    streamWriteAllChunked(stream, reqHead + sendBody)?
   } else {
-    let isChunked = match httpHeaderGet(headers, "transfer-encoding") {
-      Some(te) -> strContains(asciiLowerCf(te), "chunked"),
-      None -> false,
-    };
-    if (isChunked) {
-      for () {
-        match brReadLine(r, 4096)? {
-          None -> Err("unexpected EOF reading chunk size"),
-          Some(szLine) -> {
-            let sz = parseChunkSizeLine(szLine)?;
-            if (sz == 0) {
-              let _ = consumeChunkTrailers(r);
-              Ok(())
-            } else {
-              for (rem = sz) {
-                if (rem > 0) {
-                  let piece = brReadSome(r, if (rem > 16384) 16384 else rem)?;
-                  let gn = strLen(piece);
-                  if (gn == 0) Err("unexpected EOF in chunk payload")?;
-                  onChunk(piece)?;
-                  continue(rem - gn)
-                }
-              };
-              // Consume trailing CRLF after chunk payload
-              let _ = brReadLine(r, 16)?;
-              continue()
-            }
-          },
-        }
-      }
-    } else match httpHeaderGet(headers, "content-length") {
-      Some(clStr) -> match parseInt(strTrim(clStr)) {
-        Ok(cl) if (cl >= 0) -> {
-          for (rem = cl) {
-            if (rem > 0) {
-              let piece = brReadSome(r, if (rem > 16384) 16384 else rem)?;
-              let gn = strLen(piece);
-              if (gn == 0) Err("unexpected EOF before Content-Length satisfied")?;
-              onChunk(piece)?;
-              continue(rem - gn)
-            }
-          };
-          Ok(())
-        },
-        _ -> for () {
-          let piece = brReadSome(r, 16384)?;
-          if (strLen(piece) == 0) Ok(())
-          else {
-            onChunk(piece)?;
-            continue()
-          }
-        },
-      },
-      None -> for () {
-        let piece = brReadSome(r, 16384)?;
-        if (strLen(piece) == 0) Ok(())
-        else {
-          onChunk(piece)?;
-          continue()
-        }
-      },
-    }
+    streamWriteAllChunked(stream, reqHead)?;
+    if (hasBody) streamWriteAllChunked(stream, sendBody)?
+  };
+  let r = newHttp1Reader(stream);
+  let (sc, respHeaders) = h1ReadResponseHead(r, 65536)?;
+  match onHead(sc, respHeaders)? {
+    None -> Ok((sc, respHeaders)),
+    Some(onChunk) -> {
+      h1StreamDecodedBody(r, respHeaders, sc, method, onChunk)?;
+      Ok((sc, respHeaders))
+    },
   }
 }
+
+def dispatchPureConnExchange(
+  conn: PureConn,
+  method: String,
+  reqHead: String,
+  sendBody: String,
+  onHead: (Int, List HttpHeader) -> Result (Option (String -> Result Void String)) String
+): Result (Int, List HttpHeader) String =
+  match conn {
+    ConnTcp(tcp) -> runHttp1Exchange(tcp, method, reqHead, sendBody, onHead),
+    ConnTls(tls) -> runHttp1Exchange(tls, method, reqHead, sendBody, onHead),
+  }
 
 // ---------------------------------------------------------------------------
-// Request Serialization & File Slice Reader
+// Request Serialization & File Slice Helpers
 // ---------------------------------------------------------------------------
 
 def parseHeadersJsonList(headersJson: String): List (String, String) =
@@ -383,15 +157,21 @@ def parseHeadersJsonList(headersJson: String): List (String, String) =
     _ -> Nil,
   }
 
-def hasPairHeaderLower(headers: List (String, String), targetLower: String): Bool =
+def pairHeaderValLower(headers: List (String, String), targetLower: String): Option String =
   for (cur = headers) {
     match cur {
-      Cons((k, _), rest) -> if (asciiLowerCf(k) == targetLower) true else continue(rest),
-      Nil -> false,
+      Cons((k, v), rest) -> if (asciiLowerCf(k) == targetLower) Some(v) else continue(rest),
+      Nil -> None,
     }
   }
 
-def buildHttp11RequestHead(
+def hasPairHeaderLower(headers: List (String, String), targetLower: String): Bool =
+  match pairHeaderValLower(headers, targetLower) {
+    Some(_) -> true,
+    None -> false,
+  }
+
+def buildPureRequestHead(
   method: String,
   host: String,
   port: Int,
@@ -403,75 +183,33 @@ def buildHttp11RequestHead(
   isStream: Bool
 ): String = {
   let reqPath = if (strLen(path) == 0) "/" else path;
-  let out = bytesNew();
-  bytesPushStr(out, method);
-  bytesPushStr(out, " ");
-  bytesPushStr(out, reqPath);
-  bytesPushStr(out, " HTTP/1.1\r\n");
-  if (!hasPairHeaderLower(headers, "host")) {
-    let hostFmt = if (strContains(host, ":")) "[" + host + "]" else host;
-    bytesPushStr(out, "Host: ");
-    bytesPushStr(out, hostFmt);
-    if (port != defaultPort) {
-      bytesPushStr(out, ":");
-      bytesPushStr(out, intToStr(port))
-    };
-    bytesPushStr(out, "\r\n")
+  let hostHdr = match pairHeaderValLower(headers, "host") {
+    Some(h) if (strLen(h) > 0) -> h,
+    _ -> {
+      let hostFmt = if (strContains(host, ":")) "[" + host + "]" else host;
+      if (port != defaultPort) hostFmt + ":" + intToStr(port) else hostFmt
+    },
   };
-  if (!hasPairHeaderLower(headers, "user-agent")) {
-    bytesPushStr(out, "User-Agent: Loom/1.0\r\n")
-  };
-  if (!hasPairHeaderLower(headers, "connection")) {
-    bytesPushStr(out, "Connection: close\r\n")
-  };
-  if (!hasPairHeaderLower(headers, "accept-encoding")) {
-    bytesPushStr(out, "Accept-Encoding: identity\r\n")
-  };
-  if (isSse && !hasPairHeaderLower(headers, "accept")) {
-    bytesPushStr(out, "Accept: text/event-stream\r\n")
-  };
-  if ((isSse || isStream) && !hasPairHeaderLower(headers, "cache-control")) {
-    bytesPushStr(out, "Cache-Control: no-cache\r\n")
-  };
-  let needsLen = bodyLen > 0 || method == "POST" || method == "PUT" || method == "PATCH";
-  if (needsLen && !hasPairHeaderLower(headers, "content-length")) {
-    bytesPushStr(out, "Content-Length: ");
-    bytesPushStr(out, intToStr(bodyLen));
-    bytesPushStr(out, "\r\n")
-  };
-  for p in headers {
-    match p {
-      (k, v) -> {
-        bytesPushStr(out, k);
-        bytesPushStr(out, ": ");
-        bytesPushStr(out, v);
-        bytesPushStr(out, "\r\n")
-      },
-    }
-  };
-  bytesPushStr(out, "\r\n");
-  bytesToString(out)
+  let h0 = if ((isSse || isStream) && !hasPairHeaderLower(headers, "cache-control")) {
+    Cons(("Cache-Control", "no-cache"), headers)
+  } else headers;
+  let h1 = if (isSse && !hasPairHeaderLower(h0, "accept")) {
+    Cons(("Accept", "text/event-stream"), h0)
+  } else h0;
+  let h2 = if (!hasPairHeaderLower(h1, "accept-encoding")) {
+    Cons(("Accept-Encoding", "identity"), h1)
+  } else h1;
+  let h3 = if (!hasPairHeaderLower(h2, "user-agent")) {
+    Cons(("User-Agent", "Loom/1.0"), h2)
+  } else h2;
+  buildHttp1RequestHead(method, hostHdr, reqPath, h3, bodyLen)
 }
 
-def readFileSlicePure(filePath: String, offset: Int, len: Int): Result String String =
-  if (len <= 0) Ok("")
+def readFileSliceStrict(filePath: String, offset: Int, sliceLen: Int): Result String String =
+  if (sliceLen <= 0) Ok("")
   else if (offset < 0) Err("short file read")
-  else match withMmap(filePath, (m: local Mmap) -> {
-    let total = mmapLen(m);
-    if (offset > total || len > total - offset) {
-      Err("short file read")
-    } else {
-      let out = bytesWithCap(len);
-      for (i = 0) {
-        if (i < len) {
-          bytesPushByte(out, mmapByteAt(m, offset + i) & 255);
-          continue(i + 1)
-        }
-      };
-      Ok(bytesToString(out))
-    }
-  }) {
-    Ok(r) -> r,
+  else match readFileSliceMmap(filePath, offset, sliceLen) {
+    Ok(s) -> if (strLen(s) != sliceLen) Err("short file read") else Ok(s),
     Err(_) -> Err("failed to open file handle"),
   }
 
@@ -507,7 +245,7 @@ def consumeAbortedId(reqId: Int): Bool =
 def markAbortedId(reqId: Int): Void =
   if (reqId > 0) {
     let cur = mvarTake(gAbortedHttp);
-    let next = if (std.control.len(cur) >= 1024) [reqId] else Cons(reqId, cur);
+    let next = if (len(cur) >= 1024) [reqId] else Cons(reqId, cur);
     mvarPut(gAbortedHttp, next)
   }
 
@@ -562,7 +300,7 @@ pub def pureHttpRequest(
     let effMethod = if (strLen(method) > 0) method else "GET";
     let effTimeout = if (timeoutMs > 0) timeoutMs else 30000;
     let bodyRes = if (strLen(filePath) > 0 && fileLen > 0) {
-      readFileSlicePure(filePath, fileOffset, fileLen)
+      readFileSliceStrict(filePath, fileOffset, fileLen)
     } else {
       Ok(bodyStr)
     };
@@ -598,70 +336,43 @@ pub def pureHttpRequest(
                   let hdrs = parseHeadersJsonList(headersJson);
                   let defPort = if (u.scheme == "https") 443 else 80;
                   let hasSendBody = strLen(sendBody) > 0 && effMethod != "GET" && effMethod != "HEAD";
-                  let reqHead = buildHttp11RequestHead(
+                  let reqHead = buildPureRequestHead(
                     effMethod, u.host, u.port, defPort, u.path, hdrs,
                     if (hasSendBody) strLen(sendBody) else 0, false, false
                   );
-                  let wireRes = if (hasSendBody && strLen(sendBody) <= 65536) {
-                    connWriteAll(conn, reqHead + sendBody)
-                  } else {
-                    match connWriteAll(conn, reqHead) {
-                      Err(e) -> Err(e),
-                      Ok(()) -> if (hasSendBody) connWriteAll(conn, sendBody) else Ok(()),
-                    }
-                  };
-                  match wireRes {
+                  let bodyBuf = bytesNew();
+                  let exRes = dispatchPureConnExchange(
+                    conn, effMethod, reqHead, if (hasSendBody) sendBody else "",
+                    (_, _) -> Ok(Some((chunk: String) -> {
+                      bytesPushStr(bodyBuf, chunk);
+                      Ok(())
+                    }))
+                  );
+                  match exRes {
                     Err(e) ->
                       if (atomicLoad(slot.cancelled) != 0) (httpAbortedStatus(), "")
                       else (0, e),
-                    Ok(()) -> {
-                      let r = newBufReader(conn);
-                      match brReadHeaderBlock(r, 65536) {
-                        Err(e) ->
-                          if (atomicLoad(slot.cancelled) != 0) (httpAbortedStatus(), "")
-                          else (0, e),
-                        Ok(rawHdr) -> match strSplitChar(rawHdr, '\n') {
-                          Nil -> (0, "empty HTTP response"),
-                          Cons(statusLine, hdrLines) -> match parseStatusLine(statusLine) {
-                            Err(e) -> (0, e),
-                            Ok(sc) -> {
-                              let respHeaders = parseHeadersList(hdrLines);
-                              let bodyBuf = bytesNew();
-                              let readRes = streamDecodedHttpBody(r, respHeaders, sc, effMethod, (chunk: String) -> {
-                                bytesPushStr(bodyBuf, chunk);
-                                Ok(())
-                              });
-                              match readRes {
-                                Err(e) ->
-                                  if (atomicLoad(slot.cancelled) != 0) (httpAbortedStatus(), "")
-                                  else (0, e),
-                                Ok(()) -> {
-                                  let rawRespBody = bytesToString(bodyBuf);
-                                  let isGzip = strContains(asciiLowerCf(headerVal(respHeaders, "content-encoding")), "gzip");
-                                  let finalBody = if (isGzip && strLen(rawRespBody) > 0) {
-                                    match gzipDecompress(rawRespBody) {
-                                      Ok(plain) -> plain,
-                                      Err(_) -> rawRespBody,
-                                    }
-                                  } else rawRespBody;
-                                  if (atomicLoad(slot.cancelled) != 0 || consumeAbortedId(reqId)) {
-                                    (httpAbortedStatus(), "")
-                                  } else {
-                                    match detectCfChallenge(
-                                      urlStr, urlStr, sc,
-                                      headerVal(respHeaders, "location"),
-                                      headerVal(respHeaders, "www-authenticate"),
-                                      finalBody
-                                    ) {
-                                      Some(cfUrl) -> (cfChallengeSentinelStatus(), cfUrl),
-                                      None -> (sc, finalBody),
-                                    }
-                                  }
-                                },
-                              }
-                            },
-                          },
-                        },
+                    Ok((sc, respHeaders)) -> {
+                      let rawRespBody = bytesToString(bodyBuf);
+                      let isGzip = strContains(asciiLowerCf(headerVal(respHeaders, "content-encoding")), "gzip");
+                      let finalBody = if (isGzip && strLen(rawRespBody) > 0) {
+                        match gzipDecompress(rawRespBody) {
+                          Ok(plain) -> plain,
+                          Err(_) -> rawRespBody,
+                        }
+                      } else rawRespBody;
+                      if (atomicLoad(slot.cancelled) != 0 || consumeAbortedId(reqId)) {
+                        (httpAbortedStatus(), "")
+                      } else {
+                        match detectCfChallenge(
+                          urlStr, urlStr, sc,
+                          headerVal(respHeaders, "location"),
+                          headerVal(respHeaders, "www-authenticate"),
+                          finalBody
+                        ) {
+                          Some(cfUrl) -> (cfChallengeSentinelStatus(), cfUrl),
+                          None -> (sc, finalBody),
+                        }
                       }
                     },
                   }
@@ -760,83 +471,76 @@ def openPureStreamInternal(
               let hdrs = parseHeadersJsonList(headersJson);
               let defPort = if (u.scheme == "https") 443 else 80;
               let hasBody = strLen(bodyStr) > 0 && effMethod != "GET" && effMethod != "HEAD";
-              let reqHead = buildHttp11RequestHead(
+              let reqHead = buildPureRequestHead(
                 effMethod, u.host, u.port, defPort, u.path, hdrs,
                 if (hasBody) strLen(bodyStr) else 0, isSse, !isSse
               );
-              let writeRes = if (hasBody && strLen(bodyStr) <= 65536) {
-                connWriteAll(conn, reqHead + bodyStr)
-              } else {
-                match connWriteAll(conn, reqHead) {
-                  Err(e) -> Err(e),
-                  Ok(()) -> if (hasBody) connWriteAll(conn, bodyStr) else Ok(()),
-                }
-              };
-              match writeRes {
-                Err(e) -> sendTerminal(-1, e),
-                Ok(()) -> {
-                  let r = newBufReader(conn);
-                  match brReadHeaderBlock(r, 65536) {
-                    Err(e) -> sendTerminal(-1, e),
-                    Ok(rawHdr) -> match strSplitChar(rawHdr, '\n') {
-                      Nil -> sendTerminal(-1, "empty stream response"),
-                      Cons(statusLine, hdrLines) -> match parseStatusLine(statusLine) {
-                        Err(e) -> sendTerminal(-1, e),
-                        Ok(sc) -> {
-                          let respHeaders = parseHeadersList(hdrLines);
-                          let locHdr = headerVal(respHeaders, "location");
-                          let wwwAuth = headerVal(respHeaders, "www-authenticate");
-                          let ct = asciiLowerCf(headerVal(respHeaders, "content-type"));
-                          let isHtmlAuth = (sc == 200 || sc == 401 || sc == 403) && strContains(ct, "text/html");
-                          match detectCfChallenge(urlStr, urlStr, sc, locHdr, wwwAuth, "") {
-                            Some(cfUrl) -> sendTerminal(cfChallengeSentinelStatus(), cfUrl),
-                            None if (isHtmlAuth) -> sendTerminal(cfChallengeSentinelStatus(), urlStr),
-                            None if (sc < 200 || sc >= 300) ->
-                              if (isSse) {
-                                sendTerminal(-2, "SSE HTTP " + intToStr(sc))
-                              } else {
-                                let errBuf = bytesNew();
-                                let _ = streamDecodedHttpBody(r, respHeaders, sc, effMethod, (chunk: String) -> {
-                                  if (std.bytes.bytesLen(errBuf) < 32768) bytesPushStr(errBuf, chunk);
-                                  Ok(())
-                                });
-                                let eb = bytesToString(errBuf);
-                                if (bodyIsCfAccessHtml(eb)) sendTerminal(cfChallengeSentinelStatus(), urlStr)
-                                else sendTerminal(0 - sc, eb)
-                              },
-                            None -> {
-                              let sawValid = cell false;
-                              let hitCf = cell false;
-                              let streamRes = streamDecodedHttpBody(r, respHeaders, sc, effMethod, (chunk: String) -> {
-                                if (atomicLoad(entry.closed) != 0) {
-                                  Err("closed")
-                                } else if (!@sawValid && bodyIsCfAccessHtml(chunk)) {
-                                  hitCf <- true;
-                                  Err("cf_challenge")
-                                } else {
-                                  sawValid <- true;
-                                  if (chanSend(entry.ch, (1, chunk))) Ok(()) else Err("closed")
-                                }
-                              });
-                              if (@hitCf) {
-                                sendTerminal(cfChallengeSentinelStatus(), urlStr)
-                              } else if (atomicLoad(entry.closed) == 0) {
-                                match streamRes {
-                                  Ok(()) ->
-                                    if (isSse) sendTerminal(-1, "sse closed")
-                                    else sendTerminal(-3, ""),
-                                  Err(e) -> sendTerminal(-1, e),
-                                }
-                              } else {
-                                chanClose(entry.ch)
-                              }
-                            },
-                          }
-                        },
-                      },
+              let handled = cell false;
+              let errStatus = cell 0;
+              let errBuf = bytesNew();
+              let sawValid = cell false;
+              let hitCf = cell false;
+              let exRes = dispatchPureConnExchange(
+                conn, effMethod, reqHead, if (hasBody) bodyStr else "",
+                (sc: Int, respHeaders: List HttpHeader) -> {
+                  let locHdr = headerVal(respHeaders, "location");
+                  let wwwAuth = headerVal(respHeaders, "www-authenticate");
+                  let ct = asciiLowerCf(headerVal(respHeaders, "content-type"));
+                  let isHtmlAuth = (sc == 200 || sc == 401 || sc == 403) && strContains(ct, "text/html");
+                  match detectCfChallenge(urlStr, urlStr, sc, locHdr, wwwAuth, "") {
+                    Some(cfUrl) -> {
+                      handled <- true;
+                      sendTerminal(cfChallengeSentinelStatus(), cfUrl);
+                      Ok(None)
                     },
+                    None if (isHtmlAuth) -> {
+                      handled <- true;
+                      sendTerminal(cfChallengeSentinelStatus(), urlStr);
+                      Ok(None)
+                    },
+                    None if (sc < 200 || sc >= 300) ->
+                      if (isSse) {
+                        handled <- true;
+                        sendTerminal(-2, "SSE HTTP " + intToStr(sc));
+                        Ok(None)
+                      } else {
+                        errStatus <- sc;
+                        Ok(Some((chunk: String) -> {
+                          if (bytesLen(errBuf) < 32768) bytesPushStr(errBuf, chunk);
+                          Ok(())
+                        }))
+                      },
+                    None -> Ok(Some((chunk: String) -> {
+                      if (atomicLoad(entry.closed) != 0) {
+                        Err("closed")
+                      } else if (!@sawValid && bodyIsCfAccessHtml(chunk)) {
+                        hitCf <- true;
+                        Err("cf_challenge")
+                      } else {
+                        sawValid <- true;
+                        if (chanSend(entry.ch, (1, chunk))) Ok(()) else Err("closed")
+                      }
+                    })),
                   }
-                },
+                }
+              );
+              if (!@handled) {
+                if (@errStatus != 0) {
+                  let eb = bytesToString(errBuf);
+                  if (bodyIsCfAccessHtml(eb)) sendTerminal(cfChallengeSentinelStatus(), urlStr)
+                  else sendTerminal(0 - @errStatus, eb)
+                } else if (@hitCf) {
+                  sendTerminal(cfChallengeSentinelStatus(), urlStr)
+                } else if (atomicLoad(entry.closed) == 0) {
+                  match exRes {
+                    Ok(_) ->
+                      if (isSse) sendTerminal(-1, "sse closed")
+                      else sendTerminal(-3, ""),
+                    Err(e) -> sendTerminal(-1, e),
+                  }
+                } else {
+                  chanClose(entry.ch)
+                }
               };
               let _ = mvarTake(entry.connBox);
               mvarPut(entry.connBox, None);
@@ -898,21 +602,6 @@ pub def pureSseClose(handle: Int): Void =
 // 3. Pure-Sidra Streaming File Download + SHA-256 Verification (On-Demand Fonts)
 // ---------------------------------------------------------------------------
 
-def hexLowerDigest(raw: String): String = {
-  let hex = "0123456789abcdef";
-  let out = bytesNew();
-  let n = strLen(raw);
-  for (i = 0) {
-    if (i < n) {
-      let b = strByteAt(raw, i) & 255;
-      bytesPushByte(out, strByteAt(hex, (b >>> 4) & 15));
-      bytesPushByte(out, strByteAt(hex, b & 15));
-      continue(i + 1)
-    }
-  };
-  bytesToString(out)
-}
-
 def writeAllToFp(fp: Ptr, payload: String): Result Void String = {
   let total = strLen(payload);
   for (written = 0) {
@@ -947,48 +636,39 @@ pub def pureDownloadFileWithSha256(urlStr: String, destPath: String, expectedSha
             Ok(conn) -> {
               connSetTimeouts(conn, 60000, 20000);
               let defPort = if (u.scheme == "https") 443 else 80;
-              let req = buildHttp11RequestHead("GET", u.host, u.port, defPort, u.path, Nil, 0, false, false);
-              let hopRes: Result (Option String) String = match connWriteAll(conn, req) {
-                Err(e) -> Err(e),
-                Ok(()) -> {
-                  let r = newBufReader(conn);
-                  match brReadHeaderBlock(r, 65536) {
-                    Err(e) -> Err(e),
-                    Ok(rawHdr) -> match strSplitChar(rawHdr, '\n') {
-                      Nil -> Err("empty response"),
-                      Cons(statusLine, hdrLines) -> match parseStatusLine(statusLine) {
-                        Err(e) -> Err(e),
-                        Ok(sc) -> {
-                          let respHeaders = parseHeadersList(hdrLines);
-                          if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
-                            let loc = headerVal(respHeaders, "location");
-                            if (strLen(loc) > 0) Ok(Some(resolveRelativeUrl(curUrl, loc)))
-                            else Err("redirect without location")
-                          } else if (sc != 200) {
-                            Err("HTTP " + intToStr(sc))
-                          } else match c_http_fopen(tmpPath, "wb") {
-                            None -> Err("fopen failed"),
-                            Some(fp) -> {
-                              let wr = streamDecodedHttpBody(r, respHeaders, sc, "GET", (chunk: String) ->
-                                writeAllToFp(fp, chunk)
-                              );
-                              let _ = c_http_fclose(fp);
-                              match wr {
-                                Ok(()) -> Ok(None),
-                                Err(e) -> Err(e),
-                              }
-                            },
-                          }
-                        },
-                      },
+              let req = buildPureRequestHead("GET", u.host, u.port, defPort, u.path, Nil, 0, false, false);
+              let nextRedirect: Cell (Option String) = cell None;
+              let fpCell: Cell (Option Ptr) = cell None;
+              let exRes = dispatchPureConnExchange(
+                conn, "GET", req, "",
+                (sc: Int, respHeaders: List HttpHeader) -> {
+                  if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
+                    let loc = headerVal(respHeaders, "location");
+                    if (strLen(loc) > 0) {
+                      nextRedirect <- Some(resolveRelativeUrl(curUrl, loc));
+                      Ok(None)
+                    } else Err("redirect without location")
+                  } else if (sc != 200) {
+                    Err("HTTP " + intToStr(sc))
+                  } else match c_http_fopen(tmpPath, "wb") {
+                    None -> Err("fopen failed"),
+                    Some(fp) -> {
+                      fpCell <- Some(fp);
+                      Ok(Some((chunk: String) -> writeAllToFp(fp, chunk)))
                     },
                   }
-                },
+                }
+              );
+              match @fpCell {
+                Some(fp) -> { let _ = c_http_fclose(fp); () },
+                None -> (),
               };
               connClose(conn);
-              match hopRes {
-                Ok(Some(nextUrl)) -> continue(nextUrl, hops + 1),
-                Ok(None) -> true,
+              match exRes {
+                Ok(_) -> match @nextRedirect {
+                  Some(nextUrl) -> continue(nextUrl, hops + 1),
+                  None -> true,
+                },
                 Err(_) -> false,
               }
             },
@@ -1000,7 +680,7 @@ pub def pureDownloadFileWithSha256(urlStr: String, destPath: String, expectedSha
       false
     } else {
       let shaOk = match fileDigest(tmpPath) {
-        Ok(raw) if (strLen(raw) == 32) -> hexLowerDigest(raw) == wantSha,
+        Ok(raw) if (strLen(raw) == 32) -> hexEncodeRawStr(raw) == wantSha,
         Ok(hex) if (strLen(hex) == 64) -> asciiLowerCf(hex) == wantSha,
         _ -> false,
       };

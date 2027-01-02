@@ -1,189 +1,105 @@
 /// QUIC HTTP/1.1 & SSE wire framing, streaming gzip decompression, Base64, and binary slice helpers.
+///
+/// Reuses `transport.http1_stream` over `net.stream.ByteStream` for strictly O(B) HTTP/1.1 framing
+/// and RFC 9112 chunked/Content-Length streaming, plus `crypto_sdr.base64Encode` for Base64.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, bytesLen, bytesNew, bytesPushByte, bytesPushStr, bytesToString, bytesWithPtr}
+use std.bytes.{bytesLen, bytesNew, bytesPushByte, bytesPushStr, bytesToString, bytesWithCap}
 use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicStore, spawn}
+use std.list.{listRev}
+use std.str.{intToStr, parseInt, strContains, strStartsWith, strTrim}
+use sys.fs.{chmod, removeFile, renameFile}
 use sys.time.{monotonicMs, sleepMs}
-use std.str.{intToStr, parseInt, strContains, strIndexOfByte, strSplitChar, strStartsWith, strTrim}
-use sys.fs.{Mmap, mmapByteAt, mmapLen, withMmap}
-use net.http.{HttpHeader, httpHeaderGet, parseHeadersList, parseStatusLine}
+use crypto_box.{fileDigest}
+use crypto_sdr.{base64Encode}
+use private_store.{withSink}
+use net.http.{HttpHeader, httpHeaderGet}
+use net.stream.{ByteStream}
 use net.quic.{
   QuicConn, QuicStream,
-  quicConnOpenStream, quicStreamClose, quicStreamConclude, quicStreamRead, quicStreamWrite
+  quicConnOpenStream, quicStreamClose, quicStreamConclude,
+  quicStreamPeekPtr, quicStreamReadExactPtr, quicStreamReadPtr,
+  quicStreamWrite, quicStreamWritePtr,
 }
 use carafe.{SseParser, sseParserFeed, sseParserNew}
-use transport.state.{
-  MtSseError, MtSseEvent, TransportCore,
-  asciiLowerStr, cancelSseEntry, enqueueMainEvent, sseCancelled
-}
 use compress.{
   bytesFromString as gzBytesFromString, bytesLen as gzBytesLen,
   bytesToString as gzBytesToString, gzipDecompress as pureGzipDecompressBytes,
 }
-use loom_apple.locale.tr
+use loom_apple.identity.{b64, nonce, require}
+use loom_apple.locale.{tr}
 use native_apple.core.{appleZlibGunzip, isWindowsHost}
+use transport.http1_stream.{
+  Http1Reader, buildHttp1RequestHead, h1ReadDecodedBody, h1ReadResponseHead,
+  h1StreamDecodedBody, newHttp1Reader, readFileSliceMmap, streamWriteAllChunked,
+}
+use transport.state.{
+  MtSseError, MtSseEvent, TransportCore,
+  asciiLowerStr, cancelSseEntry, enqueueMainEvent, sseCancelled,
+}
 
 // ---------------------------------------------------------------------------
-// HTTP/1.1 Header & Chunked Framing
+// Activity-Tracked `QuicStream` & In-Memory `EofStream` `ByteStream` Adapters
 // ---------------------------------------------------------------------------
 
-def findHeaderBoundary(raw: String): Int = {
-  let n = strLen(raw);
-  for (i = 0) {
-    if (i + 3 >= n) -1
-    else if (strByteAt(raw, i) == 13 && strByteAt(raw, i + 1) == 10
-      && strByteAt(raw, i + 2) == 13 && strByteAt(raw, i + 3) == 10) i
-    else continue(i + 1)
+/// `QuicStream` wrapper updating a monotonic `activity` timestamp on every read/write progress.
+data TrackedQuicStream {
+  stream: QuicStream,
+  activity: AtomicInt,
+}
+
+instance ByteStream TrackedQuicStream {
+  def streamReadPtr(s, buf, cap) = {
+    let n = quicStreamReadPtr(s.stream, buf, cap)?;
+    if (n > 0) atomicStore(s.activity, monotonicMs());
+    Ok(n)
   }
+  def streamPeekPtr(s, buf, cap) = quicStreamPeekPtr(s.stream, buf, cap)
+  def streamReadExactPtr(s, buf, count) = {
+    quicStreamReadExactPtr(s.stream, buf, count)?;
+    if (count > 0) atomicStore(s.activity, monotonicMs());
+    Ok(())
+  }
+  def streamWritePtr(s, buf, len) = {
+    quicStreamWritePtr(s.stream, buf, len)?;
+    if (len > 0) atomicStore(s.activity, monotonicMs());
+    Ok(())
+  }
+  def streamWrite(s, payload) = {
+    quicStreamWrite(s.stream, payload)?;
+    if (strLen(payload) > 0) atomicStore(s.activity, monotonicMs());
+    Ok(())
+  }
+  def streamClose(s) = quicStreamClose(s.stream)
 }
 
-def stripTrailingCr(s: String): String = {
-  let n = strLen(s);
-  if (n > 0 && strByteAt(s, n - 1) == 13) strSlice(s, 0, n - 1) else s
+/// Read-only EOF stream backing in-memory `Http1Reader` parsing in `parseQuicHttpResponse`.
+data EofStream(Int)
+
+instance ByteStream EofStream {
+  def streamReadPtr(_, _, _) = Ok(0)
+  def streamPeekPtr(_, _, _) = Ok(0)
+  def streamReadExactPtr(_, _, count) = if (count <= 0) Ok(()) else Err("unexpected EOF")
+  def streamWritePtr(_, _, _) = Err("read-only stream")
+  def streamWrite(_, _) = Err("read-only stream")
+  def streamClose(_) = ()
 }
 
-def writeQuicHeaders(out: Bytes, hs: List HttpHeader): Void = {
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Request Framing Helpers
+// ---------------------------------------------------------------------------
+
+def httpHeadersToPairs(hs: List HttpHeader): List (String, String) = {
+  let acc: Cell (List (String, String)) = cell Nil;
   for HttpHeader(k, v) in hs {
-    let kl = asciiLowerStr(k);
-    if (kl != "host" && kl != "connection" && kl != "content-length") {
-      bytesPushStr(out, k + ": " + v + "\r\n")
-    }
-  }
-}
-
-def buildQuicHttpHead(method: String, host: String, path: String, headers: List HttpHeader, bodyLen: Int): String = {
-  let out = bytesNew();
-  bytesPushStr(out, method + " " + path + " HTTP/1.1\r\n");
-  bytesPushStr(out, "Host: " + host + "\r\n");
-  bytesPushStr(out, "Connection: close\r\n");
-  writeQuicHeaders(out, headers);
-  if (bodyLen > 0) {
-    bytesPushStr(out, "Content-Length: " + intToStr(bodyLen) + "\r\n")
+    acc <- Cons((k, v), @acc)
   };
-  bytesPushStr(out, "\r\n");
-  bytesToString(out)
+  listRev(@acc)
 }
 
-def buildQuicHttpPayload(method: String, host: String, path: String, headers: List HttpHeader, body: String): String = {
-  let head = buildQuicHttpHead(method, host, path, headers, strLen(body));
-  if (strLen(body) > 0) head + body else head
-}
-
-/// Write a potentially multi-megabyte body in bounded 64KB chunks so `quicStreamWrite`'s
-/// internal partial-write retry loop never re-slices the entire remaining multi-MB payload.
-def quicStreamWriteChunked(stream: QuicStream, payload: String): Result Void String = {
-  let total = strLen(payload);
-  if (total <= 65536) {
-    quicStreamWrite(stream, payload)
-  } else {
-    for (off = 0) {
-      if (off >= total) Ok(())
-      else {
-        let end = if (off + 65536 < total) off + 65536 else total;
-        match quicStreamWrite(stream, strSlice(payload, off, end)) {
-          Ok(_) -> continue(end),
-          Err(e) -> Err(e),
-        }
-      }
-    }
-  }
-}
-
-def parseHexInt(s: String): Int = {
-  let t = strTrim(s);
-  let n = strLen(t);
-  if (n == 0) {
-    -1
-  } else {
-    for (i = 0, acc = 0) {
-      if (i >= n) acc
-      else {
-        let b = strByteAt(t, i);
-        let d = if (b >= 48 && b <= 57) b - 48
-          else if (b >= 65 && b <= 70) b - 55
-          else if (b >= 97 && b <= 102) b - 87
-          else -1;
-        if (d < 0) {
-          if (b == 59) acc else -1
-        } else {
-          continue(i + 1, (acc * 16) + d)
-        }
-      }
-    }
-  }
-}
-
-/// Strict RFC 9112 chunked transfer decoder: requires a valid terminating `0\r\n` chunk
-/// and rejects empty or truncated chunked streams (e.g. server disconnect/devReload mid-response).
-def decodeChunkedBodyStrict(raw: String): Result String String = {
-  let n = strLen(raw);
-  if (n == 0) {
-    Err("truncated chunked HTTP response over QUIC (empty body)")
-  } else {
-    let out = bytesNew();
-    for (pos = 0) {
-      if (pos >= n) {
-        Err("truncated chunked HTTP response over QUIC (missing terminating zero chunk)")
-      } else {
-        match strIndexOfByte(raw, 10, pos) {
-          None -> Err("truncated chunked HTTP response over QUIC (unterminated size line)"),
-          Some(nl) -> {
-            let sz = parseHexInt(stripTrailingCr(strSlice(raw, pos, nl)));
-            if (sz < 0) {
-              Err("invalid chunk size in HTTP response over QUIC")
-            } else if (sz == 0) {
-              Ok(bytesToString(out))
-            } else {
-              let dataStart = nl + 1;
-              if (sz > n - dataStart) {
-                Err("truncated chunked HTTP response over QUIC")
-              } else {
-                let dataEnd = dataStart + sz;
-                bytesPushStr(out, strSlice(raw, dataStart, dataEnd));
-                if (dataEnd + 1 < n && strByteAt(raw, dataEnd) == 13 && strByteAt(raw, dataEnd + 1) == 10) {
-                  continue(dataEnd + 2)
-                } else if (dataEnd < n && strByteAt(raw, dataEnd) == 10) {
-                  continue(dataEnd + 1)
-                } else {
-                  Err("truncated chunked HTTP response over QUIC (missing chunk CRLF)")
-                }
-              }
-            }
-          },
-        }
-      }
-    }
-  }
-}
-
-def decodeChunkedFeed(rawBuf: String): (String, String) = {
-  let out = bytesNew();
-  let left = for (cur = rawBuf) {
-    let n = strLen(cur);
-    let crlf = for (i = 0) {
-      if (i + 1 >= n) -1
-      else if (strByteAt(cur, i) == 13 && strByteAt(cur, i + 1) == 10) i
-      else continue(i + 1)
-    };
-    if (crlf < 0) {
-      cur
-    } else {
-      let sz = parseHexInt(strTrim(strSlice(cur, 0, crlf)));
-      if (sz < 0) {
-        cur
-      } else if (sz == 0) {
-        ""
-      } else if (crlf + 2 + sz + 2 <= n) {
-        bytesPushStr(out, strSlice(cur, crlf + 2, crlf + 2 + sz));
-        continue(strSlice(cur, crlf + 2 + sz + 2, n))
-      } else {
-        cur
-      }
-    }
-  };
-  (bytesToString(out), left)
-}
+def buildQuicHttpHead(method: String, host: String, path: String, headers: List HttpHeader, bodyLen: Int): String =
+  buildHttp1RequestHead(method, host, path, httpHeadersToPairs(headers), bodyLen)
 
 // ---------------------------------------------------------------------------
 // Streaming Zlib Gzip Decompression (32 MiB Zip-Bomb Guard)
@@ -236,36 +152,6 @@ pub def gzipDecompress(rawBytes: String): Result String String =
 // HTTP/1.1 Response Parsing & QUIC Stream Exchange
 // ---------------------------------------------------------------------------
 
-def extractHttpBodyWire(respHdrs: List HttpHeader, rawBody: String): Result (String, Bool) String = {
-  let isChunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
-    Some(te) -> strContains(asciiLowerStr(te), "chunked"),
-    None -> false,
-  };
-  if (isChunked) {
-    let decoded = decodeChunkedBodyStrict(rawBody)?;
-    Ok((decoded, true))
-  } else {
-    match httpHeaderGet(respHdrs, "content-length") {
-      None -> Ok((rawBody, false)),
-      Some(clRaw) -> match parseInt(strTrim(clRaw)) {
-        Err(_) -> Err("invalid Content-Length over QUIC: " + clRaw),
-        Ok(expectedLen) ->
-          if (expectedLen < 0) {
-            Err("negative Content-Length over QUIC: " + clRaw)
-          } else if (strLen(rawBody) < expectedLen) {
-            Err("truncated HTTP response over QUIC (expected "
-              + intToStr(expectedLen) + " bytes, got "
-              + intToStr(strLen(rawBody)) + ")")
-          } else if (strLen(rawBody) > expectedLen) {
-            Ok((strSlice(rawBody, 0, expectedLen), true))
-          } else {
-            Ok((rawBody, true))
-          },
-      },
-    }
-  }
-}
-
 def decodeHttpContentEncoding(respHdrs: List HttpHeader, bodyWire: String): Result String String = {
   let ce = match httpHeaderGet(respHdrs, "content-encoding") {
     Some(v) -> asciiLowerStr(strTrim(v)),
@@ -283,6 +169,55 @@ def decodeHttpContentEncoding(respHdrs: List HttpHeader, bodyWire: String): Resu
   }
 }
 
+def (ByteStream s) => readAndDecodeQuicHttpResponse(
+  r: Http1Reader s,
+  method: String,
+  headMaxBytes: Int,
+  bodyMaxBytes: Int
+): Result (Int, String) String = {
+  let (code, respHdrs) = match h1ReadResponseHead(r, headMaxBytes) {
+    Ok(h) -> Ok(h),
+    Err(e) -> Err("malformed HTTP response over QUIC: " + e),
+  }?;
+  let isHead = asciiLowerStr(strTrim(method)) == "head";
+  if (isHead || code == 204 || code == 304 || (code >= 100 && code < 200)) {
+    Ok((code, ""))
+  } else {
+    let isChunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
+      Some(te) -> strContains(asciiLowerStr(te), "chunked"),
+      None -> false,
+    };
+    let clCheck: Result Bool String = if (isChunked) {
+      Ok(false)
+    } else match httpHeaderGet(respHdrs, "content-length") {
+      None -> Ok(false),
+      Some(clRaw) -> match parseInt(strTrim(clRaw)) {
+        Err(_) -> Err("invalid Content-Length over QUIC: " + clRaw),
+        Ok(expectedLen) ->
+          if (expectedLen < 0) Err("negative Content-Length over QUIC: " + clRaw)
+          else Ok(true),
+      },
+    };
+    let hasContentLen = clCheck?;
+    let bodyWire = match h1ReadDecodedBody(r, respHdrs, code, if (isHead) "HEAD" else method, bodyMaxBytes) {
+      Ok(b) -> Ok(b),
+      Err(e) ->
+        if (strContains(e, "unexpected EOF")) Err("truncated HTTP response over QUIC: " + e)
+        else Err(e),
+    }?;
+    let plainBody = decodeHttpContentEncoding(respHdrs, bodyWire)?;
+    let isJson = match httpHeaderGet(respHdrs, "content-type") {
+      Some(ct) -> strContains(asciiLowerStr(ct), "json"),
+      None -> false,
+    };
+    if (!(isChunked || hasContentLen) && code >= 200 && code < 300 && isJson && strLen(strTrim(plainBody)) == 0) {
+      Err("empty JSON HTTP response over QUIC")
+    } else {
+      Ok((code, plainBody))
+    }
+  }
+}
+
 /// Parse and validate an HTTP/1.1 response received over a QUIC stream:
 /// - Rejects missing header/body delimiter or invalid status line.
 /// - Validates `Transfer-Encoding: chunked` strictly (must end with `0`-size chunk).
@@ -290,34 +225,12 @@ def decodeHttpContentEncoding(respHdrs: List HttpHeader, bodyWire: String): Resu
 /// - Transparently decompresses `Content-Encoding: gzip` / `x-gzip` (including chunked + gzip).
 /// - Rejects unsupported `Content-Encoding` (e.g. `br`) and empty `application/json` 2xx bodies.
 pub def parseQuicHttpResponse(method: String, raw: String): Result (Int, String) String = {
-  let boundary = findHeaderBoundary(raw);
-  if (boundary < 0) {
-    Err("malformed HTTP response over QUIC (missing CRLFCRLF)")
-  } else {
-    let hdrBlock = strSlice(raw, 0, boundary);
-    let rawBody = strSlice(raw, boundary + 4, strLen(raw));
-    let (statusLine, hdrLines) = match strSplitChar(hdrBlock, '\n') {
-      Nil -> Err("empty HTTP status line over QUIC"),
-      Cons(st, rest) -> Ok((st, rest)),
-    }?;
-    let code = parseStatusLine(stripTrailingCr(statusLine))?;
-    let respHdrs = parseHeadersList(hdrLines);
-    if (asciiLowerStr(strTrim(method)) == "head" || code == 204 || code == 304 || (code >= 100 && code < 200)) {
-      Ok((code, ""))
-    } else {
-      let (bodyWire, hasLenOrChunk) = extractHttpBodyWire(respHdrs, rawBody)?;
-      let plainBody = decodeHttpContentEncoding(respHdrs, bodyWire)?;
-      let isJson = match httpHeaderGet(respHdrs, "content-type") {
-        Some(ct) -> strContains(asciiLowerStr(ct), "json"),
-        None -> false,
-      };
-      if (!hasLenOrChunk && code >= 200 && code < 300 && isJson && strLen(strTrim(plainBody)) == 0) {
-        Err("empty JSON HTTP response over QUIC")
-      } else {
-        Ok((code, plainBody))
-      }
-    }
-  }
+  let r = Http1Reader {
+    stream: EofStream(0),
+    buf: cell raw,
+    pos: cell 0,
+  };
+  readAndDecodeQuicHttpResponse(r, method, strLen(raw) + 16, 0)
 }
 
 def hasHttpHeaderCi(hdrs: List HttpHeader, targetLower: String): Bool = match hdrs {
@@ -342,9 +255,8 @@ pub def quicHttpExchange(
   path: String,
   headers: List HttpHeader,
   body: String
-): Result (Int, String) String = {
+): Result (Int, String) String =
   quicExchange(conn, method, host, path, headers, body, () -> false)
-}
 
 /// Choose the per-stream idle stall timeout (ms) for a QUIC HTTP exchange.
 /// Normal API GETs fail fast (15s) on half-open sockets so UI/reconnect recover promptly,
@@ -389,50 +301,24 @@ pub def quicExchange(conn: QuicConn, method: String, host: String, path: String,
   let stream = quicConnOpenStream(conn)?;
   let activity = atomicNew(monotonicMs());
   let doneFlag = monitorWithTimeout(stream, cancelled, activity, quicExchangeIdleTimeoutMs(method, path));
+  let ts = TrackedQuicStream { stream: stream, activity: activity };
   let headWire = buildQuicHttpHead(method, host, path, effHeaders, strLen(body));
-  let writeRes = match quicStreamWrite(stream, headWire) {
+  let writeRes = match streamWriteAllChunked(ts, headWire) {
     Err(e) -> Err(e),
-    Ok(_) -> if (strLen(body) > 0) quicStreamWriteChunked(stream, body) else Ok(()),
+    Ok(()) -> if (strLen(body) > 0) streamWriteAllChunked(ts, body) else Ok(()),
   };
-  match writeRes {
-    Err(e) -> { atomicStore(doneFlag, 1); quicStreamClose(stream); Err(e) },
-    Ok(_) -> {
+  let res = match writeRes {
+    Err(e) -> Err(e),
+    Ok(()) -> {
       let _ = quicStreamConclude(stream);
-      let out = bytesNew();
-      let errOpt: Option String = for () {
-        match quicStreamRead(stream, 16384) {
-          Ok(chunk) -> {
-            if (strLen(chunk) == 0) None
-            else if (bytesLen(out) + strLen(chunk) > 33554432) Some("response limit")
-            else {
-              atomicStore(activity, monotonicMs());
-              bytesPushStr(out, chunk);
-              continue()
-            }
-          },
-          Err(e) -> Some(e),
-        }
-      };
-      atomicStore(doneFlag, 1);
-      quicStreamClose(stream);
-      match errOpt {
-        Some(e) -> Err(e),
-        None -> parseQuicHttpResponse(method, bytesToString(out)),
-      }
+      let r = newHttp1Reader(ts);
+      readAndDecodeQuicHttpResponse(r, method, 65536, 33554432)
     },
-  }
+  };
+  atomicStore(doneFlag, 1);
+  quicStreamClose(stream);
+  res
 }
-
-def feedSsePayload(buf: Cell String, isChunked: Bool, sseParser: SseParser, onSseEv: (String, String) -> Void): Void =
-  if (isChunked) {
-    let (plain, left) = decodeChunkedFeed(@buf);
-    buf <- left;
-    sseParserFeed(sseParser, plain, onSseEv)
-  } else {
-    let rem = @buf;
-    buf <- "";
-    sseParserFeed(sseParser, rem, onSseEv)
-  }
 
 /// Stream Server-Sent Events directly over a dedicated bidirectional QUIC stream.
 pub def sseLoop(core: TransportCore, connId: Int, conn: QuicConn, subId: Int, path: String, cancelFlag: AtomicInt,
@@ -461,8 +347,9 @@ pub def sseLoop(core: TransportCore, connId: Int, conn: QuicConn, subId: Int, pa
         };
         if (atomicLoad(done) == 0) quicStreamClose(stream)
       });
-      let reqWire = buildQuicHttpPayload("GET", "loom.local", path, hdrs, "");
-      match quicStreamWrite(stream, reqWire) {
+      let ts = TrackedQuicStream { stream: stream, activity: lastActivity };
+      let reqWire = buildQuicHttpHead("GET", "loom.local", path, hdrs, 0);
+      match streamWriteAllChunked(ts, reqWire) {
         Err(e) -> {
           atomicStore(done, 1);
           quicStreamClose(stream);
@@ -471,66 +358,31 @@ pub def sseLoop(core: TransportCore, connId: Int, conn: QuicConn, subId: Int, pa
             enqueueMainEvent(core, MtSseError { subId: subId, err: "QUIC SSE write failed: " + e })
           }
         },
-        Ok(_) -> {
+        Ok(()) -> {
           let _ = quicStreamConclude(stream);
-          let buf = cell "";
+          let r = newHttp1Reader(ts);
           let sseParser: SseParser = sseParserNew();
           let onSseEv = (ev: String, pl: String) -> if (!sseCancelled(cancelFlag)) enqueueMainEvent(core, MtSseEvent {
             subId: subId,
             evType: ev,
             payload: pl,
           });
-
-          for (headersDone = false, isChunked = false) {
-            if (!sseCancelled(cancelFlag)) {
-              match quicStreamRead(stream, 8192) {
-                Ok(chunk) -> {
-                  if (strLen(chunk) == 0) {
-                    ()
-                  } else {
-                    atomicStore(lastActivity, monotonicMs());
-                    buf <- @buf + chunk;
-                    if (strLen(@buf) > 1048576) {
-                      ()
-                    } else if (!headersDone) {
-                      let bIdx = findHeaderBoundary(@buf);
-                      if (bIdx >= 0) {
-                        let hdrBlock = strSlice(@buf, 0, bIdx);
-                        buf <- strSlice(@buf, bIdx + 4, strLen(@buf));
-                        match strSplitChar(hdrBlock, '\n') {
-                          Cons(line, hdrLines) -> {
-                            if (!strStartsWith(line, "HTTP/1.1 200")) {
-                              ()
-                            } else {
-                              let respHdrs = parseHeadersList(hdrLines);
-                              let chunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
-                                Some(te) -> strContains(asciiLowerStr(te), "chunked"),
-                                None -> false,
-                              };
-                              feedSsePayload(buf, chunked, sseParser, onSseEv);
-                              continue(true, chunked)
-                            }
-                          },
-                          Nil -> {
-                            feedSsePayload(buf, isChunked, sseParser, onSseEv);
-                            continue(true, isChunked)
-                          },
-                        }
-                      } else {
-                        continue(headersDone, isChunked)
-                      }
-                    } else {
-                      feedSsePayload(buf, isChunked, sseParser, onSseEv);
-                      continue(headersDone, isChunked)
+          if (!sseCancelled(cancelFlag)) {
+            match h1ReadResponseHead(r, 65536) {
+              Ok((status, respHdrs)) ->
+                if (status == 200 && !sseCancelled(cancelFlag)) {
+                  match h1StreamDecodedBody(r, respHdrs, status, "GET", (chunk: String) -> {
+                    if (sseCancelled(cancelFlag)) Err("cancelled")
+                    else {
+                      sseParserFeed(sseParser, chunk, onSseEv);
+                      Ok(())
                     }
+                  }) {
+                    Ok(()) -> (),
+                    Err(_) -> if (!sseCancelled(cancelFlag) && !paired) onQuicDrop(connId),
                   }
                 },
-                Err(e) -> {
-                  if (!sseCancelled(cancelFlag)) {
-                    if (!paired) onQuicDrop(connId)
-                  }
-                },
-              }
+              Err(_) -> if (!sseCancelled(cancelFlag) && !paired) onQuicDrop(connId),
             }
           };
           atomicStore(done, 1);
@@ -564,104 +416,59 @@ pub def quicStreamPost(
       // Backend emits `{"t":"ping"}` keepalives every 15s on preview streams;
       // use a 40s idle watchdog so long-lived SSE/WS preview streams stay alive cleanly.
       let doneFlag = monitorWithTimeout(stream, cancelled, activity, 40000);
+      let ts = TrackedQuicStream { stream: stream, activity: activity };
       let headWire = buildQuicHttpHead("POST", host, path, headers, strLen(body));
-      let writeRes = match quicStreamWrite(stream, headWire) {
+      let writeRes = match streamWriteAllChunked(ts, headWire) {
         Err(e) -> Err(e),
-        Ok(_) -> if (strLen(body) > 0) quicStreamWriteChunked(stream, body) else Ok(()),
+        Ok(()) -> if (strLen(body) > 0) streamWriteAllChunked(ts, body) else Ok(()),
       };
-      match writeRes {
-        Err(e) -> {
-          atomicStore(doneFlag, 1);
-          quicStreamClose(stream);
-          Err((0, e))
-        },
-        Ok(_) -> {
+      let res = match writeRes {
+        Err(e) -> Err((0, e)),
+        Ok(()) -> {
           let _ = quicStreamConclude(stream);
-          let isChunked = cell false;
-          let status = cell 0;
-          let buf = cell "";
-          let errBody = bytesNew();
-
-          let emitPayload = () -> {
-            if (@isChunked) {
-              let (plain, left) = decodeChunkedFeed(@buf);
-              buf <- left;
-              if (strLen(plain) > 0) {
-                if (@status >= 200 && @status < 300) onChunk(plain)
-                else bytesPushStr(errBody, plain)
-              }
-            } else {
-              let rem = @buf;
-              buf <- "";
-              if (strLen(rem) > 0) {
-                if (@status >= 200 && @status < 300) onChunk(rem)
-                else bytesPushStr(errBody, rem)
-              }
-            }
-          };
-
-          let (headersDone, transportErr) = for (headersDone = false) {
-            if (cancelled()) {
-              (headersDone, "")
-            } else {
-              match quicStreamRead(stream, 16384) {
-                Ok(chunk) -> {
-                  if (strLen(chunk) == 0) {
-                    (headersDone, "")
-                  } else {
-                    atomicStore(activity, monotonicMs());
-                    buf <- @buf + chunk;
-                    if (!headersDone) {
-                      if (strLen(@buf) > 65536) {
-                        (headersDone, "QUIC stream header too large")
-                      } else {
-                        let bIdx = findHeaderBoundary(@buf);
-                        if (bIdx >= 0) {
-                          let hdrBlock = strSlice(@buf, 0, bIdx);
-                          buf <- strSlice(@buf, bIdx + 4, strLen(@buf));
-                          match strSplitChar(hdrBlock, '\n') {
-                            Cons(line, hdrLines) -> {
-                              match parseStatusLine(stripTrailingCr(line)) {
-                                Ok(sc) -> {
-                                  status <- sc;
-                                  let respHdrs = parseHeadersList(hdrLines);
-                                  isChunked <- match httpHeaderGet(respHdrs, "transfer-encoding") {
-                                    Some(te) -> strContains(asciiLowerStr(te), "chunked"),
-                                    None -> false,
-                                  };
-                                  emitPayload();
-                                  continue(true)
-                                },
-                                Err(pe) -> (true, pe),
-                              }
-                            },
-                            Nil -> (true, "empty QUIC HTTP status line"),
-                          }
-                        } else {
-                          continue(headersDone)
-                        }
-                      }
-                    } else {
-                      emitPayload();
-                      continue(headersDone)
-                    }
+          let r = newHttp1Reader(ts);
+          match h1ReadResponseHead(r, 65536) {
+            Err(e) ->
+              if (cancelled()) Err((0, "cancelled"))
+              else Err((0, e)),
+            Ok((sc, respHdrs)) ->
+              if (cancelled()) {
+                Err((0, "cancelled"))
+              } else if (sc >= 200 && sc < 300) {
+                match h1StreamDecodedBody(r, respHdrs, sc, "POST", (chunk: String) -> {
+                  if (cancelled()) Err("cancelled")
+                  else {
+                    if (strLen(chunk) > 0) onChunk(chunk);
+                    Ok(())
                   }
-                },
-                Err(e) -> (headersDone, e),
-              }
-            }
-          };
-          atomicStore(doneFlag, 1);
-          quicStreamClose(stream);
-          if (cancelled()) Err((0, "cancelled"))
-          else if (strLen(transportErr) > 0) Err((0, transportErr))
-          else if (!headersDone) Err((0, "QUIC stream closed before headers"))
-          else if (@status < 200 || @status >= 300) {
-            let eb = bytesToString(errBody);
-            Err((@status, if (strLen(eb) > 0) eb else "HTTP " + intToStr(@status)))
-          } else Ok(())
+                }) {
+                  Ok(()) -> if (cancelled()) Err((0, "cancelled")) else Ok(()),
+                  Err(e) -> if (cancelled()) Err((0, "cancelled")) else Err((0, e)),
+                }
+              } else {
+                let errBody = bytesNew();
+                match h1StreamDecodedBody(r, respHdrs, sc, "POST", (chunk: String) -> {
+                  if (cancelled()) Err("cancelled")
+                  else {
+                    if (bytesLen(errBody) < 1048576) bytesPushStr(errBody, chunk);
+                    Ok(())
+                  }
+                }) {
+                  Ok(()) ->
+                    if (cancelled()) Err((0, "cancelled"))
+                    else {
+                      let eb = bytesToString(errBody);
+                      Err((sc, if (strLen(eb) > 0) eb else "HTTP " + intToStr(sc)))
+                    },
+                  Err(e) -> if (cancelled()) Err((0, "cancelled")) else Err((0, e)),
+                }
+              },
+          }
         },
-      }
+      };
+      atomicStore(doneFlag, 1);
+      quicStreamClose(stream);
+      res
     },
   }
 
@@ -669,40 +476,14 @@ pub def quicStreamPost(
 // Base64 & Binary Byte / Mmap Slice Helpers
 // ---------------------------------------------------------------------------
 
-def base64TableByte(idx: Int): Int =
-  if (idx < 26) 65 + idx
-  else if (idx < 52) 97 + (idx - 26)
-  else if (idx < 62) 48 + (idx - 52)
-  else if (idx == 62) 43
-  else 47
-
 /// Pure-Sidra RFC 4648 Base64 encoder for uploading raw image bytes into Carafe's GPU texture cache.
-pub def base64EncodeStr(raw: String): String = {
-  let n = strLen(raw);
-  let out = bytesNew();
-  for (i = 0) {
-    if (i < n) {
-      let b0 = strByteAt(raw, i) & 255;
-      let has1 = (i + 1) < n;
-      let has2 = (i + 2) < n;
-      let b1 = if (has1) strByteAt(raw, i + 1) & 255 else 0;
-      let b2 = if (has2) strByteAt(raw, i + 2) & 255 else 0;
-      let tri = (b0 << 16) | (b1 << 8) | b2;
-      bytesPushByte(out, base64TableByte((tri >> 18) & 63));
-      bytesPushByte(out, base64TableByte((tri >> 12) & 63));
-      bytesPushByte(out, if (has1) base64TableByte((tri >> 6) & 63) else 61);
-      bytesPushByte(out, if (has2) base64TableByte(tri & 63) else 61);
-      continue(i + 3)
-    }
-  };
-  bytesToString(out)
-}
+pub def base64EncodeStr(raw: String): String = base64Encode(raw)
 
 /// Convert `ImmArray Char` raw bytes (`bodyLen`) into a binary-safe Sidra `String` (preserving `\0` & high bytes).
 pub def immCharsToByteString(bs: ImmArray Char, bodyLen: Int): String = {
   let total = immArrayLen(bs);
   let n = if (bodyLen < 0) 0 else if (bodyLen > total) total else bodyLen;
-  let out = bytesNew();
+  let out = bytesWithCap(n);
   for (i = 0) {
     if (i < n) {
       bytesPushByte(out, charToInt(immArrayGet(bs, i)) & 255);
@@ -712,7 +493,7 @@ pub def immCharsToByteString(bs: ImmArray Char, bodyLen: Int): String = {
   bytesToString(out)
 }
 
-/// Read byte slice `[offset, offset + len)` from `path` via scoped `withMmap` without loading the whole file into heap.
+/// Read byte slice `[sliceOffset, sliceOffset + sliceLen)` from `path` via scoped mmap without loading the whole file into heap.
 pub def readFileSliceToByteString(path: String, sliceOffset: Int, sliceLen: Int): Result String String =
   if (strLen(strTrim(path)) == 0) {
     Err("empty file path")
@@ -721,66 +502,42 @@ pub def readFileSliceToByteString(path: String, sliceOffset: Int, sliceLen: Int)
   } else if (sliceLen == 0) {
     Ok("")
   } else {
-    match withMmap(path, (m: local Mmap) -> {
-      let total = mmapLen(m);
-      if (sliceOffset > total || sliceLen > total - sliceOffset) {
-        Err("file slice out of bounds")
-      } else {
-        let out = bytesNew();
-        for (i = 0) {
-          if (i < sliceLen) {
-            bytesPushByte(out, mmapByteAt(m, sliceOffset + i) & 255);
-            continue(i + 1)
-          }
-        };
-        Ok(bytesToString(out))
-      }
-    }) {
-      Ok(inner) -> inner,
-      Err(e) -> Err(e),
-    }
+    let sliced = readFileSliceMmap(path, sliceOffset, sliceLen)?;
+    if (strLen(sliced) != sliceLen) Err("file slice out of bounds")
+    else Ok(sliced)
   }
 
-use private_store.withSink
-use sys.fs.{renameFile, removeFile, chmod}
-use crypto_box.fileDigest
-use loom_apple.identity.{require, b64, nonce}
+// ---------------------------------------------------------------------------
+// Streaming QUIC GET & Verified File Download
+// ---------------------------------------------------------------------------
 
-def receiveFile(st: QuicStream, append: String -> Result Void String, cached: String): Result (Option String) String = {
-  let buf = for (buf = "") {
-    if (findHeaderBoundary(buf) < 0) {
-      let chunk = quicStreamRead(st, 16384)?;
-      require(chunk != "" && strLen(buf) <= 16384, "invalid response")?;
-      continue(buf + chunk)
-    } else {
-      buf
-    }
-  };
-  let end = findHeaderBoundary(buf);
-  match strSplitChar(strSlice(buf, 0, end), '\n') {
-    Cons(line, _) if (cached != "" && strStartsWith(line, "HTTP/1.1 304 ")) -> Ok(None),
-    Cons(line, rest) if (strStartsWith(line, "HTTP/1.1 200 ")) ->
-      receiveBody(st, append, parseHeadersList(rest), strSlice(buf, end + 4, strLen(buf))),
-    _ -> Err("download rejected"),
+def (ByteStream s) => receiveFile(
+  stream: s,
+  append: String -> Result Void String,
+  cached: String
+): Result (Option String) String = {
+  let r = newHttp1Reader(stream);
+  let (code, hs) = h1ReadResponseHead(r, 16384)?;
+  if (cached != "" && code == 304) {
+    Ok(None)
+  } else if (code != 200) {
+    Err("download rejected")
+  } else {
+    let tag = match httpHeaderGet(hs, "etag") {
+      Some(v) -> Ok(v),
+      None -> Err("missing content digest"),
+    }?;
+    let total = cell 0;
+    h1StreamDecodedBody(r, hs, code, "GET", (chunk: String) -> {
+      let nextTotal = @total + strLen(chunk);
+      require(nextTotal <= 75497472, "download limit")?;
+      total <- nextTotal;
+      append(chunk)
+    })?;
+    Ok(Some(tag))
   }
 }
-def receiveBody(st: QuicStream, append: String -> Result Void String, hs: List HttpHeader, initial: String): Result (Option String) String = {
-  let tag = match httpHeaderGet(hs, "etag") { Some(v) -> Ok(v), _ -> Err("missing content digest") }?;
-  let chunked = httpHeaderGet(hs, "transfer-encoding") == Some("chunked");
-  for (buf = initial, total = 0) {
-    let (plain, left) = if (chunked) decodeChunkedFeed(buf) else (buf, "");
-    let nextTotal = total + strLen(plain);
-    require(nextTotal <= 75497472 && strLen(left) <= 131072, "download limit")?;
-    append(plain)?;
-    let next = quicStreamRead(st, 65536)?;
-    if (next == "") {
-      require(left == "", "incomplete file")?;
-      Ok(Some(tag))
-    } else {
-      continue(left + next, nextTotal)
-    }
-  }
-}
+
 /// Stream an HTTP/1.1 `GET` response over a dedicated QUIC stream without buffering the body in RAM.
 /// Invokes `onHead(status, headers)` immediately once headers arrive, then calls `onChunk(chunk)`
 /// for every arriving body slice (supporting both `Content-Length` and `Transfer-Encoding: chunked`).
@@ -797,130 +554,38 @@ pub def quicStreamGet(
   let st = quicConnOpenStream(conn)?;
   let activity = atomicNew(monotonicMs());
   let done = monitorWithTimeout(st, cancelled, activity, 45000);
+  let ts = TrackedQuicStream { stream: st, activity: activity };
   let effHeaders = if (hasHttpHeaderCi(headers, "accept-encoding")) headers
     else Cons(HttpHeader("Accept-Encoding", "identity"), headers);
   let headWire = buildQuicHttpHead("GET", host, path, effHeaders, 0);
-  let res = match quicStreamWrite(st, headWire) {
+  let res = match streamWriteAllChunked(ts, headWire) {
     Err(e) -> Err(e),
     Ok(()) -> {
       let _ = quicStreamConclude(st);
-      let (hdrBuf, hdrErr) = for (hdrBuf = "") {
-        if (findHeaderBoundary(hdrBuf) >= 0 || cancelled()) {
-          (hdrBuf, "")
-        } else {
-          match quicStreamRead(st, 16384) {
-            Err(e) -> (hdrBuf, e),
-            Ok(chunk) -> {
-              if (strLen(chunk) == 0) {
-                (hdrBuf, "unexpected EOF reading QUIC headers")
-              } else {
-                atomicStore(activity, monotonicMs());
-                let nextBuf = hdrBuf + chunk;
-                if (strLen(nextBuf) > 16384) (nextBuf, "QUIC response headers too large")
-                else continue(nextBuf)
-              }
-            },
-          }
-        }
-      };
-      if (cancelled()) Err("cancelled")
-      else if (hdrErr != "") Err(hdrErr)
-      else {
-        let boundary = findHeaderBoundary(hdrBuf);
-        let hdrBlock = strSlice(hdrBuf, 0, boundary);
-        let initialBody = strSlice(hdrBuf, boundary + 4, strLen(hdrBuf));
-        match strSplitChar(hdrBlock, '\n') {
-          Nil -> Err("empty QUIC status line"),
-          Cons(statusLine, hdrLines) -> match parseStatusLine(stripTrailingCr(statusLine)) {
-            Err(e) -> Err(e),
-            Ok(code) -> {
-              let respHdrs = parseHeadersList(hdrLines);
-              let keepGoing = onHead(code, respHdrs);
-              if (!keepGoing) {
-                Ok(code)
-              } else {
-                let isChunked = match httpHeaderGet(respHdrs, "transfer-encoding") {
-                  Some(te) -> strContains(asciiLowerStr(te), "chunked"),
-                  None -> false,
-                };
-                let expectedLen = match httpHeaderGet(respHdrs, "content-length") {
-                  Some(clRaw) -> match parseInt(strTrim(clRaw)) {
-                    Ok(n) if (n >= 0) -> n,
-                    _ -> -1,
-                  },
-                  None -> -1,
-                };
-                let streamErr = if (isChunked) {
-                  for (buf = initialBody) {
-                    if (cancelled()) {
-                      ""
-                    } else {
-                      let (plain, left) = decodeChunkedFeed(buf);
-                      if (strLen(plain) > 0 && !onChunk(plain)) {
-                        ""
-                      } else {
-                        match quicStreamRead(st, 65536) {
-                          Err(e) -> e,
-                          Ok(next) -> {
-                            if (strLen(next) == 0) {
-                              if (strLen(left) > 0) "incomplete chunked stream" else ""
-                            } else {
-                              atomicStore(activity, monotonicMs());
-                              continue(left + next)
-                            }
-                          },
-                        }
-                      }
-                    }
-                  }
-                } else {
-                  let (initStopped, initReceived) = if (strLen(initialBody) > 0) {
-                    let take = if (expectedLen >= 0 && strLen(initialBody) > expectedLen) {
-                      strSlice(initialBody, 0, expectedLen)
-                    } else initialBody;
-                    (!onChunk(take), strLen(take))
-                  } else {
-                    (false, 0)
-                  };
-                  if (initStopped) {
-                    ""
-                  } else {
-                    for (received = initReceived) {
-                      if (cancelled() || (expectedLen >= 0 && received >= expectedLen)) {
-                        ""
-                      } else {
-                        match quicStreamRead(st, 65536) {
-                          Err(e) -> e,
-                          Ok(next) -> {
-                            if (strLen(next) == 0) {
-                              if (expectedLen >= 0 && received < expectedLen) {
-                                "truncated QUIC media stream"
-                              } else ""
-                            } else {
-                              atomicStore(activity, monotonicMs());
-                              let piece = if (expectedLen >= 0 && received + strLen(next) > expectedLen) {
-                                strSlice(next, 0, expectedLen - received)
-                              } else next;
-                              let nextReceived = received + strLen(piece);
-                              if (strLen(piece) > 0 && !onChunk(piece)) {
-                                ""
-                              } else {
-                                continue(nextReceived)
-                              }
-                            }
-                          },
-                        }
-                      }
-                    }
-                  }
-                };
-                if (cancelled()) Err("cancelled")
-                else if (streamErr != "") Err(streamErr)
-                else Ok(code)
-              }
-            },
+      let r = newHttp1Reader(ts);
+      match h1ReadResponseHead(r, 16384) {
+        Err(e) -> if (cancelled()) Err("cancelled") else Err(e),
+        Ok((code, respHdrs)) ->
+          if (cancelled()) {
+            Err("cancelled")
+          } else if (!onHead(code, respHdrs)) {
+            Ok(code)
+          } else {
+            let stoppedEarly = cell false;
+            let bodyRes = h1StreamDecodedBody(r, respHdrs, code, "GET", (chunk: String) -> {
+              if (cancelled()) Err("cancelled")
+              else if (strLen(chunk) > 0 && !onChunk(chunk)) {
+                stoppedEarly <- true;
+                Err("stopped")
+              } else Ok(())
+            });
+            if (cancelled()) Err("cancelled")
+            else if (@stoppedEarly) Ok(code)
+            else match bodyRes {
+              Ok(()) -> Ok(code),
+              Err(e) -> Err(e),
+            }
           },
-        }
       }
     },
   };
@@ -936,11 +601,12 @@ pub def download(conn: QuicConn, path: String, dest: String, cancelled: () ->[Se
   let headers = if (cached == "") Nil else [HttpHeader("If-None-Match", cached)];
   let activity = atomicNew(monotonicMs());
   let done = monitor(st, cancelled, activity);
+  let ts = TrackedQuicStream { stream: st, activity: activity };
   let result = withSink(tmp, append -> {
     chmod(tmp, 0o600)?;
-    quicStreamWrite(st, buildQuicHttpHead("GET", "loom.local", path, headers, 0))?;
+    streamWriteAllChunked(ts, buildQuicHttpHead("GET", "loom.local", path, headers, 0))?;
     quicStreamConclude(st)?;
-    receiveFile(st, part -> { atomicStore(activity, monotonicMs()); append(part) }, cached)
+    receiveFile(ts, append, cached)
   });
   atomicStore(done, 1);
   quicStreamClose(st);
